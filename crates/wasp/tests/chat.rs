@@ -603,7 +603,11 @@ fn a_shed_of_browsing_leaves_the_chat_running() {
     );
 
     line.set(Level::Shed, "a test").expect("shed");
-    assert_eq!(call(addr, "GET", "/", "", "").status, 503, "browsing is shed");
+    assert_eq!(
+        call(addr, "GET", "/", "", "").status,
+        503,
+        "browsing is shed"
+    );
     let sent = ann.ask(&format!(
         r#"{{"op":"send","conversation":"{id}","nonce":"s1","body":[{{"text":"still here"}}]}}"#
     ));
