@@ -578,7 +578,7 @@ fn an_administrator_disables_enables_and_removes_accounts() {
     assert!(
         not_disabled
             .body
-            .contains("Only a disabled or locked account")
+            .contains("Only a disabled, locked or waiting account")
     );
     assert_eq!(act("/admin/accounts/disable", "").status, 303);
     assert!(!signed_in(addr, &member), "a disable ends the sessions");

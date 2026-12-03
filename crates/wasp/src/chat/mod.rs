@@ -683,6 +683,11 @@ pub trait Directory: Send + Sync + 'static {
     fn name_of(&self, _account: u128) -> Option<String> {
         None
     }
+    /// Whether `account` was removed: its messages stay, shown as from a
+    /// deleted user.
+    fn gone(&self, _account: u128) -> bool {
+        false
+    }
     /// Whether `account` may post: not held after sign-up, waiting for its
     /// email or an administrator.
     fn may_post(&self, _account: u128) -> bool {
@@ -716,6 +721,11 @@ impl Directory for crate::nex::NexAuth {
 
     fn name_of(&self, account: u128) -> Option<String> {
         self.display_name(wasp_core::UserId(account)).ok().flatten()
+    }
+
+    fn gone(&self, account: u128) -> bool {
+        self.exists(wasp_core::UserId(account))
+            .is_ok_and(|here| !here)
     }
 
     fn may_post(&self, account: u128) -> bool {
@@ -1459,8 +1469,8 @@ impl ChatConn {
     }
 
     /// The names some accounts show others: `{"op":"names","accounts":[..]}`,
-    /// at most [`NAMES_PAGE`] at once. An account with no name, or none the
-    /// directory knows, is left out.
+    /// at most [`NAMES_PAGE`] at once. A removed account comes back as
+    /// `{"account":..,"gone":true}`; one with no name is left out.
     fn names(&self, v: &Value) -> Result<String, String> {
         let asked = v
             .get("accounts")
@@ -1488,6 +1498,13 @@ impl ChatConn {
                     Obj::new()
                         .str("account", &hex(account))
                         .str("name", &name)
+                        .end(),
+                );
+            } else if self.chat.directory.gone(account) {
+                items.push(
+                    Obj::new()
+                        .str("account", &hex(account))
+                        .raw("gone", "true")
                         .end(),
                 );
             }
@@ -3228,6 +3245,46 @@ mod tests {
             lock(&self.banned).push(account);
             true
         }
+    }
+
+    /// A directory where account 1 is Ann and account 9 was removed.
+    struct Leaving;
+    impl Directory for Leaving {
+        fn reachable(&self, account: u128) -> bool {
+            account != 9
+        }
+        fn name_of(&self, account: u128) -> Option<String> {
+            (account == 1).then(|| "Ann".to_owned())
+        }
+        fn gone(&self, account: u128) -> bool {
+            account == 9
+        }
+    }
+
+    #[test]
+    fn a_removed_account_is_named_as_gone() {
+        let chat = Chat::new(
+            Arc::new(MemoryChat::new()),
+            Arc::new(Leaving),
+            "users",
+            ChatSettings::default(),
+        );
+        let ann = member(&chat, 1);
+        let names = ann.handle(
+            r#"{"op":"names","accounts":["00000000000000000000000000000001","00000000000000000000000000000009","00000000000000000000000000000005"]}"#,
+        );
+        assert!(
+            names.contains(r#"{"account":"00000000000000000000000000000001","name":"Ann"}"#),
+            "{names}"
+        );
+        assert!(
+            names.contains(r#"{"account":"00000000000000000000000000000009","gone":true}"#),
+            "{names}"
+        );
+        assert!(
+            !names.contains("00000000000000000000000000000005"),
+            "{names}"
+        );
     }
 
     /// A directory that holds account 2 until `confirmed`.

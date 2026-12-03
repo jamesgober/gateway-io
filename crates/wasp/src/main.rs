@@ -255,9 +255,9 @@ fn main() -> ExitCode {
         };
     }
 
-    // `wasp account add <email> [name] [realm]` and `wasp account remove
-    // <email> [realm]`: on a running site, through its admin socket. The
-    // password is read as `wasp password` reads it.
+    // `wasp account add <email> [name] [realm] [level]` and `wasp account
+    // remove <email> [realm]`: on a running site, through its admin socket.
+    // The password is read as `wasp password` reads it.
     #[cfg(all(unix, feature = "store-nex"))]
     if args.first().map(String::as_str) == Some("account")
         && matches!(
@@ -278,7 +278,7 @@ fn main() -> ExitCode {
         let adding = args.get(1).map(String::as_str) == Some("add");
         let Some(account) = args.get(2) else {
             wasp::errln!(
-                "usage: wasp account add <email> [name] [realm], wasp account remove <email> [realm], or wasp account list <text> [realm]"
+                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], or wasp account list <text> [realm]"
             );
             return ExitCode::from(64);
         };
@@ -292,9 +292,10 @@ fn main() -> ExitCode {
             };
             let name = args.get(3).map_or("", String::as_str);
             let realm = args.get(4).map(String::as_str);
+            let level = args.get(5).map(String::as_str);
             (
                 "account not made",
-                wasp::admin_socket::add_request(account, name, None, realm, &password),
+                wasp::admin_socket::add_request(account, name, level, realm, &password),
             )
         } else {
             let realm = args.get(3).map(String::as_str);
@@ -320,7 +321,7 @@ fn main() -> ExitCode {
             (args.get(1).map(String::as_str), args.get(2), args.get(3))
         else {
             wasp::errln!(
-                "usage: wasp account email <account email> <new email> [realm], wasp account add <email> [name] [realm], wasp account remove <email> [realm], or wasp account list <text> [realm]"
+                "usage: wasp account email <account email> <new email> [realm], wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], or wasp account list <text> [realm]"
             );
             return ExitCode::from(64);
         };

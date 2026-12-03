@@ -399,6 +399,15 @@ impl NexAuth {
         Ok(true)
     }
 
+    /// Whether `user` is still an account here: `false` once removed.
+    pub fn exists(&self, user: UserId) -> Result<bool, StoreError> {
+        Ok(self
+            .auth()?
+            .standing(account_of(user))
+            .map_err(nex)?
+            .is_some())
+    }
+
     /// Whether `user` may sign in now: active, or not yet verified (not
     /// locked out, disabled, banned, or gone).
     pub fn may_sign_in(&self, user: UserId) -> Result<bool, StoreError> {

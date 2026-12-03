@@ -488,3 +488,7 @@ form.edit button { padding: 0.2rem 0.8rem; font-size: 0.85rem; }
 .text .shot { display: block; margin-top: 0.25rem; max-width: min(320px, 100%); }
 .text .shot img { display: block; max-width: 100%; max-height: 260px; border-radius: 8px; border: 1px solid var(--line); }
 .text a.file { display: inline-block; padding: 0.2em 0.6em; border: 1px solid var(--line); border-radius: 6px; text-decoration: none; overflow-wrap: anywhere; }
+
+/* A removed account's name, and its deleted messages nobody replied to. */
+li.msg.vanished { display: none; }
+[data-account].left, .classic [data-account].left { color: var(--muted); font-weight: 400; font-style: italic; }

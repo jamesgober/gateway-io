@@ -90,7 +90,10 @@
   };
 
   // Names.
-  const nameOf = (a) => names.get(a) || 'someone';
+  // A removed account's messages stay, from a "Deleted user"; "someone"
+  // is only a name still on its way.
+  const removed = new Set();
+  const nameOf = (a) => names.get(a) || (removed.has(a) ? 'Deleted user' : 'someone');
   function want(accounts) {
     const need = [...new Set(accounts)].filter((a) => a && a !== SITE && !names.has(a) && !asked.has(a));
     for (let i = 0; i < need.length; i += 100) {
@@ -99,9 +102,16 @@
       send({ op: 'names', accounts: part });
     }
   }
+  // A deleted message from a removed account, with no replies, says
+  // nothing: it isn't shown.
+  function vanish(li) {
+    li.classList.toggle('vanished', li.classList.contains('gone') && removed.has(li.dataset.author) && !(li.replies > 0));
+  }
   function rename() {
+    document.querySelectorAll('li.msg.gone').forEach(vanish);
     document.querySelectorAll('[data-account]').forEach((el) => {
       el.textContent = nameOf(el.dataset.account) + (el.dataset.you ? ' (you)' : '');
+      el.classList.toggle('left', removed.has(el.dataset.account));
     });
     drawPeople();
     drawConvs();
@@ -253,6 +263,7 @@
     who.className = 'who';
     who.dataset.account = m.author;
     who.textContent = nameOf(m.author);
+    who.classList.toggle('left', removed.has(m.author));
     who.tabIndex = 0;
     who.setAttribute('role', 'button');
     paint(who, m.author);
@@ -290,6 +301,7 @@
     drawReacts(li);
     if (m.replies !== undefined) { li.replies = m.replies; li.replyAt = m.reply_at || 0; }
     drawReplies(li);
+    vanish(li);
     if (m.deleted) {
       body.textContent = m.deleted === 'moderator' ? 'Removed by a moderator' : 'Message deleted';
       return;
@@ -2478,7 +2490,10 @@
         listChanged(f, false);
         break;
       case 'names':
-        (f.items || []).forEach((x) => { names.set(x.account, x.name); asked.delete(x.account); });
+        (f.items || []).forEach((x) => {
+          if (x.gone) removed.add(x.account); else names.set(x.account, x.name);
+          asked.delete(x.account);
+        });
         rename();
         break;
       case 'error':
