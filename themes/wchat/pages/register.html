@@ -7,9 +7,11 @@
 <input type="hidden" name="ticket" value="{{ page.form.ticket }}">
 <label>Your name <small>(what others see)</small> <input name="name" value="{{ page.form.name }}" minlength="2" maxlength="32" autocomplete="nickname" required></label>
 <label>Email <small>(only for signing in)</small> <input type="email" name="email" value="{{ page.form.email }}" autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false" required></label>
-<label>Password <input type="password" name="password" autocomplete="new-password" minlength="8" required></label>
+<label>Password <input type="password" name="password" autocomplete="new-password" minlength="8" required data-strength="password-hint" aria-describedby="password-hint"></label>
+<small id="password-hint" class="strength" aria-live="polite"></small>
 <div class="hp" aria-hidden="true"><label>Website <input name="website" tabindex="-1" autocomplete="off"></label></div>
 <button type="submit">Create the account</button>
 </form>
 <p class="muted">Already have one? <a href="{{ page.site.home }}sign-in?next=/chat">Sign in</a>.</p>{% endif %}
+<script src="{{ page.site.home }}theme/password.js" defer></script>
 {% endblock %}

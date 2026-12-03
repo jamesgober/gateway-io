@@ -5,9 +5,11 @@
 {% if page.form.action %}<form class="stack" method="post" action="{{ page.form.action }}">
 <input type="hidden" name="csrf_token" value="{{ page.form.csrf }}">
 <input type="hidden" name="token" value="{{ page.form.ticket }}">
-<label>New password <input type="password" name="password" autocomplete="new-password" minlength="8" required></label>
+<label>New password <input type="password" name="password" autocomplete="new-password" minlength="8" required data-strength="password-hint" aria-describedby="password-hint"></label>
+<small id="password-hint" class="strength" aria-live="polite"></small>
 <button type="submit">Save the new password</button>
 </form>
 <p class="muted">Every place you're signed in will be signed out.</p>{% else %}
 <p><a href="{{ page.site.home }}forgot">Ask for a new link</a></p>{% endif %}
+<script src="{{ page.site.home }}theme/password.js" defer></script>
 {% endblock %}

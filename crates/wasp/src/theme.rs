@@ -371,6 +371,16 @@ pub struct Security {
     pub email: String,
     /// The level the list shows, or empty for every account.
     pub filter: String,
+    /// The words the list was searched for (email or name), as typed.
+    pub account_q: String,
+    /// How many accounts match the level and the search.
+    pub account_count: i64,
+    /// "Page 2 of 5" when the matches take more than one page; else empty.
+    pub account_pages: String,
+    /// The address of the page before, or empty.
+    pub account_prev: String,
+    /// The address of the page after, or empty.
+    pub account_next: String,
     /// The levels, the shown one selected (administrator only).
     pub levels: Arc<Vec<Arc<Choice>>>,
     /// The site has mail: a new account may get a set-password link, and
@@ -610,6 +620,11 @@ luminess::view!(Security as "security" {
     edit: text,
     email: text,
     filter: text,
+    account_q: text,
+    account_count: int,
+    account_pages: text,
+    account_prev: text,
+    account_next: text,
     levels: list(object(Choice)),
     mail: bool,
     email_change: text,

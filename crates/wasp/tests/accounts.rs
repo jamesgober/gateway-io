@@ -607,6 +607,51 @@ fn an_administrator_disables_enables_and_removes_accounts() {
 }
 
 #[test]
+fn the_account_list_is_searched_and_shown_a_page_at_a_time() {
+    let data = temp_dir("admin-pages");
+    let conf = config(&data.0, "");
+    let (door, addr, auth) = open_with_auth(&conf);
+    for i in 0..52 {
+        auth.ensure_account(&format!("pager{i:02}@example.com"), PASSWORD, &[MEMBER_ROLE])
+            .expect("account");
+    }
+    let admin = sign_in(addr, ADMIN, PASSWORD);
+    let rows = |page: &Got| page.body.matches("<tr><td>").count();
+    let link = |page: &Got, rel: &str| {
+        let at = page.body.find(&format!("\" rel=\"{rel}\""))?;
+        let from = page.body[..at].rfind("href=\"")? + 6;
+        Some(page.body[from..at].replace("&amp;", "&"))
+    };
+
+    // 54 in all: 50 on the first page, 4 on the second.
+    let first = get(addr, "/admin/accounts", &[&admin]);
+    assert_eq!(first.status, 200, "{first:?}");
+    assert!(first.body.contains("54 accounts. Page 1 of 2."), "{}", first.body);
+    assert_eq!(rows(&first), 50);
+    assert_eq!(link(&first, "prev"), None);
+    let next = link(&first, "next").expect("a next page");
+    let path = &next[next.find("/admin/accounts").expect("path")..];
+    let second = get(addr, path, &[&admin]);
+    assert_eq!(rows(&second), 4, "{}", second.body);
+    assert!(second.body.contains("Page 2 of 2."));
+    assert!(link(&second, "prev").is_some() && link(&second, "next").is_none());
+    // A page past the end shows the last one.
+    assert_eq!(rows(&get(addr, "/admin/accounts?page=99", &[&admin])), 4);
+
+    // The search: part of the email, any case; with the level too.
+    let found = get(addr, "/admin/accounts?q=PAGER0", &[&admin]);
+    assert!(found.body.contains("10 accounts match."), "{}", found.body);
+    assert_eq!(rows(&found), 10);
+    assert!(found.body.contains("value=\"PAGER0\""), "the words stay in the box");
+    let one = get(addr, "/admin/accounts?q=pager51%40", &[&admin]);
+    assert!(one.body.contains("1 account matches."), "{}", one.body);
+    let none = get(addr, "/admin/accounts?q=pager&level=admin", &[&admin]);
+    assert!(none.body.contains("0 accounts match.") && none.body.contains("No accounts."));
+    assert!(!none.body.contains("rel=\"next\""));
+    drop(door);
+}
+
+#[test]
 fn an_administrator_adds_accounts_and_sets_levels_names_and_emails() {
     let data = temp_dir("admin-manage");
     let conf = config(&data.0, "");

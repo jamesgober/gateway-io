@@ -1462,13 +1462,48 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
             .map(|l| l.into_owned())
             .filter(|l| LEVELS.contains(&&**l))
             .unwrap_or_default();
+        // Words to find in the email or the name, and the page of the
+        // matches to show.
+        let q: String = cx
+            .query("q")?
+            .map(|q| q.trim().chars().take(200).collect())
+            .unwrap_or_default();
+        let wanted = cx
+            .query("page")?
+            .and_then(|p| p.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let needle = q.to_lowercase();
         let boot = s.boot.as_deref().map(|b| b.trim().to_lowercase());
-        let rows = s.auth.account_rows().map_err(store)?;
-        let mut accounts = Vec::with_capacity(rows.len());
-        for r in rows {
-            if !filter.is_empty() && r.level != filter {
-                continue;
-            }
+        let rows: Vec<_> = s
+            .auth
+            .account_rows()
+            .map_err(store)?
+            .into_iter()
+            .filter(|r| filter.is_empty() || r.level == filter)
+            .filter(|r| {
+                needle.is_empty()
+                    || r.identifier.to_lowercase().contains(&needle)
+                    || r.name.to_lowercase().contains(&needle)
+            })
+            .collect();
+        let count = rows.len();
+        let pages = count.div_ceil(ACCOUNTS_PER_PAGE).max(1);
+        let page = wanted.min(pages);
+        let base = cx.url("/admin/accounts")?;
+        let at = |n: usize| {
+            format!(
+                "{base}?level={}&q={}&page={n}",
+                query_value(&filter),
+                query_value(&q)
+            )
+        };
+        let mut accounts = Vec::with_capacity(ACCOUNTS_PER_PAGE);
+        for r in rows
+            .into_iter()
+            .skip((page - 1) * ACCOUNTS_PER_PAGE)
+            .take(ACCOUNTS_PER_PAGE)
+        {
             let managed = r.user != user
                 && boot.as_deref() != Some(r.identifier.as_str())
                 && !s.auth.is_boot(r.user).map_err(store)?;
@@ -1495,6 +1530,15 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
             edit: cx.url("/admin/accounts/edit")?,
             email: cx.url("/admin/accounts/email")?,
             levels: levels(&filter),
+            account_count: i64::try_from(count).unwrap_or(i64::MAX),
+            account_pages: if pages > 1 {
+                format!("Page {page} of {pages}")
+            } else {
+                String::new()
+            },
+            account_prev: if page > 1 { at(page - 1) } else { String::new() },
+            account_next: if page < pages { at(page + 1) } else { String::new() },
+            account_q: q,
             filter,
             mail: s.mail.is_some(),
             ..s.view(cx, user)?
@@ -1761,6 +1805,9 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
 }
 
 /// The levels as choices, `selected` the chosen one.
+/// How many accounts one page of the administrator's list shows.
+const ACCOUNTS_PER_PAGE: usize = 50;
+
 fn levels(selected: &str) -> Arc<Vec<Arc<Choice>>> {
     Arc::new(
         LEVELS
