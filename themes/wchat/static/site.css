@@ -207,6 +207,8 @@ form.edit button { padding: 0.2rem 0.8rem; font-size: 0.85rem; }
 .online { list-style: none; margin: 0; padding: 0; }
 .online li { display: flex; align-items: center; gap: 0.5rem; padding: 0.25rem 0; min-width: 0; }
 .online li span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.recent .dot { background: transparent; border: 1px solid var(--muted, #888); }
+.recent .ago { color: var(--muted, #888); font-size: 0.85em; }
 /* Conversations: the chatroom, then private messages, newest first. */
 .convs { list-style: none; margin: 0 0 1.25rem; padding: 0; }
 .convs button, .online button {

@@ -15,6 +15,7 @@
 //! | `{"op":"block","account":..,"on":true}` | `{"op":"blocked","account":..,"on":true}` |
 //! | `{"op":"report",..}` | `{"op":"reported","account":..}` (see [`reports`]) |
 //! | `{"op":"typing",..}`, `{"op":"away",..}` | nothing (see [`presence`]) |
+//! | `{"op":"seen","accounts":[..]}` | `{"op":"seen","items":[{"account":..,"online":true}, {"account":..,"at":ms}]}` |
 //! | `{"op":"pin",..}`, `{"op":"pins",..}` | see [`pins`] |
 //!
 //! The first page of conversations also says who the caller blocked
@@ -1447,6 +1448,7 @@ impl ChatConn {
             Some("typing") => self.typing(&v),
             Some("away") => self.away(&v),
             Some("names") => self.names(&v),
+            Some("seen") => self.seen(&v),
             Some("profile") => self.profile(&v),
             Some(op) => self.group_op(op, &v),
             None => Err(error("chat.bad_op", "There is no such op.", None)),
@@ -1466,6 +1468,61 @@ impl ChatConn {
                 _ => e,
             },
         }
+    }
+
+    /// When some accounts were last here: `{"op":"seen","accounts":[..]}`
+    /// answers `{"op":"seen","items":[{"account":..,"online":true}` or
+    /// `{"account":..,"at":ms}]}`, at most 100 asked at once. An account
+    /// never here, gone, or that blocked the asker is left out.
+    fn seen(&self, v: &Value) -> Result<String, String> {
+        let asked = v
+            .get("accounts")
+            .and_then(Value::as_arr)
+            .filter(|a| a.len() <= NAMES_PAGE)
+            .ok_or_else(|| {
+                error(
+                    "chat.bad_seen",
+                    "`accounts` is a list of at most 100 account ids.",
+                    None,
+                )
+            })?;
+        self.chat.charge(self.account, 0).map_err(room::slow_down)?;
+        let ids: Vec<u128> = asked
+            .iter()
+            .filter_map(|a| {
+                a.as_str()
+                    .filter(|h| h.len() == 32)
+                    .and_then(|h| u128::from_str_radix(h, 16).ok())
+            })
+            .collect();
+        let online: std::collections::HashSet<u128> =
+            self.chat.online(ids.iter().copied()).into_iter().collect();
+        let mut items = Vec::with_capacity(ids.len());
+        for account in ids {
+            if self.chat.directory.name_of(account).is_none()
+                || self.chat.blocks_of(account).contains(&self.account)
+            {
+                continue;
+            }
+            let o = Obj::new().str("account", &hex(account));
+            if online.contains(&account) {
+                items.push(o.raw("online", "true").end());
+                continue;
+            }
+            let at = self
+                .chat
+                .store
+                .usage(account)
+                .map_err(|_| unavailable())?
+                .seen_ms;
+            if at > 0 {
+                items.push(o.num("at", at).end());
+            }
+        }
+        Ok(Obj::new()
+            .str("op", "seen")
+            .raw("items", &list(items))
+            .end())
     }
 
     /// The names some accounts show others: `{"op":"names","accounts":[..]}`,
@@ -2065,6 +2122,7 @@ impl WebSocketService for ChatConn {
     }
 
     fn closed(&self, _env: &Envelope, _code: Option<u16>) {
+        let mut last = false;
         {
             let mut live = lock(&self.chat.live);
             if let Some(conns) = live.get_mut(&self.account) {
@@ -2076,9 +2134,15 @@ impl WebSocketService for ChatConn {
             // Away ends with the account's last connection.
             if !live.contains_key(&self.account) {
                 lock(&self.chat.away).remove(&self.account);
+                last = true;
             }
         }
         self.chat.leave_rooms(self.account, self.id);
+        // When it was last here, for `seen`.
+        if last && let Ok(mut usage) = self.chat.store.usage(self.account) {
+            usage.seen_ms = now_ms();
+            let _ = self.chat.store.set_usage(self.account, usage);
+        }
     }
 }
 

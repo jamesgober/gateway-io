@@ -16,7 +16,7 @@
 <thead><tr><th>Email</th><th>Name</th><th>Level</th><th>Standing</th><th>Two-step</th><th></th></tr></thead>
 <tbody>
 {%- for a in page.security.accounts %}
-<tr><td>{{ a.identifier }}</td><td>{{ a.name }}</td><td>{{ a.level }}</td><td>{{ a.standing }}</td><td>{% if a.totp %}on{% else %}off{% endif %}</td>
+<tr><td>{{ a.identifier }}{% if page.security.chat %}<br><a class="muted" href="{{ page.site.admin }}/messages?account={{ a.id }}">Room messages</a>{% endif %}</td><td>{{ a.name }}</td><td>{{ a.level }}</td><td>{{ a.standing }}</td><td>{% if a.totp %}on{% else %}off{% endif %}</td>
 <td>{% if a.managed %}
 {%- if a.standing == "pending" %}
 <form class="inline" method="post" action="{{ page.security.enable }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}"><input type="hidden" name="account" value="{{ a.id }}"><button type="submit">Approve</button></form>

@@ -62,6 +62,7 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("code", include_str!("../admin/pages/code.html")),
     ("accounts", include_str!("../admin/pages/accounts.html")),
     ("reports", include_str!("../admin/pages/reports.html")),
+    ("messages", include_str!("../admin/pages/messages.html")),
     ("audit", include_str!("../admin/pages/audit.html")),
     ("files", include_str!("../admin/pages/files.html")),
     ("status", include_str!("../admin/pages/status.html")),
@@ -424,6 +425,12 @@ pub struct Security {
     pub dismiss: String,
     /// The ban button's address (administrator only).
     pub ban: String,
+    /// The account whose room messages the messages page shows, in words.
+    pub recent_who: String,
+    /// Its latest room messages, the newest first.
+    pub recent: Arc<Vec<Arc<RecentView>>>,
+    /// Whether there were more than the page read.
+    pub recent_more: bool,
     /// The audit log's lines on this page, the newest first (administrator
     /// only).
     pub audit: Arc<Vec<Arc<AuditView>>>,
@@ -516,6 +523,8 @@ pub struct ReportView {
     pub reason: String,
     /// Whether the account is an admin (never banned from here).
     pub admin: bool,
+    /// The reported account's id (32 hex digits), for its messages page.
+    pub account_id: String,
 }
 
 luminess::view!(ReportView as "report" {
@@ -527,6 +536,27 @@ luminess::view!(ReportView as "report" {
     excerpt: text,
     reason: text,
     admin: bool,
+    account_id: text,
+});
+
+/// One of an account's room messages on the admin messages page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecentView {
+    /// When it was sent, in words (UTC).
+    pub when: String,
+    /// The room's name.
+    pub room: String,
+    /// Its text.
+    pub text: String,
+    /// Whether it was edited since.
+    pub edited: bool,
+}
+
+luminess::view!(RecentView as "recent" {
+    when: text,
+    room: text,
+    text: text,
+    edited: bool,
 });
 
 /// One API key on the account page (`page.security.keys`).
@@ -650,6 +680,9 @@ luminess::view!(Security as "security" {
     reports: list(object(ReportView)),
     dismiss: text,
     ban: text,
+    recent_who: text,
+    recent: list(object(RecentView)),
+    recent_more: bool,
     audit: list(object(AuditView)),
     audit_user: text,
     audit_action: text,

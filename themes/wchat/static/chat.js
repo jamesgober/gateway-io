@@ -603,6 +603,7 @@
     regroup(first.previousElementSibling || first);
     markRead();
     want(messages.map((m) => m.author));
+    if (rooms.has(view)) { askSeen(); drawRecent(); }
     if (how === 'older') {
       log.scrollTop = top + (log.scrollHeight - before);
     } else if (how === 'first' || stick) {
@@ -651,7 +652,78 @@
       online.appendChild(li);
     }
     counts.forEach((c) => { c.textContent = String(present.size); });
+    askSeen();
+    drawRecent();
   }
+
+  // Recently here: who wrote in the room on screen lately but isn't in it
+  // now, with when they were last on the site.
+  const RECENT_MAX = 20;
+  const recentList = $('recent');
+  const recentHead = $('recent-head');
+  const lastSeen = new Map(); // account -> { online, at, got }
+  let seenTimer = 0;
+  function recentAuthors() {
+    if (!rooms.has(view)) return [];
+    const present = presence.get(view) || new Set();
+    const out = [];
+    const numbers = [...shown.keys()].sort((a, b) => b - a);
+    for (const n of numbers) {
+      const a = shown.get(n).dataset.author;
+      if (!a || a === me || a === SITE || present.has(a) || removed.has(a) || out.includes(a)) continue;
+      out.push(a);
+      if (out.length >= RECENT_MAX) break;
+    }
+    return out;
+  }
+  function askSeen() {
+    clearTimeout(seenTimer);
+    seenTimer = setTimeout(() => {
+      const now = Date.now();
+      const need = recentAuthors().filter((a) => { const s = lastSeen.get(a); return !s || now - s.got > 60000; });
+      if (need.length) {
+        need.forEach((a) => lastSeen.set(a, Object.assign(lastSeen.get(a) || {}, { got: now })));
+        send({ op: 'seen', accounts: need });
+      }
+    }, 300);
+  }
+  function ago(at) {
+    const s = Math.max(0, Math.round((Date.now() - at) / 1000));
+    if (s < 60) return 'just now';
+    const m = Math.round(s / 60);
+    if (m < 60) return m + ' min ago';
+    const h = Math.round(m / 60);
+    if (h < 48) return h + ' h ago';
+    const d = Math.round(h / 24);
+    return d < 60 ? d + ' days ago' : 'a while ago';
+  }
+  function drawRecent() {
+    recentList.textContent = '';
+    const people = recentAuthors();
+    for (const a of people) {
+      const s = lastSeen.get(a) || {};
+      const li = document.createElement('li');
+      const dot = document.createElement('span');
+      dot.className = s.online ? 'dot' : 'dot off';
+      const n = document.createElement('span');
+      n.className = 'label';
+      n.dataset.account = a;
+      paint(n, a);
+      n.textContent = nameOf(a);
+      const when = document.createElement('span');
+      when.className = 'ago';
+      when.textContent = s.online ? 'online' : s.at ? ago(s.at) : '';
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.title = 'Profile of ' + nameOf(a);
+      b.append(dot, n);
+      b.addEventListener('click', () => openCard(a));
+      li.append(b, when);
+      recentList.appendChild(li);
+    }
+    recentHead.hidden = people.length === 0;
+  }
+  setInterval(() => { if (!recentHead.hidden) drawRecent(); }, 60000);
 
   // Away: five minutes with no key, click or touch here, or with the tab
   // hidden that long, and the others in your rooms see you as away until
@@ -2650,6 +2722,12 @@
       case 'room_uninvite':
         if (f.account === me) { invites.delete(f.room); drawInvites(); break; }
         listChanged(f, false);
+        break;
+      case 'seen':
+        (f.items || []).forEach((x) => {
+          lastSeen.set(x.account, { online: !!x.online, at: Number(x.at) || 0, got: Date.now() });
+        });
+        drawRecent();
         break;
       case 'names':
         (f.items || []).forEach((x) => {

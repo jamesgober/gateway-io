@@ -65,6 +65,8 @@ pub struct Usage {
     pub started: u64,
     /// Messages it sent.
     pub messages: u64,
+    /// When its last connection closed, in ms since the epoch; 0 for never.
+    pub seen_ms: u64,
 }
 
 /// The messenger's storage. Every call is one account's or one

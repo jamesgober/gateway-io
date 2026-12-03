@@ -9,6 +9,7 @@
 //! | `POST /admin/reports/dismiss` | `report`: closes it, nothing done |
 //! | `POST /admin/reports/ban` | `report`, `confirm`: bans the account from the whole site and closes every report on it |
 //! | `GET /admin/files` | the realm's blob store: files, bytes, waiting to be swept |
+//! | `GET /admin/messages?account=..` | one account's latest messages in the rooms, the newest first; never private messages or groups |
 //!
 //! Every change is an audit line. A report on an account that was removed
 //! since leaves nothing to decide, and goes when the page is next shown.
@@ -79,6 +80,7 @@ fn page(
             when: when(SystemTime::UNIX_EPOCH + Duration::from_millis(r.at_ms)),
             by: who(s, r.by)?,
             account: who(s, r.account)?,
+            account_id: format!("{:032x}", r.account),
             place: r.conversation.map(|c| chat.place(&c)).unwrap_or_default(),
             excerpt: r.excerpt,
             reason: r.reason,
@@ -367,7 +369,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     .template("admin/files")
     .name("admin-files");
 
-    let (s, c) = (acc.clone(), chat);
+    let (s, c) = (acc.clone(), chat.clone());
     let ban: NexRoute = post("/admin/reports/ban", move |cx: &mut NexCx<'_>| {
         let user = me(cx)?;
         let form: ReportForm = cx.form()?;
@@ -388,5 +390,49 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     .template("admin/reports")
     .name("admin-reports-ban");
 
-    vec![list, dismiss, ban, files]
+    let (s, c) = (acc.clone(), chat);
+    let messages: NexRoute = get("/admin/messages", move |cx: &mut NexCx<'_>| {
+        let user = me(cx)?;
+        messages_page(&s, &c, cx, user)
+    })
+    .allow(ADMINING)
+    .template("admin/messages")
+    .name("admin-messages");
+
+    vec![list, dismiss, ban, files, messages]
+}
+
+/// `/admin/messages?account=<id>`: one account's latest messages in the
+/// chat's rooms, to help an admin decide about a report. Never private
+/// messages or groups.
+fn messages_page(s: &Accounts, chat: &Chat, cx: &mut NexCx<'_>, user: UserId) -> web_net::Result {
+    guard(cx);
+    let asked = cx.query("account")?.unwrap_or_default();
+    let asked = asked.trim();
+    let account = u128::from_str_radix(asked, 16)
+        .ok()
+        .filter(|_| asked.len() == 32)
+        .ok_or_else(|| web_net::Error::not_found("admin.messages"))?;
+    let (found, complete) = chat.recent_by(account).map_err(store)?;
+    let recent = found
+        .into_iter()
+        .map(|(room, m)| {
+            Arc::new(crate::theme::RecentView {
+                when: when(SystemTime::UNIX_EPOCH + Duration::from_millis(m.at_ms)),
+                room,
+                text: m.body.iter().map(|x| x.text.as_str()).collect(),
+                edited: m.edited_ms > 0,
+            })
+        })
+        .collect();
+    let view = crate::theme::Security {
+        recent_who: who(s, account)?,
+        recent: Arc::new(recent),
+        recent_more: !complete,
+        ..s.view(cx, user)?
+    };
+    cx.render_named(
+        "admin/messages",
+        &s.pages.security_page("Room messages", view),
+    )
 }
