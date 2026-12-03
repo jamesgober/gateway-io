@@ -157,7 +157,45 @@
     img.addEventListener('error', () => a.replaceWith(link));
     img.addEventListener('load', () => { if (atBottom()) toBottom(true); });
     a.appendChild(img);
+    // Opened over the chat, not in a new tab: on a phone (and in the app
+    // put on the home screen) a new tab leaves the chat behind.
+    a.addEventListener('click', (e) => {
+      if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+      if (!openViewer(url, s.text)) return;
+      e.preventDefault();
+    });
     return a;
+  }
+
+  // The picture viewer: fitted to the screen, or full size to pan around;
+  // pinch zoom is the browser's own.
+  const viewer = document.getElementById('viewer');
+  const viewerImg = document.getElementById('viewer-img');
+  const viewerPic = document.getElementById('viewer-pic');
+  const viewerSize = document.getElementById('viewer-size');
+  function viewerFull(full) {
+    viewerPic.classList.toggle('full', full);
+    viewerSize.setAttribute('aria-pressed', full ? 'true' : 'false');
+    viewerSize.textContent = full ? 'Fit' : 'Full size';
+  }
+  function openViewer(url, name) {
+    if (!viewer || typeof viewer.showModal !== 'function') return false;
+    viewerImg.src = url;
+    viewerImg.alt = name;
+    document.getElementById('viewer-name').textContent = name;
+    const save = document.getElementById('viewer-save');
+    save.href = url;
+    save.setAttribute('download', name);
+    viewerFull(false);
+    viewer.showModal();
+    return true;
+  }
+  if (viewer) {
+    viewerSize.addEventListener('click', () => viewerFull(!viewerPic.classList.contains('full')));
+    document.getElementById('viewer-close').addEventListener('click', () => viewer.close());
+    // A tap beside the picture closes it, as does Escape (the dialog's own).
+    viewerPic.addEventListener('click', (e) => { if (e.target === viewerPic) viewer.close(); });
+    viewer.addEventListener('close', () => { viewerImg.removeAttribute('src'); });
   }
 
   // Spans: what a message is made of.

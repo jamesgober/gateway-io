@@ -83,7 +83,7 @@ button.quiet, .button.quiet { background: transparent; color: var(--accent); bor
 body.plain { min-height: 100vh; }
 .top {
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
-  padding: 0.8rem max(1rem, env(safe-area-inset-left)) 0.8rem max(1rem, env(safe-area-inset-right));
+  padding: max(0.8rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right)) 0.8rem max(1rem, env(safe-area-inset-left));
 }
 .top nav a { margin-left: 1rem; }
 .brand { font-weight: 700; color: var(--text); text-decoration: none; }
@@ -129,7 +129,7 @@ body.room { overflow: hidden; overscroll-behavior: none; }
   border-bottom: 1px solid var(--line);
   min-width: 0;
 }
-.room-name { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.room-name { flex: 1 1 auto; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 3rem; }
 .conn { font-size: 0.8rem; color: var(--muted); white-space: nowrap; }
 .conn.ok { color: var(--ok); }
 .conn.bad { color: var(--bad); }
@@ -448,6 +448,12 @@ select.alerts option { color: var(--text); background: var(--panel); }
 /* A narrow screen: who is online is a drawer from the right. */
 @media (max-width: 760px) {
   .account-link { display: none; }
+  .bar { gap: 0.45rem; }
+  /* The drawer counts unread conversations; who is online is inside it. */
+  .people-toggle #online-count { display: none; }
+  .people-toggle { margin-left: 0; flex: none; }
+  .bar .leave, .bar select.alerts { flex: none; padding-left: 0.5em; padding-right: 0.5em; }
+  select.alerts { max-width: 7.5rem; }
   .people {
     position: absolute; top: 0; right: 0; bottom: 0; z-index: 3;
     width: min(80vw, 18rem);
@@ -506,6 +512,65 @@ select.alerts option { color: var(--text); background: var(--panel); }
 .text .shot { display: block; margin-top: 0.25rem; max-width: min(320px, 100%); }
 .text .shot img { display: block; max-width: 100%; max-height: 260px; border-radius: 8px; border: 1px solid var(--line); }
 .text a.file { display: inline-block; padding: 0.2em 0.6em; border: 1px solid var(--line); border-radius: 6px; text-decoration: none; overflow-wrap: anywhere; }
+
+/* A picture, opened over the chat. */
+.viewer {
+  width: 100vw; max-width: 100vw; height: var(--app-h, 100dvh); max-height: none; margin: 0;
+  top: var(--app-top, 0); padding: 0; border: 0; background: #000e; color: #fff;
+}
+.viewer::backdrop { background: #000c; }
+.viewer[open] { display: flex; flex-direction: column; }
+.viewer-bar {
+  flex: none; display: flex; align-items: center; gap: 0.5rem;
+  padding: max(0.4rem, env(safe-area-inset-top)) max(0.6rem, env(safe-area-inset-right)) 0.4rem max(0.6rem, env(safe-area-inset-left));
+}
+.viewer-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 0.9rem; }
+.viewer-bar a, .viewer-bar button {
+  min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; justify-content: center;
+  padding: 0 0.8rem; background: transparent; color: #fff; border: 1px solid #fff6; border-radius: 8px; font: inherit; text-decoration: none;
+}
+.viewer-pic {
+  flex: 1; min-height: 0; overflow: auto; touch-action: pinch-zoom pan-x pan-y;
+  display: flex; align-items: center; justify-content: center;
+  padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.viewer-pic img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.viewer-pic.full { display: block; }
+.viewer-pic.full img { max-width: none; max-height: none; }
+
+/* Dialogs fit above an on-screen keyboard and scroll inside. */
+.profile { max-height: calc(var(--app-h, 100dvh) - 2rem); overflow-y: auto; overscroll-behavior: contain; }
+/* Panels that reach the bottom of the screen clear the home indicator. */
+.people, .directory { padding-bottom: max(0.75rem, env(safe-area-inset-bottom)); }
+/* A hover colour stays after a tap on a touch screen: hover only where there is one. */
+@media (hover: none) { .msg:hover { background: transparent; } }
+
+/* Touch: everything that can be tapped is at least 44 px high. */
+@media (pointer: coarse) {
+  .people-toggle, .older, .browse, .leave, .room-open, .dir-close, .dir-cats button,
+  .dir-list button, .layout button, .thread-head button, .invite-list button,
+  .profile .actions button, .profile .actions a, .profile-top button, form.edit button, .send, select.alerts,
+  .emoji-tabs button, .replies-link, .retry {
+    min-height: 44px;
+  }
+  .convs button, .online button { min-height: 44px; padding-top: 0.4rem; padding-bottom: 0.4rem; }
+  .tools button { min-height: 44px; min-width: 44px; }
+  .tools { margin-bottom: 0; }
+  .acts { top: -0.6rem; gap: 0; padding: 0; }
+  .acts button { min-height: 44px; min-width: 44px; padding: 0 0.6rem; font-size: 0.85rem; }
+  .acts .pick button { min-width: 40px; font-size: 1.25rem; }
+  .react { min-height: 44px; padding: 0.2rem 0.7rem; font-size: 0.9rem; }
+  .reacts { gap: 0.4rem; }
+  .emoji-grid { grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); }
+  .emoji-grid button { min-height: 44px; }
+  .suggest li { padding: 0.6rem 0.6rem; }
+  .in-thread { min-height: 32px; padding: 0 0.3rem; }
+  .text a.file { min-height: 44px; padding: 0.6em 0.8em; }
+  .dir-list.found button { min-height: 44px; }
+  .drawer-links a { display: inline-block; padding: 0.75rem 0; }
+  .bar .brand { display: inline-flex; align-items: center; min-height: 44px; }
+  .top nav a, .top .brand { display: inline-block; padding: 0.6rem 0; }
+}
 
 /* A removed account's name, and its deleted messages nobody replied to. */
 li.msg.vanished { display: none; }
