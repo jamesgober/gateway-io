@@ -283,6 +283,7 @@
   function fit() {
     text.style.height = 'auto';
     text.style.height = Math.min(text.scrollHeight, 160) + 'px';
+    text.style.overflowY = text.scrollHeight > 160 ? 'auto' : 'hidden';
   }
   text.addEventListener('input', fit);
 
