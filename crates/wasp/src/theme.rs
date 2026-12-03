@@ -181,6 +181,8 @@ pub struct Editor {
     pub admin: bool,
     /// Whether the site has a messenger (a link to its reports).
     pub chat: bool,
+    /// Where the home page's text is edited (or started).
+    pub home: String,
 }
 
 /// One declared custom field in the editor (`page.editor.fields`).
@@ -251,6 +253,7 @@ luminess::view!(Editor as "editor" {
     fields: list(object(FieldInput)),
     admin: bool,
     chat: bool,
+    home: text,
 });
 
 luminess::view!(crate::content::Meta as "meta" {

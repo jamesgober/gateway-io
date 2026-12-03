@@ -390,9 +390,18 @@ impl Pages {
         }
     }
 
-    /// The home page's view: a page without an entry, whose canonical
-    /// address is the site's root.
+    /// The home page's view: the page with the slug `home` when there is
+    /// one (its title, and its text above the posts), else a page titled
+    /// `title`. Its canonical address is the site's root either way.
     pub(crate) fn home(&self, title: &str) -> Page {
+        if let Some(entry) = self
+            .content
+            .snapshot()
+            .get(Kind::Page, crate::content::HOME)
+        {
+            let title = entry.title.clone();
+            return self.page(&title, Some(entry), "", None);
+        }
         let mut page = self.page(title, None, "", None);
         page.head = Arc::new(Head {
             canonical: self.absolute(&self.site.home),
@@ -584,6 +593,10 @@ pub(crate) fn content_routes<I: web_net::Identity, R: Send + Sync + 'static>(
     let p = pages.clone();
     let page = get("/:slug", move |cx: &mut Context<'_, I, SiteEngine>| {
         let slug = cx.param("slug")?.into_owned();
+        // The home page's text lives at the root.
+        if slug == crate::content::HOME {
+            return cx.redirect(301, "/");
+        }
         let Some(entry) = p.content.snapshot().get(Kind::Page, &slug) else {
             return Err(web_net::Error::not_found("page.unknown"));
         };
