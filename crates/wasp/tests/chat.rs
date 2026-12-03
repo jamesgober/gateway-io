@@ -783,6 +783,8 @@ fn a_taken_number_is_never_written_over() {
             marks: 0,
             href: None,
         }],
+        edited_ms: 0,
+        deleted_by: None,
     };
     assert!(store.append(&planted).expect("append"));
     assert!(!store.append(&planted).expect("append"), "create only");

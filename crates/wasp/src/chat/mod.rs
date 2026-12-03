@@ -21,6 +21,7 @@
 //! `{"op":"error","code":..,"message":..}`, with the `nonce` when there was
 //! one.
 
+mod edit;
 pub mod group;
 pub mod room;
 pub mod store;
@@ -163,8 +164,13 @@ pub struct Message {
     pub author: u128,
     /// When, in Unix milliseconds.
     pub at_ms: u64,
-    /// What it says.
+    /// What it says; nothing once deleted.
     pub body: Vec<Span>,
+    /// When it was last edited, in Unix milliseconds; 0 for never.
+    pub edited_ms: u64,
+    /// Who deleted it, when it was: its author or a moderator. A deleted
+    /// message keeps its place (and number) with no text.
+    pub deleted_by: Option<u128>,
 }
 
 /// `body` as JSON spans.
@@ -327,6 +333,13 @@ pub struct ChatSettings {
     pub invite_days: u64,
     /// Rooms (`[chat.rooms]`).
     pub rooms: RoomSettings,
+    /// How long after sending its author may edit a message, in minutes
+    /// (`chat.edit_minutes`, 15; 0 for never, at most 10,080: a week).
+    pub edit_minutes: u64,
+    /// How long after sending its author may delete a message, in minutes
+    /// (`chat.delete_minutes`, 0 for any time, at most 525,600: a year).
+    /// Moderators may delete any time.
+    pub delete_minutes: u64,
 }
 
 /// The rooms' settings (`[chat.rooms]`).
@@ -381,6 +394,8 @@ impl Default for ChatSettings {
             group_max_members: 200,
             invite_days: 14,
             rooms: RoomSettings::default(),
+            edit_minutes: 15,
+            delete_minutes: 0,
             member: Limits {
                 page: 50,
                 history: 1000,
@@ -406,6 +421,8 @@ impl Default for ChatSettings {
 /// The keys of `[chat]`.
 pub const KEYS: &[&str] = &[
     "burst",
+    "delete_minutes",
+    "edit_minutes",
     "enabled",
     "fanout",
     "group",
@@ -466,6 +483,8 @@ impl ChatSettings {
         let rate = ranged("chat.rate", u64::from(d.rate), 0, 10_000)?;
         let burst = ranged("chat.burst", (rate * 4).max(1), rate.max(1), 100_000)?;
         let fanout = ranged("chat.fanout", u64::from(d.fanout), 0, 1_000_000)?;
+        let edit_minutes = ranged("chat.edit_minutes", d.edit_minutes, 0, 10_080)?;
+        let delete_minutes = ranged("chat.delete_minutes", d.delete_minutes, 0, 525_600)?;
         if let Some(k) = config
             .keys("chat.group")
             .into_iter()
@@ -538,6 +557,8 @@ impl ChatSettings {
             group_max_members,
             invite_days,
             rooms,
+            edit_minutes,
+            delete_minutes,
             member: limits("member", d.member)?,
             editor: limits("editor", d.editor)?,
             admin: limits("admin", d.admin)?,
@@ -786,13 +807,21 @@ fn error(code: &str, message: &str, nonce: Option<&str>) -> String {
 }
 
 fn message_json(m: &Message) -> String {
-    Obj::new()
+    let mut o = Obj::new()
         .str("conversation", &m.conversation.to_string())
         .num("number", m.number)
         .str("author", &hex(m.author))
         .num("at", m.at_ms)
-        .raw("body", &spans_json(&m.body))
-        .end()
+        .raw("body", &spans_json(&m.body));
+    if m.edited_ms > 0 {
+        o = o.num("edited", m.edited_ms);
+    }
+    // Who deleted it says only which: its author, or a moderator.
+    match m.deleted_by {
+        Some(by) if by == m.author => o.str("deleted", "author").end(),
+        Some(_) => o.str("deleted", "moderator").end(),
+        None => o.end(),
+    }
 }
 
 fn stripe(locks: &[Mutex<()>], key: u64) -> &Mutex<()> {
@@ -1208,6 +1237,8 @@ impl ChatConn {
             Some("open") => self.open(&v),
             Some("history") => self.history(&v),
             Some("send") => self.send(&v, nonce.as_deref()),
+            Some("edit") => self.edit(&v, nonce.as_deref()),
+            Some("delete") => self.delete(&v),
             Some("read") => self.read(&v),
             Some("mute") => self.mute(&v),
             Some("block") => self.block(&v),
@@ -1585,6 +1616,8 @@ impl ChatConn {
                     author: self.account,
                     at_ms: now_ms(),
                     body,
+                    edited_ms: 0,
+                    deleted_by: None,
                 };
                 // Write once: a number already taken (another process, or a
                 // send cut short before it moved `last`) is stepped over.
@@ -2101,6 +2134,8 @@ mod tests {
                 marks: 0,
                 href: None,
             }],
+            edited_ms: 0,
+            deleted_by: None,
         };
         assert!(store.append(&kept).expect("append"));
         assert!(!store.append(&kept).expect("append"), "taken");
@@ -3369,5 +3404,177 @@ mod tests {
             code(&dan.handle(&format!(r#"{{"op":"join","conversation":"{id}"}}"#))),
             "chat.not_invited"
         );
+    }
+
+    fn edit_frame(id: &str, n: u64, text: &str) -> String {
+        format!(
+            r#"{{"op":"edit","conversation":"{id}","number":{n},"nonce":"e","body":[{{"text":"{text}"}}]}}"#
+        )
+    }
+
+    fn delete_frame(id: &str, n: u64) -> String {
+        format!(r#"{{"op":"delete","conversation":"{id}","number":{n}}}"#)
+    }
+
+    #[test]
+    fn an_author_edits_within_the_window_and_deletes_to_a_tombstone() {
+        let chat = chat(ChatSettings::default());
+        let ann = chat.connection(1, crate::site_nex::MEMBER);
+        let bob = chat.connection(2, crate::site_nex::MEMBER);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        for t in ["one", "two"] {
+            ann.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"{t}"}}]}}"#
+            ));
+        }
+        let saved = ann.handle(&edit_frame(&id, 1, "one, fixed"));
+        assert_eq!(op(&saved), "saved", "{saved}");
+        assert_eq!(
+            code(&bob.handle(&edit_frame(&id, 1, "mine now"))),
+            "chat.not_yours"
+        );
+        assert_eq!(
+            code(&ann.handle(&edit_frame(&id, 9, "x"))),
+            "chat.no_message"
+        );
+        let page = bob.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        assert_eq!(texts(&page), ["one, fixed", "two"]);
+        assert!(page.contains("\"edited\":"), "the edited mark: {page}");
+        // Bob may not delete Ann's message; Ann may, and it stays a
+        // tombstone in its place.
+        assert_eq!(code(&bob.handle(&delete_frame(&id, 2))), "chat.not_yours");
+        assert_eq!(op(&ann.handle(&delete_frame(&id, 2))), "removed");
+        assert_eq!(
+            op(&ann.handle(&delete_frame(&id, 2))),
+            "removed",
+            "twice is fine"
+        );
+        let page = bob.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        assert!(page.contains("\"deleted\":\"author\""), "{page}");
+        assert!(!page.contains("\"two\""), "the text is gone: {page}");
+        assert_eq!(
+            code(&ann.handle(&edit_frame(&id, 2, "back"))),
+            "chat.no_message"
+        );
+        // An old message is past the window; with edits off, none is.
+        let old = Message {
+            conversation: id.parse().expect("id"),
+            number: 1,
+            author: 1,
+            at_ms: 1,
+            body: vec![Span {
+                text: "old".to_owned(),
+                marks: 0,
+                href: None,
+            }],
+            edited_ms: 0,
+            deleted_by: None,
+        };
+        assert!(chat.store.replace(&old).expect("replace"));
+        assert_eq!(code(&ann.handle(&edit_frame(&id, 1, "x"))), "chat.too_late");
+        let strict = super::tests::chat(ChatSettings {
+            edit_minutes: 0,
+            delete_minutes: 1,
+            ..ChatSettings::default()
+        });
+        let ann2 = strict.connection(1, crate::site_nex::MEMBER);
+        let id2 = id_of(&ann2.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        ann2.handle(&format!(
+            r#"{{"op":"send","conversation":"{id2}","body":[{{"text":"x"}}]}}"#
+        ));
+        assert_eq!(
+            code(&ann2.handle(&edit_frame(&id2, 1, "y"))),
+            "chat.no_edits"
+        );
+        assert!(
+            strict
+                .store
+                .replace(&Message {
+                    conversation: id2.parse().expect("id"),
+                    ..old
+                })
+                .expect("replace")
+        );
+        assert_eq!(code(&ann2.handle(&delete_frame(&id2, 1))), "chat.too_late");
+    }
+
+    #[test]
+    fn a_blocked_author_cannot_edit_into_the_conversation() {
+        let chat = chat(ChatSettings::default());
+        let ann = chat.connection(1, crate::site_nex::MEMBER);
+        let bob = chat.connection(2, crate::site_nex::MEMBER);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"hi"}}]}}"#
+        ));
+        bob.handle(r#"{"op":"block","account":"00000000000000000000000000000001","on":true}"#);
+        assert_eq!(
+            code(&ann.handle(&edit_frame(&id, 1, "x"))),
+            "chat.cannot_write"
+        );
+        assert_eq!(
+            op(&ann.handle(&delete_frame(&id, 1))),
+            "removed",
+            "a delete still is"
+        );
+    }
+
+    #[test]
+    fn group_moderators_delete_any_message() {
+        let g = team(ChatSettings::default());
+        let id = g.id.clone();
+        g.cara.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"spam"}}]}}"#
+        ));
+        assert_eq!(code(&g.bob.handle(&delete_frame(&id, 1))), "chat.not_yours");
+        assert_eq!(
+            code(&g.ann.handle(&edit_frame(&id, 1, "x"))),
+            "chat.not_yours",
+            "never edits"
+        );
+        assert_eq!(
+            op(&g.ann.handle(&delete_frame(&id, 1))),
+            "removed",
+            "the owner may"
+        );
+        let page = g
+            .bob
+            .handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        assert!(page.contains("\"deleted\":\"moderator\""), "{page}");
+    }
+
+    #[test]
+    fn room_moderators_delete_and_an_ephemeral_room_keeps_nothing_to_change() {
+        let chat = chat(room_settings());
+        let ed = editor(&chat, 1);
+        let bob = member(&chat, 2);
+        let lobby = id_of(&ed.handle(r#"{"op":"create_room","name":"Lobby"}"#));
+        let fleeting = id_of(&ed.handle(r#"{"op":"create_room","name":"Now","persistent":false}"#));
+        for room in [&lobby, &fleeting] {
+            bob.handle(&format!(r#"{{"op":"enter","room":"{room}"}}"#));
+            let sent = bob.handle(&format!(
+                r#"{{"op":"send","conversation":"{room}","body":[{{"text":"hello"}}]}}"#
+            ));
+            assert_eq!(op(&sent), "sent", "{sent}");
+        }
+        assert_eq!(
+            op(&bob.handle(&edit_frame(&lobby, 1, "hello all"))),
+            "saved"
+        );
+        assert_eq!(
+            code(&bob.handle(&edit_frame(&fleeting, 1, "x"))),
+            "chat.not_kept"
+        );
+        assert_eq!(
+            code(&ed.handle(&delete_frame(&fleeting, 1))),
+            "chat.not_kept"
+        );
+        assert_eq!(
+            op(&ed.handle(&delete_frame(&lobby, 1))),
+            "removed",
+            "the owner moderates"
+        );
+        let page = bob.handle(&format!(r#"{{"op":"history","conversation":"{lobby}"}}"#));
+        assert!(page.contains("\"deleted\":\"moderator\""), "{page}");
     }
 }

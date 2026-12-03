@@ -157,6 +157,23 @@ impl NexChat {
         ))
     }
 
+    /// A message's fields; `edited` and `deleted` only when there is
+    /// something to say, so older records read the same.
+    fn message_fields(m: &Message) -> Vec<(&'static str, String)> {
+        let mut fields = vec![
+            ("author", hex(m.author)),
+            ("at", m.at_ms.to_string()),
+            ("body", crate::chat::spans_json(&m.body)),
+        ];
+        if m.edited_ms > 0 {
+            fields.push(("edited", m.edited_ms.to_string()));
+        }
+        if let Some(by) = m.deleted_by {
+            fields.push(("deleted", hex(by)));
+        }
+        fields
+    }
+
     fn remove(&self, path: &str) -> Result<(), StoreError> {
         if let Some((rid, _)) = self.entry(path)? {
             self.content().delete(rid).map_err(nex)?;
@@ -259,12 +276,24 @@ impl ChatStore for NexChat {
             MESSAGE_KIND,
             &format!("/c/{}/m/{:020}", m.conversation, m.number),
             Some(m.author),
-            &[
-                ("author", hex(m.author)),
-                ("at", m.at_ms.to_string()),
-                ("body", crate::chat::spans_json(&m.body)),
-            ],
+            &Self::message_fields(m),
         )
+    }
+
+    fn replace(&self, m: &Message) -> Result<bool, StoreError> {
+        let path = format!("/c/{}/m/{:020}", m.conversation, m.number);
+        if self.entry(&path)?.is_none() {
+            return Ok(false);
+        }
+        // No revision is kept: an edited or deleted message's old text is
+        // gone from the database.
+        self.upsert(
+            MESSAGE_KIND,
+            &path,
+            Some(m.author),
+            &Self::message_fields(m),
+        )?;
+        Ok(true)
     }
 
     fn set_last(&self, id: &ConvId, number: u64, at_ms: u64) -> Result<(), StoreError> {
@@ -298,6 +327,8 @@ impl ChatStore for NexChat {
             author: u128::from_str_radix(&Self::text(&e, "author"), 16).unwrap_or(0),
             at_ms: Self::number(&e, "at"),
             body,
+            edited_ms: Self::number(&e, "edited"),
+            deleted_by: u128::from_str_radix(&Self::text(&e, "deleted"), 16).ok(),
         }))
     }
 

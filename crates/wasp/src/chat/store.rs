@@ -100,6 +100,9 @@ pub trait ChatStore: Send + Sync + 'static {
     fn set_last(&self, id: &ConvId, number: u64, at_ms: u64) -> Result<(), StoreError>;
     /// Message `number` of the conversation.
     fn message(&self, id: &ConvId, number: u64) -> Result<Option<Message>, StoreError>;
+    /// Writes `message` over the one kept with its number, keeping nothing
+    /// of the old one: `false` when there is none (nothing is written then).
+    fn replace(&self, message: &Message) -> Result<bool, StoreError>;
     /// The last message `account` read there; 0 for none.
     fn read_marker(&self, id: &ConvId, account: u128) -> Result<u64, StoreError>;
     /// `account` read up to `number` there.
@@ -264,6 +267,22 @@ impl ChatStore for MemoryChat {
 
     fn message(&self, id: &ConvId, number: u64) -> Result<Option<Message>, StoreError> {
         Ok(self.with(|i| i.messages.get(id).and_then(|m| m.get(&number)).cloned()))
+    }
+
+    fn replace(&self, message: &Message) -> Result<bool, StoreError> {
+        Ok(self.with(|i| {
+            match i
+                .messages
+                .get_mut(&message.conversation)
+                .and_then(|m| m.get_mut(&message.number))
+            {
+                Some(kept) => {
+                    *kept = message.clone();
+                    true
+                }
+                None => false,
+            }
+        }))
     }
 
     fn read_marker(&self, id: &ConvId, account: u128) -> Result<u64, StoreError> {

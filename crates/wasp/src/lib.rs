@@ -725,6 +725,8 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
         "chat",
         &[
             "burst",
+            "delete_minutes",
+            "edit_minutes",
             "enabled",
             "fanout",
             "group",
