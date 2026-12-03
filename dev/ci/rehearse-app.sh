@@ -131,7 +131,7 @@ sed -i '/^# >>> app wchat/,/^# <<< app wchat/ s/^register = true/register = fals
 check "operator's value kept" 'sed -n "/^# >>> app wchat/,/^# <<< app wchat/p" "$CONF" | grep -qx "register = false"'
 check "migration applied" '! sed -n "/^# >>> app wchat/,/^# <<< app wchat/p" "$CONF" | grep -q "^avatar"'
 check "version in the block" 'grep -q "^# >>> app wchat wchat 1.1.0:" "$CONF"'
-check "seeded once" '[ "$(cat "$R/var/lib/wasp/apps/wchat.seeded")" = "pages/welcome" ]'
+check "seeded once" '[ "$(grep -cx "pages/welcome" "$R/var/lib/wasp/apps/wchat.seeded")" = 1 ] && [ "$(grep -cx "pages/help" "$R/var/lib/wasp/apps/wchat.seeded")" = 1 ]'
 check "sign-up closed" '[ "$(code chat.a.test /register)" = 404 ]'
 check "previous kept" '[ -f "$R/opt/wasp/apps/wchat.previous/manifest" ]'
 check "audit: app_upgraded" 'grep -q "\"action\":\"app_upgraded\"" "$R/var/lib/wasp/audit.log"'
