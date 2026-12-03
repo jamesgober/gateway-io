@@ -297,6 +297,43 @@ pub fn import(
     Ok(report)
 }
 
+/// `wasp password <account> [realm]`: sets an account's password in the
+/// nex-db database, for someone who has lost it. Run it while the site is
+/// stopped: the database takes one process at a time, and this waits
+/// `nex.lock_wait` for it like a start does. `realm` is a host profile's
+/// realm; without it, the site's own.
+///
+/// # Errors
+///
+/// When the site does not keep its accounts in nex-db, the database cannot
+/// be opened (the site still running, say), there is no such account, or
+/// the password breaks the account's rules.
+#[cfg(feature = "store-nex")]
+pub fn reset_password(
+    config: &Config,
+    data_dir: &std::path::Path,
+    identifier: &str,
+    realm: Option<&str>,
+    password: &str,
+) -> Result<(), String> {
+    let kind: String = config
+        .get_or("auth.store", DEFAULT_AUTH_STORE.to_owned())
+        .map_err(|e| e.to_string())?;
+    if kind != "nex" {
+        return Err(format!(
+            "auth.store is `{kind}`: `wasp password` is for nex-db accounts"
+        ));
+    }
+    let db = nex_db(config, data_dir, &mut Shared::default())?;
+    let cell = policy::PolicyCell::new(policy::Policy::from_config(config, cfg!(feature = "mfa"))?);
+    let mut auth = nex::NexAuth::new(db).with_policy(cell);
+    if let Some(realm) = realm {
+        auth = auth.in_realm(realm).map_err(|e| e.to_string())?;
+    }
+    auth.reset_password(identifier, password)
+        .map_err(|e| e.to_string())?
+}
+
 /// The sign-in store when `auth.store` is not set: the gatekeeper when the
 /// build has it, else nex-db, else none (the build refuses to wire a site).
 pub(crate) const DEFAULT_AUTH_STORE: &str = if cfg!(feature = "gatekeeper") {

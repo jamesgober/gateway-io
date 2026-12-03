@@ -132,9 +132,17 @@ pub(crate) fn reload(server: &tls_net::TlsServer, settings: &TlsSettings) -> Tls
     }
 }
 
-/// When the certificate or key file last changed.
-fn stamp(settings: &TlsSettings) -> Option<(SystemTime, SystemTime)> {
-    let at = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+/// When the certificate and key files last changed, and their sizes: a
+/// pair written twice within one tick of the file clock still differs
+/// when its size does.
+type Stamp = ((SystemTime, u64), (SystemTime, u64));
+
+fn stamp(settings: &TlsSettings) -> Option<Stamp> {
+    let at = |p: &Path| {
+        std::fs::metadata(p)
+            .and_then(|m| Ok((m.modified()?, m.len())))
+            .ok()
+    };
     Some((at(&settings.cert)?, at(&settings.key)?))
 }
 
@@ -156,10 +164,12 @@ impl Watcher {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        // The files as they were loaded, taken here and not on the thread:
+        // a change made before the thread first runs is still a change.
+        let mut seen = stamp(&settings);
         let thread = std::thread::Builder::new()
             .name("gateway-tls-reload".into())
             .spawn(move || {
-                let mut seen = stamp(&settings);
                 loop {
                     std::thread::park_timeout(settings.reload);
                     if flag.load(Ordering::Acquire) {

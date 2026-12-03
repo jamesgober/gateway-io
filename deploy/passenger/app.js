@@ -1,7 +1,8 @@
 // Start shim for hosts whose application setup runs Node apps only (cPanel's
 // "Setup Node.js App", Phusion Passenger). It starts the wasp binary beside
-// it on a Unix socket in run/ and passes every request through, adding the
-// client to X-Forwarded-For. No dependencies: Node's own http module.
+// it on a Unix socket in run/ and passes every request through, WebSockets
+// too, adding the client to X-Forwarded-For. No dependencies: Node's own
+// modules.
 //
 // Why a socket: any account on a shared server can open a loopback port, and
 // wasp believes the client address its front end names. run/ is this
@@ -13,8 +14,13 @@
 // socket's path is at most about 100 bytes, so set a shorter one if the
 // application folder is deep), WASP_STOP_TIMEOUT (seconds a stop may take
 // before wasp is killed, default 20), WASP_START_TIMEOUT (seconds wasp may
-// take to open its socket, default 60). Passenger sets PORT, for this shim
+// take to open its socket, default 60), WASP_SCHEME (the scheme the visitor
+// used, default https: the host's Force HTTPS Redirect sends every plain
+// request to https before it gets here). Passenger sets PORT, for this shim
 // only.
+//
+// The scheme: wasp believes the X-Forwarded-Proto its front end sends, so
+// the shim sets it from WASP_SCHEME and never passes on one a visitor sent.
 //
 // Starting: the shim listens only once wasp accepts connections, so the
 // request that woke the app is answered by wasp, not with a 502.
@@ -38,6 +44,39 @@ const config = process.env.WASP_CONFIG || path.join(here, 'wasp.conf');
 const stopTimeout = Number(process.env.WASP_STOP_TIMEOUT) || 20;
 const startTimeout = Number(process.env.WASP_START_TIMEOUT) || 60;
 const socket = process.env.WASP_SOCKET || path.join(here, 'run', 'wasp.sock');
+const scheme = process.env.WASP_SCHEME === 'http' ? 'http' : 'https';
+
+const underPassenger = typeof PhusionPassenger !== 'undefined';
+let warnedNoClient = false;
+
+// The request's fields for wasp: the client added to X-Forwarded-For, the
+// scheme set, and Passenger's own `!~` fields left out.
+//
+// The address added is the shim's peer: a proxy on loopback. Passenger
+// reaches this shim over a Unix socket, where the peer has no address, so
+// there it is `!~Passenger-Client-Address`, which a visitor cannot send
+// (Passenger refuses any request that carries a `!~` field). wasp reads
+// X-Forwarded-For from the right and skips loopback, so a visitor's own
+// entries, to the left, are never believed.
+function forwarded(req) {
+  const headers = {};
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (!name.startsWith('!~')) headers[name] = value;
+  }
+  const named = underPassenger ? String(req.headers['!~passenger-client-address'] || '').trim() : '';
+  const hop = req.socket.remoteAddress || (net.isIP(named) ? named : '');
+  if (hop) {
+    headers['x-forwarded-for'] = headers['x-forwarded-for']
+      ? `${headers['x-forwarded-for']}, ${hop}`
+      : hop;
+  }
+  if (!headers['x-forwarded-for'] && !warnedNoClient) {
+    warnedNoClient = true;
+    console.error('wasp shim: a request came with no client address, and wasp refuses those');
+  }
+  headers['x-forwarded-proto'] = scheme;
+  return headers;
+}
 
 // Resolves once something accepts connections on the socket.
 function accepting(deadline) {
@@ -117,11 +156,7 @@ async function main() {
   }
 
   server = http.createServer((req, res) => {
-    const headers = { ...req.headers };
-    const peer = req.socket.remoteAddress || '';
-    headers['x-forwarded-for'] = headers['x-forwarded-for']
-      ? `${headers['x-forwarded-for']}, ${peer}`
-      : peer;
+    const headers = forwarded(req);
     // A request with no body can be sent again: one refused while wasp is
     // restarting its listener is retried for up to two seconds.
     const resend = req.method === 'GET' || req.method === 'HEAD';
@@ -150,6 +185,37 @@ async function main() {
       else req.pipe(upstream);
     };
     send();
+  });
+  // A WebSocket (the messenger): the upgrade request goes to wasp as it
+  // came, with the same forwarded fields, and then the two connections are
+  // joined both ways until either closes.
+  server.on('upgrade', (req, client, head) => {
+    const headers = forwarded(req);
+    const up = net.connect({ path: socket });
+    const refuse = () => {
+      if (client.writable) {
+        client.end('HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n');
+      }
+      up.destroy();
+    };
+    up.once('error', refuse);
+    client.on('error', () => up.destroy());
+    client.on('close', () => up.destroy());
+    up.once('connect', () => {
+      up.removeListener('error', refuse);
+      up.on('error', () => client.destroy());
+      let text = `${req.method} ${req.url} HTTP/1.1\r\n`;
+      for (const [name, value] of Object.entries(headers)) {
+        for (const one of [].concat(value)) text += `${name}: ${one}\r\n`;
+      }
+      up.write(`${text}\r\n`);
+      if (head && head.length) up.write(head);
+      up.pipe(client);
+      client.pipe(up);
+      // One side gone, abruptly or not, ends the other: nothing is left
+      // half open.
+      up.on('close', () => client.destroy());
+    });
   });
   await accepting(Date.now() + startTimeout * 1000);
   if (!stopping) server.listen(process.env.PORT || 3000);

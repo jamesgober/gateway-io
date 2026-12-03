@@ -35,6 +35,8 @@ app.js               the start shim
 wasp.conf.example    the configuration to copy
 DEPLOY.md            the background
 CPANEL.md            this checklist
+BACKUP.md            backing up and restoring
+service/             for a server you run yourself (not used on cPanel)
 ```
 
 wasp makes the `data` folder (owner-only) on its first start, and the shim makes `run` (owner-only too). `run` holds `wasp.sock`, the socket the shim reaches wasp through. Only your account can open it, and wasp drops any connection from another user before reading a byte, so no one else on the server can pose as your site's front end. Leave `run` alone. If a file that is not a socket ends up at `run/wasp.sock`, or a socket of another user does, wasp refuses to start and says so in the log, and it never deletes it.
@@ -51,7 +53,7 @@ Don't put a password in this file. A key wasp does not know (a typo) stops it at
 
 ## 4. Force HTTPS
 
-In cPanel, open **Domains** and turn on **Force HTTPS Redirect** for the domain. Signing in needs https: the browser does not keep the sign-in cookie on a plain http page.
+In cPanel, open **Domains** and turn on **Force HTTPS Redirect** for the domain. Signing in needs https: the browser does not keep the sign-in cookie on a plain http page. The shim tells wasp that every request came over https, so keep this on.
 
 ## 5. Set up the application in cPanel
 
@@ -69,10 +71,11 @@ Open **Setup Node.js App** (on some hosts, **Application Manager**; it works the
 
 ## 6. The first admin account
 
-On its first start, wasp makes the account `admin` with the password from `WASP_ADMIN_PASSWORD`.
+On its first start, wasp makes the admin account, the `admin` email from `wasp.conf`, with the password from `WASP_ADMIN_PASSWORD`.
 
 - After that first start you can remove the variable: wasp starts without it once the account exists.
 - Changing the variable later does not change the password. The account is made only when it does not exist yet.
+- Lost the password: **Stop** the application, open **Terminal** in cPanel (or sign in over SSH), and run `cd ~/wasp && ./wasp password you@example.com` with the admin email from `wasp.conf`. Type the new password when it asks, then **Start** the application. Every session the account had is signed out. It refuses while the application runs.
 
 Sign in at `https://<your domain>/sign-in`, then open `/admin` to write posts and pages.
 
@@ -96,7 +99,7 @@ The log is the application's log in cPanel (Passenger keeps the process output i
 - `refused to load`: wasp did not start, and the line says why (a typo in `wasp.conf`, an empty `hosts`, a missing password);
 - `"level":"error"` lines.
 
-To see one line per request for a while, set `access_log = true` under `[gateway]` and restart. Turn it off again afterwards: Passenger never rotates that file.
+To see one line per request for a while, set `access_log = true` under `[gateway]` and `level = "info"` under `[log]` (access lines are info lines), and restart. Put both back afterwards: Passenger never rotates that file.
 
 ## 8. Restarting and updating
 
@@ -105,5 +108,50 @@ To see one line per request for a while, set `access_log = true` under `[gateway
   1. Stop the application.
   2. Replace `wasp`, `app.js` and `themes/default` with the new bundle's. Keep `wasp.conf` and `data/`. `run/` may stay; a socket left in it is replaced at the next start.
   3. Start it again.
-- **Back up:** add `[backup] path = "/home/<account>/wasp-backups"` (outside `data/` and outside `public_html`) to `wasp.conf`, and wasp backs itself up while it runs: at start, every hour (`every`), and at a clean stop. Copy that folder off the server on a schedule. To restore, run `./wasp restore /home/<account>/wasp-backups /home/<account>/wasp-data-restored` and point `nex.path` at the new folder. [BACKUP.md](BACKUP.md) has the whole procedure and what a restore can't bring back. Never copy `data/nex` while wasp runs: a copy made mid-write is not a backup.
+- **Back up:** add `[backup] path = "/home/<account>/wasp-backups"` (outside `data/` and outside `public_html`) to `wasp.conf`, and wasp backs itself up while it runs: at start, every hour (`every`), and at a clean stop. Copy that folder off the server on a schedule. To restore, stop the application, run `./wasp restore /home/<account>/wasp-backups /home/<account>/wasp-data-restored`, then set `nex.path = "/home/<account>/wasp-data-restored/nex"` in `wasp.conf` and start the application. [BACKUP.md](BACKUP.md) has the whole procedure and what a restore can't bring back. Never copy `data/nex` while wasp runs: a copy made mid-write is not a backup.
 - **A full disk:** when the account's quota fills, the database stops taking writes: sign-in and saves answer 503, and `/ready` answers 503. Free some space, then restart the application.
+
+## 9. The messenger when nginx is in front
+
+Many cPanel servers run nginx in front of Apache (EasyApache's `ea-nginx`). Its proxy settings talk to Apache over HTTP/1.0 and drop the `Upgrade` header, so a WebSocket can't open through it: pages and sign-in work, but the chat page never connects. Skip this step if the messenger is off, or if the server has no nginx (`rpm -q ea-nginx` says it is not installed).
+
+It needs root (WHM's **Terminal**, or SSH as root), and changes only the one domain. Put this in `/etc/nginx/conf.d/users/<account>/<domain>/wasp-ws.conf`, with your cPanel account name and the site's domain in the path, mode `644`, owned by root:
+
+```nginx
+# wasp: WebSocket upgrades for the messenger (/ws/chat).
+# cPanel's cpanel-proxy.conf talks HTTP/1.0 to Apache and hides Upgrade,
+# so a WebSocket cannot open through it. This location proxies the same
+# way, with HTTP/1.1 and the upgrade headers. See deploy/CPANEL.md in the
+# wasp repository.
+location /ws/ {
+    proxy_pass $CPANEL_APACHE_PROXY_PASS;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header Proxy "";
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Port $server_port;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_ssl_server_name on;
+    proxy_ssl_name $host;
+    proxy_ssl_session_reuse off;
+    proxy_connect_timeout 300s;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    # The client address for Apache's mod_remoteip, as cPanel sends it.
+    include conf.d/includes-optional/cpanel-proxy-xt.conf;
+}
+```
+
+Then check the configuration, rebuild the account's nginx files, and reload nginx (a reload, not a restart):
+
+```bash
+nginx -t
+/usr/local/cpanel/scripts/ea-nginx config <account> --no-reload
+nginx -t && /usr/local/cpanel/scripts/ea-nginx reload
+```
+
+cPanel keeps files in that folder when it rebuilds the nginx configuration, so this survives updates. On a fresh server, do it again. If `chat.path` is not under `/ws/`, change the `location` to match.

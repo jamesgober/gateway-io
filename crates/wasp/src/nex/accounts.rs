@@ -591,6 +591,40 @@ impl NexAuth {
         Ok(rows)
     }
 
+    /// Sets the password of the account `identifier` names, for someone who
+    /// has lost it (`wasp password`, run while the site is stopped). The
+    /// account's own password rules apply. Every session ends, remembered
+    /// devices are forgotten, its API keys go, and a lockout is lifted; a
+    /// ban or a disable stays. `Ok(Err(why))` when it is refused.
+    pub fn reset_password(
+        &self,
+        identifier: &str,
+        new: &str,
+    ) -> Result<Result<(), String>, StoreError> {
+        let Some(user) = self.known(identifier)? else {
+            return Ok(Err(format!("there is no account `{}`", identifier.trim())));
+        };
+        if let Some(why) = self.rules(user)?.refuse(new) {
+            return Ok(Err(why));
+        }
+        let auth = self.auth()?;
+        let hashed = auth.hash_password(new).map_err(nex)?;
+        let account = account_of(user);
+        auth.set_password(account, &hashed).map_err(nex)?;
+        let _ = auth.revoke_all(account).map_err(nex)?;
+        if matches!(
+            auth.standing(account).map_err(nex)?,
+            Some(nex_db::Standing::LockedOut { .. })
+        ) {
+            auth.set_standing(account, nex_db::Standing::Active, None)
+                .map_err(nex)?;
+        }
+        self.failures.clear(user);
+        self.forget_devices(user)?;
+        self.revoke_api_keys(user)?;
+        Ok(Ok(()))
+    }
+
     /// Disables `user` until enabled: every session it holds ends, and its
     /// remembered devices are forgotten.
     pub fn disable(&self, user: UserId, by: UserId) -> Result<(), StoreError> {
