@@ -46,7 +46,7 @@ start() {
     PID=$!
     local i
     for i in $(seq 1 120); do
-        code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" http://127.0.0.1:3000/ready || true)"
+        code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" http://127.0.0.1:3000/ready || true)"
         [ "$code" = 200 ] && return 0
         sleep 0.5
     done
