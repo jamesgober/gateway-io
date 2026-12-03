@@ -10,6 +10,10 @@ use crate::blob::BlobId;
 use crate::chat::store::{ChatFile, ChatStore, Conversation, Report, Thread, Usage};
 use crate::chat::{ConvId, Group, Message, Room};
 
+/// How often [`NexChat::entry`] reads a route with nothing behind it
+/// again: a few yields, then a few 1 ms waits, while a commit is applied.
+const ENTRY_TRIES: u32 = 24;
+
 const CONV_KIND: &str = "chat_conv";
 const MEMBER_KIND: &str = "chat_member";
 const MESSAGE_KIND: &str = "chat_msg";
@@ -79,13 +83,29 @@ impl NexChat {
     }
 
     /// The published entry at `path`, when there is one.
+    ///
+    /// [`upsert`](Self::upsert) replaces a record with a new entity in one
+    /// commit, and while that commit is applied the route can still point
+    /// at the old entity, already gone. A route with nothing behind it is
+    /// read again, briefly, so a conversation in use never seems not to
+    /// exist; a path with no route answers at once.
     fn entry(&self, path: &str) -> Result<Option<(nex_db::EntityId, nex_db::Entry)>, StoreError> {
         let content = self.content();
-        let Some(route) = content.resolve(&self.site, path).map_err(nex)? else {
-            return Ok(None);
-        };
-        let rid = route.entity();
-        Ok(content.get(rid).map_err(nex)?.map(|e| (rid, e)))
+        for attempt in 0..ENTRY_TRIES {
+            let Some(route) = content.resolve(&self.site, path).map_err(nex)? else {
+                return Ok(None);
+            };
+            let rid = route.entity();
+            if let Some(e) = content.get(rid).map_err(nex)? {
+                return Ok(Some((rid, e)));
+            }
+            if attempt < 8 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        Ok(None)
     }
 
     fn text(entry: &nex_db::Entry, name: &str) -> String {
@@ -1219,6 +1239,48 @@ mod tests {
         assert_eq!(chat.file_bytes(0xd1d).expect("read"), Some(b"old".to_vec()));
         chat.delete_file(0xd1d).expect("delete");
         assert_eq!(chat.file_bytes(0xd1d).expect("read"), None);
+    }
+
+    #[test]
+    fn a_conversation_being_rewritten_is_always_found() {
+        use crate::chat::store::{ConvKind, Conversation};
+        let db = NexDb::open_temporary().expect("db");
+        let chat = std::sync::Arc::new(NexChat::new(db, super::super::DEFAULT_REALM));
+        let id = ConvId([9; 16]);
+        chat.create(&Conversation {
+            id,
+            kind: ConvKind::Direct,
+            members: vec![1, 2],
+            last: 0,
+            at_ms: 0,
+        })
+        .expect("create");
+        // One writer moves the conversation on, as every message does; the
+        // reader, as every send does, must find it each time.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (chat, stop) = (chat.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) && n < 3000 {
+                    n += 1;
+                    chat.set_last(&id, n, n).expect("set_last");
+                }
+            })
+        };
+        let mut missed = 0;
+        for _ in 0..3000 {
+            match chat.conversation(&id).expect("read") {
+                Some(c) => assert_eq!(c.members, vec![1, 2]),
+                None => missed += 1,
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().expect("writer");
+        assert_eq!(
+            missed, 0,
+            "reads found no conversation while it was rewritten"
+        );
     }
 
     #[test]
