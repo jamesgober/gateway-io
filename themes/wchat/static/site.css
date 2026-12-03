@@ -398,3 +398,8 @@ form.edit button { padding: 0.2rem 0.8rem; font-size: 0.85rem; }
 .picture-edit .picture { width: 6rem; height: 6rem; border-radius: 50%; object-fit: cover; }
 .picture-edit .picture.none { display: inline-block; border: 1px dashed currentColor; opacity: 0.4; }
 .picture-edit form.stack { flex: 1; min-width: 14rem; }
+
+/* Files in messages: a picture shown small, anything else a download. */
+.text .shot { display: block; margin-top: 0.25rem; max-width: min(320px, 100%); }
+.text .shot img { display: block; max-width: 100%; max-height: 260px; border-radius: 8px; border: 1px solid var(--line); }
+.text a.file { display: inline-block; padding: 0.2em 0.6em; border: 1px solid var(--line); border-radius: 6px; text-decoration: none; overflow-wrap: anywhere; }

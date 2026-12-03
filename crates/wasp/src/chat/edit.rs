@@ -178,6 +178,8 @@ impl ChatConn {
             .ok_or_else(|| error("chat.bad_body", "`body` is a list of spans.", None))?;
         let body = read_spans(body, advanced, settings.max_length)
             .map_err(|why| error("chat.bad_body", why, None))?;
+        chat.check_files(self.account, &id, &body)?;
+        let dropped;
         let message = {
             let _numbering = chat.conversation_lock(&id);
             let mut m = self.kept(&access, &id, number)?;
@@ -213,13 +215,21 @@ impl ChatConn {
                     ));
                 }
             }
+            // A file the edit takes out is deleted with it.
+            let mut before = m.clone();
+            before.body.retain(|s| {
+                s.file
+                    .is_some_and(|f| !body.iter().any(|n| n.file == Some(f)))
+            });
             m.body = body;
             m.edited_ms = now.max(m.at_ms + 1);
             if !chat.store.replace(&m).map_err(|_| unavailable())? {
                 return Err(no_message());
             }
+            dropped = before;
             m
         };
+        chat.drop_files(&dropped);
         let push = Obj::new()
             .str("op", "edited")
             .raw("message", &message_json(&message))
@@ -246,6 +256,7 @@ impl ChatConn {
             .num("number", number)
             .end();
         let moderator = self.moderates_conversation(&access);
+        let gone;
         let message = {
             let _numbering = chat.conversation_lock(&id);
             let mut m = self.kept(&access, &id, number)?;
@@ -275,14 +286,18 @@ impl ChatConn {
             }
             chat.charge(self.account, self.change_cost(&access, &id))
                 .map_err(room::slow_down)?;
+            let before = m.clone();
             m.body.clear();
             m.reactions.clear();
             m.deleted_by = Some(self.account);
             if !chat.store.replace(&m).map_err(|_| unavailable())? {
                 return Err(no_message());
             }
+            gone = before;
             m
         };
+        // Its files go with it, once the conversation is let go.
+        chat.drop_files(&gone);
         let by_moderator = message.author != self.account;
         if by_moderator {
             crate::events::audit_with(

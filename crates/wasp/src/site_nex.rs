@@ -46,7 +46,7 @@ pub const ADMIN: PermSet = PermSet(4);
 const EDITING: Rule = Rule::needs(4, PermSet(EDITOR.0 | SESSION.0));
 
 /// The account page's rule: a member, signed in with a session cookie.
-const MEMBER_PAGE: Rule = Rule::needs(2, PermSet(MEMBER.0 | SESSION.0));
+pub(crate) const MEMBER_PAGE: Rule = Rule::needs(2, PermSet(MEMBER.0 | SESSION.0));
 
 /// Who a request is from, as web-net sees it on this site.
 #[derive(Clone, Copy, Debug)]
@@ -548,7 +548,9 @@ pub struct SiteKeys {
     pub boot: Option<String>,
 }
 
-/// Builds the site behind nex-db's accounts.
+/// Builds the site behind nex-db's accounts; `chat` is its realm's
+/// messenger, when the site has one, for the chat page's file uploads.
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     auth: NexAuth,
     access: Access,
@@ -556,6 +558,7 @@ pub fn build(
     engine: SiteEngine,
     settings: &SiteSettings,
     keys: SiteKeys,
+    chat: Option<Arc<crate::chat::Chat>>,
     ready: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<NexApp, String> {
     let csrf_key = keys.csrf;
@@ -735,9 +738,14 @@ pub fn build(
     if let Some(socket) = settings.chat.as_ref().filter(|_| chat_page) {
         let socket = format!("{}{socket}", settings.base.trim_end_matches('/'));
         let p = pages.clone();
+        let files = chat.as_ref().is_some_and(|c| c.file_settings().on());
         let chat_page: NexRoute = get("/chat", move |cx: &mut NexCx<'_>| {
             let mut view = p.page("Messages", None, "", None);
             view.chat.clone_from(&socket);
+            if files {
+                view.chat_files = cx.url("/chat/files")?;
+                view.chat_csrf = cx.csrf_token()?;
+            }
             cx.set_header("cache-control", "no-store");
             cx.render(&view)
         })
@@ -745,6 +753,11 @@ pub fn build(
         .template("chat")
         .name("chat");
         builder = builder.route(chat_page);
+        if let Some(chat) = &chat {
+            for route in crate::site_files::routes(chat) {
+                builder = builder.route(route);
+            }
+        }
     }
     builder.build().map_err(|e| format!("site: {e}"))
 }

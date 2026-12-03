@@ -783,6 +783,7 @@ fn a_taken_number_is_never_written_over() {
             marks: 0,
             href: None,
             mention: None,
+            file: None,
         }],
         edited_ms: 0,
         deleted_by: None,

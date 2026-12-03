@@ -9,7 +9,7 @@
 <link rel="icon" type="image/svg+xml" href="{{ page.site.icon }}">
 </head>
 <body class="room">
-<div class="app" id="chat" data-socket="{{ page.chat }}" data-lobby="The chatroom" data-layout="classic">
+<div class="app" id="chat" data-socket="{{ page.chat }}" data-files="{{ page.chat_files }}" data-csrf="{{ page.chat_csrf }}" data-lobby="The chatroom" data-layout="classic">
 <header class="bar">
 <a class="brand" href="{{ page.site.home }}">{{ page.site.name }}</a>
 <span id="room-name" class="room-name"># The chatroom</span>
@@ -113,6 +113,8 @@
 <button type="button" data-wrap="**" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
 <button type="button" data-wrap="_" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
 <button type="button" id="emoji-toggle" title="Emoji" aria-label="Emoji" aria-expanded="false" aria-controls="emoji">🙂</button>
+<button type="button" id="attach" title="Send a file" aria-label="Send a file" hidden>📎</button>
+<input type="file" id="attach-file" hidden>
 <span class="tools-hint">**bold** _italic_ :emoji:</span>
 </div>
 <div id="emoji" class="emoji-panel" role="dialog" aria-label="Emoji" hidden>

@@ -62,6 +62,8 @@ fn main() {
             security: None,
             profile: None,
             chat: String::new(),
+            chat_files: String::new(),
+            chat_csrf: String::new(),
         });
     });
     let page = Page {
@@ -76,6 +78,8 @@ fn main() {
         security: None,
         profile: None,
         chat: String::new(),
+        chat_files: String::new(),
+        chat_csrf: String::new(),
     };
     let post_cost = measure(|| {
         buf.clear();

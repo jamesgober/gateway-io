@@ -619,6 +619,10 @@ pub struct Page {
     pub profile: Option<Arc<ProfileView>>,
     /// The messenger's socket address, on the chat page; empty elsewhere.
     pub chat: String,
+    /// Where the chat page uploads files; empty when the site takes none.
+    pub chat_files: String,
+    /// The chat page's CSRF token for its uploads; empty when it makes none.
+    pub chat_csrf: String,
 }
 
 luminess::view!(Page as "page" {
@@ -633,6 +637,8 @@ luminess::view!(Page as "page" {
     security: object(Security),
     profile: object(ProfileView),
     chat: text,
+    chat_files: text,
+    chat_csrf: text,
 });
 
 /// What an error page template reads, as `error`.

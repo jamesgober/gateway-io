@@ -103,9 +103,41 @@
     el.dataset.c = String((h >>> 0) % COLORS);
   }
 
+  // Files: uploaded first, then sent as a span with the file's id. The
+  // server serves a picture to show and anything else as a download.
+  const FILES = root.dataset.files || '';
+  const CSRF = root.dataset.csrf || '';
+  const FILES_AT = FILES || new URL('chat/files', document.querySelector('.brand').href).pathname;
+  const IMAGE_NAME = /\.(png|jpe?g|webp|gif)$/i;
+  function fileSpan(s) {
+    const url = FILES_AT + '/' + s.file;
+    const link = document.createElement('a');
+    link.className = 'file';
+    link.href = url;
+    link.setAttribute('download', '');
+    link.textContent = '\u{1F4CE} ' + s.text;
+    if (!IMAGE_NAME.test(s.text)) return link;
+    const a = document.createElement('a');
+    a.className = 'shot';
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    const img = document.createElement('img');
+    img.alt = s.text;
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.src = url;
+    // Not a picture after all (or gone): the download link instead.
+    img.addEventListener('error', () => a.replaceWith(link));
+    img.addEventListener('load', () => { if (atBottom()) toBottom(true); });
+    a.appendChild(img);
+    return a;
+  }
+
   // Spans: what a message is made of.
   function span(s) {
     const marks = s.marks || [];
+    if (marks.includes('file') && typeof s.file === 'string' && /^[0-9a-f]{32}$/.test(s.file)) return fileSpan(s);
     if (marks.includes('mention') && typeof s.account === 'string') {
       const el = document.createElement('span');
       el.className = 'mention' + (s.account === me ? ' me' : '');
@@ -347,7 +379,8 @@
       acts.appendChild(b);
     };
     button('React', () => picker(li, acts));
-    if (mine) button('Edit', () => startEdit(li));
+    // A message with a file is deleted, never edited: an edit would drop it.
+    if (mine && !(li.body || []).some((s) => s.file)) button('Edit', () => startEdit(li));
     if (mine || mayDelete(li)) button('Delete', () => {
       if (!window.confirm(mine ? 'Delete your message?' : 'Remove this message for everyone?')) return;
       counter += 1;
@@ -1193,8 +1226,8 @@
   }
 
   // Sending: on the page at once, confirmed when the server numbers it.
-  function post(t, nonce) {
-    const body = spansOf(t);
+  function post(t, nonce, given) {
+    const body = given || spansOf(t);
     const m = { conversation: view, number: 0, author: me, at: Date.now(), body };
     const li = item(m);
     li.classList.add('pending');
@@ -1448,6 +1481,51 @@
     pick = 0;
     drawSuggest();
   });
+
+  // Sending a file: the paperclip button, or pasting a picture into the box.
+  const attach = $('attach');
+  const attachFile = $('attach-file');
+  attach.hidden = !FILES;
+  attach.addEventListener('click', () => attachFile.click());
+  attachFile.addEventListener('change', () => {
+    const f = attachFile.files && attachFile.files[0];
+    attachFile.value = '';
+    if (f) upload(f);
+  });
+  text.addEventListener('paste', (e) => {
+    const f = FILES && e.clipboardData && e.clipboardData.files && e.clipboardData.files[0];
+    if (!f) return;
+    e.preventDefault();
+    upload(f);
+  });
+  function uploadFailed(why) {
+    say(why, 'bad');
+    setTimeout(() => { if (room) say('Live', 'ok'); }, 5000);
+  }
+  async function upload(f) {
+    const conv = view;
+    if (!conv || !room) return;
+    say('Sending ' + f.name + '…', 'wait');
+    const form = new FormData();
+    form.append('conversation', conv);
+    form.append('file', f, f.name || 'file');
+    let answer = null;
+    try {
+      const r = await fetch(FILES, { method: 'POST', body: form, credentials: 'same-origin', headers: { 'X-CSRF-Token': CSRF } });
+      answer = await r.json().catch(() => null);
+      if (!r.ok || !answer || !answer.id) {
+        uploadFailed(answer && answer.error ? answer.error.message : 'The file could not be sent.');
+        return;
+      }
+    } catch (_) {
+      uploadFailed('The file could not be sent.');
+      return;
+    }
+    say('Live', 'ok');
+    if (conv !== view) return;
+    counter += 1;
+    post(answer.name, 'n' + Date.now().toString(36) + counter, [{ text: answer.name, marks: ['file'], file: answer.id }]);
+  }
 
   // The list of who is online folds into a drawer on a narrow screen.
   function drawer(open) {

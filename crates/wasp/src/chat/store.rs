@@ -155,6 +155,40 @@ pub trait ChatStore: Send + Sync + 'static {
     fn mentions_of(&self, account: u128) -> Result<Vec<(ConvId, u64, u64)>, StoreError>;
     /// Forgets the mentions of `account` in conversation `id`.
     fn clear_mentions(&self, account: u128, id: &ConvId) -> Result<(), StoreError>;
+    /// Keeps a file sent in chat: its record and its bytes. Ids are random
+    /// and never reused.
+    fn put_file(&self, file: &ChatFile, bytes: &[u8]) -> Result<(), StoreError>;
+    /// File `id`'s record.
+    fn file(&self, id: u128) -> Result<Option<ChatFile>, StoreError>;
+    /// File `id`'s bytes.
+    fn file_bytes(&self, id: u128) -> Result<Option<Vec<u8>>, StoreError>;
+    /// Deletes file `id`, record and bytes, when it is there.
+    fn delete_file(&self, id: u128) -> Result<(), StoreError>;
+    /// The bytes of files `owner` keeps, as last set.
+    fn files_used(&self, owner: u128) -> Result<u64, StoreError>;
+    /// Sets the bytes of files `owner` keeps.
+    fn set_files_used(&self, owner: u128, bytes: u64) -> Result<(), StoreError>;
+}
+
+/// A file sent in chat: who sent it, where, and what it is. Its bytes are
+/// kept apart, so reading the record never reads the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatFile {
+    /// Its id, random.
+    pub id: u128,
+    /// Who sent it.
+    pub owner: u128,
+    /// The conversation it was sent to; only that conversation's readers
+    /// may fetch it.
+    pub conversation: ConvId,
+    /// Its name, cleaned: no path, no control characters or quotes.
+    pub name: String,
+    /// Its media type, from its first bytes.
+    pub media: String,
+    /// Its size in bytes.
+    pub size: u64,
+    /// When it was sent (ms since 1970).
+    pub at_ms: u64,
 }
 
 /// Everything in memory: gone at a restart. For tests and trials.
@@ -178,6 +212,8 @@ struct Inner {
     invites: BTreeSet<(u128, ConvId)>,
     rooms: HashMap<ConvId, Room>,
     mentions: BTreeMap<(u128, ConvId), (u64, u64)>,
+    files: HashMap<u128, (ChatFile, Vec<u8>)>,
+    files_used: HashMap<u128, u64>,
 }
 
 impl MemoryChat {
@@ -455,6 +491,39 @@ impl ChatStore for MemoryChat {
     fn clear_mentions(&self, account: u128, id: &ConvId) -> Result<(), StoreError> {
         self.with(|i| {
             i.mentions.remove(&(account, *id));
+        });
+        Ok(())
+    }
+
+    fn put_file(&self, file: &ChatFile, bytes: &[u8]) -> Result<(), StoreError> {
+        self.with(|i| {
+            i.files.insert(file.id, (file.clone(), bytes.to_vec()));
+        });
+        Ok(())
+    }
+
+    fn file(&self, id: u128) -> Result<Option<ChatFile>, StoreError> {
+        Ok(self.with(|i| i.files.get(&id).map(|(f, _)| f.clone())))
+    }
+
+    fn file_bytes(&self, id: u128) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.with(|i| i.files.get(&id).map(|(_, b)| b.clone())))
+    }
+
+    fn delete_file(&self, id: u128) -> Result<(), StoreError> {
+        self.with(|i| {
+            i.files.remove(&id);
+        });
+        Ok(())
+    }
+
+    fn files_used(&self, owner: u128) -> Result<u64, StoreError> {
+        Ok(self.with(|i| i.files_used.get(&owner).copied().unwrap_or(0)))
+    }
+
+    fn set_files_used(&self, owner: u128, bytes: u64) -> Result<(), StoreError> {
+        self.with(|i| {
+            i.files_used.insert(owner, bytes);
         });
         Ok(())
     }

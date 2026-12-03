@@ -22,6 +22,7 @@
 //! one.
 
 mod edit;
+pub mod files;
 pub mod group;
 mod mentions;
 mod reactions;
@@ -98,7 +99,7 @@ impl ConvId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Mark {
     name: &'static str,
-    bit: u8,
+    bit: u16,
     /// Editors and admins only.
     advanced: bool,
 }
@@ -144,12 +145,20 @@ const MARKS: &[Mark] = &[
         bit: 128,
         advanced: false,
     },
+    Mark {
+        name: "file",
+        bit: 256,
+        advanced: false,
+    },
 ];
 
-const LINK: u8 = 4;
+const LINK: u16 = 4;
 
 /// The `mention` mark: the span is `@` and a name, and `account` says whose.
-const MENTION: u8 = 128;
+const MENTION: u16 = 128;
+
+/// The `file` mark: the span is a file's name, and `file` its id.
+const FILE: u16 = 256;
 
 /// The most characters in a mention, `@` included.
 const MENTION_MAX: usize = 64;
@@ -166,11 +175,13 @@ pub struct Span {
     /// The text, as typed.
     pub text: String,
     /// Its marks, as bits.
-    pub marks: u8,
+    pub marks: u16,
     /// The address, with the `link` mark.
     pub href: Option<String>,
     /// Whom it mentions, with the `mention` mark.
     pub mention: Option<u128>,
+    /// The file it is, with the `file` mark.
+    pub file: Option<u128>,
 }
 
 /// One message.
@@ -206,10 +217,11 @@ pub fn spans_json(body: &[Span]) -> String {
             .map(|m| m.name)
             .collect();
         let o = Obj::new().str("text", &s.text).strs("marks", marks);
-        match (&s.href, s.mention) {
-            (Some(h), _) => o.str("href", h).end(),
-            (None, Some(a)) => o.str("account", &hex(a)).end(),
-            (None, None) => o.end(),
+        match (&s.href, s.mention, s.file) {
+            (Some(h), _, _) => o.str("href", h).end(),
+            (None, Some(a), _) => o.str("account", &hex(a)).end(),
+            (None, None, Some(f)) => o.str("file", &hex(f)).end(),
+            (None, None, None) => o.end(),
         }
     }))
 }
@@ -247,7 +259,7 @@ fn read_spans(v: &Value, advanced: bool, max_len: usize) -> Result<Vec<Span>, &'
         if total > max_len {
             return Err("the message is too long");
         }
-        let mut marks = 0u8;
+        let mut marks = 0u16;
         if let Some(names) = item.get("marks") {
             for name in names.as_arr().ok_or("marks must be a list")? {
                 let name = name.as_str().ok_or("a mark is a name")?;
@@ -283,11 +295,21 @@ fn read_spans(v: &Value, advanced: bool, max_len: usize) -> Result<Vec<Span>, &'
             (false, Some(_)) => return Err("an account belongs to a mention"),
             (false, None) => None,
         };
+        let file = match (marks & FILE != 0, item.get("file").and_then(Value::as_str)) {
+            (true, _) if marks != FILE => return Err("a file has no other marks"),
+            (true, Some(f)) if f.len() == 32 && text.chars().count() <= files::NAME_MAX => {
+                Some(u128::from_str_radix(f, 16).map_err(|_| "a file is named by its id")?)
+            }
+            (true, _) => return Err("a file is its name, with its id"),
+            (false, Some(_)) => return Err("an id belongs to a file"),
+            (false, None) => None,
+        };
         out.push(Span {
             text: text.to_owned(),
             marks,
             href,
             mention,
+            file,
         });
     }
     if total == 0 {
@@ -381,6 +403,8 @@ pub struct ChatSettings {
     /// (`chat.delete_minutes`, 0 for any time, at most 525,600: a year).
     /// Moderators may delete any time.
     pub delete_minutes: u64,
+    /// Files (`[chat.files]`).
+    pub files: files::FileSettings,
 }
 
 /// The rooms' settings (`[chat.rooms]`).
@@ -437,6 +461,7 @@ impl Default for ChatSettings {
             rooms: RoomSettings::default(),
             edit_minutes: 15,
             delete_minutes: 0,
+            files: files::FileSettings::default(),
             member: Limits {
                 page: 50,
                 history: 1000,
@@ -466,6 +491,7 @@ pub const KEYS: &[&str] = &[
     "edit_minutes",
     "enabled",
     "fanout",
+    "files",
     "group",
     "max_conversations",
     "max_length",
@@ -600,6 +626,7 @@ impl ChatSettings {
             rooms,
             edit_minutes,
             delete_minutes,
+            files: files::FileSettings::from_config(config)?,
             member: limits("member", d.member)?,
             editor: limits("editor", d.editor)?,
             admin: limits("admin", d.admin)?,
@@ -1637,6 +1664,7 @@ impl ChatConn {
             .ok_or_else(|| error("chat.bad_body", "`body` is a list of spans.", None))?;
         let body = read_spans(body, advanced, chat.settings.max_length)
             .map_err(|why| error("chat.bad_body", why, None))?;
+        chat.check_files(self.account, &id, &body)?;
         if let Err(ms) = chat.charge(self.account, chat.connections(&recipients)) {
             return Err(Obj::new()
                 .str("op", "error")
@@ -2195,6 +2223,7 @@ mod tests {
                 marks: 0,
                 href: None,
                 mention: None,
+                file: None,
             }],
             edited_ms: 0,
             deleted_by: None,
@@ -3530,6 +3559,7 @@ mod tests {
                 marks: 0,
                 href: None,
                 mention: None,
+                file: None,
             }],
             edited_ms: 0,
             deleted_by: None,
@@ -3781,6 +3811,78 @@ mod tests {
             2
         ));
         assert!(chat.mentions_summary(2).is_none(), "blocked");
+    }
+
+    #[test]
+    fn files_go_only_where_they_were_sent_and_go_with_their_message() {
+        use files::{FileKind, FileSettings, Refused};
+        let chat = chat(ChatSettings {
+            files: FileSettings {
+                max_bytes: 1024,
+                quota_bytes: 2048,
+                types: vec![FileKind::Image, FileKind::Text],
+            },
+            ..ChatSettings::default()
+        });
+        let m = crate::site_nex::MEMBER;
+        let ann = member(&chat, 1);
+        let _bob = member(&chat, 2);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        let up = |who: u128, name: &str, bytes: &[u8]| chat.upload(who, m, &id, name, bytes);
+        let f = up(1, "../notes.txt", b"hi there").expect("taken");
+        assert_eq!((f.name.as_str(), f.size), ("notes.txt", 8));
+        assert_eq!(
+            up(3, "x.txt", b"hi"),
+            Err(Refused::Conversation),
+            "not hers"
+        );
+        assert_eq!(up(1, "a.exe", b"MZ\x90\x00"), Err(Refused::Type));
+        assert_eq!(
+            up(1, "a.pdf", b"%PDF-1.7"),
+            Err(Refused::Type),
+            "not allowed here"
+        );
+        assert_eq!(up(1, "big.txt", &[b'a'; 1025]), Err(Refused::Size));
+        assert_eq!(up(1, "empty.txt", b""), Err(Refused::Size));
+        // Sent as a span; only by who uploaded it, only where.
+        let span = format!(
+            r#"[{{"text":"notes.txt","marks":["file"],"file":"{:032x}"}}]"#,
+            f.id
+        );
+        let sent = ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":{span}}}"#
+        ));
+        assert_eq!(op(&sent), "sent", "{sent}");
+        let bob = member(&chat, 2);
+        let stolen = bob.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":{span}}}"#
+        ));
+        assert_eq!(code(&stolen), "chat.bad_file", "{stolen}");
+        let bad = ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"x","marks":["file","bold"],"file":"{:032x}"}}]}}"#,
+            f.id
+        ));
+        assert_eq!(code(&bad), "chat.bad_body", "{bad}");
+        // Read by whoever may read the conversation, never across a block.
+        assert!(chat.download(2, m, f.id).expect("store").is_some());
+        assert!(chat.download(3, m, f.id).expect("store").is_none());
+        bob.handle(r#"{"op":"block","account":"00000000000000000000000000000001","on":true}"#);
+        assert!(
+            chat.download(2, m, f.id).expect("store").is_none(),
+            "blocked"
+        );
+        bob.handle(r#"{"op":"block","account":"00000000000000000000000000000001","on":false}"#);
+        // The quota counts what is kept.
+        assert!(up(1, "one.txt", &[b'a'; 1000]).is_ok());
+        assert!(up(1, "two.txt", &[b'b'; 1000]).is_ok());
+        assert_eq!(up(1, "three.txt", &[b'c'; 100]), Err(Refused::Quota));
+        // Deleting the message deletes its file and gives its room back.
+        let gone = ann.handle(&format!(
+            r#"{{"op":"delete","conversation":"{id}","number":1}}"#
+        ));
+        assert_eq!(op(&gone), "removed", "{gone}");
+        assert!(chat.download(1, m, f.id).expect("store").is_none());
+        assert_eq!(chat.store.files_used(1).expect("store"), 2000);
     }
 
     #[test]

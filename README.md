@@ -547,6 +547,8 @@ Each account may hold `ws.per_account` connections (then 429) and send `ws.rate`
 
 With nex-db accounts, members can send each other direct messages, talk in groups, and meet in rooms. It is off until `[chat] enabled = true`. Then the site has a WebSocket route at `/ws/chat` and a page at `/chat` that uses it (the default theme has one; a theme without `pages/chat.html` gets the route only).
 
+Files go in two steps. The page posts the file to `POST /chat/files` (multipart, `conversation` and `file`, with the page's `X-CSRF-Token`) and gets back `{"id","name","type","size"}`, then sends it as a span: `{"text":"<name>","marks":["file"],"file":"<id>"}`. A file is known by its first bytes, never by its name or the type the browser sent, and only the kinds in `chat.files.types` are taken. An upload must be to a conversation you can read, costs a send from the budgets, and counts toward your `quota_mb` until the message that sent it is deleted, which deletes the file too. Only the person who uploaded a file may send it, and only where they uploaded it (`chat.bad_file`). `GET /chat/files/<id>` serves it to whoever may read that conversation, never across a block they made: a picture as itself, shown in the page, and anything else only as a download (`Content-Disposition: attachment`), always with `nosniff` and a sandbox. Refusals answer `{"error":{"code","message"}}`: `chat.file_size` (413), `chat.file_type` (415), `chat.file_quota` (507), `chat.slow_down` (429), and 404 for a conversation that isn't yours or a site without files. On the chat page it's the paperclip, or paste a picture into the box.
+
 `search` looks for `q` (2 to 100 characters, case ignored) in the text of what you can read on this site: your private conversations and groups, and the rooms that keep their messages and that you may enter, only as far back as you could scroll in each, never a deleted message and never one by someone you blocked. `conversation` narrows it to one. It reads at most 5,000 messages, the most recently active conversations first and at most 1,000 in one, and says `"complete":false` when there was more it didn't read. A search costs a send from the budgets below. On the chat page it's **Search messages**; a match opens where it was said.
 
 In a room, whoever a message mentions hears it wherever they are: `{"op":"mentioned","conversation":..,"name":..,"message":..}` on each of their connections, unless they blocked the writer or may not enter the room. A room that keeps its messages keeps the count for them too, and their next connection gets `{"op":"mentions","items":[{"conversation":..,"name":..,"count":n,"last":n}]}` after its conversations; `read` on the room clears it. The pushes come out of the writer's budget below. On the chat page, typing `@` offers the people in the room (or the other side of a private conversation), a mention of you is highlighted, and a room where you were mentioned shows `@n` until you open it.
@@ -563,6 +565,11 @@ rate = 5               # sends a second, per account
 fanout = 2000          # deliveries a second, per account
 edit_minutes = 15      # how long its author may edit a message; 0 for never
 delete_minutes = 0     # how long its author may delete one; 0 for any time
+
+[chat.files]
+max_kb = 4096          # the largest file; 0 turns files off
+quota_mb = 100         # files one account keeps
+types = ["image", "pdf", "zip", "text"]
 
 [chat.group]
 max_members = 200
@@ -745,6 +752,9 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `chat.fanout` | 2000 | deliveries a second for one account (a message costs one per other member); `0` for no budget |
 | `chat.edit_minutes` | 15 | how long after sending its author may edit a message; `0` for never, at most 10080 (a week) |
 | `chat.delete_minutes` | 0 | how long after sending its author may delete a message; `0` for any time. Moderators delete any time |
+| `chat.files.max_kb` | 4096 | the largest file sent in chat, at most 16384; `0` turns files off |
+| `chat.files.quota_mb` | 100 | the files one account keeps, 1 to 10240 |
+| `chat.files.types` | all four | the kinds of file chat takes: `image` (PNG, JPEG, WebP, GIF), `pdf`, `zip` (office documents too) and `text` (plain UTF-8) |
 | `chat.group.max_members` | 200 | the most members and open invites a group may have (2 to 1,000) |
 | `chat.group.invite_days` | 14 | how long an invite lasts, in days |
 | `chat.role.<role>.groups` | true | whether the role may start groups |
