@@ -27,7 +27,7 @@ use super::{
 
 impl ChatConn {
     /// The conversation and message number a frame names.
-    fn target(v: &Value, op: &str) -> Result<(ConvId, u64), String> {
+    pub(super) fn target(v: &Value, op: &str) -> Result<(ConvId, u64), String> {
         match (conv_of(v), number_of(v, "number")) {
             (Some(id), Some(n)) => Ok((id, n)),
             _ => Err(error(
@@ -39,7 +39,12 @@ impl ChatConn {
     }
 
     /// The message to change, when it is there (deleted or not).
-    fn kept(&self, access: &Access, id: &ConvId, number: u64) -> Result<Message, String> {
+    pub(super) fn kept(
+        &self,
+        access: &Access,
+        id: &ConvId,
+        number: u64,
+    ) -> Result<Message, String> {
         if let Some(r) = access.room()
             && !r.persistent
         {
@@ -69,7 +74,7 @@ impl ChatConn {
 
     /// The other people a change there reaches: their connections, what it
     /// costs from the budget.
-    fn change_cost(&self, access: &Access, id: &ConvId) -> u64 {
+    pub(super) fn change_cost(&self, access: &Access, id: &ConvId) -> u64 {
         let chat = &self.chat;
         match access {
             Access::Direct(c) => {
@@ -97,7 +102,7 @@ impl ChatConn {
     /// Sends `text` where a message by `author` there would go: its
     /// members online who did not mute it and are not cut off by a block,
     /// or the people in the room.
-    fn push_change(&self, access: &Access, id: &ConvId, author: u128, text: &str) {
+    pub(super) fn push_change(&self, access: &Access, id: &ConvId, author: u128, text: &str) {
         let chat = &self.chat;
         match access {
             Access::Direct(c) => {
@@ -271,6 +276,7 @@ impl ChatConn {
             chat.charge(self.account, self.change_cost(&access, &id))
                 .map_err(room::slow_down)?;
             m.body.clear();
+            m.reactions.clear();
             m.deleted_by = Some(self.account);
             if !chat.store.replace(&m).map_err(|_| unavailable())? {
                 return Err(no_message());
@@ -297,6 +303,6 @@ impl ChatConn {
     }
 }
 
-fn no_message() -> String {
+pub(super) fn no_message() -> String {
     error("chat.no_message", "There is no such message.", None)
 }

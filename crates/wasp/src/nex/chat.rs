@@ -171,6 +171,9 @@ impl NexChat {
         if let Some(by) = m.deleted_by {
             fields.push(("deleted", hex(by)));
         }
+        if !m.reactions.is_empty() {
+            fields.push(("reactions", crate::chat::reactions_text(&m.reactions)));
+        }
         fields
     }
 
@@ -329,6 +332,7 @@ impl ChatStore for NexChat {
             body,
             edited_ms: Self::number(&e, "edited"),
             deleted_by: u128::from_str_radix(&Self::text(&e, "deleted"), 16).ok(),
+            reactions: crate::chat::reactions_from_text(&Self::text(&e, "reactions")),
         }))
     }
 

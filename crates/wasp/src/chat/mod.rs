@@ -23,6 +23,7 @@
 
 mod edit;
 pub mod group;
+mod reactions;
 pub mod room;
 pub mod store;
 
@@ -36,6 +37,7 @@ use wasp_core::PermSet;
 use wasp_core::suite::config::Config;
 
 pub use group::{Group, GroupMember, GroupRole, GroupSettings, Invite};
+pub use reactions::{REACTIONS, reactions_from_text, reactions_text};
 pub use room::{Hold, Room, RoomAccess};
 pub use store::{ChatStore, ConvKind, Conversation, MemoryChat, Usage};
 
@@ -171,6 +173,9 @@ pub struct Message {
     /// Who deleted it, when it was: its author or a moderator. A deleted
     /// message keeps its place (and number) with no text.
     pub deleted_by: Option<u128>,
+    /// Its reactions: each one's place in [`REACTIONS`], with who gave it
+    /// (in order). Only reactions someone gave are there.
+    pub reactions: Vec<(u8, Vec<u128>)>,
 }
 
 /// `body` as JSON spans.
@@ -807,12 +812,20 @@ fn error(code: &str, message: &str, nonce: Option<&str>) -> String {
 }
 
 fn message_json(m: &Message) -> String {
+    message_json_for(m, None)
+}
+
+/// A message as `reader` sees it: its reactions say which are theirs.
+fn message_json_for(m: &Message, reader: Option<u128>) -> String {
     let mut o = Obj::new()
         .str("conversation", &m.conversation.to_string())
         .num("number", m.number)
         .str("author", &hex(m.author))
         .num("at", m.at_ms)
         .raw("body", &spans_json(&m.body));
+    if !m.reactions.is_empty() {
+        o = o.raw("reactions", &reactions::json(&m.reactions, reader));
+    }
     if m.edited_ms > 0 {
         o = o.num("edited", m.edited_ms);
     }
@@ -1239,6 +1252,7 @@ impl ChatConn {
             Some("send") => self.send(&v, nonce.as_deref()),
             Some("edit") => self.edit(&v, nonce.as_deref()),
             Some("delete") => self.delete(&v),
+            Some("react") => self.react(&v),
             Some("read") => self.read(&v),
             Some("mute") => self.mute(&v),
             Some("block") => self.block(&v),
@@ -1533,7 +1547,7 @@ impl ChatConn {
                     continue;
                 }
             }
-            messages.push(message_json(&m));
+            messages.push(message_json_for(&m, Some(self.account)));
         }
         let o = Obj::new()
             .str("op", "history")
@@ -1618,6 +1632,7 @@ impl ChatConn {
                     body,
                     edited_ms: 0,
                     deleted_by: None,
+                    reactions: Vec::new(),
                 };
                 // Write once: a number already taken (another process, or a
                 // send cut short before it moved `last`) is stepped over.
@@ -2136,6 +2151,7 @@ mod tests {
             }],
             edited_ms: 0,
             deleted_by: None,
+            reactions: Vec::new(),
         };
         assert!(store.append(&kept).expect("append"));
         assert!(!store.append(&kept).expect("append"), "taken");
@@ -3469,6 +3485,7 @@ mod tests {
             }],
             edited_ms: 0,
             deleted_by: None,
+            reactions: Vec::new(),
         };
         assert!(chat.store.replace(&old).expect("replace"));
         assert_eq!(code(&ann.handle(&edit_frame(&id, 1, "x"))), "chat.too_late");
@@ -3576,5 +3593,73 @@ mod tests {
         );
         let page = bob.handle(&format!(r#"{{"op":"history","conversation":"{lobby}"}}"#));
         assert!(page.contains("\"deleted\":\"moderator\""), "{page}");
+    }
+
+    fn react_frame(id: &str, n: u64, emoji: &str, on: bool) -> String {
+        format!(
+            r#"{{"op":"react","conversation":"{id}","number":{n},"emoji":"{emoji}","on":{on}}}"#
+        )
+    }
+
+    #[test]
+    fn reactions_toggle_per_account_and_show_whose_they_are() {
+        let chat = chat(ChatSettings::default());
+        let ann = chat.connection(1, crate::site_nex::MEMBER);
+        let bob = chat.connection(2, crate::site_nex::MEMBER);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"news"}}]}}"#
+        ));
+        let up = REACTIONS[0];
+        let party = REACTIONS[5];
+        assert_eq!(op(&ann.handle(&react_frame(&id, 1, up, true))), "reacted");
+        assert_eq!(op(&bob.handle(&react_frame(&id, 1, up, true))), "reacted");
+        assert_eq!(
+            op(&bob.handle(&react_frame(&id, 1, up, true))),
+            "reacted",
+            "again is fine"
+        );
+        assert_eq!(
+            op(&bob.handle(&react_frame(&id, 1, party, true))),
+            "reacted"
+        );
+        let page = bob.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        let r = field(&page, "messages")
+            .and_then(|m| m.as_arr().and_then(|a| a.first().cloned()))
+            .and_then(|m| m.get("reactions").cloned())
+            .expect("reactions");
+        let r = r.as_arr().expect("list");
+        assert_eq!(r.len(), 2, "{page}");
+        assert_eq!(r[0].get("count").and_then(Value::as_int), Some(2));
+        assert_eq!(r[0].get("mine"), Some(&Value::Bool(true)));
+        // Taking one off: Ann's thumb goes, Bob's stays.
+        ann.handle(&react_frame(&id, 1, up, false));
+        let page = ann.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        assert!(page.contains("\"count\":1}"), "not Ann's any more: {page}");
+        for bad in [
+            react_frame(&id, 1, "x", true),
+            format!(r#"{{"op":"react","conversation":"{id}","number":1,"emoji":"{up}"}}"#),
+        ] {
+            assert_eq!(code(&ann.handle(&bad)), "chat.bad_reaction", "{bad}");
+        }
+        assert_eq!(
+            code(&ann.handle(&react_frame(&id, 7, up, true))),
+            "chat.no_message"
+        );
+        ann.handle(&delete_frame(&id, 1));
+        let page = bob.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        assert!(
+            !page.contains("reactions"),
+            "a deleted message has none: {page}"
+        );
+        assert_eq!(
+            code(&bob.handle(&react_frame(&id, 1, up, true))),
+            "chat.no_message"
+        );
+        let eve = chat.connection(3, crate::site_nex::MEMBER);
+        assert_eq!(
+            code(&eve.handle(&react_frame(&id, 1, up, true))),
+            "chat.not_a_member"
+        );
     }
 }

@@ -150,7 +150,15 @@ body.room { overflow: hidden; overscroll-behavior: none; }
   gap: 0.25rem; padding: 0.1rem; border: 1px solid var(--line); border-radius: 6px; background: var(--panel, var(--bg));
 }
 .acts button { padding: 0.1rem 0.5rem; font-size: 0.75rem; background: transparent; color: var(--accent); border: 0; }
-.acts button:last-child { color: var(--bad); }
+.acts button.del { color: var(--bad); }
+.acts .pick { display: flex; gap: 0.1rem; }
+.acts .pick button { font-size: 1.1rem; padding: 0 0.25rem; color: inherit; }
+.reacts { display: flex; flex-wrap: wrap; gap: 0.3rem; margin: 0.2rem 0 0.1rem; grid-column: 2 / -1; }
+.react {
+  padding: 0.05rem 0.45rem; font-size: 0.8rem; border-radius: 999px; line-height: 1.5;
+  background: var(--bg); color: var(--text); border: 1px solid var(--line);
+}
+.react.mine { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
 @media (hover: hover) { .msg:hover .acts, .msg:focus-within .acts { display: flex; } }
 .msg.show-acts .acts { display: flex; }
 form.edit { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.2rem 0; grid-column: 2 / -1; }

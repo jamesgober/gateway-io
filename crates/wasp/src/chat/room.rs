@@ -1237,6 +1237,7 @@ impl ChatConn {
             body,
             edited_ms: 0,
             deleted_by: None,
+            reactions: Vec::new(),
         };
         if r.persistent {
             let _quota = lock(stripe(&chat.account_locks, self.account as u64));
