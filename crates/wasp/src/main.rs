@@ -105,11 +105,12 @@ fn main() -> ExitCode {
 
     // `wasp password <account> [realm]`: a new password for an account,
     // read from WASP_NEW_PASSWORD or the first line of standard input, never
-    // from the command line (other accounts can read that).
+    // from the command line (other accounts can read that). A running site
+    // takes it through its admin socket; a stopped one, in its database.
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("password") {
         let Some(account) = args.get(1) else {
-            eprintln!("usage: wasp password <account email> [realm], with the site stopped");
+            eprintln!("usage: wasp password <account email> [realm]");
             return ExitCode::from(64);
         };
         let password = match new_password() {
@@ -119,6 +120,18 @@ fn main() -> ExitCode {
                 return ExitCode::from(64);
             }
         };
+        #[cfg(unix)]
+        if let Some(done) = ask_running(
+            &boot.foundation().config(),
+            &wasp::admin_socket::password_request(
+                account,
+                args.get(2).map(String::as_str),
+                &password,
+            ),
+            "password not set",
+        ) {
+            return done;
+        }
         let data = boot.foundation().paths().data().to_path_buf();
         return match wasp::reset_password(
             &boot.foundation().config(),
@@ -133,6 +146,38 @@ fn main() -> ExitCode {
             }
             Err(why) => {
                 eprintln!("password not set: {why}");
+                ExitCode::from(REFUSED)
+            }
+        };
+    }
+
+    // `wasp account email <account> <new> [realm]`: the email an account
+    // signs in with. Through the admin socket when the site runs.
+    #[cfg(feature = "store-nex")]
+    if args.first().map(String::as_str) == Some("account") {
+        let (Some("email"), Some(account), Some(new)) =
+            (args.get(1).map(String::as_str), args.get(2), args.get(3))
+        else {
+            eprintln!("usage: wasp account email <account email> <new email> [realm]");
+            return ExitCode::from(64);
+        };
+        let realm = args.get(4).map(String::as_str);
+        #[cfg(unix)]
+        if let Some(done) = ask_running(
+            &boot.foundation().config(),
+            &wasp::admin_socket::email_request(account, new, realm),
+            "email not changed",
+        ) {
+            return done;
+        }
+        let data = boot.foundation().paths().data().to_path_buf();
+        return match wasp::change_email(&boot.foundation().config(), &data, account, new, realm) {
+            Ok(done) => {
+                println!("{done}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("email not changed: {why}");
                 ExitCode::from(REFUSED)
             }
         };
@@ -188,6 +233,14 @@ fn main() -> ExitCode {
         return failed(boot.foundation(), &error);
     }
 
+    // The admin socket: account changes while the site runs.
+    #[cfg(all(unix, feature = "store-nex"))]
+    if let Some(admin) = wiring.admin_socket
+        && let Err(error) = boot.start(admin)
+    {
+        return failed(boot.foundation(), &error);
+    }
+
     // PHASE 4: the door opens last.
     if let Err(error) = boot.start(
         Gateway::new(wiring.core)
@@ -216,6 +269,26 @@ fn main() -> ExitCode {
 /// The exit code when the configuration names something that cannot be
 /// loaded (`EX_CONFIG`).
 const REFUSED: u8 = 78;
+
+/// Sends `request` to the running site's admin socket and says what it
+/// answered: `None` when no site answers there (it is stopped), so the
+/// command works on the database itself.
+#[cfg(all(unix, feature = "store-nex"))]
+fn ask_running(
+    config: &wasp_core::suite::config::Config,
+    request: &str,
+    refused: &str,
+) -> Option<ExitCode> {
+    let path = wasp::admin_socket::path(config).ok()??;
+    let (ok, message) = wasp::admin_socket::ask(&path, request)?;
+    if ok {
+        println!("{message}");
+        Some(ExitCode::SUCCESS)
+    } else {
+        eprintln!("{refused}: {message}");
+        Some(ExitCode::from(REFUSED))
+    }
+}
 
 /// A subsystem that did not start, in the log as well as on standard error.
 fn failed(foundation: &wasp_core::suite::Foundation, error: &wasp_core::suite::Error) -> ExitCode {

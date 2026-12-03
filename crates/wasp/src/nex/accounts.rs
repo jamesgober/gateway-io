@@ -13,7 +13,9 @@ use std::time::{Duration, SystemTime};
 use nex_db::Patch;
 use wasp_core::UserId;
 
-use super::{MAX_ENTRIES, NexAuth, StoreError, StoreErrorKind, account_of, hex_of, nex};
+use super::{
+    DEFAULT_REALM, MAX_ENTRIES, NexAuth, StoreError, StoreErrorKind, account_of, hex_of, nex,
+};
 use crate::policy::Rules;
 use wasp_core::SessionId;
 
@@ -195,6 +197,22 @@ pub struct SessionRow {
 
 /// The directory's session records: `/<account>/s/<session>`.
 const SESSION_KIND: &str = "session";
+
+/// What [`NexAuth::change_email`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmailChange {
+    /// The account signs in with the new email now, not with `old`.
+    Changed {
+        /// The email it had.
+        old: String,
+    },
+    /// The account has that email already: nothing changed.
+    Same,
+    /// Another account has the email: nothing changed.
+    Taken,
+    /// Not an email address: nothing changed.
+    Invalid,
+}
 
 /// The suspension reason a disable writes.
 const DISABLED: u32 = 2;
@@ -684,6 +702,84 @@ impl NexAuth {
         auth.set_standing(account, nex_db::Standing::Active, Some(account_of(by)))
             .map_err(nex)?;
         Ok(true)
+    }
+
+    /// Gives `user` the email `new` to sign in with, in place of the one it
+    /// has. One commit adds the new email and drops the old one, in the
+    /// account and in the directory, and nex-db refuses an email another
+    /// account has inside that commit: two changes to the same email at
+    /// once can never both win. Sessions, password and roles stay.
+    pub fn change_email(&self, user: UserId, new: &str) -> Result<EmailChange, StoreError> {
+        let new = new.trim().to_lowercase();
+        if !crate::site_register::email_ok(&new) {
+            return Ok(EmailChange::Invalid);
+        }
+        let Some((rid, entry)) = self.entry(user)? else {
+            return Err(StoreError::new(
+                StoreErrorKind::Invalid,
+                "the account is not in the directory",
+            ));
+        };
+        let old = entry
+            .field("identifier")
+            .and_then(nex_db::Value::as_text)
+            .unwrap_or_default()
+            .to_owned();
+        if old == new {
+            return Ok(EmailChange::Same);
+        }
+        let account = account_of(user);
+        let realm = self.realm.clone();
+        let result = self.db.db().commit(|tx| {
+            {
+                let mut auth = if &*realm == DEFAULT_REALM {
+                    tx.auth()
+                } else {
+                    tx.auth_realm(&realm)?
+                };
+                auth.add_identifier(account, &new)?;
+                if !auth.remove_identifier(account, &old)? {
+                    return Err(nex_db::Error::Invalid {
+                        field: "identifier",
+                        reason: "the directory's email is not the account's",
+                    });
+                }
+            }
+            let mut content = tx.content();
+            content.save_draft(rid, Patch::new().set("identifier", new.as_str()))?;
+            content.publish(rid)?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => Ok(EmailChange::Changed { old }),
+            Err(nex_db::Error::AlreadyExists { what: "identifier" }) => Ok(EmailChange::Taken),
+            Err(e) => Err(nex(e)),
+        }
+    }
+
+    /// The realm's boot account, found by the mark a boot leaves on it (not
+    /// by its email, which can change), with the boot setting it was last
+    /// started with.
+    pub fn boot_user(&self) -> Result<Option<(UserId, String)>, StoreError> {
+        for (_, user) in self.accounts()? {
+            if let Some(setting) = self.field(user, "boot")?
+                && !setting.is_empty()
+            {
+                return Ok(Some((user, setting)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Marks `user` as the realm's boot account, started with the boot
+    /// setting `setting`.
+    pub fn mark_boot(&self, user: UserId, setting: &str) -> Result<(), StoreError> {
+        self.set_field(user, "boot", setting)
+    }
+
+    /// Whether `user` is the realm's boot account.
+    pub fn is_boot(&self, user: UserId) -> Result<bool, StoreError> {
+        Ok(self.field(user, "boot")?.is_some_and(|b| !b.is_empty()))
     }
 
     /// Removes `user`: the account, its sessions and secrets, and its

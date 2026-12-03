@@ -75,7 +75,8 @@ On its first start, wasp makes the admin account, the `admin` email from `wasp.c
 
 - After that first start you can remove the variable: wasp starts without it once the account exists.
 - Changing the variable later does not change the password. The account is made only when it does not exist yet.
-- Lost the password: **Stop** the application, open **Terminal** in cPanel (or sign in over SSH), and run `cd ~/wasp && ./wasp password you@example.com` with the admin email from `wasp.conf`. Type the new password when it asks, then **Start** the application. Every session the account had is signed out. It refuses while the application runs.
+- Lost the password: open **Terminal** in cPanel (or sign in over SSH) and run `cd ~/wasp && ./wasp password you@example.com` with the admin email from `wasp.conf` (add the realm after it for a second domain's account: `./wasp password you@example.com chat`). Type the new password when it asks. The site keeps running; every session the account had is signed out.
+- Change an account's email: `cd ~/wasp && ./wasp account email old@example.com new@example.com`. For the admin account, then set `auth.admin` (or the host profile's `admin`) in `wasp.conf` to the new email.
 
 Sign in at `https://<your domain>/sign-in`, then open `/admin` to write posts and pages.
 

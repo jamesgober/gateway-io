@@ -279,6 +279,10 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
                 return sent(cx);
             }
         };
+        if s.auth.is_boot(user).map_err(unavailable)? {
+            crate::events::audit(&from, "password_reset_refused_boot", &email);
+            return sent(cx);
+        }
         // The host the router already matched to this site.
         let host = String::from_utf8_lossy(cx.header("host").unwrap_or_default()).into_owned();
         if host.is_empty()

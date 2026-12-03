@@ -1377,19 +1377,20 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
         guard(cx);
         let boot = s.boot.as_deref().map(|b| b.trim().to_lowercase());
         let rows = s.auth.account_rows().map_err(store)?;
-        let accounts = rows
-            .into_iter()
-            .map(|r| {
-                Arc::new(AccountView {
-                    id: format!("{:032x}", r.user.0),
-                    managed: r.user != user && boot.as_deref() != Some(r.identifier.as_str()),
-                    identifier: r.identifier,
-                    roles: r.roles.join(", "),
-                    standing: r.standing.to_owned(),
-                    totp: r.totp,
-                })
-            })
-            .collect();
+        let mut accounts = Vec::with_capacity(rows.len());
+        for r in rows {
+            let managed = r.user != user
+                && boot.as_deref() != Some(r.identifier.as_str())
+                && !s.auth.is_boot(r.user).map_err(store)?;
+            accounts.push(Arc::new(AccountView {
+                id: format!("{:032x}", r.user.0),
+                managed,
+                identifier: r.identifier,
+                roles: r.roles.join(", "),
+                standing: r.standing.to_owned(),
+                totp: r.totp,
+            }));
+        }
         let view = Security {
             error: error.to_owned(),
             notice: notice.to_owned(),
@@ -1427,7 +1428,8 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
             let boot = s
                 .boot
                 .as_deref()
-                .is_some_and(|b| b.trim().eq_ignore_ascii_case(&identifier));
+                .is_some_and(|b| b.trim().eq_ignore_ascii_case(&identifier))
+                || s.auth.is_boot(target).map_err(store)?;
             if target == user || boot {
                 cx.status(403);
                 return list(

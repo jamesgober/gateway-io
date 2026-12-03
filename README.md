@@ -63,13 +63,28 @@ Accounts and sessions are in memory: a restart signs everyone out, and the boot 
 
 With nex-db (below) accounts are kept: `WASP_ADMIN_PASSWORD` is needed only for the start that makes the boot account. Once it exists, a start without the variable boots as usual; a start that names an account not made yet refuses with that reason.
 
-A lost password, with nex-db: stop the site, then set a new one from the command line, in the folder wasp runs from.
+A lost password, with nex-db: set a new one from the command line, in the folder wasp runs from. The site can keep running.
 
 ```bash
 ./wasp password you@example.com
 ```
 
-It asks for the new password (or reads `WASP_NEW_PASSWORD`, or the first line of its input), checks it against the sign-in settings, signs out every session the account had, forgets its remembered devices, revokes its API keys, and lifts a lockout. A realm's account takes the realm after it: `./wasp password you@example.com blog`. It refuses while the site runs, since the database is the running site's.
+It asks for the new password (or reads `WASP_NEW_PASSWORD`, or the first line of its input), checks it against the sign-in settings, signs out every session the account had, forgets its remembered devices, revokes its API keys, and lifts a lockout. A realm's account takes the realm after it: `./wasp password you@example.com blog`.
+
+To change the email an account signs in with:
+
+```bash
+./wasp account email old@example.com new@example.com [realm]
+```
+
+The account keeps its password, roles and sessions. Another account's email is refused, even when two changes to it come at the same moment: nex-db checks it inside the commit that makes the change.
+
+The boot account (`auth.admin`, or a host profile's `admin`) is known by a mark the first start leaves on it, not by its email. Change its email either way:
+
+- Change the setting and restart: the same account takes the new email, with its password and roles.
+- Or run `wasp account email` while the site runs, then change the setting to match. Until you do, each start says so in the log. The account keeps its roles, and nothing is made under the old email: someone who later signs up with it gets a member account, never the boot account's roles.
+
+On Unix, a running site takes both commands through its admin socket (`admin.socket`, default `run/admin.sock`), in a folder only the site's own account may open. The site refuses to open the socket when the folder is open to other accounts. Without a running site, both commands open the database themselves.
 
 The stores are cargo features of `wasp`: `gatekeeper` (on by default) and `store-nex` (off). A site on nex-db alone, with durable accounts and no C dependency:
 
@@ -603,6 +618,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `site.theme_poll` | `1s` | how often the theme folder is checked for changes (`0s` turns live reload off) |
 | `admin.theme` | `builtin` | the admin pages' theme: `builtin`, or a folder (`pages/`, `static/`) when `admin.custom_theme` allows it |
 | `admin.custom_theme` | false | whether `admin.theme` may name a folder; without it a folder refuses the boot |
+| `admin.socket` | `run/admin.sock` | (Unix, nex-db) the socket `wasp password` and `wasp account email` use on a running site; its folder must be mode 700. `""` turns it off |
 | `content.store` | `memory` | where content is kept: `memory` (lost at exit), `bison` (a bison-db file), or `nex` (a nex-db database, feature `store-nex`: one entity per entry, published at its route); the durable stores allow one process at a time (a second instance refuses to boot); an empty store is given the sample content |
 | `content.recovery` | `strict` | a bison-db file damaged before its end refuses to boot and is left as it was; after backing it up, start once with `salvage` to keep every record that still verifies (bison-db keeps a copy as `<path>.damaged`) |
 | `content.path` | `<data folder>/content.bison` | the bison-db file |
