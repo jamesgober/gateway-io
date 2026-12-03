@@ -258,6 +258,12 @@ mod unix {
             {
                 let _ = writeln!(f, "{} {}: {text}", now_utc(), self.what);
                 let _ = chmod(&self.path, 0o600);
+                // The application folder's owner keeps it, not root.
+                if let Some(dir) = self.path.parent()
+                    && let Ok(m) = fs::metadata(dir)
+                {
+                    let _ = own(&self.path, m.uid(), m.gid());
+                }
             }
         }
     }
@@ -297,10 +303,29 @@ mod unix {
         names
     }
 
-    /// `GET https://<name><path>` through this server's own front end: the
-    /// status, or 0 when nothing answered.
+    /// The address cPanel serves `name` on (`ip:` in its userdata), when
+    /// this is a cPanel server and the caller may read it.
+    fn served_on(name: &str) -> Option<String> {
+        for account in fs::read_dir("/var/cpanel/userdata")
+            .ok()?
+            .filter_map(Result::ok)
+        {
+            if let Ok(text) = fs::read_to_string(account.path().join(name))
+                && let Some(ip) = userdata_value(&text, "ip")
+                && ip.parse::<std::net::IpAddr>().is_ok()
+            {
+                return Some(ip);
+            }
+        }
+        None
+    }
+
+    /// `GET https://<name><path>` on this server: on the address cPanel
+    /// serves the domain on (a front end may refuse its other addresses,
+    /// loopback too), else wherever the name resolves. The status, or 0
+    /// when nothing answered.
     fn status(name: &str, path: &str, extra: &[&str]) -> u16 {
-        let resolve = format!("{name}:443:127.0.0.1");
+        let resolve = served_on(name).map(|ip| format!("{name}:443:{ip}"));
         let url = format!("https://{name}{path}");
         let mut args = vec![
             "-s",
@@ -310,9 +335,10 @@ mod unix {
             "%{http_code}",
             "--max-time",
             "20",
-            "--resolve",
-            &resolve,
         ];
+        if let Some(r) = &resolve {
+            args.extend(["--resolve", r.as_str()]);
+        }
         args.extend_from_slice(extra);
         args.push(&url);
         run("curl", &args)
@@ -1504,25 +1530,23 @@ mod unix {
             let file = challenge.join(&token);
             write_file(&file, &token, 0o644)?;
             own(&file, p.uid, p.gid)?;
-            let r80 = format!("{}:80:127.0.0.1", d.name);
-            let r443 = format!("{}:443:127.0.0.1", d.name);
+            let ip = served_on(&d.name);
+            let resolve: Vec<String> = ip
+                .iter()
+                .flat_map(|ip| {
+                    [
+                        format!("{}:80:{ip}", d.name),
+                        format!("{}:443:{ip}", d.name),
+                    ]
+                })
+                .collect();
             let url = format!("http://{}/.well-known/acme-challenge/{token}", d.name);
-            let got = run(
-                "curl",
-                &[
-                    "-s",
-                    "-L",
-                    "--max-redirs",
-                    "3",
-                    "--max-time",
-                    "20",
-                    "--resolve",
-                    &r80,
-                    "--resolve",
-                    &r443,
-                    &url,
-                ],
-            );
+            let mut args = vec!["-s", "-L", "--max-redirs", "3", "--max-time", "20"];
+            for r in &resolve {
+                args.extend(["--resolve", r.as_str()]);
+            }
+            args.push(&url);
+            let got = run("curl", &args);
             let _ = fs::remove_file(&file);
             match got {
                 Ok(body) if body.trim() == token => ok.push(d.name.clone()),
