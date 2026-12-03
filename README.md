@@ -88,6 +88,15 @@ The boot account (`auth.admin`, or a host profile's `admin`) is known by a mark 
 
 On Unix, a running site takes both commands through its admin socket (`admin.socket`, default `run/admin.sock`), in a folder only the site's own account may open. The site refuses to open the socket when the folder is open to other accounts. Without a running site, both commands open the database themselves.
 
+A running site can also make and remove accounts from the command line, which is handy for test accounts that should not go through the public sign-up page:
+
+```bash
+./wasp account add check-1@example.com "Check One" [realm]
+./wasp account remove check-1@example.com [realm]
+```
+
+`add` reads the password as `wasp password` does and makes a member account. `remove` does what the admin page's **Remove** does: the account, its sessions and its directory entry go, and what it wrote stays. The boot account is never removed this way. Both need the running site's admin socket.
+
 The stores are cargo features of `wasp`: `gatekeeper` (on by default) and `store-nex` (off). A site on nex-db alone, with durable accounts and no C dependency:
 
 ```bash
@@ -309,7 +318,7 @@ An account with the `admin` role has `/admin/accounts`. It lists every account w
 
 The levels are `member`, `editor` (edits the content) and `admin` (manages the accounts too). A level change keeps any other roles the account has, ends its chat connections, and takes effect for its sessions at their next check. Neither your own account nor the boot account can be changed there.
 
-Every one of these writes an audit line: who, what, and which account. The record is `audit.log` in the folder that holds the database (beside `nex.path`, where `gate.key` is; the data folder when `nex.path` isn't set), one JSON line each (`{"at":..,"by":..,"action":..,"account":..}`, `at` in seconds since 1970), owner-only, kept whatever the log's level and never dropped when the site is busy. The log gets a copy as an `audit` info line. `wasp password` and `wasp account email` add theirs there too, from the admin socket while the site runs (`by` is `admin socket`) or straight from the command when it is stopped (`command line`). `wasp install`, `upgrade`, `rollback` and `uninstall` add `wasp_installed`, `wasp_upgraded`, `wasp_upgrade_rolled_back`, `wasp_rolled_back` and `wasp_uninstalled` lines (`by` is `installer`).
+Every one of these writes an audit line: who, what, and which account. The record is `audit.log` in the folder that holds the database (beside `nex.path`, where `gate.key` is; the data folder when `nex.path` isn't set), one JSON line each (`{"at":..,"by":..,"action":..,"account":..}`, `at` in seconds since 1970), owner-only, kept whatever the log's level and never dropped when the site is busy. The log gets a copy as an `audit` info line. `wasp password`, `wasp account email`, `wasp account add` and `wasp account remove` add theirs there too, from the admin socket while the site runs (`by` is `admin socket`) or straight from the command when it is stopped (`command line`). `wasp install`, `upgrade`, `rollback` and `uninstall` add `wasp_installed`, `wasp_upgraded`, `wasp_upgrade_rolled_back`, `wasp_rolled_back` and `wasp_uninstalled` lines (`by` is `installer`).
 
 A slow or full disk never holds a request: a line waits at most 20 ms for room, then goes to an overflow of 4096 lines that is written as soon as the disk catches up. A line even that has no room for is counted, and the count is written as an `audit_lines_lost` line, so nothing goes missing without a trace. When `audit.log` reaches `audit_log.max_size` it is set aside as `audit-<seconds>.log` and a new one begun. The newest `audit_log.keep` files set aside stay; an older one is removed only once the backup (`[backup]`) holds a copy of it, and with no backup set none is ever removed. Every backup copies the audit files, and `wasp restore` puts them back.
 
@@ -727,7 +736,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `site.theme_poll` | `1s` | how often the theme folder is checked for changes (`0s` turns live reload off) |
 | `admin.theme` | `builtin` | the admin pages' theme: `builtin`, or a folder (`pages/`, `static/`) when `admin.custom_theme` allows it |
 | `admin.custom_theme` | false | whether `admin.theme` may name a folder; without it a folder refuses the boot |
-| `admin.socket` | `run/admin.sock` | (Unix, nex-db) the socket `wasp password` and `wasp account email` use on a running site; its folder must be mode 700. `""` turns it off |
+| `admin.socket` | `run/admin.sock` | (Unix, nex-db) the socket `wasp password` and `wasp account` use on a running site; its folder must be mode 700. `""` turns it off |
 | `content.store` | `memory` | where content is kept: `memory` (lost at exit), `bison` (a bison-db file), or `nex` (a nex-db database, feature `store-nex`: one entity per entry, published at its route); the durable stores allow one process at a time (a second instance refuses to boot); an empty store is given the sample content |
 | `content.recovery` | `strict` | a bison-db file damaged before its end refuses to boot and is left as it was; after backing it up, start once with `salvage` to keep every record that still verifies (bison-db keeps a copy as `<path>.damaged`) |
 | `content.path` | `<data folder>/content.bison` | the bison-db file |
