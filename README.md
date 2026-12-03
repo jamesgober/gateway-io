@@ -114,13 +114,29 @@ On a cPanel server, unpack the bundle and run, as root, from its folder:
 
 Add `--domain` again for each more domain the same site serves (they share one process and one database). It says what it found (the cPanel version, the newest Node from 18 on, whether nginx is in front, each domain's document root and Force HTTPS) and what it will do, asks for the admin password twice without showing it, and asks before changing anything. Then it lays out `~/wasp` (owner-only), writes `wasp.conf`, makes the admin account, registers the Passenger application with that Node, keeps one instance running, sends nginx's `/ws/` to the start shim, turns on Force HTTPS, checks that AutoSSL's challenge files are still served, sets the folders private, starts the site and checks `/ready`, the sign-in page and a WebSocket. Every file it changes is copied to `/root/wasp-install-backups/<time>/` first, each step is a line in `~/wasp/install.log`, and running it again does only what is not done yet. `--dry-run` says what it would do and changes nothing.
 
+On a Linux server without cPanel, the same command sets wasp up as a systemd service:
+
+```bash
+./wasp install --domain example.com --admin you@example.com --listen 127.0.0.1:8080
+```
+
+It makes the system user `wasp`, puts the binary and the themes in `/opt/wasp` (owned by root), writes `/etc/wasp/wasp.conf` with full paths, the listen address and the admin socket in `/run/wasp`, keeps the data in `/var/lib/wasp`, installs the unit from the bundle, starts it, and checks `/ready`. Put your web server in front of the listen address for HTTPS. On a loopback address wasp trusts that server (`gateway.ingress = "proxy"`), so it must send `X-Forwarded-For` and `X-Forwarded-Proto`. `--systemd` picks this on a cPanel server too.
+
+To take it off again:
+
+```bash
+./wasp uninstall
+```
+
+Each install writes down what it changed in `manifest.txt` in its backups folder, before changing it. `wasp uninstall` reads those lists, newest first, and undoes them: the files it changed are put back, the includes and the unit it added are taken away, the Passenger applications it registered are unregistered, and Force HTTPS is turned off where it turned it on. Then Apache, nginx or systemd is reloaded once. It never deletes the application folder, the data, `wasp.conf` or the user; it lists them, for you to delete when you no longer need them. `--dry-run` says what it would undo, and `--from <backups folder>` undoes one install only.
+
 To put a new build in, with the bundle and its `.sha256` beside it:
 
 ```bash
 ./wasp upgrade wasp-<commit>-x86_64-linux-musl.tar.gz --dir ~/wasp
 ```
 
-It checks the checksum, has the new binary read `wasp.conf` first (`wasp check`), keeps the running files in `previous/`, puts the new ones in, restarts the application (Passenger, or `--service <unit>` for systemd) and waits for every site's `/ready`. A site that does not answer puts the previous files back by itself. `./wasp rollback` does that by hand; run it again to go forward. `wasp check` alone reads the configuration as a start would and opens nothing. A word wasp has no command for is refused, never taken as a start: an older binary asked to `rollback` says so instead of booting where it was run.
+It checks the checksum, has the new binary read `wasp.conf` first (`wasp check`), keeps the running files in `previous/`, puts the new ones in, restarts the application (Passenger, or the systemd unit for an install made with `wasp install`, or `--service <unit>`) and waits for every site's `/ready`. A site that does not answer puts the previous files back by itself. `./wasp rollback` does that by hand; run it again to go forward. `wasp check` alone reads the configuration as a start would and opens nothing. On Unix, wasp doesn't start the site, or any command that opens its data, as root: it names the account that owns its folder and stops, unless you pass `--allow-root`. `install`, `upgrade`, `rollback` and `uninstall` start as root and run wasp as that account. A word wasp has no command for is refused, never taken as a start: an older binary asked to `rollback` says so instead of booting where it was run.
 
 ### Upgrading an install
 
@@ -293,7 +309,15 @@ An account with the `admin` role has `/admin/accounts`. It lists every account w
 
 The levels are `member`, `editor` (edits the content) and `admin` (manages the accounts too). A level change keeps any other roles the account has, ends its chat connections, and takes effect for its sessions at their next check. Neither your own account nor the boot account can be changed there.
 
-Every one of these writes an `audit` line to the log: who, what, and which account.
+Every one of these writes an audit line: who, what, and which account. The record is `audit.log` in the folder that holds the database (beside `nex.path`, where `gate.key` is; the data folder when `nex.path` isn't set), one JSON line each (`{"at":..,"by":..,"action":..,"account":..}`, `at` in seconds since 1970), owner-only, kept whatever the log's level and never dropped when the site is busy. The log gets a copy as an `audit` info line. `wasp password` and `wasp account email` add theirs there too, from the admin socket while the site runs (`by` is `admin socket`) or straight from the command when it is stopped (`command line`). `wasp install`, `upgrade`, `rollback` and `uninstall` add `wasp_installed`, `wasp_upgraded`, `wasp_upgrade_rolled_back`, `wasp_rolled_back` and `wasp_uninstalled` lines (`by` is `installer`).
+
+A slow or full disk never holds a request: a line waits at most 20 ms for room, then goes to an overflow of 4096 lines that is written as soon as the disk catches up. A line even that has no room for is counted, and the count is written as an `audit_lines_lost` line, so nothing goes missing without a trace. When `audit.log` reaches `audit_log.max_size` it is set aside as `audit-<seconds>.log` and a new one begun. The newest `audit_log.keep` files set aside stay; an older one is removed only once the backup (`[backup]`) holds a copy of it, and with no backup set none is ever removed. Every backup copies the audit files, and `wasp restore` puts them back.
+
+```toml
+[audit_log]
+max_size = 10485760   # bytes, 64 KiB to 1 GiB (10 MiB)
+keep = 10             # 1 to 1000
+```
 
 These pages come from the admin theme, so a site theme can't change them, and they are never cached.
 

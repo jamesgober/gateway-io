@@ -1,6 +1,6 @@
 # Backups and restores
 
-A wasp site is its data folder: the nex-db database (`nex/`) and the master secret beside it (`gate.key`). Everything else is files you already have: the configuration, the theme folder and the binary.
+A wasp site is its data folder: the nex-db database (`nex/`), the master secret beside it (`gate.key`) and the audit files (`audit.log` and the older ones set aside). Everything else is files you already have: the configuration, the theme folder and the binary.
 
 Don't copy `nex/` while wasp runs. A copy made mid-write can't be trusted. Let wasp make the backups itself, or copy the folder while it's stopped.
 
@@ -26,8 +26,11 @@ The folder looks like this:
 wasp-backups/
 ├─ nex/              the database's backup: a base, then everything committed since
 ├─ nex.<time>.old/   an earlier backup the database had moved past (the two newest are kept)
-└─ gate.key          the master secret, owner-only
+├─ gate.key          the master secret, owner-only
+└─ audit/            the audit files, owner-only
 ```
+
+`audit/` gets a copy of `audit.log` with every backup, and each older audit file once. wasp never removes anything there, so it holds the whole record even after the site has removed its own old files.
 
 When the database is restarted, its log can move past what the backup holds. The next backup then moves the old one aside as `nex.<time>.old` and starts a new base. The two newest of those are kept and older ones are removed.
 
@@ -52,7 +55,7 @@ A copy can catch a backup being appended. The next copy fixes that, and a restor
    ./wasp restore /home/you/wasp-backups /home/you/wasp-data-restored
    ```
 
-   This writes `nex/` and `gate.key` into the new folder and prints what it did.
+   This writes `nex/`, `gate.key` and the audit files into the new folder and prints what it did.
 3. Point the site at the new folder (`nex.path = "/home/you/wasp-data-restored/nex"`) and start it.
 
 If a revocation happened after the last backup (a sign-out everywhere, a ban, a password change, a revoked key), it's applied again when the restored database first opens. A restore never brings back access that was taken away.

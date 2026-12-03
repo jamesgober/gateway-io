@@ -2,7 +2,7 @@
 
 The steps done by hand to put the site on a cPanel host. The background for each one is in DEPLOY.md (`deploy/README.md` in the repository).
 
-`wasp install`, run as root from the unpacked bundle, does steps 2 to 9 for you, and `wasp upgrade` does step 8's update (see "Install, upgrade, roll back" in the README). The steps below are what they do, for a host where you'd rather do it by hand.
+`wasp install`, run as root from the unpacked bundle, does steps 2 to 9 for you, `wasp upgrade` does step 8's update, and `wasp uninstall` undoes what the install changed (see "Install, upgrade, roll back" in the README). The steps below are what they do, for a host where you'd rather do it by hand.
 
 ## 1. Get the bundle
 

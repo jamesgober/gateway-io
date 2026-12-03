@@ -60,10 +60,20 @@ pub fn connect(foundation: &Foundation) {
         return;
     }
     let f = foundation.clone();
+    #[cfg(feature = "store-nex")]
+    let audit = AuditOut {
+        data: crate::audit::folder(&foundation.config(), foundation.paths().data()),
+        settings: crate::audit::AuditSettings::from_config(&foundation.config())
+            .unwrap_or_default(),
+        backup: crate::backup::BackupSettings::from_config(&foundation.config())
+            .ok()
+            .flatten()
+            .map(|b| b.path),
+    };
     let _ = std::thread::Builder::new()
         .name("wasp-events".into())
         .spawn(move || {
-            while let Ok(line) = rx.recv() {
+            let handle = |line: Line| {
                 match line {
                     Line::Site {
                         kind,
@@ -123,6 +133,23 @@ pub fn connect(foundation: &Foundation) {
                         account,
                         detail,
                     } => {
+                        // Kept whatever the log's level: the audit file is
+                        // the record, the log line a copy for whoever reads
+                        // the log.
+                        match audit.write(&by, action, &account, &detail) {
+                            Ok(Some(rotated)) => {
+                                log::info!(f.log(), "audit file", rotated = rotated.as_str());
+                            }
+                            Ok(None) => {}
+                            Err(why) => {
+                                log::warn!(
+                                    f.log(),
+                                    "audit line not kept",
+                                    action = action,
+                                    reason = why.as_str()
+                                );
+                            }
+                        }
                         if detail.is_empty() {
                             log::info!(
                                 f.log(),
@@ -143,8 +170,140 @@ pub fn connect(foundation: &Foundation) {
                         }
                     }
                 }
+            };
+            while let Ok(line) = rx.recv() {
+                handle(line);
+                // What waited in the overflow while the queue was full, then
+                // a count of what even that had no room for.
+                #[cfg(feature = "store-nex")]
+                {
+                    for line in AUDIT_SPILL.take() {
+                        handle(line);
+                    }
+                    let lost = AUDIT_SPILL.take_lost();
+                    if lost > 0 {
+                        log::warn!(f.log(), "audit lines lost", count = lost);
+                        handle(Line::Audit {
+                            by: "wasp".to_owned(),
+                            action: "audit_lines_lost",
+                            account: String::new(),
+                            detail: lost.to_string(),
+                        });
+                    }
+                }
             }
         });
+}
+
+/// Where the events thread writes audit lines.
+#[cfg(feature = "store-nex")]
+struct AuditOut {
+    data: std::path::PathBuf,
+    settings: crate::audit::AuditSettings,
+    backup: Option<std::path::PathBuf>,
+}
+
+#[cfg(feature = "store-nex")]
+impl AuditOut {
+    /// Sets a full file aside first, then adds the line. Says a rotation.
+    fn write(
+        &self,
+        by: &str,
+        action: &str,
+        account: &str,
+        detail: &str,
+    ) -> Result<Option<String>, String> {
+        let rotated = crate::audit::rotate(&self.data, self.settings, self.backup.as_deref())
+            .unwrap_or_else(|why| Some(format!("not set aside: {why}")));
+        crate::audit::append(
+            &self.data.join(crate::audit::FILE),
+            &crate::audit::line(by, action, account, detail),
+        )?;
+        Ok(rotated)
+    }
+}
+
+/// How long an audit line waits for room in a full queue before it goes to
+/// the overflow: a request thread is never held longer.
+#[cfg(feature = "store-nex")]
+const AUDIT_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Audit lines the overflow holds at most; past that they are counted.
+#[cfg(feature = "store-nex")]
+const AUDIT_SPILL_MAX: usize = 4096;
+
+#[cfg(feature = "store-nex")]
+static AUDIT_SPILL: Spill<Line> = Spill::new(AUDIT_SPILL_MAX);
+
+/// Where an item goes when the queue stays full: a bounded overflow the
+/// queue's reader empties, then a count of what didn't fit.
+#[cfg(feature = "store-nex")]
+struct Spill<T> {
+    items: std::sync::Mutex<std::collections::VecDeque<T>>,
+    max: usize,
+    lost: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "store-nex")]
+impl<T> Spill<T> {
+    const fn new(max: usize) -> Spill<T> {
+        Spill {
+            items: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            max,
+            lost: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn take(&self) -> Vec<T> {
+        let mut items = self
+            .items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        items.drain(..).collect()
+    }
+
+    fn take_lost(&self) -> u64 {
+        self.lost.swap(0, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+/// What became of an item offered to a queue.
+#[cfg(feature = "store-nex")]
+#[derive(Debug, PartialEq, Eq)]
+enum Offered {
+    Queued,
+    Spilled,
+    Lost,
+}
+
+/// Puts `item` on the queue, waiting at most `wait` for room; then in the
+/// overflow; then, with that full too, counts it as lost. Never blocks
+/// longer than `wait`.
+#[cfg(feature = "store-nex")]
+fn offer<T>(tx: &SyncSender<T>, spill: &Spill<T>, item: T, wait: std::time::Duration) -> Offered {
+    let until = std::time::Instant::now() + wait;
+    let mut item = item;
+    loop {
+        match tx.try_send(item) {
+            Ok(()) => return Offered::Queued,
+            Err(mpsc::TrySendError::Full(back)) if std::time::Instant::now() < until => {
+                item = back;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(mpsc::TrySendError::Full(back) | mpsc::TrySendError::Disconnected(back)) => {
+                let mut items = spill
+                    .items
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if items.len() < spill.max {
+                    items.push_back(back);
+                    return Offered::Spilled;
+                }
+                spill.lost.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                return Offered::Lost;
+            }
+        }
+    }
 }
 
 /// A warning from a store while the process boots or runs (a database
@@ -154,7 +313,30 @@ pub fn warn(message: String) {
     push(Line::Warn(message));
 }
 
-/// An account action, in the log as an `audit` line: who did it (an
+/// The audit file in the data folder (see [`crate::audit`]).
+#[cfg(feature = "store-nex")]
+pub const AUDIT_FILE: &str = crate::audit::FILE;
+
+/// Adds one line to the audit file at `path` (made owner-only), for the
+/// commands that change a stopped site and for the installer; the running
+/// site writes its own through [`audit`].
+///
+/// # Errors
+///
+/// When the file can't be opened or written.
+#[cfg(feature = "store-nex")]
+pub fn append_audit(
+    path: &std::path::Path,
+    by: &str,
+    action: &str,
+    account: &str,
+    detail: &str,
+) -> Result<(), String> {
+    crate::audit::append(path, &crate::audit::line(by, action, account, detail))
+}
+
+/// An account action, in the audit file (see [`AUDIT_FILE`]) and in the
+/// log as an `audit` line: who did it (an
 /// email), what (`password_changed`, `signed_out_everywhere`,
 /// `two_step_on`, `two_step_off`, `recovery_codes_made`,
 /// `recovery_code_used`, `devices_forgotten`, `account_disabled`,
@@ -168,12 +350,22 @@ pub fn audit(by: &str, action: &'static str, account: &str) {
 /// [`audit`], with what it was done to (an API key's id and label).
 #[cfg(feature = "store-nex")]
 pub fn audit_with(by: &str, action: &'static str, account: &str, detail: &str) {
-    push(Line::Audit {
-        by: by.to_owned(),
-        action,
-        account: account.to_owned(),
-        detail: detail.to_owned(),
-    });
+    // An audit line is a record: it waits a moment for room, then goes to
+    // the overflow, and is counted if even that is full. Never dropped
+    // silently, and the caller is never held for long.
+    if let Some(tx) = QUEUE_TX.get() {
+        let _ = offer(
+            tx,
+            &AUDIT_SPILL,
+            Line::Audit {
+                by: by.to_owned(),
+                action,
+                account: account.to_owned(),
+                detail: detail.to_owned(),
+            },
+            AUDIT_WAIT,
+        );
+    }
 }
 
 /// web-net's events, for the site's builder.
@@ -308,5 +500,43 @@ impl nex_db::Observer for StoreEvents {
             _ => "other",
         };
         push(Line::Security(what));
+    }
+}
+
+#[cfg(all(test, feature = "store-nex"))]
+mod tests {
+    use super::{Offered, Spill, offer};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_stalled_writer_never_holds_the_caller_and_nothing_goes_silently() {
+        // A queue of one whose reader never reads: the writer is stalled
+        // (a full or slow disk).
+        let (tx, rx) = mpsc::sync_channel::<u32>(1);
+        let spill = Spill::new(2);
+        let wait = Duration::from_millis(20);
+        assert_eq!(offer(&tx, &spill, 1, wait), Offered::Queued);
+        let started = Instant::now();
+        assert_eq!(offer(&tx, &spill, 2, wait), Offered::Spilled);
+        assert_eq!(offer(&tx, &spill, 3, wait), Offered::Spilled);
+        assert_eq!(offer(&tx, &spill, 4, wait), Offered::Lost);
+        assert_eq!(offer(&tx, &spill, 5, wait), Offered::Lost);
+        // Four offers to a full queue, each held about `wait`, never more.
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        // The reader comes back: the queue, then the overflow, then the count.
+        assert_eq!(rx.try_recv(), Ok(1));
+        assert_eq!(spill.take(), vec![2, 3]);
+        assert_eq!(spill.take_lost(), 2);
+        assert_eq!(spill.take_lost(), 0, "counted once");
+        // With room again, an item is queued.
+        assert_eq!(offer(&tx, &spill, 6, wait), Offered::Queued);
+        // A reader that is gone: the overflow, not a hang.
+        drop(rx);
+        assert_eq!(offer(&tx, &spill, 7, wait), Offered::Spilled);
     }
 }

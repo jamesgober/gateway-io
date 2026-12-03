@@ -11,16 +11,29 @@
 //!   starts the site and checks it. Every file it changes is copied to
 //!   `/root/wasp-install-backups/<time>/` first, every step is a line in
 //!   `install.log`, and it can be run again: a step already done says so.
+//! - On a Linux server without cPanel (or with `--systemd`), `wasp install`
+//!   makes the `wasp` system user, puts the files in `/opt/wasp`, the
+//!   configuration in `/etc/wasp/wasp.conf`, the data in `/var/lib/wasp`,
+//!   writes the systemd unit, starts it and checks it.
 //! - `wasp upgrade <bundle.tar.gz>` checks the bundle's checksum, checks
 //!   the configuration with the new binary, keeps the running files in
 //!   `previous/`, puts the new ones in, restarts and checks every site. A
 //!   site that does not answer puts the previous files back by itself.
 //! - `wasp rollback` swaps `previous/` back in by hand (twice goes forward
 //!   again), restarts and checks.
+//! - `wasp uninstall` undoes what the installs wrote down in their
+//!   backups folders, newest first: the system's files put back as they
+//!   were, the includes and the unit it added taken away, the Passenger
+//!   applications unregistered, Force HTTPS back off where it turned it on.
+//!   It never deletes the application folder, the data or a user.
 //!
 //! The steps call the host's own tools (`uapi`, cPanel's scripts, `nginx`,
-//! `setfacl`, `passenger-config`, `curl`, `tar`, `sha256sum`); nothing here
-//! edits WASP's data.
+//! `setfacl`, `passenger-config`, `systemctl`, `useradd`, `curl`, `tar`,
+//! `sha256sum`); nothing here edits WASP's data.
+//!
+//! `WASP_INSTALL_ROOT`, for trying it out: every system path (cPanel's
+//! files, `/etc`, `/opt`, `/var`, the backups) is read and written under
+//! that folder instead of `/`. The commands are still the ones on `PATH`.
 
 use std::io::{BufRead, Write};
 
@@ -65,7 +78,7 @@ fn stty(_mode: &str) -> bool {
 }
 
 #[cfg(unix)]
-pub use unix::{install, rollback, upgrade};
+pub use unix::{install, rollback, uninstall, upgrade};
 
 #[cfg(unix)]
 mod unix {
@@ -87,6 +100,26 @@ mod unix {
     const EA_NGINX: &str = "/usr/local/cpanel/scripts/ea-nginx";
     /// Passenger's instance registry on cPanel.
     const PASSENGER_REGISTRY: &str = "/opt/cpanel/ea-passenger/run/passenger-instreg";
+    /// Where every install keeps its backups and its list of changes.
+    const BACKUPS: &str = "/root/wasp-install-backups";
+    /// The list of changes in a backups folder, read by `wasp uninstall`.
+    const MANIFEST: &str = "manifest.txt";
+    /// The systemd unit a systemd install writes.
+    const UNIT: &str = "/etc/systemd/system/wasp.service";
+
+    /// A system path, under `WASP_INSTALL_ROOT` when that is set (trying
+    /// the installer out on a made-up server).
+    fn sys(path: &str) -> PathBuf {
+        match std::env::var_os("WASP_INSTALL_ROOT").filter(|r| !r.is_empty()) {
+            Some(root) => Path::new(&root).join(path.trim_start_matches('/')),
+            None => PathBuf::from(path),
+        }
+    }
+
+    /// `sys(path)` as text, for a command line.
+    fn sys_str(path: &str) -> String {
+        sys(path).to_string_lossy().into_owned()
+    }
     /// The oldest Node the start shim runs on.
     const NODE_MIN: u32 = 18;
     /// The shortest admin password the installer takes: the `admin` role's
@@ -306,7 +339,7 @@ mod unix {
     /// The address cPanel serves `name` on (`ip:` in its userdata), when
     /// this is a cPanel server and the caller may read it.
     fn served_on(name: &str) -> Option<String> {
-        for account in fs::read_dir("/var/cpanel/userdata")
+        for account in fs::read_dir(sys("/var/cpanel/userdata"))
             .ok()?
             .filter_map(Result::ok)
         {
@@ -347,14 +380,54 @@ mod unix {
             .unwrap_or(0)
     }
 
-    /// Waits up to `within` for every site's `/ready` to answer 200: the
-    /// ones that did not, with what they answered.
-    fn check_sites(names: &[String], within: Duration) -> Vec<(String, u16)> {
+    /// `GET http://<listen>/ready` with `Host: <name>`: wasp itself, with
+    /// no server in front (a systemd install). The status, or 0.
+    fn status_local(listen: &str, name: &str) -> u16 {
+        // A wildcard address is reached on loopback.
+        let at = listen
+            .replace("0.0.0.0:", "127.0.0.1:")
+            .replace("[::]:", "[::1]:");
+        let host = format!("Host: {name}");
+        let url = format!("http://{at}/ready");
+        // As the web server in front would ask, for a visitor (a documentation
+        // address: a loopback one would be a proxy hop, not a client). Believed
+        // only when wasp trusts a proxy on loopback; ignored otherwise.
+        run(
+            "curl",
+            &[
+                "-s",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "--max-time",
+                "20",
+                "-H",
+                &host,
+                "-H",
+                "X-Forwarded-For: 192.0.2.1",
+                "-H",
+                "X-Forwarded-Proto: https",
+                &url,
+            ],
+        )
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+    }
+
+    /// Waits up to `within` for every site's `/ready` to answer 200 (over
+    /// https, or straight from wasp on `local`): the ones that did not,
+    /// with what they answered.
+    fn check_sites(names: &[String], local: Option<&str>, within: Duration) -> Vec<(String, u16)> {
         let until = Instant::now() + within;
         let mut left: Vec<(String, u16)> = names.iter().map(|n| (n.clone(), 0)).collect();
         loop {
             for (name, code) in &mut left {
-                *code = status(name, "/ready", &[]);
+                *code = match local {
+                    Some(listen) => status_local(listen, name),
+                    None => status(name, "/ready", &[]),
+                };
             }
             left.retain(|(_, code)| *code != 200);
             if left.is_empty() || Instant::now() >= until {
@@ -373,8 +446,8 @@ mod unix {
         }
         let mut cmd = Command::new("passenger-config");
         cmd.args(["restart-app", &dir.to_string_lossy()]);
-        if Path::new(PASSENGER_REGISTRY).is_dir() {
-            cmd.env("PASSENGER_INSTANCE_REGISTRY_DIR", PASSENGER_REGISTRY);
+        if sys(PASSENGER_REGISTRY).is_dir() {
+            cmd.env("PASSENGER_INSTANCE_REGISTRY_DIR", sys(PASSENGER_REGISTRY));
         }
         match cmd.stdin(Stdio::null()).output() {
             Ok(out) if out.status.success() => Ok("passenger-config restart-app".to_owned()),
@@ -389,10 +462,62 @@ mod unix {
         }
     }
 
-    fn read_config(dir: &Path) -> Result<Config, String> {
-        let path = dir.join("wasp.conf");
-        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    /// The configuration of the install in `dir`: `wasp.conf` beside the
+    /// binary (cPanel), else `/etc/wasp/wasp.conf` (systemd).
+    fn config_of(dir: &Path) -> PathBuf {
+        let beside = dir.join("wasp.conf");
+        if beside.is_file() {
+            beside
+        } else {
+            sys("/etc/wasp/wasp.conf")
+        }
+    }
+
+    fn read_config(path: &Path) -> Result<Config, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Config::from_text(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The data folder of the install in `dir`: `data/` beside the binary
+    /// (cPanel), else `/var/lib/wasp` (systemd).
+    fn data_of(dir: &Path) -> PathBuf {
+        let beside = dir.join("data");
+        if beside.is_dir() {
+            beside
+        } else {
+            sys("/var/lib/wasp")
+        }
+    }
+
+    /// An audit line by the installer in the install's audit file (the one
+    /// the site writes its own to), owned like the data folder. A line that
+    /// can't be kept is said, never fatal.
+    fn audit(data: &Path, action: &str, detail: &str) {
+        let Ok(meta) = fs::metadata(data) else {
+            return;
+        };
+        let file = data.join(crate::events::AUDIT_FILE);
+        match crate::events::append_audit(&file, "installer", action, "", detail) {
+            Ok(()) => {
+                let _ = own(&file, meta.uid(), meta.gid());
+            }
+            Err(why) => eprintln!("the audit line was not kept: {why}"),
+        }
+    }
+
+    /// The systemd unit an install in `dir` runs as, when it has no
+    /// `wasp.conf` of its own and the unit is there.
+    fn service_of(dir: &Path, given: Option<String>) -> Option<String> {
+        given.or_else(|| {
+            (!dir.join("wasp.conf").is_file() && sys(UNIT).is_file()).then(|| "wasp".to_owned())
+        })
+    }
+
+    /// Where wasp listens, for checking it with no server in front.
+    fn listen_of(config: &Config) -> String {
+        config
+            .get_or("gateway.listen", "127.0.0.1:8080".to_owned())
+            .unwrap_or_else(|_| "127.0.0.1:8080".to_owned())
     }
 
     // ---------------------------------------------------------------
@@ -477,8 +602,11 @@ mod unix {
                 .to_path_buf(),
         };
         let dir = fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let config = read_config(&dir)?;
+        let conf = config_of(&dir);
+        let config = read_config(&conf)?;
         let names = site_names(&config);
+        let service = service_of(&dir, service);
+        let listen = service.as_ref().map(|_| listen_of(&config));
         let owner = fs::metadata(&dir).map_err(|e| e.to_string())?;
         let journal = Journal {
             path: dir.join("install.log"),
@@ -537,7 +665,7 @@ mod unix {
         let checked = Command::new(new.join("wasp"))
             .arg("check")
             .current_dir(&dir)
-            .env("WASP_CONFIG", dir.join("wasp.conf"))
+            .env("WASP_CONFIG", &conf)
             .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("the new wasp: {e}"))?;
@@ -583,7 +711,7 @@ mod unix {
         // 6. Restarted and checked; back to the previous files if a site
         // does not answer.
         let restarted = restart(&dir, service.as_deref()).and_then(|how| {
-            let failing = check_sites(&names, Duration::from_secs(90));
+            let failing = check_sites(&names, listen.as_deref(), Duration::from_secs(90));
             if failing.is_empty() {
                 Ok(how)
             } else {
@@ -599,6 +727,7 @@ mod unix {
                     "{label} serving ({how}); checked {}",
                     names.join(", ")
                 ));
+                audit(&data_of(&dir), "wasp_upgraded", &label);
                 Ok(format!(
                     "upgraded to {label}: {} answer; `wasp rollback` goes back",
                     names.join(", ")
@@ -609,10 +738,11 @@ mod unix {
                 eprintln!("failed    {why}; putting the previous files back");
                 let back = swap_previous(&dir, owner.uid(), owner.gid())
                     .and_then(|()| restart(&dir, service.as_deref()))
-                    .map(|_| check_sites(&names, Duration::from_secs(90)));
+                    .map(|_| check_sites(&names, listen.as_deref(), Duration::from_secs(90)));
                 match back {
                     Ok(failing) if failing.is_empty() => {
                         journal.line("rolled back, serving");
+                        audit(&data_of(&dir), "wasp_upgrade_rolled_back", &label);
                         Err(format!("{why}. The previous files are back and serving."))
                     }
                     Ok(failing) => Err(format!(
@@ -695,7 +825,10 @@ mod unix {
                 .to_path_buf(),
         };
         let dir = fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let names = site_names(&read_config(&dir)?);
+        let config = read_config(&config_of(&dir))?;
+        let names = site_names(&config);
+        let service = service_of(&dir, service);
+        let listen = service.as_ref().map(|_| listen_of(&config));
         let owner = fs::metadata(&dir).map_err(|e| e.to_string())?;
         let journal = Journal {
             path: dir.join("install.log"),
@@ -704,9 +837,10 @@ mod unix {
         swap_previous(&dir, owner.uid(), owner.gid())?;
         journal.line("previous files put back; the ones replaced are in previous/");
         let how = restart(&dir, service.as_deref())?;
-        let failing = check_sites(&names, Duration::from_secs(90));
+        let failing = check_sites(&names, listen.as_deref(), Duration::from_secs(90));
         if failing.is_empty() {
             journal.line(&format!("serving ({how})"));
+            audit(&data_of(&dir), "wasp_rolled_back", "");
             Ok(format!(
                 "rolled back: {} answer; `wasp rollback` again goes forward",
                 names.join(", ")
@@ -732,12 +866,29 @@ mod unix {
         app: Option<String>,
     }
 
+    /// The kind of host.
+    enum Host {
+        /// A cPanel account, behind Apache's Passenger (and ea-nginx).
+        Cpanel,
+        /// A server of your own: a systemd service listening on `listen`,
+        /// behind whatever web server you put in front.
+        Systemd { listen: String },
+    }
+
     /// What `wasp install` found and was asked for.
     struct Plan {
+        host: Host,
+        /// The cPanel account, or the service's user.
         account: String,
+        /// The account's ids; `u32::MAX` until a systemd install makes it.
         uid: u32,
         gid: u32,
+        /// The application folder: the binary, the shim, the themes.
         dir: PathBuf,
+        /// `wasp.conf`.
+        config: PathBuf,
+        /// The data folder (the database, `gate.key`).
+        data: PathBuf,
         name: String,
         admin: String,
         domains: Vec<Domain>,
@@ -751,6 +902,10 @@ mod unix {
     }
 
     impl Plan {
+        fn systemd(&self) -> bool {
+            matches!(self.host, Host::Systemd { .. })
+        }
+
         fn backup(&self, path: &Path) -> Result<(), String> {
             if !path.exists() {
                 return Ok(());
@@ -766,35 +921,123 @@ mod unix {
             copy_tree(path, &to)
         }
 
+        /// One line in this install's list of changes (`manifest.txt` in
+        /// its backups folder), which `wasp uninstall` reads. Written before
+        /// the change, so a change that fails halfway is undone too.
+        fn note(&self, line: &str) -> Result<(), String> {
+            fs::create_dir_all(&self.backups)
+                .map_err(|e| format!("{}: {e}", self.backups.display()))?;
+            chmod(&self.backups, 0o700)?;
+            let path = self.backups.join(MANIFEST);
+            let new = !path.exists();
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut text = String::new();
+            if new {
+                let host = if self.systemd() { "systemd" } else { "cpanel" };
+                let _ = writeln!(text, "host {host}");
+                let _ = writeln!(text, "account {}", self.account);
+                let _ = writeln!(text, "data {}", self.data.display());
+            }
+            let _ = writeln!(text, "{line}");
+            f.write_all(text.as_bytes())
+                .map_err(|e| format!("{}: {e}", path.display()))
+        }
+
         /// Writes a root-owned include (644), keeping the old one.
         fn include(&self, path: &Path, text: &str, dry: bool) -> Result<Outcome, String> {
-            if fs::read_to_string(path).is_ok_and(|t| t == text) {
+            // The same directives in place (written by hand, say, with other
+            // comments) is done: nothing is rewritten and nothing restarts.
+            if fs::read_to_string(path).is_ok_and(|t| directives(&t) == directives(text)) {
                 return Ok(Outcome::Already(format!("{} is in place", path.display())));
             }
             if dry {
                 return Ok(Outcome::Will(format!("write {}", path.display())));
             }
+            let kind = if path.exists() { "changed" } else { "created" };
             self.backup(path)?;
+            self.note(&format!("{kind} {}", path.display()))?;
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
             }
             write_file(path, text, 0o644)?;
             Ok(Outcome::Done(format!("wrote {}", path.display())))
         }
-    }
 
-    /// The account's uid, gid and home, from `/etc/passwd`.
-    fn passwd(account: &str) -> Result<(u32, u32, PathBuf), String> {
-        let text = fs::read_to_string("/etc/passwd").map_err(|e| e.to_string())?;
-        for line in text.lines() {
-            let f: Vec<&str> = line.split(':').collect();
-            if f.len() >= 7 && f[0] == account {
-                let uid = f[2].parse().map_err(|_| "a bad uid in /etc/passwd")?;
-                let gid = f[3].parse().map_err(|_| "a bad gid in /etc/passwd")?;
-                return Ok((uid, gid, PathBuf::from(f[5])));
+        /// The folders the install makes: path, mode, owner.
+        fn folders(&self) -> Vec<(PathBuf, u32, u32, u32)> {
+            match self.host {
+                Host::Cpanel => vec![(self.dir.clone(), 0o700, self.uid, self.gid)],
+                Host::Systemd { .. } => vec![
+                    // The binary and the themes: root's, read by the service.
+                    (self.dir.clone(), 0o755, 0, 0),
+                    (sys("/etc/wasp"), 0o750, 0, self.gid),
+                    (self.data.clone(), 0o700, self.uid, self.gid),
+                    (sys("/var/log/wasp"), 0o700, self.uid, self.gid),
+                    (sys("/var/cache/wasp"), 0o700, self.uid, self.gid),
+                ],
             }
         }
-        Err(format!("there is no account `{account}` on this server"))
+
+        /// What the service's unit gives wasp: the configuration and its
+        /// folders (`deploy/systemd/wasp.service`).
+        fn service_env(&self) -> Vec<(&'static str, PathBuf)> {
+            if !self.systemd() {
+                return vec![("WASP_CONFIG", self.config.clone())];
+            }
+            vec![
+                ("WASP_CONFIG", self.config.clone()),
+                ("WASP_DATA_DIR", self.data.clone()),
+                ("WASP_STATE_DIR", self.data.join("state")),
+                ("WASP_LOGS_DIR", sys("/var/log/wasp")),
+                ("WASP_CACHE_DIR", sys("/var/cache/wasp")),
+                ("WASP_TEMP_DIR", sys("/var/cache/wasp/tmp")),
+                ("WASP_RUNTIME_DIR", sys("/var/cache/wasp/run")),
+                ("WASP_CONFIG_DIR", sys("/etc/wasp")),
+            ]
+        }
+    }
+
+    /// A configuration file's lines without comments, blank lines or
+    /// indentation.
+    pub(super) fn directives(text: &str) -> Vec<&str> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect()
+    }
+
+    /// Whether the access list of `path` lets `user` through (`x`).
+    fn acl_lets_through(path: &Path, user: &str) -> bool {
+        run("getfacl", &["-p", "--omit-header", &path.to_string_lossy()]).is_ok_and(|out| {
+            out.lines().any(|l| {
+                l.strip_prefix(&format!("user:{user}:"))
+                    .is_some_and(|perms| perms.contains('x'))
+            })
+        })
+    }
+
+    /// A user's uid, gid and home (`getent passwd`, else `/etc/passwd`),
+    /// or `None` when there is no such user.
+    fn passwd(account: &str) -> Option<(u32, u32, PathBuf)> {
+        let parse = |line: &str| {
+            let f: Vec<&str> = line.trim().split(':').collect();
+            (f.len() >= 7 && f[0] == account)
+                .then(|| Some((f[2].parse().ok()?, f[3].parse().ok()?, PathBuf::from(f[5]))))
+                .flatten()
+        };
+        if let Ok(out) = run("getent", &["passwd", account])
+            && let Some(found) = out.lines().find_map(parse)
+        {
+            return Some(found);
+        }
+        fs::read_to_string("/etc/passwd")
+            .ok()?
+            .lines()
+            .find_map(parse)
     }
 
     /// A value from cPanel's userdata file for a domain (`documentroot`,
@@ -809,7 +1052,10 @@ mod unix {
     /// The newest `ea-nodejs<N>` cPanel has, N 18 or more.
     fn newest_node() -> Option<PathBuf> {
         let mut best: Option<(u32, PathBuf)> = None;
-        for entry in fs::read_dir("/opt/cpanel").ok()?.filter_map(Result::ok) {
+        for entry in fs::read_dir(sys("/opt/cpanel"))
+            .ok()?
+            .filter_map(Result::ok)
+        {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(n) = name
                 .strip_prefix("ea-nodejs")
@@ -868,6 +1114,26 @@ mod unix {
         }
     }
 
+    /// Apache's configuration rebuilt from cPanel's includes, checked, and
+    /// restarted the cPanel way.
+    fn apache_rebuild() -> Result<(), String> {
+        run(&sys_str("/usr/local/cpanel/scripts/rebuildhttpdconf"), &[])?;
+        run("apachectl", &["-t"])?;
+        run(&sys_str("/usr/local/cpanel/scripts/restartsrv_httpd"), &[])?;
+        Ok(())
+    }
+
+    /// nginx's configuration for `account` rebuilt, checked and reloaded
+    /// (never restarted).
+    fn nginx_reload(account: &str) -> Result<(), String> {
+        let ea = sys_str(EA_NGINX);
+        run("nginx", &["-t"])?;
+        run(&ea, &["config", account, "--no-reload"])?;
+        run("nginx", &["-t"])?;
+        run(&ea, &["reload"])?;
+        Ok(())
+    }
+
     /// The text of the per-domain Apache include that keeps one instance
     /// running (and, for a second domain, puts it in the first one's
     /// process group).
@@ -911,34 +1177,92 @@ mod unix {
         )
     }
 
-    /// `wasp.conf` from the example: the domains and the admin email in.
-    pub(super) fn config_from_example(example: &str, domains: &[String], admin: &str) -> String {
-        let hosts = domains
-            .iter()
-            .map(|d| format!("\"{d}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
+    /// `wasp.conf` from the example, with `sets` in: each one is `(section,
+    /// key, value)`, the value as it is written (quoted for a string). A key
+    /// the example has is replaced where it is; one it lacks goes at the top
+    /// of its section, and a section it lacks at the end.
+    pub(super) fn config_from_example(example: &str, sets: &[(&str, &str, String)]) -> String {
         let mut out = String::new();
         let mut section = String::new();
+        let mut done = vec![false; sets.len()];
         for line in example.lines() {
             let t = line.trim_start();
             if t.starts_with('[') {
-                section = t.to_owned();
-            }
-            if section == "[site]" && t.starts_with("hosts =") {
-                let _ = writeln!(out, "hosts = [{hosts}]");
-            } else if section == "[auth]" && t.starts_with("admin =") {
-                let _ = writeln!(out, "admin = \"{admin}\"");
-            } else {
+                section = t.trim_matches(['[', ']']).trim().to_owned();
                 out.push_str(line);
                 out.push('\n');
+                // The keys this section lacks go right under its name.
+                for (i, (s, k, v)) in sets.iter().enumerate() {
+                    if *s == section && !done[i] && !has_key(example, s, k) {
+                        let _ = writeln!(out, "{k} = {v}");
+                        done[i] = true;
+                    }
+                }
+                continue;
+            }
+            let key = t.split_once('=').map(|(k, _)| k.trim());
+            match sets
+                .iter()
+                .position(|(s, k, _)| *s == section && Some(*k) == key)
+            {
+                Some(i) if !done[i] => {
+                    let _ = writeln!(out, "{} = {}", sets[i].1, sets[i].2);
+                    done[i] = true;
+                }
+                _ => {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        let mut current = String::new();
+        for (i, (s, k, v)) in sets.iter().enumerate() {
+            if !done[i] {
+                if current != *s {
+                    let _ = write!(out, "\n[{s}]\n");
+                    current = (*s).to_owned();
+                }
+                let _ = writeln!(out, "{k} = {v}");
             }
         }
         out
     }
 
+    /// Whether `[section]` of `text` sets `key` (not in a comment).
+    fn has_key(text: &str, section: &str, key: &str) -> bool {
+        let mut current = String::new();
+        text.lines().any(|line| {
+            let t = line.trim_start();
+            if t.starts_with('[') {
+                current = t.trim_matches(['[', ']']).trim().to_owned();
+                return false;
+            }
+            current == section && t.split_once('=').is_some_and(|(k, _)| k.trim() == key)
+        })
+    }
+
+    /// A TOML string.
+    fn quoted(text: &str) -> String {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
     fn usage() -> String {
-        "usage: wasp install --account <cPanel account> --domain <domain> [--domain <another>] --admin <email> [--dir <folder in the account's home, default wasp>] [--name <application name, default wasp>] [--yes] [--dry-run]".to_owned()
+        "usage: wasp install --account <cPanel account> --domain <domain> [--domain <another>] --admin <email> [--dir <folder in the account's home, default wasp>] [--name <application name, default wasp>] [--yes] [--dry-run]\n   or: wasp install --systemd --domain <domain> [--domain <another>] --admin <email> [--listen <address:port, default 127.0.0.1:8080>] [--yes] [--dry-run]".to_owned()
+    }
+
+    /// Asks before changing anything, unless `yes`.
+    fn go_ahead(yes: bool) -> Result<bool, String> {
+        if yes {
+            return Ok(true);
+        }
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            return Err("not a terminal: pass --yes to go ahead without asking".to_owned());
+        }
+        eprint!("Go ahead? [y/N] ");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        Ok(matches!(line.trim(), "y" | "Y" | "yes"))
     }
 
     /// `wasp install ...`: see the module's notes.
@@ -947,13 +1271,15 @@ mod unix {
     ///
     /// What stopped it, and at which step; what was done before is in
     /// `install.log` and the backups folder.
+    #[allow(clippy::too_many_lines)]
     pub fn install(args: &[String]) -> Result<String, String> {
         let mut account = None;
         let mut domains: Vec<String> = Vec::new();
         let mut admin = None;
-        let mut dir_name = "wasp".to_owned();
-        let mut name = "wasp".to_owned();
-        let (mut yes, mut dry) = (false, false);
+        let mut dir_name = None;
+        let mut name = None;
+        let mut listen = None;
+        let (mut yes, mut dry, mut systemd) = (false, false, false);
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let mut value = || it.next().cloned().ok_or_else(usage);
@@ -961,29 +1287,20 @@ mod unix {
                 "--account" => account = Some(value()?),
                 "--domain" => domains.push(value()?.to_lowercase()),
                 "--admin" => admin = Some(value()?.trim().to_lowercase()),
-                "--dir" => dir_name = value()?,
-                "--name" => name = value()?,
+                "--dir" => dir_name = Some(value()?),
+                "--name" => name = Some(value()?),
+                "--listen" => listen = Some(value()?),
+                "--systemd" => systemd = true,
                 "--yes" => yes = true,
                 "--dry-run" => dry = true,
                 _ => return Err(usage()),
             }
         }
-        let (Some(account), Some(admin)) = (account, admin) else {
+        let Some(admin) = admin else {
             return Err(usage());
         };
         if domains.is_empty() {
             return Err(usage());
-        }
-        for (what, v, dots) in [
-            ("account", &account, false),
-            ("--dir", &dir_name, false),
-            ("--name", &name, false),
-        ] {
-            if !plain(v, dots) || v.len() > 32 {
-                return Err(format!(
-                    "{what} `{v}`: lowercase letters, digits, - and _ only"
-                ));
-            }
         }
         for d in &domains {
             if !plain(d, true) || !d.contains('.') {
@@ -993,16 +1310,12 @@ mod unix {
         if !admin.contains('@') || admin.contains(['"', '\\', ' ']) {
             return Err(format!("`{admin}` is not an email address"));
         }
-
-        // Detect: what this server is, and what is there already.
         if effective_uid() != 0 {
             return Err(
-                "run it as root: it writes the account's Apache and nginx includes".to_owned(),
+                "run it as root: it writes the web server's or the service manager's files"
+                    .to_owned(),
             );
         }
-        let cpanel = fs::read_to_string("/usr/local/cpanel/version")
-            .map_err(|_| "this is not a cPanel server (no /usr/local/cpanel/version); see DEPLOY.md for systemd and others")?;
-        let (uid, gid, home) = passwd(&account)?;
         let bundle = std::env::current_exe()
             .map_err(|e| e.to_string())?
             .parent()
@@ -1014,11 +1327,146 @@ mod unix {
                 bundle.display()
             ));
         }
+
+        // Detect: what this server is, and what is there already.
+        let cpanel = fs::read_to_string(sys("/usr/local/cpanel/version")).ok();
+        let has_systemd = sys("/run/systemd/system").is_dir();
+        let mut plan = if cpanel.is_some() && !systemd {
+            let Some(account) = account else {
+                return Err(format!(
+                    "this is a cPanel server: name the account with --account\n{}",
+                    usage()
+                ));
+            };
+            if listen.is_some() {
+                return Err(
+                    "--listen is for a systemd install: Passenger picks the port on cPanel"
+                        .to_owned(),
+                );
+            }
+            println!(
+                "found     cPanel {}",
+                cpanel.as_deref().unwrap_or("").trim()
+            );
+            plan_cpanel(
+                account,
+                dir_name.unwrap_or_else(|| "wasp".to_owned()),
+                name.unwrap_or_else(|| "wasp".to_owned()),
+                domains,
+                admin,
+                bundle,
+            )?
+        } else if has_systemd || systemd {
+            if account.is_some() || dir_name.is_some() || name.is_some() {
+                return Err("--account, --dir and --name are for a cPanel install; a systemd one runs as the user wasp from /opt/wasp".to_owned());
+            }
+            if !has_systemd {
+                return Err("systemd is not running here (no /run/systemd/system)".to_owned());
+            }
+            let listen = listen.unwrap_or_else(|| "127.0.0.1:8080".to_owned());
+            if listen.parse::<std::net::SocketAddr>().is_err() {
+                return Err(format!(
+                    "--listen `{listen}`: an address and a port, such as 127.0.0.1:8080"
+                ));
+            }
+            println!("found     systemd, no cPanel");
+            plan_systemd(listen, domains, admin, bundle)
+        } else {
+            return Err(
+                "this server has neither cPanel nor systemd: see DEPLOY.md for launchd and others"
+                    .to_owned(),
+            );
+        };
+        plan.dry_run = dry;
+
+        // The plan, then the go-ahead.
+        let mut todo = 0;
+        for (step, outcome) in steps(&mut plan, true) {
+            match outcome {
+                Ok(Outcome::Already(m)) => println!("already   {step}: {m}"),
+                Ok(Outcome::Will(m)) => {
+                    todo += 1;
+                    println!("will      {step}: {m}");
+                }
+                Ok(Outcome::Done(m)) => println!("done      {step}: {m}"),
+                Err(e) => return Err(format!("{step}: {e}")),
+            }
+        }
+        if dry {
+            return Ok(format!("dry run: {todo} step(s) to do, nothing changed"));
+        }
+        if todo == 0 {
+            return Ok("nothing to do: wasp is installed as asked".to_owned());
+        }
+        if !go_ahead(yes)? {
+            return Ok("stopped: nothing changed".to_owned());
+        }
+
+        let journal = Journal {
+            path: plan.dir.join("install.log"),
+            what: "install",
+        };
+        for (step, outcome) in steps(&mut plan, false) {
+            match outcome {
+                Ok(Outcome::Already(m)) => println!("already   {step}: {m}"),
+                Ok(Outcome::Done(m) | Outcome::Will(m)) => {
+                    println!("done      {step}: {m}");
+                    journal.line(&format!("{step}: {m}"));
+                }
+                Err(e) => {
+                    journal.line(&format!("{step} failed: {e}"));
+                    return Err(format!(
+                        "{step}: {e}\nWhat was done is in {}; files changed were copied to {} first. Fix it and run the same command again, or `wasp uninstall` to undo it.",
+                        journal.path.display(),
+                        plan.backups.display()
+                    ));
+                }
+            }
+        }
+        let names: Vec<&str> = plan.domains.iter().map(|d| d.name.as_str()).collect();
+        audit(&plan.data, "wasp_installed", &names.join(", "));
+        match &plan.host {
+            Host::Cpanel => {
+                let _ = own(&journal.path, plan.uid, plan.gid);
+                Ok(format!(
+                    "installed: sign in at https://{}/sign-in as {}",
+                    plan.domains[0].name, plan.admin
+                ))
+            }
+            Host::Systemd { listen } => Ok(format!(
+                "installed: wasp serves on http://{listen}. Put your web server in front of it for https://{} (see DEPLOY.md), then sign in at /sign-in as {}",
+                plan.domains[0].name, plan.admin
+            )),
+        }
+    }
+
+    /// A cPanel install: what the account, its domains and the server have.
+    fn plan_cpanel(
+        account: String,
+        dir_name: String,
+        name: String,
+        domains: Vec<String>,
+        admin: String,
+        bundle: PathBuf,
+    ) -> Result<Plan, String> {
+        for (what, v) in [
+            ("account", &account),
+            ("--dir", &dir_name),
+            ("--name", &name),
+        ] {
+            if !plain(v, false) || v.len() > 32 {
+                return Err(format!(
+                    "{what} `{v}`: lowercase letters, digits, - and _ only"
+                ));
+            }
+        }
+        let (uid, gid, home) = passwd(&account)
+            .ok_or_else(|| format!("there is no account `{account}` on this server"))?;
         let dir = home.join(&dir_name);
         let apps = passenger_apps(&account)?;
         let mut found = Vec::new();
         for d in &domains {
-            let ud = fs::read_to_string(format!("/var/cpanel/userdata/{account}/{d}")).ok();
+            let ud = fs::read_to_string(sys(&format!("/var/cpanel/userdata/{account}/{d}"))).ok();
             let docroot = ud
                 .as_deref()
                 .and_then(|t| userdata_value(t, "documentroot"))
@@ -1045,8 +1493,7 @@ mod unix {
             });
         }
         let node = newest_node();
-        let nginx = Path::new(EA_NGINX).is_file() && Path::new(NGINX_USERS).is_dir();
-        println!("found     cPanel {}", cpanel.trim());
+        let nginx = sys(EA_NGINX).is_file() && sys(NGINX_USERS).is_dir();
         println!("found     account {account}, home {}", home.display());
         println!(
             "found     Node: {}",
@@ -1073,16 +1520,18 @@ mod unix {
                 )
             );
         }
-        let Some(_) = &node else {
+        if node.is_none() {
             return Err(format!(
                 "no Node {NODE_MIN} or newer: install ea-nodejs22 (WHM, EasyApache 4) first"
             ));
-        };
-
-        let mut plan = Plan {
+        }
+        Ok(Plan {
+            host: Host::Cpanel,
             account,
             uid,
             gid,
+            config: dir.join("wasp.conf"),
+            data: dir.join("data"),
             dir,
             name,
             admin,
@@ -1090,69 +1539,47 @@ mod unix {
             bundle,
             node,
             nginx,
-            backups: PathBuf::from(format!("/root/wasp-install-backups/{}", stamp())),
+            backups: sys(BACKUPS).join(stamp()),
             password: None,
-            dry_run: dry,
-        };
+            dry_run: false,
+        })
+    }
 
-        // The plan, then the go-ahead.
-        let mut todo = 0;
-        for (step, outcome) in steps(&mut plan, true) {
-            match outcome {
-                Ok(Outcome::Already(m)) => println!("already   {step}: {m}"),
-                Ok(Outcome::Will(m)) => {
-                    todo += 1;
-                    println!("will      {step}: {m}");
-                }
-                Ok(Outcome::Done(m)) => println!("done      {step}: {m}"),
-                Err(e) => return Err(format!("{step}: {e}")),
-            }
+    /// A systemd install: the user wasp, `/opt/wasp`, `/etc/wasp`,
+    /// `/var/lib/wasp`.
+    fn plan_systemd(listen: String, domains: Vec<String>, admin: String, bundle: PathBuf) -> Plan {
+        let user = passwd("wasp");
+        println!(
+            "found     user wasp: {}",
+            if user.is_some() { "yes" } else { "not yet" }
+        );
+        let (uid, gid) = user.map_or((u32::MAX, u32::MAX), |(u, g, _)| (u, g));
+        Plan {
+            host: Host::Systemd { listen },
+            account: "wasp".to_owned(),
+            uid,
+            gid,
+            dir: sys("/opt/wasp"),
+            config: sys("/etc/wasp/wasp.conf"),
+            data: sys("/var/lib/wasp"),
+            name: "wasp".to_owned(),
+            admin,
+            domains: domains
+                .into_iter()
+                .map(|name| Domain {
+                    name,
+                    docroot: None,
+                    force_https: true,
+                    app: None,
+                })
+                .collect(),
+            bundle,
+            node: None,
+            nginx: false,
+            backups: sys(BACKUPS).join(stamp()),
+            password: None,
+            dry_run: false,
         }
-        if dry {
-            return Ok(format!("dry run: {todo} step(s) to do, nothing changed"));
-        }
-        if todo == 0 {
-            return Ok("nothing to do: wasp is installed as asked".to_owned());
-        }
-        if !yes {
-            use std::io::IsTerminal;
-            if !std::io::stdin().is_terminal() {
-                return Err("not a terminal: pass --yes to go ahead without asking".to_owned());
-            }
-            eprint!("Go ahead? [y/N] ");
-            let mut line = String::new();
-            let _ = std::io::stdin().read_line(&mut line);
-            if !matches!(line.trim(), "y" | "Y" | "yes") {
-                return Ok("stopped: nothing changed".to_owned());
-            }
-        }
-
-        let journal = Journal {
-            path: plan.dir.join("install.log"),
-            what: "install",
-        };
-        for (step, outcome) in steps(&mut plan, false) {
-            match outcome {
-                Ok(Outcome::Already(m)) => println!("already   {step}: {m}"),
-                Ok(Outcome::Done(m) | Outcome::Will(m)) => {
-                    println!("done      {step}: {m}");
-                    journal.line(&format!("{step}: {m}"));
-                }
-                Err(e) => {
-                    journal.line(&format!("{step} failed: {e}"));
-                    return Err(format!(
-                        "{step}: {e}\nWhat was done is in {}; files changed were copied to {} first. Fix it and run the same command again.",
-                        journal.path.display(),
-                        plan.backups.display()
-                    ));
-                }
-            }
-        }
-        let _ = own(&journal.path, plan.uid, plan.gid);
-        Ok(format!(
-            "installed: sign in at https://{}/sign-in as {}",
-            plan.domains[0].name, plan.admin
-        ))
     }
 
     type Step = (&'static str, Result<Outcome, String>);
@@ -1170,6 +1597,16 @@ mod unix {
                 }
             }};
         }
+        if p.systemd() {
+            step!("user", step_user);
+            step!("folders", step_folder);
+            step!("files", step_files);
+            step!("config", step_config);
+            step!("admin", step_admin);
+            step!("unit", step_unit);
+            step!("start", step_service);
+            return out;
+        }
         step!("folder", step_folder);
         step!("files", step_files);
         step!("config", step_config);
@@ -1184,20 +1621,65 @@ mod unix {
         out
     }
 
-    fn step_folder(p: &mut Plan, dry: bool) -> Result<Outcome, String> {
-        if p.dir.is_dir() {
-            return Ok(Outcome::Already(format!("{} exists", p.dir.display())));
+    fn step_user(p: &mut Plan, dry: bool) -> Result<Outcome, String> {
+        if let Some((uid, gid, _)) = passwd(&p.account) {
+            (p.uid, p.gid) = (uid, gid);
+            return Ok(Outcome::Already(format!("the user {} exists", p.account)));
         }
         if dry {
             return Ok(Outcome::Will(format!(
-                "make {} (owner-only)",
-                p.dir.display()
+                "make the system user {} (no login, no home of its own)",
+                p.account
             )));
         }
-        fs::create_dir(&p.dir).map_err(|e| format!("{}: {e}", p.dir.display()))?;
-        chmod(&p.dir, 0o700)?;
-        own(&p.dir, p.uid, p.gid)?;
-        Ok(Outcome::Done(format!("made {}", p.dir.display())))
+        p.note(&format!("user {}", p.account))?;
+        run(
+            "useradd",
+            &[
+                "--system",
+                "--user-group",
+                "--home-dir",
+                &p.data.to_string_lossy(),
+                "--no-create-home",
+                "--shell",
+                "/usr/sbin/nologin",
+                &p.account,
+            ],
+        )?;
+        let (uid, gid, _) = passwd(&p.account).ok_or("useradd made no user")?;
+        (p.uid, p.gid) = (uid, gid);
+        Ok(Outcome::Done(format!("made the system user {}", p.account)))
+    }
+
+    fn step_folder(p: &mut Plan, dry: bool) -> Result<Outcome, String> {
+        let todo: Vec<_> = p
+            .folders()
+            .into_iter()
+            .filter(|(path, ..)| !path.is_dir())
+            .collect();
+        if todo.is_empty() {
+            let all: Vec<String> = p
+                .folders()
+                .iter()
+                .map(|(path, ..)| path.display().to_string())
+                .collect();
+            return Ok(Outcome::Already(format!("{} exist", all.join(", "))));
+        }
+        let said = todo
+            .iter()
+            .map(|(path, mode, ..)| format!("{} ({mode:o})", path.display()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if dry {
+            return Ok(Outcome::Will(format!("make {said}")));
+        }
+        for (path, mode, uid, gid) in &todo {
+            p.note(&format!("folder {}", path.display()))?;
+            fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            chmod(path, *mode)?;
+            own(path, *uid, *gid)?;
+        }
+        Ok(Outcome::Done(format!("made {said}")))
     }
 
     fn step_files(p: &mut Plan, dry: bool) -> Result<Outcome, String> {
@@ -1209,13 +1691,17 @@ mod unix {
         let items = bundle_items(&p.bundle)?;
         if dry {
             return Ok(Outcome::Will(format!(
-                "copy the bundle's {} files and folders in",
-                items.len()
+                "copy the bundle's {} files and folders into {}",
+                items.len(),
+                p.dir.display()
             )));
         }
+        // On cPanel the account owns them; a service's files are root's, so
+        // the service can't change its own binary.
+        let (uid, gid) = if p.systemd() { (0, 0) } else { (p.uid, p.gid) };
         for item in &items {
             put(&p.bundle, &p.dir, item)?;
-            own_tree(&p.dir.join(item), p.uid, p.gid)?;
+            own_tree(&p.dir.join(item), uid, gid)?;
         }
         Ok(Outcome::Done(format!(
             "copied {} files and folders",
@@ -1224,15 +1710,17 @@ mod unix {
     }
 
     fn step_config(p: &mut Plan, dry: bool) -> Result<Outcome, String> {
-        let path = p.dir.join("wasp.conf");
+        let path = p.config.clone();
         if path.is_file() {
-            return Ok(Outcome::Already(
-                "wasp.conf is there (kept as it is)".to_owned(),
-            ));
+            return Ok(Outcome::Already(format!(
+                "{} is there (kept as it is)",
+                path.display()
+            )));
         }
         if dry {
             return Ok(Outcome::Will(format!(
-                "write wasp.conf for {} with admin {}",
+                "write {} for {} with admin {}",
+                path.display(),
                 p.domains
                     .iter()
                     .map(|d| d.name.as_str())
@@ -1243,16 +1731,74 @@ mod unix {
         }
         let example = fs::read_to_string(p.bundle.join("wasp.conf.example"))
             .map_err(|e| format!("wasp.conf.example: {e}"))?;
-        let names: Vec<String> = p.domains.iter().map(|d| d.name.clone()).collect();
-        let text = config_from_example(&example, &names, &p.admin);
+        let hosts = p
+            .domains
+            .iter()
+            .map(|d| quoted(&d.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut sets = vec![
+            ("site", "hosts", format!("[{hosts}]")),
+            ("auth", "admin", quoted(&p.admin)),
+        ];
+        let (mode, uid, gid) = match &p.host {
+            Host::Cpanel => (0o600, p.uid, p.gid),
+            Host::Systemd { listen } => {
+                // Full paths: the service starts in /opt/wasp, which it can't
+                // write, and keeps its data in /var/lib/wasp.
+                let theme = Config::from_text(&example)
+                    .ok()
+                    .and_then(|c| c.get::<String>("site.theme").ok().flatten())
+                    .unwrap_or_else(|| "themes/default".to_owned());
+                let theme = if Path::new(&theme).is_absolute() {
+                    PathBuf::from(theme)
+                } else {
+                    p.dir.join(theme)
+                };
+                sets.push(("site", "theme", quoted(&theme.to_string_lossy())));
+                sets.push(("nex", "path", quoted(&p.data.join("nex").to_string_lossy())));
+                sets.push(("log", "file", "false".to_owned()));
+                sets.push(("gateway", "listen", quoted(listen)));
+                // On loopback, the web server in front is the only client:
+                // believe it about the visitor's address and the scheme.
+                if listen
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|a| a.ip().is_loopback())
+                {
+                    sets.push(("gateway", "ingress", quoted("proxy")));
+                    sets.push((
+                        "gateway",
+                        "trusted_proxies",
+                        r#"["127.0.0.1", "::1"]"#.to_owned(),
+                    ));
+                }
+                // The admin socket in the runtime folder systemd makes for
+                // the service (the default, `run/` beside the binary, is
+                // read-only there).
+                sets.push((
+                    "admin",
+                    "socket",
+                    quoted(&sys("/run/wasp/admin.sock").to_string_lossy()),
+                ));
+                // Root's, read by the service's group.
+                (0o640, 0, p.gid)
+            }
+        };
+        let text = config_from_example(&example, &sets);
         Config::from_text(&text).map_err(|e| format!("the new wasp.conf: {e}"))?;
-        write_file(&path, &text, 0o600)?;
-        own(&path, p.uid, p.gid)?;
-        Ok(Outcome::Done("wrote wasp.conf (600)".to_owned()))
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        write_file(&path, &text, mode)?;
+        own(&path, uid, gid)?;
+        Ok(Outcome::Done(format!(
+            "wrote {} ({mode:o})",
+            path.display()
+        )))
     }
 
     fn step_admin(p: &mut Plan, dry: bool) -> Result<Outcome, String> {
-        if p.dir.join("data").join("nex").exists() {
+        if p.data.join("nex").exists() {
             return Ok(Outcome::Already(
                 "the database exists (change a password with `wasp password`)".to_owned(),
             ));
@@ -1292,18 +1838,19 @@ mod unix {
         let password = p.password.take().ok_or("no password given")?;
         // As the account, the password on standard input: never on a
         // command line or in the environment.
-        let mut child = Command::new("runuser")
-            .args(["-u", &p.account, "--"])
+        let mut cmd = Command::new("runuser");
+        cmd.args(["-u", &p.account, "--"])
             .arg(p.dir.join("wasp"))
             .args(["password", &p.admin])
-            .current_dir(&p.dir)
-            .env("WASP_CONFIG", p.dir.join("wasp.conf"))
+            .current_dir(if p.systemd() { &p.data } else { &p.dir })
             .env_remove("WASP_NEW_PASSWORD")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("runuser: {e}"))?;
+            .stderr(Stdio::piped());
+        for (key, value) in p.service_env() {
+            cmd.env(key, value);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("runuser: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             let _ = writeln!(stdin, "{password}");
         }
@@ -1312,6 +1859,53 @@ mod unix {
             return Err(last_lines(&String::from_utf8_lossy(&out.stderr), 2));
         }
         Ok(Outcome::Done(format!("made {}", p.admin)))
+    }
+
+    fn step_unit(p: &mut Plan, dry: bool) -> Result<Outcome, String> {
+        let from = p.bundle.join("service/wasp.service");
+        let text = fs::read_to_string(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+        let outcome = p.include(&sys(UNIT), &text, dry)?;
+        if let Outcome::Done(m) = outcome {
+            run("systemctl", &["daemon-reload"])?;
+            return Ok(Outcome::Done(format!("{m}; systemd reloaded")));
+        }
+        Ok(outcome)
+    }
+
+    fn step_service(p: &mut Plan, dry: bool) -> Result<Outcome, String> {
+        let Host::Systemd { listen } = &p.host else {
+            return Err("not a systemd install".to_owned());
+        };
+        let listen = listen.clone();
+        let names: Vec<String> = p.domains.iter().map(|d| d.name.clone()).collect();
+        let enabled = run("systemctl", &["is-enabled", "wasp"]).is_ok();
+        let active = run("systemctl", &["is-active", "wasp"]).is_ok();
+        if enabled && active {
+            if dry {
+                return Ok(Outcome::Already(
+                    "wasp.service is enabled and running".to_owned(),
+                ));
+            }
+        } else if dry {
+            return Ok(Outcome::Will(format!(
+                "enable and start wasp.service, then check http://{listen}/ready for {}",
+                names.join(", ")
+            )));
+        } else {
+            p.note("unit wasp.service")?;
+            run("systemctl", &["enable", "--now", "wasp"])?;
+        }
+        let failing = check_sites(&names, Some(&listen), Duration::from_secs(60));
+        if !failing.is_empty() {
+            return Err(format!(
+                "not answering on {listen}: {} (`journalctl -u wasp` says why)",
+                said(&failing)
+            ));
+        }
+        Ok(Outcome::Done(format!(
+            "wasp.service running; {} ready on {listen}",
+            names.join(", ")
+        )))
     }
 
     fn step_passenger(p: &mut Plan, dry: bool) -> Result<Outcome, String> {
@@ -1369,6 +1963,7 @@ mod unix {
                 ],
             )?;
             uapi_ok(&out)?;
+            p.note(&format!("app {} {app}", p.account))?;
             p.domains[i].app = Some(app);
         }
         if dry {
@@ -1394,7 +1989,7 @@ mod unix {
             };
             let text = passenger_include(&p.account, group);
             for kind in ["std", "ssl"] {
-                let path = PathBuf::from(format!(
+                let path = sys(&format!(
                     "{USERDATA}/{kind}/2_4/{}/{}/{file}",
                     p.account, d.name
                 ));
@@ -1413,9 +2008,7 @@ mod unix {
                 done.join("; ")
             )));
         }
-        run("/usr/local/cpanel/scripts/rebuildhttpdconf", &[])?;
-        run("apachectl", &["-t"])?;
-        run("/usr/local/cpanel/scripts/restartsrv_httpd", &[])?;
+        apache_rebuild()?;
         Ok(Outcome::Done(format!(
             "{}; Apache rebuilt and restarted",
             done.join("; ")
@@ -1444,8 +2037,22 @@ mod unix {
                 done.push(format!("made {}", ws.display()));
             }
         }
+        // nginx's user passes through the application folder (never reads
+        // it) to reach the socket, so the folder can stay closed to others.
+        if !acl_lets_through(&p.dir, "nobody") {
+            if dry {
+                done.push(format!(
+                    "let nginx's user through {} (access list, x only)",
+                    p.dir.display()
+                ));
+            } else {
+                p.note(&format!("acl {}", p.dir.display()))?;
+                run("setfacl", &["-m", "u:nobody:x", &p.dir.to_string_lossy()])?;
+                done.push(format!("let nginx's user through {}", p.dir.display()));
+            }
+        }
         for d in &p.domains {
-            let path = PathBuf::from(format!(
+            let path = sys(&format!(
                 "{NGINX_USERS}/{}/{}/wasp-ws.conf",
                 p.account, d.name
             ));
@@ -1464,10 +2071,7 @@ mod unix {
                 done.join("; ")
             )));
         }
-        run("nginx", &["-t"])?;
-        run(EA_NGINX, &["config", &p.account, "--no-reload"])?;
-        run("nginx", &["-t"])?;
-        run(EA_NGINX, &["reload"])?;
+        nginx_reload(&p.account)?;
         Ok(Outcome::Done(format!(
             "{}; nginx reloaded",
             done.join("; ")
@@ -1489,6 +2093,9 @@ mod unix {
                 "turn on Force HTTPS for {}",
                 off.join(", ")
             )));
+        }
+        for d in &off {
+            p.note(&format!("https {} {d}", p.account))?;
         }
         let out = run(
             "uapi",
@@ -1567,12 +2174,19 @@ mod unix {
 
     fn step_permissions(p: &mut Plan, dry: bool) -> Result<Outcome, String> {
         let want = [
-            (p.dir.clone(), 0o700),
             (p.dir.join("wasp.conf"), 0o600),
             (p.dir.join("data"), 0o700),
             (p.dir.join("run"), 0o700),
         ];
         let mut fix = Vec::new();
+        // The folder: closed to others. Its group bits stay as they are:
+        // with an access list they are the list's mask, which lets nginx's
+        // user through to the WebSocket socket.
+        if let Ok(m) = fs::metadata(&p.dir)
+            && m.mode() & 0o007 != 0
+        {
+            fix.push((p.dir.clone(), m.mode() & 0o770 | 0o700));
+        }
         for (path, mode) in want {
             if let Ok(m) = fs::metadata(&path)
                 && m.mode() & 0o777 != mode
@@ -1608,7 +2222,7 @@ mod unix {
             )));
         }
         let _ = restart(&p.dir, None);
-        let failing = check_sites(&names, Duration::from_secs(120));
+        let failing = check_sites(&names, None, Duration::from_secs(120));
         if !failing.is_empty() {
             return Err(format!(
                 "not answering: {} (the log is Passenger's, in Apache's error_log)",
@@ -1644,16 +2258,310 @@ mod unix {
         }
         Ok(Outcome::Done(report.join("; ")))
     }
+    // ---------------------------------------------------------------
+    // uninstall.
+
+    /// The backups folders with a list of changes not undone yet, newest
+    /// first.
+    fn manifests(from: Option<PathBuf>) -> Result<Vec<PathBuf>, String> {
+        if let Some(folder) = from {
+            if !folder.join(MANIFEST).is_file() {
+                return Err(format!("{}: no {MANIFEST} in it", folder.display()));
+            }
+            return Ok(vec![folder]);
+        }
+        let Ok(entries) = fs::read_dir(sys(BACKUPS)) else {
+            return Ok(Vec::new());
+        };
+        let mut found: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.join(MANIFEST).is_file() && !p.join("uninstalled.txt").exists())
+            .collect();
+        // The folders are named by time, so the newest sorts last.
+        found.sort();
+        found.reverse();
+        Ok(found)
+    }
+
+    /// What undoing one line of a list of changes does, if it does
+    /// anything: kept things (folders, users) are only said.
+    fn undo_plan(folder: &Path, line: &str) -> Option<String> {
+        let (what, rest) = line.split_once(' ')?;
+        let said = match what {
+            "changed" => format!("put back {rest} from {}", folder.display()),
+            "created" => format!("take away {rest}"),
+            "app" => {
+                let (account, app) = rest.split_once(' ')?;
+                format!("unregister {account}'s Passenger application `{app}`")
+            }
+            "https" => {
+                let (account, domain) = rest.split_once(' ')?;
+                format!("turn Force HTTPS off for {domain} ({account})")
+            }
+            "acl" => format!("take nginx's user off {}'s access list", rest),
+            "unit" => format!("stop and disable {rest}"),
+            _ => return None,
+        };
+        Some(said)
+    }
+
+    /// Undoes one line; says which part of the server it touched.
+    fn undo(folder: &Path, line: &str, touched: &mut Touched) -> Result<(), String> {
+        let Some((what, rest)) = line.split_once(' ') else {
+            return Ok(());
+        };
+        let path = Path::new(rest);
+        match what {
+            "changed" => {
+                let kept = folder.join(path.strip_prefix("/").unwrap_or(path));
+                let meta = fs::metadata(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+                let text = fs::read(&kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+                let tmp = path.with_extension("wasp-new");
+                fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                chmod(&tmp, meta.mode() & 0o7777)?;
+                fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+                touched.path(path);
+            }
+            "created" => {
+                if path.is_file() {
+                    fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                touched.path(path);
+            }
+            "app" => {
+                let (account, app) = rest.split_once(' ').ok_or("a bad app line")?;
+                // Gone already (an uninstall run again): nothing to do.
+                if !passenger_apps(account)?
+                    .iter()
+                    .any(|(name, ..)| name == app)
+                {
+                    return Ok(());
+                }
+                let out = run(
+                    "uapi",
+                    &[
+                        &format!("--user={account}"),
+                        "PassengerApps",
+                        "unregister_application",
+                        &format!("name={app}"),
+                        "--output=json",
+                    ],
+                )?;
+                uapi_ok(&out)?;
+                touched.apache = true;
+            }
+            "https" => {
+                let (account, domain) = rest.split_once(' ').ok_or("a bad https line")?;
+                let out = run(
+                    "uapi",
+                    &[
+                        &format!("--user={account}"),
+                        "SSL",
+                        "toggle_ssl_redirect_for_domains",
+                        &format!("domains={domain}"),
+                        "state=0",
+                        "--output=json",
+                    ],
+                )?;
+                uapi_ok(&out)?;
+            }
+            "acl" => {
+                if path.exists() {
+                    run("setfacl", &["-x", "u:nobody", rest])?;
+                }
+            }
+            "unit" => {
+                // Stopped and disabled already (an uninstall run again) is
+                // done.
+                let on = run("systemctl", &["is-enabled", rest]).is_ok()
+                    || run("systemctl", &["is-active", rest]).is_ok();
+                if on {
+                    run("systemctl", &["disable", "--now", rest])?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The parts of the server an uninstall changed, reloaded once at the
+    /// end.
+    #[derive(Default)]
+    struct Touched {
+        apache: bool,
+        nginx: Vec<String>,
+        systemd: bool,
+    }
+
+    impl Touched {
+        fn path(&mut self, path: &Path) {
+            if path.starts_with(sys(USERDATA)) {
+                self.apache = true;
+            } else if let Ok(rest) = path.strip_prefix(sys(NGINX_USERS)) {
+                if let Some(account) = rest.iter().next() {
+                    let account = account.to_string_lossy().into_owned();
+                    if !self.nginx.contains(&account) {
+                        self.nginx.push(account);
+                    }
+                }
+            } else if path.starts_with(sys("/etc/systemd")) {
+                self.systemd = true;
+            }
+        }
+    }
+
+    /// `wasp uninstall [--from <backups folder>] [--yes] [--dry-run]`.
+    ///
+    /// # Errors
+    ///
+    /// What could not be undone; the rest is undone all the same.
+    pub fn uninstall(args: &[String]) -> Result<String, String> {
+        let mut from = None;
+        let (mut yes, mut dry) = (false, false);
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--from" => from = it.next().map(PathBuf::from),
+                "--yes" => yes = true,
+                "--dry-run" => dry = true,
+                _ => {
+                    return Err(
+                        "usage: wasp uninstall [--from <backups folder>] [--yes] [--dry-run]"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        if effective_uid() != 0 {
+            return Err(
+                "run it as root: it puts back the web server's or the service manager's files"
+                    .to_owned(),
+            );
+        }
+        let folders = manifests(from)?;
+        if folders.is_empty() {
+            return Ok(format!(
+                "nothing to undo: no install wrote down changes in {}",
+                sys(BACKUPS).display()
+            ));
+        }
+
+        // Every change, newest first: the last install's last change is
+        // undone first.
+        let mut todo: Vec<(PathBuf, String)> = Vec::new();
+        let mut kept: Vec<String> = Vec::new();
+        let mut data: Vec<PathBuf> = Vec::new();
+        for folder in &folders {
+            let text = fs::read_to_string(folder.join(MANIFEST)).map_err(|e| e.to_string())?;
+            for line in text.lines().rev() {
+                match line.split_once(' ') {
+                    Some(("folder", path)) => kept.push(format!("the folder {path}")),
+                    Some(("user", name)) => kept.push(format!("the user {name}")),
+                    Some(("data", path)) => {
+                        if !data.iter().any(|d| d == Path::new(path)) {
+                            data.push(PathBuf::from(path));
+                        }
+                    }
+                    _ => {
+                        if undo_plan(folder, line).is_some() {
+                            todo.push((folder.clone(), line.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+        for (folder, line) in &todo {
+            if let Some(said) = undo_plan(folder, line) {
+                println!("will      {said}");
+            }
+        }
+        for k in &kept {
+            println!("keep      {k}");
+        }
+        if dry {
+            return Ok(format!(
+                "dry run: {} change(s) to undo, nothing changed",
+                todo.len()
+            ));
+        }
+        if !go_ahead(yes)? {
+            return Ok("stopped: nothing changed".to_owned());
+        }
+
+        let mut touched = Touched::default();
+        let mut failed = Vec::new();
+        for (folder, line) in &todo {
+            let said = undo_plan(folder, line).unwrap_or_default();
+            match undo(folder, line, &mut touched) {
+                Ok(()) => println!("done      {said}"),
+                Err(e) => {
+                    println!("failed    {said}: {e}");
+                    failed.push(format!("{said}: {e}"));
+                }
+            }
+        }
+        if touched.systemd {
+            if let Err(e) = run("systemctl", &["daemon-reload"]) {
+                failed.push(e);
+            } else {
+                println!("done      systemd reloaded");
+            }
+        }
+        if touched.apache {
+            if let Err(e) = apache_rebuild() {
+                failed.push(e);
+            } else {
+                println!("done      Apache rebuilt and restarted");
+            }
+        }
+        for account in &touched.nginx {
+            if let Err(e) = nginx_reload(account) {
+                failed.push(e);
+            } else {
+                println!("done      nginx reloaded");
+            }
+        }
+        if !failed.is_empty() {
+            return Err(format!(
+                "not all of it was undone: {}. Fix that and run `wasp uninstall` again.",
+                failed.join("; ")
+            ));
+        }
+        for folder in &folders {
+            let _ = fs::write(folder.join("uninstalled.txt"), format!("{}\n", now_utc()));
+        }
+        for d in &data {
+            audit(d, "wasp_uninstalled", "");
+        }
+        let mut done = format!("uninstalled: {} change(s) undone", todo.len());
+        if !kept.is_empty() {
+            let _ = write!(
+                done,
+                ". Kept, with the data: {} (delete them yourself once you don't need them)",
+                kept.join(", ")
+            );
+        }
+        Ok(done)
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::unix::{config_from_example, nginx_include, passenger_include, userdata_value};
+    use super::unix::{
+        config_from_example, directives, nginx_include, passenger_include, userdata_value,
+    };
 
     #[test]
     fn the_example_config_gets_the_domains_and_the_admin() {
         let example = "[site]\n# CHANGE\nhosts = [\"example.com\"]\ntheme = \"t\"\n\n[auth]\nstore = \"nex\"\nadmin = \"you@example.com\"\n[chat]\nhosts = 1\n";
-        let out = config_from_example(example, &["a.test".into(), "b.a.test".into()], "me@a.test");
+        let out = config_from_example(
+            example,
+            &[
+                ("site", "hosts", r#"["a.test", "b.a.test"]"#.into()),
+                ("auth", "admin", r#""me@a.test""#.into()),
+            ],
+        );
         assert!(
             out.contains("hosts = [\"a.test\", \"b.a.test\"]\ntheme"),
             "{out}"
@@ -1662,6 +2570,37 @@ mod tests {
         assert!(
             out.contains("[chat]\nhosts = 1"),
             "only [site]'s hosts: {out}"
+        );
+    }
+
+    #[test]
+    fn a_key_or_a_section_the_example_lacks_is_added() {
+        let example =
+            "[site]\nhosts = [\"x\"]\n# theme = \"commented\"\n\n[gateway]\nworkers = 2\n";
+        let out = config_from_example(
+            example,
+            &[
+                ("site", "theme", r#""/opt/wasp/themes/default""#.into()),
+                ("gateway", "listen", r#""127.0.0.1:8080""#.into()),
+                ("nex", "path", r#""/var/lib/wasp/nex""#.into()),
+            ],
+        );
+        assert!(
+            out.starts_with("[site]\ntheme = \"/opt/wasp/themes/default\"\nhosts"),
+            "{out}"
+        );
+        assert!(out.contains("# theme = \"commented\""), "{out}");
+        assert!(
+            out.contains("[gateway]\nlisten = \"127.0.0.1:8080\"\nworkers = 2"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("\n[nex]\npath = \"/var/lib/wasp/nex\"\n"),
+            "{out}"
+        );
+        assert!(
+            wasp_core::suite::config::Config::from_text(&out).is_ok(),
+            "{out}"
         );
     }
 
@@ -1680,6 +2619,12 @@ mod tests {
             Some("/home/x/p")
         );
         assert!(passenger_include("acct", None).contains("PassengerMinInstances 1"));
+        assert_eq!(
+            directives(
+                "# by hand\n<IfModule mod_passenger.c>\n    PassengerMinInstances 1\n</IfModule>\n"
+            ),
+            directives(&passenger_include("acct", None))
+        );
         assert!(
             passenger_include("acct", Some("wasp"))
                 .contains("PassengerAppGroupName \"acct - wasp\"")

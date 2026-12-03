@@ -30,9 +30,34 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     let parent = std::os::unix::process::parent_id();
 
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--allow-root`, anywhere: the one way to run the site as root.
+    let allow_root = args.iter().any(|a| a == "--allow-root");
+    args.retain(|a| a != "--allow-root");
+
+    // The site and every command that opens its data run as the account
+    // that owns it, never as root: a file root makes there is one the site
+    // can't open again. install, upgrade, rollback and uninstall start as root and run
+    // wasp as the account; check opens nothing.
+    #[cfg(unix)]
+    if !allow_root
+        && !matches!(
+            args.first().map(String::as_str),
+            Some("install" | "upgrade" | "rollback" | "uninstall" | "check")
+        )
+        && wasp_core::suite::sys::process::is_elevated().unwrap_or(false)
+    {
+        let owner = owner_of_this_install();
+        eprintln!(
+            "wasp: not starting as root. Run it as {owner} (for example `runuser -u {owner} -- ./wasp ...`), or pass --allow-root if you mean it."
+        );
+        return ExitCode::from(REFUSED);
+    }
+    #[cfg(not(unix))]
+    let _ = allow_root;
+
     // `wasp restore <backup folder> <data folder>` needs no site: it runs
     // before anything boots, and exits.
-    let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("restore") {
         let (Some(from), Some(into)) = (args.get(1), args.get(2)) else {
@@ -51,8 +76,9 @@ fn main() -> ExitCode {
         };
     }
 
-    // `wasp install`, `wasp upgrade <bundle>`, `wasp rollback`: putting the
-    // site on a host and keeping it current (see `wasp::install`).
+    // `wasp install`, `wasp upgrade <bundle>`, `wasp rollback`, `wasp
+    // uninstall`: putting the site on a host, keeping it current, and taking
+    // it off again (see `wasp::install`).
     #[cfg(all(unix, feature = "store-nex"))]
     {
         let done = |r: Result<String, String>| match r {
@@ -69,6 +95,7 @@ fn main() -> ExitCode {
             Some("install") => return done(wasp::install::install(&args[1..])),
             Some("upgrade") => return done(wasp::install::upgrade(&args[1..])),
             Some("rollback") => return done(wasp::install::rollback(&args[1..])),
+            Some("uninstall") => return done(wasp::install::uninstall(&args[1..])),
             _ => {}
         }
     }
@@ -104,7 +131,7 @@ fn main() -> ExitCode {
             commands.extend(["password", "account", "restore"]);
         }
         if cfg!(all(unix, feature = "store-nex")) {
-            commands.extend(["install", "upgrade", "rollback"]);
+            commands.extend(["install", "upgrade", "rollback", "uninstall"]);
         }
         if !commands.contains(&first.as_str()) {
             eprintln!(
@@ -205,6 +232,13 @@ fn main() -> ExitCode {
             &password,
         ) {
             Ok(()) => {
+                keep_audit(
+                    &boot.foundation().config(),
+                    &data,
+                    "password_reset_by_operator",
+                    account,
+                    "",
+                );
                 println!("password set for {account}: every session it had is signed out");
                 ExitCode::SUCCESS
             }
@@ -237,6 +271,13 @@ fn main() -> ExitCode {
         let data = boot.foundation().paths().data().to_path_buf();
         return match wasp::change_email(&boot.foundation().config(), &data, account, new, realm) {
             Ok(done) => {
+                keep_audit(
+                    &boot.foundation().config(),
+                    &data,
+                    "email_changed",
+                    new,
+                    account,
+                );
                 println!("{done}");
                 ExitCode::SUCCESS
             }
@@ -350,6 +391,50 @@ fn close_database(nex: wasp::nex::NexDb) {
             "wasp: the database did not close: {held} handle(s) still held after the stop; the next start replays its log"
         ),
     }
+}
+
+/// An audit line for a change made on a stopped site, by this command.
+/// A line that can't be kept is said, not fatal: the change is made.
+#[cfg(feature = "store-nex")]
+fn keep_audit(
+    config: &wasp_core::suite::config::Config,
+    data: &std::path::Path,
+    action: &str,
+    account: &str,
+    detail: &str,
+) {
+    let file = wasp::audit::folder(config, data).join(wasp::events::AUDIT_FILE);
+    if let Err(why) = wasp::events::append_audit(&file, "command line", action, account, detail) {
+        eprintln!("wasp: the audit line was not kept: {why}");
+    }
+}
+
+/// The account that owns the folder this binary is in, by name when
+/// `/etc/passwd` has it: who the site should run as.
+#[cfg(unix)]
+fn owner_of_this_install() -> String {
+    use std::os::unix::fs::MetadataExt;
+    let Some(uid) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| std::fs::metadata(exe.parent()?).ok())
+        .map(|m| m.uid())
+    else {
+        return "the account that owns the site's folder".to_owned();
+    };
+    if uid == 0 {
+        // A systemd install: root owns the binary; the service runs as the
+        // unit's `User=`, wasp unless it was changed.
+        return "wasp".to_owned();
+    }
+    std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|l| {
+                let f: Vec<&str> = l.split(':').collect();
+                (f.len() > 2 && f[2] == uid.to_string()).then(|| f[0].to_owned())
+            })
+        })
+        .unwrap_or_else(|| format!("the account with uid {uid}"))
 }
 
 /// The exit code when the configuration names something that cannot be
