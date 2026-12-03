@@ -18,6 +18,8 @@ pub mod chat;
 #[doc(hidden)]
 pub mod cli;
 pub mod content;
+#[cfg(all(unix, feature = "store-nex"))]
+pub mod cpanel;
 pub mod events;
 pub mod hosts;
 pub mod import;

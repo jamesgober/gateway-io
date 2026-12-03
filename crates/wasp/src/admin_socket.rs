@@ -11,6 +11,7 @@
 //! | `op` | fields | does |
 //! |---|---|---|
 //! | `ping` | | answers that the site runs |
+//! | `status` | | the running process's numbers: a JSON object in the message (`version`, `uptime_s`, `memory`, `peak`, `per_minute`, `total`, `p50_ms`, `p99_ms`, `last_start`; a number the system doesn't give is left out) |
 //! | `password` | `account`, `password`, `realm`? | as `wasp password` |
 //! | `email` | `account`, `new`, `realm`? | gives the account a new email |
 //! | `account_add` | `account`, `password`, `name`?, `level`?, `realm`? | makes an account (`member` when no level is given) |
@@ -232,6 +233,9 @@ fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
     let op = text("op").unwrap_or_default();
     if op == "ping" {
         return (true, "wasp is running".to_owned());
+    }
+    if op == "status" {
+        return (true, status_line());
     }
     if !matches!(
         op,
@@ -455,6 +459,36 @@ pub fn add_request(
     }
 }
 
+/// The running process's numbers, as one JSON object (the `status` op).
+fn status_line() -> String {
+    let mut o = Obj::new().str("version", env!("CARGO_PKG_VERSION"));
+    let Some(s) = crate::status::snapshot() else {
+        return o.end();
+    };
+    o = o.num("uptime_s", s.uptime.as_secs());
+    for (k, v) in [
+        ("memory", s.memory),
+        ("peak", s.peak),
+        ("per_minute", s.per_minute),
+        ("total", s.total),
+    ] {
+        if let Some(v) = v {
+            o = o.num(k, v);
+        }
+    }
+    if let Some((p50, p99)) = s.times {
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        o = o.num("p50_ms", ms(p50)).num("p99_ms", ms(p99));
+    }
+    o.str("last_start", &s.last_start).end()
+}
+
+/// The request that asks the running site for its numbers.
+#[must_use]
+pub fn status_request() -> String {
+    Obj::new().str("op", "status").end()
+}
+
 /// The request that lists the accounts whose email holds `matching`.
 #[must_use]
 pub fn list_request(matching: &str, realm: Option<&str>) -> String {
@@ -501,6 +535,13 @@ mod tests {
         let v = json::parse(r#"{"op":"drop"}"#).expect("json");
         assert!(!answer(&[], &v).0);
         let v = json::parse(r#"{"op":"ping"}"#).expect("json");
+        let (ok, said) = answer(&[], &json::parse(&status_request()).expect("json"));
+        assert!(ok);
+        let numbers = json::parse(&said).expect("a JSON object");
+        assert_eq!(
+            numbers.get("version").and_then(Value::as_str),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
         assert!(answer(&[], &v).0);
         let v =
             json::parse(r#"{"op":"email","account":"a@b.test","new":"c@d.test"}"#).expect("json");

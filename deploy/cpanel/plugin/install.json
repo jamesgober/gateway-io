@@ -1,0 +1,15 @@
+[
+  {
+    "id": "wasp",
+    "name": "WASP",
+    "type": "link",
+    "group_id": "software",
+    "order": 1,
+    "uri": "wasp/index.live.cgi",
+    "icon": "wasp.svg",
+    "feature": "wasp",
+    "featuremanager": true,
+    "description": "WASP sites: status, restart, apps and the audit log",
+    "searchtext": "wasp web sites apps chat restart audit"
+  }
+]

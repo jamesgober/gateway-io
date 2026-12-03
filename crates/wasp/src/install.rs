@@ -357,7 +357,7 @@ pub(crate) mod unix {
     /// serves the domain on (a front end may refuse its other addresses,
     /// loopback too), else wherever the name resolves. The status, or 0
     /// when nothing answered.
-    fn status(name: &str, path: &str, extra: &[&str]) -> u16 {
+    pub(crate) fn status(name: &str, path: &str, extra: &[&str]) -> u16 {
         let resolve = served_on(name).map(|ip| format!("{name}:443:{ip}"));
         let url = format!("https://{name}{path}");
         let mut args = vec![
