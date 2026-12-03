@@ -156,6 +156,30 @@ pub trait ChatStore: Send + Sync + 'static {
     fn mentions_of(&self, account: u128) -> Result<Vec<(ConvId, u64, u64)>, StoreError>;
     /// Forgets the mentions of `account` in conversation `id`.
     fn clear_mentions(&self, account: u128, id: &ConvId) -> Result<(), StoreError>;
+    /// The thread under message `parent` of conversation `id`, when it has
+    /// one.
+    fn thread(&self, id: &ConvId, parent: u64) -> Result<Option<Thread>, StoreError>;
+    /// Keeps the thread under message `parent` of conversation `id`.
+    fn set_thread(&self, id: &ConvId, parent: u64, thread: &Thread) -> Result<(), StoreError>;
+    /// Notes reply `number` in the thread under `parent` as unread by
+    /// `account`; how many are unread there now.
+    fn add_thread_unread(
+        &self,
+        account: u128,
+        id: &ConvId,
+        parent: u64,
+        number: u64,
+    ) -> Result<u64, StoreError>;
+    /// The threads with replies `account` has not read: each one's
+    /// conversation, parent, how many and the last (at most 1,000).
+    fn thread_unread_of(&self, account: u128) -> Result<Vec<(ConvId, u64, u64, u64)>, StoreError>;
+    /// Forgets what `account` has not read in the thread under `parent`.
+    fn clear_thread_unread(
+        &self,
+        account: u128,
+        id: &ConvId,
+        parent: u64,
+    ) -> Result<(), StoreError>;
     /// Keeps a file sent in chat: its record, and `bytes` with it when the
     /// file has no blob (empty when it has). Ids are random and never
     /// reused.
@@ -214,6 +238,16 @@ pub struct MemoryChat {
     inner: Mutex<Inner>,
 }
 
+/// The replies under one message, and who follows them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Thread {
+    /// The replies' numbers, in order.
+    pub replies: Vec<u64>,
+    /// Who hears of each reply: the parent's author, whoever replied, and
+    /// whoever opened the thread (until they stop following it).
+    pub followers: Vec<u128>,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     conversations: HashMap<ConvId, Conversation>,
@@ -229,6 +263,8 @@ struct Inner {
     invites: BTreeSet<(u128, ConvId)>,
     rooms: HashMap<ConvId, Room>,
     mentions: BTreeMap<(u128, ConvId), (u64, u64)>,
+    threads: HashMap<(ConvId, u64), Thread>,
+    thread_unread: BTreeMap<(u128, ConvId, u64), (u64, u64)>,
     files: HashMap<u128, (ChatFile, Vec<u8>)>,
     files_used: HashMap<u128, u64>,
     blob_refs: HashMap<BlobId, u64>,
@@ -514,6 +550,57 @@ impl ChatStore for MemoryChat {
         Ok(())
     }
 
+    fn thread(&self, id: &ConvId, parent: u64) -> Result<Option<Thread>, StoreError> {
+        Ok(self.with(|i| i.threads.get(&(*id, parent)).cloned()))
+    }
+
+    fn set_thread(&self, id: &ConvId, parent: u64, thread: &Thread) -> Result<(), StoreError> {
+        self.with(|i| {
+            i.threads.insert((*id, parent), thread.clone());
+        });
+        Ok(())
+    }
+
+    fn add_thread_unread(
+        &self,
+        account: u128,
+        id: &ConvId,
+        parent: u64,
+        number: u64,
+    ) -> Result<u64, StoreError> {
+        Ok(self.with(|i| {
+            let t = i
+                .thread_unread
+                .entry((account, *id, parent))
+                .or_insert((0, 0));
+            t.0 += 1;
+            t.1 = t.1.max(number);
+            t.0
+        }))
+    }
+
+    fn thread_unread_of(&self, account: u128) -> Result<Vec<(ConvId, u64, u64, u64)>, StoreError> {
+        Ok(self.with(|i| {
+            i.thread_unread
+                .range((account, ConvId([0; 16]), 0)..=(account, ConvId([0xff; 16]), u64::MAX))
+                .map(|((_, id, p), (n, last))| (*id, *p, *n, *last))
+                .take(1000)
+                .collect()
+        }))
+    }
+
+    fn clear_thread_unread(
+        &self,
+        account: u128,
+        id: &ConvId,
+        parent: u64,
+    ) -> Result<(), StoreError> {
+        self.with(|i| {
+            i.thread_unread.remove(&(account, *id, parent));
+        });
+        Ok(())
+    }
+
     fn put_file(&self, file: &ChatFile, bytes: &[u8]) -> Result<(), StoreError> {
         self.with(|i| {
             i.files.insert(file.id, (file.clone(), bytes.to_vec()));
@@ -596,6 +683,9 @@ impl ChatStore for MemoryChat {
                     i.messages.remove(id);
                 }
             }
+            // A thread goes with its parent.
+            i.threads
+                .retain(|(c, p), _| c != id || *p < from || *p > to);
         });
         Ok(())
     }

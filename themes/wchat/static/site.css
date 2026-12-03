@@ -335,6 +335,41 @@ form.edit button { padding: 0.2rem 0.8rem; font-size: 0.85rem; }
 .classic [data-c="10"] { color: var(--c10); }
 .classic .online [data-c] { font-weight: 600; }
 
+/* Threads: replies to one message, beside the conversation on a wide
+   screen and over the whole screen on a phone. */
+.thread {
+  flex: none; width: min(26rem, 42vw); min-height: 0; display: flex; flex-direction: column;
+  border-left: 1px solid var(--line); background: var(--panel);
+}
+.thread[hidden] { display: none; }
+.thread-head {
+  flex: none; display: flex; align-items: center; gap: 0.5rem;
+  padding: 0.55rem max(0.9rem, env(safe-area-inset-right)) 0.55rem 0.9rem;
+  border-bottom: 1px solid var(--line);
+}
+.thread-head h2 { margin: 0 auto 0 0; font-size: 1rem; }
+.thread-head button {
+  padding: 0.25em 0.7em; font-size: 0.85rem; font-weight: 600;
+  background: transparent; color: var(--text); border: 1px solid var(--line);
+}
+.thread-head button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.thread-parent { border-bottom: 1px solid var(--line); padding-bottom: 0.35rem; margin-bottom: 0.35rem; }
+.replies-link {
+  display: inline-flex; align-items: center; gap: 0.4rem; justify-self: start; grid-column: 2 / -1;
+  margin: 0.2rem 0 0.1rem; padding: 0.1rem 0.55rem; font-size: 0.8rem; font-weight: 600;
+  background: transparent; color: var(--accent); border: 1px solid var(--line); border-radius: 6px;
+}
+.replies-link time { font-weight: 400; color: var(--muted); }
+.in-thread { margin-left: 0.4rem; padding: 0; background: none; border: 0; color: var(--accent); font-size: 0.75rem; }
+#chat:not(.classic) #messages > .msg.reply { display: none; }
+@media (max-width: 760px) {
+  .thread {
+    position: fixed; left: 0; right: 0; top: var(--app-top, 0); height: var(--app-h, 100dvh);
+    width: auto; z-index: 6; border-left: 0;
+  }
+  .thread-head { padding-top: max(0.55rem, env(safe-area-inset-top)); }
+}
+
 /* The layout switch, under who is online. */
 .layout { display: flex; align-items: center; gap: 0.35rem; margin-top: 1.5rem; font-size: 0.85rem; }
 .layout-label { color: var(--muted); margin-right: 0.2rem; }
