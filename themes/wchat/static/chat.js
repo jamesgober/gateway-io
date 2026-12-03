@@ -1,6 +1,7 @@
 // The chatroom: one WebSocket to the messenger, one room the site keeps
-// (its name is the page's data-lobby, its owner the site itself). Everything
-// a person wrote goes on the page as text, never as markup.
+// (its name is the page's data-lobby, its owner the site itself), and
+// private messages with anyone in it. Everything a person wrote goes on the
+// page as text, never as markup.
 'use strict';
 (function () {
   const root = document.getElementById('chat');
@@ -21,6 +22,9 @@
   const people = $('people');
   const scrim = $('scrim');
   const switches = [...document.querySelectorAll('.layout [data-layout]')];
+  const convs = $('convs');
+  const title = $('room-name');
+  const total = $('unread-total');
 
   const LOBBY = root.dataset.lobby;
   const SITE = '0'.repeat(32);
@@ -31,7 +35,10 @@
 
   let ws = null;
   let me = '';
-  let room = null;
+  let room = null; // the chatroom, once entered
+  let view = null; // the conversation on screen: the chatroom or a private one
+  let roomUnread = 0;
+  const dms = new Map(); // conversation -> { other, unread, at, last }
   let more = null; // where older messages start, or null at the start
   let loadingOlder = false;
   let retry = 0;
@@ -42,7 +49,7 @@
   const asked = new Set();
   const present = new Set();
   const shown = new Map(); // number -> li
-  const pending = new Map(); // nonce -> { li, text, sent }
+  const pending = new Map(); // nonce -> { li, text, sent, conv }
   const early = new Map(); // number -> my message pushed before its `sent`
 
   const say = (t, kind) => { conn.textContent = t; conn.className = 'conn ' + (kind || ''); };
@@ -66,6 +73,8 @@
       el.textContent = nameOf(el.dataset.account) + (el.dataset.you ? ' (you)' : '');
     });
     drawPeople();
+    drawConvs();
+    heading();
   }
 
   // Every name has its own color, picked from the account, so it stays the
@@ -160,7 +169,7 @@
   function seen() { unseen = 0; pill.hidden = true; }
   log.addEventListener('scroll', () => {
     if (atBottom()) seen();
-    if (log.scrollTop < 40 && more !== null && !loadingOlder && room) loadOlder();
+    if (log.scrollTop < 40 && more !== null && !loadingOlder && view) loadOlder();
   }, { passive: true });
   pill.addEventListener('click', () => { toBottom(true); seen(); });
 
@@ -200,7 +209,7 @@
     let first = null;
     let fresh = 0;
     for (const m of messages) {
-      if (m.conversation !== room || shown.has(m.number)) continue;
+      if (m.conversation !== view || shown.has(m.number)) continue;
       const li = item(m);
       shown.set(m.number, li);
       const after = [...list.children].find((x) => !x.dataset.number || Number(x.dataset.number) > m.number);
@@ -210,6 +219,7 @@
     }
     if (!first) return;
     regroup(first.previousElementSibling || first);
+    markRead();
     want(messages.map((m) => m.author));
     if (how === 'older') {
       log.scrollTop = top + (log.scrollHeight - before);
@@ -223,9 +233,9 @@
   }
 
   function loadOlder() {
-    if (more === null || !room) return;
+    if (more === null || !view) return;
     loadingOlder = true;
-    send({ op: 'history', conversation: room, before: more, limit: PAGE });
+    send({ op: 'history', conversation: view, before: more, limit: PAGE });
   }
   older.addEventListener('click', loadOlder);
   function edge() {
@@ -242,33 +252,134 @@
       const dot = document.createElement('span');
       dot.className = 'dot';
       const n = document.createElement('span');
+      n.className = 'label';
       n.dataset.account = a;
       if (a === me) n.dataset.you = '1';
       paint(n, a);
       n.textContent = nameOf(a) + (a === me ? ' (you)' : '');
-      li.append(dot, n);
+      if (a === me) {
+        li.append(dot, n);
+      } else {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.title = 'Message ' + nameOf(a);
+        b.append(dot, n);
+        b.addEventListener('click', () => talkTo(a));
+        li.appendChild(b);
+      }
       online.appendChild(li);
     }
     counts.forEach((c) => { c.textContent = String(present.size); });
   }
 
+  // Private messages: one conversation for any two people. A name in the
+  // online list opens it; the list above it shows each one, with how many
+  // messages are unread.
+  function talkTo(a) {
+    for (const [id, d] of dms) if (d.other === a) { show(id); return; }
+    send({ op: 'open', with: a });
+  }
+  function known(id, other, unread, at, last) {
+    const d = dms.get(id) || { other, unread: 0, at: 0, last: 0 };
+    if (other) d.other = other;
+    if (unread !== undefined) d.unread = unread;
+    if (at) d.at = Math.max(d.at, at);
+    if (last) d.last = Math.max(d.last, last);
+    dms.set(id, d);
+    want([d.other]);
+    return d;
+  }
+  function convButton(id, label, unread, account) {
+    const li = document.createElement('li');
+    const b = document.createElement('button');
+    b.type = 'button';
+    if (id === view) b.setAttribute('aria-current', 'true');
+    if (unread) b.classList.add('has-unread');
+    const l = document.createElement('span');
+    l.className = 'label';
+    if (account) { l.dataset.account = account; paint(l, account); l.textContent = nameOf(account); } else { l.textContent = label; }
+    b.appendChild(l);
+    if (unread) {
+      const c = document.createElement('span');
+      c.className = 'count unread';
+      c.textContent = unread > 99 ? '99+' : String(unread);
+      b.appendChild(c);
+    }
+    b.addEventListener('click', () => show(id));
+    li.appendChild(b);
+    return li;
+  }
+  function drawConvs() {
+    convs.textContent = '';
+    if (room) convs.appendChild(convButton(room, '# ' + LOBBY, roomUnread));
+    const sorted = [...dms].sort((x, y) => y[1].at - x[1].at);
+    let sum = 0;
+    for (const [id, d] of sorted) {
+      convs.appendChild(convButton(id, '', d.unread, d.other));
+      sum += d.unread;
+    }
+    // On a phone the list is in the drawer: the button says what's unread.
+    sum += roomUnread;
+    total.hidden = sum === 0;
+    total.textContent = sum > 99 ? '99+' : String(sum);
+    total.title = sum === 1 ? '1 unread message' : sum + ' unread messages';
+  }
+  // The heading, the start line and the box's hint say where you are.
+  function heading() {
+    const d = dms.get(view);
+    const label = d ? nameOf(d.other) : '# ' + LOBBY;
+    title.textContent = d ? '@ ' + label : label;
+    start.textContent = d ? 'This is the start of your conversation with ' + label + '.' : 'This is the start of the chatroom.';
+    text.placeholder = d ? 'Message ' + label : 'Message the chatroom';
+    document.title = (d ? label : LOBBY) + ' | ' + document.title.split(' | ').slice(-1)[0];
+  }
+  // Puts `id` on screen: its history from the server, read up to its end.
+  function show(id) {
+    drawer(false);
+    if (!id || id === view) return;
+    view = id;
+    list.textContent = '';
+    shown.clear();
+    early.clear();
+    more = null;
+    loadingOlder = false;
+    seen();
+    older.hidden = true;
+    start.hidden = true;
+    if (id === room) roomUnread = 0;
+    const d = dms.get(id);
+    if (d) d.unread = 0;
+    heading();
+    drawConvs();
+    send({ op: 'history', conversation: id, limit: PAGE });
+    for (const [nonce, p] of pending) if (p.conv === id && !p.sent && !p.li.classList.contains('failed')) push(nonce);
+    if (!touch) text.focus();
+  }
+  // Tells the server how far you've read a private conversation.
+  function markRead() {
+    const d = dms.get(view);
+    if (!d || document.hidden || !list.lastElementChild) return;
+    const n = Number(list.lastElementChild.dataset.number || 0);
+    if (n > 0 && n > (d.read || 0)) { d.read = n; send({ op: 'read', conversation: view, number: n }); }
+  }
+
   // Sending: on the page at once, confirmed when the server numbers it.
   function post(t, nonce) {
-    const m = { conversation: room, number: 0, author: me, at: Date.now(), body: spansOf(t) };
+    const m = { conversation: view, number: 0, author: me, at: Date.now(), body: spansOf(t) };
     const li = item(m);
     li.classList.add('pending');
     li.dataset.nonce = nonce;
     list.appendChild(li);
     group(li);
-    pending.set(nonce, { li, text: t, sent: false });
+    pending.set(nonce, { li, text: t, sent: false, conv: view });
     toBottom(true);
     seen();
     push(nonce);
   }
   function push(nonce) {
     const p = pending.get(nonce);
-    if (!p || !room) return;
-    p.sent = send({ op: 'send', conversation: room, body: spansOf(p.text), nonce });
+    if (!p || !p.conv || !room) return;
+    p.sent = send({ op: 'send', conversation: p.conv, body: spansOf(p.text), nonce });
   }
   function failed(nonce, why) {
     const p = pending.get(nonce);
@@ -305,7 +416,7 @@
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     const t = text.value.replace(/\s+$/, '');
-    if (!t.trim()) return;
+    if (!t.trim() || !view) return;
     counter += 1;
     post(t, 'n' + Date.now().toString(36) + counter);
     text.value = '';
@@ -338,6 +449,7 @@
   toggle.addEventListener('click', () => drawer(!people.classList.contains('open')));
   scrim.addEventListener('click', () => drawer(false));
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') drawer(false); });
+  document.addEventListener('visibilitychange', markRead);
 
   // The page is as tall as what is visible, so the box stays above an
   // on-screen keyboard.
@@ -395,8 +507,22 @@
           me = f.me;
           want([me]);
         }
+        for (const c of f.items || []) {
+          if (c.kind !== 'direct' || !Array.isArray(c.members)) continue;
+          const other = c.members.find((x) => x !== me) || me;
+          const d = known(c.id, other, c.id === view ? 0 : c.unread || 0, c.at, c.last);
+          d.read = c.read || 0;
+        }
+        drawConvs();
         if (!room) send({ op: 'rooms' });
         break;
+      case 'conversation': {
+        if (!Array.isArray(f.members)) break;
+        const other = f.members.find((x) => x !== me) || me;
+        known(f.id, other, 0);
+        show(f.id);
+        break;
+      }
       case 'rooms': {
         const items = f.items || [];
         const r = items.find((x) => x.name === LOBBY && x.owner === SITE) || items.find((x) => x.name === LOBBY);
@@ -409,11 +535,14 @@
         retry = 0;
         say('Live', 'ok');
         send({ op: 'who', room });
-        send({ op: 'history', conversation: room, limit: PAGE });
+        if (!view) view = room;
+        heading();
+        drawConvs();
+        send({ op: 'history', conversation: view, limit: PAGE });
         for (const [nonce, p] of pending) if (!p.sent && !p.li.classList.contains('failed')) push(nonce);
         break;
       case 'history': {
-        if (f.conversation !== room) break;
+        if (f.conversation !== view) break;
         const firstLoad = shown.size === 0;
         const how = loadingOlder ? 'older' : firstLoad ? 'first' : 'catch-up';
         if (how === 'older' || firstLoad) more = f.more === undefined ? null : f.more;
@@ -424,7 +553,22 @@
       }
       case 'message': {
         const m = f.message;
-        if (!m || m.conversation !== room || shown.has(m.number)) break;
+        if (!m) break;
+        if (m.conversation !== view) {
+          // Somewhere else: counted, for the list.
+          if (m.author === me) {
+            if (dms.has(m.conversation)) known(m.conversation, undefined, undefined, m.at, m.number);
+          } else if (m.conversation === room) {
+            roomUnread += 1;
+          } else if (!m.group) {
+            const d = known(m.conversation, dms.has(m.conversation) ? undefined : m.author, undefined, m.at, m.number);
+            d.unread += 1;
+          }
+          drawConvs();
+          break;
+        }
+        if (dms.has(m.conversation)) known(m.conversation, undefined, undefined, m.at, m.number);
+        if (shown.has(m.number)) break;
         if (m.author === me && [...pending.values()].some((p) => p.sent)) {
           // Mine, here before the server's `sent`: wait for that a moment.
           early.set(m.number, m);
@@ -462,6 +606,11 @@
         rename();
         break;
       case 'error':
+        if (f.code === 'chat.cannot_write' && !f.nonce) {
+          say('You can’t message them', 'wait');
+          setTimeout(() => { if (room) say('Live', 'ok'); }, 3000);
+          break;
+        }
         if (f.nonce && pending.has(f.nonce)) {
           if (f.code === 'chat.slow_down' && f.retry_ms) {
             const n = f.nonce;

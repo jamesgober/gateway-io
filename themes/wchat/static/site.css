@@ -162,6 +162,22 @@ body.room { overflow: hidden; overscroll-behavior: none; }
 .online { list-style: none; margin: 0; padding: 0; }
 .online li { display: flex; align-items: center; gap: 0.5rem; padding: 0.25rem 0; min-width: 0; }
 .online li span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Conversations: the chatroom, then private messages, newest first. */
+.convs { list-style: none; margin: 0 0 1.25rem; padding: 0; }
+.convs button, .online button {
+  display: flex; align-items: center; gap: 0.5rem; min-width: 0;
+  padding: 0.3rem 0.45rem; margin: 0 -0.45rem; width: calc(100% + 0.9rem);
+  background: transparent; color: var(--text); border: 0; border-radius: 6px;
+  font: inherit; text-align: left; cursor: pointer;
+}
+.convs button:hover, .online button:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.convs button[aria-current="true"] { background: color-mix(in srgb, var(--accent) 20%, transparent); font-weight: 700; }
+.convs .label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.convs .has-unread .label { font-weight: 700; }
+.count.unread { background: var(--bad); margin-left: 0.3em; }
+.online button { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+.online button .label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hint { margin: 0.5rem 0 0; font-size: 0.8rem; color: var(--muted); }
 .drawer-links { margin-top: 1.5rem; font-size: 0.9rem; }
 @media (min-width: 761px) { .drawer-links { display: none; } }
 .dot { flex: none; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--ok); }
