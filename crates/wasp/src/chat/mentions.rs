@@ -89,8 +89,7 @@ impl Chat {
             .into_iter()
             .filter(|a| {
                 let rank = if self.directory.is_admin(*a) { 2 } else { 0 };
-                (present.contains(a) || r.may_enter(*a, rank, now))
-                    && !self.blocks_of(*a).contains(&m.author)
+                (present.contains(a) || r.may_enter(*a, rank, now)) && !self.shuts_out(*a, m.author)
             })
             .collect();
         if told.is_empty() {
@@ -159,7 +158,7 @@ impl Chat {
             *a != m.author
                 && !named.contains(a)
                 && (present.contains(a) || r.may_enter(*a, rank, now))
-                && !self.blocks_of(*a).contains(&m.author)
+                && !self.shuts_out(*a, m.author)
         });
         if told.is_empty() {
             return;

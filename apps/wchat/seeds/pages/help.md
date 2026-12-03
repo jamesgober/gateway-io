@@ -7,9 +7,11 @@ Your messages. In an empty box, the up arrow edits your last message; Esc leaves
 
 Mentions. Type @ and the first letters of a name, then pick the person from the list (arrow keys and Enter, or Tab). They get an alert. A room's keepers can write @here to call everyone in the room.
 
-Rooms. The rooms list shows the rooms you are in, with the number of new messages beside each. Browse rooms finds others to join, and Make a room starts your own, public or private. Leave takes you out of a room. Opening a room with new messages puts a New line above the first one, and a button jumps up to it.
+Rooms. The rooms list shows the rooms you are in, with the number of new messages beside each. Browse rooms finds others to join, and Make a room starts your own, public or private. Leave takes you out of a room. Opening a room with new messages puts a New line above the first one, and a button jumps up to it. In a private room, Invite lets its keepers add people by name or make an invite link. A link runs out after the time you pick and, if you like, after a number of uses, and you can take it back. Anyone signed in who opens it joins the room.
 
 Private messages. Click a name in the Online list to see their profile and write to them. Only the two of you can read it.
+
+Mute and block. On someone's profile, Mute for me folds their messages in rooms away and stops their alerts, for you alone. They are not told and can still message you; click Muted. Show to read one. Block goes further: you no longer see what they write, and they cannot message you.
 
 Replies and reactions. Reply opens a thread under a message, so a side talk doesn't crowd the room. React puts a small emoji on a message; click it again to take it off.
 

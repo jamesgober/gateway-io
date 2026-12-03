@@ -111,6 +111,7 @@
 <button type="button" id="profile-ban" class="danger">Ban from the room</button>
 </p>
 <p id="profile-own" class="actions" hidden>
+<button type="button" id="profile-hush" class="quiet" title="Their messages in rooms fold away and set off no alerts, for you alone">Mute for me</button>
 <button type="button" id="profile-block" class="quiet">Block</button>
 <button type="button" id="profile-report" class="quiet">Report</button>
 <button type="button" id="profile-site-ban" class="danger" hidden>Ban from the site</button>
@@ -142,6 +143,15 @@
 <h3>In the chatroom now</h3>
 <ul id="invite-here" class="invite-list"></ul>
 <p class="hint">You can also invite someone from their profile: click their name.</p>
+<h3>Invite links</h3>
+<div class="link-make">
+<label>Lasts <select id="link-hours"><option value="1">1 hour</option><option value="24" selected>1 day</option><option value="168">7 days</option><option value="720">30 days</option></select></label>
+<label>Works <select id="link-uses"><option value="1">once</option><option value="5">5 times</option><option value="25">25 times</option><option value="0" selected>any number of times</option></select></label>
+<button type="button" id="link-make">Make a link</button>
+</div>
+<p id="link-new" class="link-new" hidden><input id="link-url" type="text" readonly aria-label="The new invite link"> <button type="button" id="link-copy">Copy</button></p>
+<p class="hint">Anyone signed in who opens a link goes on the list. A link shows only once, so copy it now. Take one back any time.</p>
+<ul id="link-list" class="invite-list"></ul>
 </dialog>
 <aside id="people" class="people" aria-label="Conversations and who is online">
 <div id="invites-box" hidden>

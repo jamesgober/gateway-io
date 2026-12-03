@@ -110,6 +110,33 @@ impl Hold {
     }
 }
 
+/// A link that lets whoever holds it onto a private room's list. The room
+/// keeps only a hash of its token; a link always runs out, by time and,
+/// when it has a limit, by uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InviteLink {
+    /// Its id, for the list and for taking it back.
+    pub id: u64,
+    /// SHA-256 of its token.
+    pub hash: [u8; 32],
+    /// Who made it.
+    pub by: u128,
+    /// When it was made, ms since 1970.
+    pub made_ms: u64,
+    /// When it runs out, ms since 1970.
+    pub until_ms: u64,
+    /// How many times it may be used; 0 for any number.
+    pub uses: u64,
+    /// How many times it was used.
+    pub used: u64,
+}
+
+impl InviteLink {
+    pub(super) fn open(&self, now: u64) -> bool {
+        self.until_ms > now && (self.uses == 0 || self.used < self.uses)
+    }
+}
+
 /// A room's record: its rules, its moderators, and who it holds out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Room {
@@ -149,6 +176,8 @@ pub struct Room {
     pub about: String,
     /// Its pinned messages, by number, the latest pinned last.
     pub pins: Vec<u64>,
+    /// Its invite links that still work, the newest last.
+    pub links: Vec<InviteLink>,
 }
 
 impl Room {
@@ -177,9 +206,10 @@ impl Room {
             .map(|m| m.until_ms)
     }
 
-    fn drop_lapsed(&mut self, now: u64) {
+    pub(super) fn drop_lapsed(&mut self, now: u64) {
         self.bans.retain(|b| b.on(now));
         self.mutes.retain(|m| m.on(now));
+        self.links.retain(|l| l.open(now));
     }
 
     /// The record as the stores keep it.
@@ -211,6 +241,21 @@ impl Room {
             .raw("mutes", &holds(&self.mutes))
             .str("about", &self.about)
             .raw("pins", &list(self.pins.iter().map(u64::to_string)))
+            .raw(
+                "links",
+                &list(self.links.iter().map(|l| {
+                    format!(
+                        "[\"{:016x}\",\"{}\",\"{}\",{},{},{},{}]",
+                        l.id,
+                        bytes_hex(&l.hash),
+                        hex(l.by),
+                        l.made_ms,
+                        l.until_ms,
+                        l.uses,
+                        l.used
+                    )
+                })),
+            )
             .end()
     }
 
@@ -262,15 +307,51 @@ impl Room {
                 .collect::<Option<_>>()?,
             bans: holds("bans")?,
             mutes: holds("mutes")?,
-            // Both came later: a record from before has none.
+            // These came later: a record from before has none.
             about: text("about").unwrap_or_default(),
             pins: v
                 .get("pins")
                 .and_then(Value::as_arr)
                 .map(|p| p.iter().filter_map(num).collect())
                 .unwrap_or_default(),
+            links: match v.get("links") {
+                None => Vec::new(),
+                Some(l) => l
+                    .as_arr()?
+                    .iter()
+                    .map(|l| {
+                        let l = l.as_arr()?;
+                        Some(InviteLink {
+                            id: u64::from_str_radix(l.first()?.as_str()?, 16).ok()?,
+                            hash: hash_of(l.get(1)?.as_str()?)?,
+                            by: id(l.get(2)?)?,
+                            made_ms: num(l.get(3)?)?,
+                            until_ms: num(l.get(4)?)?,
+                            uses: num(l.get(5)?)?,
+                            used: num(l.get(6)?)?,
+                        })
+                    })
+                    .collect::<Option<_>>()?,
+            },
         })
     }
+}
+
+/// Bytes as lower-case hex.
+pub(super) fn bytes_hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A SHA-256 hash from its 64 hex digits.
+fn hash_of(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 /// A word for a filter: one word, 1 to 64 characters, no spaces, lower
@@ -502,7 +583,7 @@ impl super::Chat {
     }
 
     /// Keeps room `id`'s record; nothing is written when it did not change.
-    fn keep_room(&self, id: &ConvId, r: Room) -> Result<Arc<Room>, String> {
+    pub(super) fn keep_room(&self, id: &ConvId, r: Room) -> Result<Arc<Room>, String> {
         if let Some(old) = self.room(id)?
             && *old == r
         {
@@ -565,6 +646,7 @@ impl super::Chat {
                 mutes: Vec::new(),
                 about: String::new(),
                 pins: Vec::new(),
+                links: Vec::new(),
             },
         )?;
         Ok(id)
@@ -826,7 +908,9 @@ impl ChatConn {
             "room_uninvite" => self.room_list(v, false),
             "delete_room" => self.delete_room(v),
             "ban_account" => self.ban_account(v),
-            _ => Err(error("chat.bad_op", "There is no such op.", None)),
+            _ => self
+                .link_op(op, v)
+                .unwrap_or_else(|| Err(error("chat.bad_op", "There is no such op.", None))),
         }
     }
 
@@ -1073,6 +1157,7 @@ impl ChatConn {
                 mutes: Vec::new(),
                 about,
                 pins: Vec::new(),
+                links: Vec::new(),
             },
         )?;
         usage.started += 1;
@@ -1981,8 +2066,23 @@ mod tests {
             }],
             about: "All about \"hi\"".to_owned(),
             pins: vec![3, 7],
+            links: vec![InviteLink {
+                id: 0xab,
+                hash: [7; 32],
+                by: 2,
+                made_ms: 10,
+                until_ms: 99,
+                uses: 1,
+                used: 0,
+            }],
         };
-        assert_eq!(Room::from_json(&r.to_json()), Some(r));
+        assert_eq!(Room::from_json(&r.to_json()), Some(r.clone()));
+        // A record from before links reads with none.
+        let old = r.to_json();
+        let cut = old.find(",\"links\"").expect("links");
+        let old = format!("{}}}", &old[..cut]);
+        let read = Room::from_json(&old).expect("old record");
+        assert!(read.links.is_empty() && read.pins == r.pins, "{old}");
         let words = vec!["darn".to_owned()];
         assert!(filtered("well, DARN it", &HashSet::new(), &words));
         assert!(!filtered("darning socks", &HashSet::new(), &words));
