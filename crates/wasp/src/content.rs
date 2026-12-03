@@ -1239,7 +1239,7 @@ impl Manifest {
 
     /// A draft that passed validation, prepared: the body escaped and split
     /// into paragraphs, the URL made for this site's base.
-    fn prepare(&self, draft: &Draft<'_>) -> Entry {
+    pub(crate) fn prepare(&self, draft: &Draft<'_>) -> Entry {
         // A browser sends a textarea's line breaks as CRLF.
         let text = unix_newlines(draft.body);
         let mut body = String::with_capacity(text.len() + 32);

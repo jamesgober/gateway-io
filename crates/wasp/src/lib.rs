@@ -1358,7 +1358,12 @@ fn wire_with(
             && let Some(seeds) = &x.seeds
         {
             let marker = data_dir.join("apps").join(format!("{}.seeded", x.name));
-            let report = import::seed(&mut manifest, seeds, &marker)
+            // The version before an upgrade sits beside it, as `<app>.previous`.
+            let previous = seeds.parent().and_then(|app| {
+                let name = app.file_name()?.to_string_lossy();
+                Some(app.with_file_name(format!("{name}.previous")).join("seeds"))
+            });
+            let report = import::seed(&mut manifest, seeds, previous.as_deref(), &marker)
                 .map_err(|e| format!("host.{}.seeds: {e}", x.name))?;
             if !report.saved.is_empty() {
                 notices.push(format!(
@@ -1367,6 +1372,34 @@ fn wire_with(
                     report.saved.join(", ")
                 ));
             }
+            if !report.updated.is_empty() {
+                notices.push(format!(
+                    "host.{}: brought up to the app's version: {}",
+                    x.name,
+                    report.updated.join(", ")
+                ));
+            }
+            if !report.kept.is_empty() {
+                notices.push(format!(
+                    "host.{}: kept your edited pages (the app has a new version of them): {}",
+                    x.name,
+                    report.kept.join(", ")
+                ));
+            }
+            // What `wasp app upgrade` shows after its restart.
+            let mut lines = String::new();
+            for slug in &report.updated {
+                lines.push_str(&format!("updated {slug}\n"));
+            }
+            for slug in &report.kept {
+                lines.push_str(&format!("kept {slug}\n"));
+            }
+            let _ = std::fs::write(
+                data_dir
+                    .join("apps")
+                    .join(format!("{}.seed-report", x.name)),
+                lines,
+            );
             for (file, why) in &report.refused {
                 notices.push(format!("host.{}: seed {file} refused: {why}", x.name));
             }

@@ -131,12 +131,33 @@ sed -i '/^# >>> app wchat/,/^# <<< app wchat/ s/^register = true/register = fals
 check "operator's value kept" 'sed -n "/^# >>> app wchat/,/^# <<< app wchat/p" "$CONF" | grep -qx "register = false"'
 check "migration applied" '! sed -n "/^# >>> app wchat/,/^# <<< app wchat/p" "$CONF" | grep -q "^avatar"'
 check "version in the block" 'grep -q "^# >>> app wchat wchat 1.1.0:" "$CONF"'
-check "seeded once" '[ "$(grep -cx "pages/welcome" "$R/var/lib/wasp/apps/wchat.seeded")" = 1 ] && [ "$(grep -cx "pages/help" "$R/var/lib/wasp/apps/wchat.seeded")" = 1 ]'
+check "seeded once" '[ "$(grep -c "^pages/welcome " "$R/var/lib/wasp/apps/wchat.seeded")" = 1 ] && [ "$(grep -c "^pages/help " "$R/var/lib/wasp/apps/wchat.seeded")" = 1 ]'
 check "sign-up closed" '[ "$(code chat.a.test /register)" = 404 ]'
 check "previous kept" '[ -f "$R/opt/wasp/apps/wchat.previous/manifest" ]'
 check "audit: app_upgraded" 'grep -q "\"action\":\"app_upgraded\"" "$R/var/lib/wasp/audit.log"'
 "${app[@]}" upgrade "$T/out/wchat-1.1.0.wasp" 2>&1 | tail -1; want 78 "${PIPESTATUS[0]}"
 "${app[@]}" upgrade "$B1" 2>&1 | tail -1; want 78 "${PIPESTATUS[0]}"
+
+echo "== upgrade to 1.2.0: an untouched page follows the app, an edited one is kept"
+# The admin edits Welcome through the editor; Help is left alone.
+site() { SITE_PASSWORD="$PW" SITE_SCHEME=https python3 "$REPO/dev/ci/site.py" "http://chat.a.test:$PORT" "$@" \
+  --header "X-Forwarded-For: 192.0.2.1" --header "X-Forwarded-Proto: https"; }
+page() { curl -s -H "Host: chat.a.test" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" "http://127.0.0.1:$PORT/$1"; }
+J="$T/jar.json"
+site sign-in boss@chat.a.test --jar "$J"; want 0 $?
+site save-page welcome Welcome "Our own words." --jar "$J"; want 0 $?
+check "the edit shows" 'page welcome | grep -q "Our own words."'
+U2="$T/src-1.2"; rm -rf "$U2"; mkdir -p "$U2/apps"; cp -R "$U" "$U2/apps/wchat"; cp -R "$REPO/themes" "$REPO/deploy" "$U2/"
+sed -i 's/^version .*/version 1.2.0/' "$U2/apps/wchat/app"
+printf 'title: Welcome\n\nHello again from the bundle.\n' > "$U2/apps/wchat/seeds/pages/welcome.md"
+printf '\nRehearsal: the new help.\n' >> "$U2/apps/wchat/seeds/pages/help.md"
+( cd "$U2" && deploy/app-bundle.sh "$BUNDLE/wasp" wchat "$K/signing.key" "$T/out" >/dev/null ); want 0 $?
+"${app[@]}" upgrade "$T/out/wchat-1.2.0.wasp" > "$T/up-1.2.txt" 2>&1; want 0 $?
+cat "$T/up-1.2.txt"
+check "the output names the kept page" 'grep -qx "kept      your edited page: welcome" "$T/up-1.2.txt"'
+check "the output names the followed page" 'grep -q "^updated   page help" "$T/up-1.2.txt"'
+check "the edited page kept" 'page welcome | grep -q "Our own words." && ! page welcome | grep -q "Hello again"'
+check "the untouched page follows" 'page help | grep -q "Rehearsal: the new help."'
 
 echo "== remove"
 "${app[@]}" remove wchat; want 0 $?
