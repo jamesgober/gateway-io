@@ -216,7 +216,7 @@ fn hex(c: u8) -> Option<u8> {
 }
 
 /// The folders in `home` with a `wasp` and a `wasp.conf`.
-fn installs(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn installs(home: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = fs::read_dir(home)
         .map(|d| {
             d.flatten()
@@ -230,17 +230,17 @@ fn installs(home: &Path) -> Vec<PathBuf> {
 }
 
 /// One install, as its files say.
-struct Install {
-    dir: PathBuf,
-    name: String,
-    sites: Vec<String>,
-    socket: Option<PathBuf>,
+pub(crate) struct Install {
+    pub(crate) dir: PathBuf,
+    pub(crate) name: String,
+    pub(crate) sites: Vec<String>,
+    pub(crate) socket: Option<PathBuf>,
     audit: Option<PathBuf>,
-    problem: Option<String>,
+    pub(crate) problem: Option<String>,
 }
 
 impl Install {
-    fn read(dir: &Path) -> Install {
+    pub(crate) fn read(dir: &Path) -> Install {
         let name = dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -348,7 +348,7 @@ fn restart(i: &Install) -> (bool, String) {
     }
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -364,7 +364,7 @@ fn esc(s: &str) -> String {
 }
 
 /// Unix seconds as `2026-12-03 16:30 UTC`.
-fn utc(secs: i64) -> String {
+pub(crate) fn utc(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rest = secs.rem_euclid(86_400);
     // Civil date from days since 1970-01-01.

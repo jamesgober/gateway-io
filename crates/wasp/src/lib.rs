@@ -20,6 +20,8 @@ pub mod cli;
 pub mod content;
 #[cfg(all(unix, feature = "store-nex"))]
 pub mod cpanel;
+#[cfg(all(unix, feature = "store-nex"))]
+pub mod whm;
 pub mod events;
 pub mod hosts;
 pub mod import;

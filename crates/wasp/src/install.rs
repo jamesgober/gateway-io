@@ -109,7 +109,7 @@ pub(crate) mod unix {
 
     /// A system path, under `WASP_INSTALL_ROOT` when that is set (trying
     /// the installer out on a made-up server).
-    fn sys(path: &str) -> PathBuf {
+    pub(crate) fn sys(path: &str) -> PathBuf {
         match std::env::var_os("WASP_INSTALL_ROOT").filter(|r| !r.is_empty()) {
             Some(root) => Path::new(&root).join(path.trim_start_matches('/')),
             None => PathBuf::from(path),
@@ -1026,7 +1026,7 @@ pub(crate) mod unix {
 
     /// A user's uid, gid and home (`getent passwd`, else `/etc/passwd`),
     /// or `None` when there is no such user.
-    fn passwd(account: &str) -> Option<(u32, u32, PathBuf)> {
+    pub(crate) fn passwd(account: &str) -> Option<(u32, u32, PathBuf)> {
         let parse = |line: &str| {
             let f: Vec<&str> = line.trim().split(':').collect();
             (f.len() >= 7 && f[0] == account)

@@ -37,6 +37,15 @@ fn main() -> ExitCode {
         return wasp::cpanel::page();
     }
 
+    // `wasp whm list` (root, from the WHM page) and `wasp whm probe <home>`
+    // (as the account it reads): before the not-as-root rule, which the
+    // list alone is exempt from.
+    #[cfg(all(unix, feature = "store-nex"))]
+    if std::env::args().nth(1).as_deref() == Some("whm") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return wasp::whm::command(&args);
+    }
+
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // `--allow-root`, anywhere: the one way to run the site as root.
     let allow_root = args.iter().any(|a| a == "--allow-root");
