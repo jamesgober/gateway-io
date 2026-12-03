@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<title>The chatroom | {{ page.site.name }}</title>
+<link rel="stylesheet" href="{{ page.site.css }}">
+<link rel="icon" type="image/svg+xml" href="{{ page.site.icon }}">
+</head>
+<body class="room">
+<div class="app" id="chat" data-socket="{{ page.chat }}" data-lobby="The chatroom" data-layout="classic">
+<header class="bar">
+<a class="brand" href="{{ page.site.home }}">{{ page.site.name }}</a>
+<span id="room-name" class="room-name"># The chatroom</span>
+<button type="button" id="invite" class="leave" hidden>Invite</button>
+<button type="button" id="leave" class="leave" hidden>Leave</button>
+<span id="conn" class="conn" role="status">Connecting…</span>
+<button type="button" id="people-toggle" class="people-toggle" aria-controls="people" aria-expanded="false">Online <span id="online-count" class="count">0</span><span id="unread-total" class="count unread" hidden></span></button>
+<a class="account-link" href="{{ page.site.account }}" title="Your account">Account</a>
+</header>
+<div class="body">
+<section class="talk">
+<section id="directory" class="directory" aria-label="Rooms" hidden>
+<div class="dir-head"><h2>Rooms</h2><button type="button" id="dir-close" class="dir-close">Close</button></div>
+<form id="dir-search" class="dir-search" role="search"><input id="dir-q" type="search" placeholder="Search rooms" aria-label="Search rooms" maxlength="80"><button type="submit">Search</button></form>
+<div id="dir-cats" class="dir-cats" role="group" aria-label="Categories"></div>
+<ul id="dir-list" class="dir-list"></ul>
+<button type="button" id="dir-more" class="older" hidden>More rooms</button>
+<details class="dir-make"><summary>Make a room</summary>
+<form id="make" class="stack">
+<label>Name <input id="make-name" required maxlength="60"></label>
+<label>Topic <input id="make-topic" maxlength="200"></label>
+<label>Category <select id="make-cat"></select></label>
+<label>Who can come in <select id="make-access"><option value="public">Anyone (listed here)</option><option value="private">Only people I invite</option></select></label>
+<p id="make-error" class="error" role="alert" hidden></p>
+<button type="submit">Make the room</button>
+</form>
+</details>
+</section>
+<div id="log" class="log">
+<button type="button" id="older" class="older" hidden>Show older messages</button>
+<p id="start" class="start" hidden>This is the start of the chatroom.</p>
+<ol id="messages" class="messages" aria-live="polite"></ol>
+</div>
+<button type="button" id="pill" class="pill" hidden>New messages</button>
+</section>
+<dialog id="profile" class="profile" aria-labelledby="profile-name">
+<div class="profile-top">
+<img id="profile-pic" class="profile-pic" alt="" referrerpolicy="no-referrer" hidden>
+<h2 id="profile-name"></h2>
+<button type="button" id="profile-close" class="quiet" aria-label="Close">Close</button>
+</div>
+<dl id="profile-fields" class="profile-fields"></dl>
+<p id="profile-empty" class="hint" hidden></p>
+<p class="actions">
+<button type="button" id="profile-talk">Send a private message</button>
+<button type="button" id="profile-invite" class="quiet" hidden>Invite</button>
+<a id="profile-edit" class="button" href="{{ page.site.account }}" hidden>Edit your profile</a>
+</p>
+</dialog>
+<dialog id="invite-panel" class="profile" aria-labelledby="invite-title">
+<div class="profile-top">
+<h2 id="invite-title">Who can come in</h2>
+<button type="button" id="invite-close" class="quiet" aria-label="Close">Close</button>
+</div>
+<p id="invite-error" class="error" role="alert" hidden></p>
+<h3>Invited</h3>
+<ul id="invite-on" class="invite-list"></ul>
+<p id="invite-none" class="hint">Nobody yet.</p>
+<h3>In the chatroom now</h3>
+<ul id="invite-here" class="invite-list"></ul>
+<p class="hint">You can also invite someone from their profile: click their name.</p>
+</dialog>
+<aside id="people" class="people" aria-label="Conversations and who is online">
+<div id="invites-box" hidden>
+<h2>Invitations</h2>
+<ul id="invites" class="invite-list"></ul>
+</div>
+<h2>Rooms</h2>
+<ul id="room-list" class="convs"></ul>
+<button type="button" id="browse" class="browse">Browse rooms</button>
+<h2>Private messages</h2>
+<ul id="convs" class="convs"></ul>
+<p id="no-dms" class="hint">None yet.</p>
+<h2>Online <span id="online-count-2" class="count">0</span></h2>
+<ul id="online" class="online"></ul>
+<p class="hint">Click a name to see their profile and message them.</p>
+<div class="layout" role="group" aria-label="Layout">
+<span class="layout-label">Layout</span>
+<button type="button" data-layout="classic" aria-pressed="false">Classic</button>
+<button type="button" data-layout="modern" aria-pressed="false">Modern</button>
+</div>
+<p class="drawer-links"><a href="{{ page.site.account }}">Your account</a></p>
+</aside>
+<div id="scrim" class="scrim" hidden></div>
+</div>
+<form id="composer" class="composer" autocomplete="off">
+<div class="tools" role="toolbar" aria-label="Formatting">
+<button type="button" data-wrap="**" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
+<button type="button" data-wrap="_" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
+<button type="button" id="emoji-toggle" title="Emoji" aria-label="Emoji" aria-expanded="false" aria-controls="emoji">🙂</button>
+<span class="tools-hint">**bold** _italic_ :emoji:</span>
+</div>
+<div id="emoji" class="emoji-panel" role="dialog" aria-label="Emoji" hidden>
+<div id="emoji-tabs" class="emoji-tabs" role="tablist"></div>
+<div id="emoji-grid" class="emoji-grid"></div>
+</div>
+<ul id="suggest" class="suggest" role="listbox" aria-label="Emoji" hidden></ul>
+<textarea id="text" rows="1" maxlength="4000" placeholder="Message the chatroom" aria-label="Message" enterkeyhint="send"></textarea>
+<button type="submit" id="send" class="send">Send</button>
+</form>
+</div>
+<script src="{{ page.site.home }}theme/emoji.js" defer></script>
+<script src="{{ page.site.home }}theme/chat.js" defer></script>
+</body>
+</html>

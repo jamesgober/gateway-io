@@ -81,6 +81,40 @@ pub struct SiteSettings {
     pub ws_echo: Option<String>,
     /// The messenger's socket path (`chat.path`), when the messenger is on.
     pub chat: Option<String>,
+    /// Anyone may make an account at `/register` (`[host.<name>] register`).
+    pub register: bool,
+    /// The public room the site keeps (`[host.<name>.chat] lobby`).
+    pub lobby: Option<String>,
+    /// How the site sends mail (`[mail]`): password reset links.
+    pub mail: Option<Mail>,
+}
+
+/// Mail out (`[mail]`): handed to the server's own `sendmail`, which
+/// delivers it. `from` is the sender people see.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mail {
+    /// The `sendmail` program (`mail.sendmail`, default `/usr/sbin/sendmail`).
+    pub sendmail: PathBuf,
+    /// The From line (`mail.from`), like `wchat <no-reply@example.com>`.
+    pub from: String,
+}
+
+/// `[mail]`, when `mail.from` is set.
+fn mail(config: &Config) -> Result<Option<Mail>, String> {
+    let e = |e: wasp_core::suite::Error| e.to_string();
+    let Some(from) = config.get::<String>("mail.from").map_err(e)? else {
+        return Ok(None);
+    };
+    let from = from.trim().to_owned();
+    if from.is_empty() || !from.contains('@') || from.chars().any(char::is_control) {
+        return Err(format!(
+            "mail.from must be an address like `Name <me@example.com>`, not `{from}`"
+        ));
+    }
+    let sendmail: PathBuf = config
+        .get_or("mail.sendmail", PathBuf::from("/usr/sbin/sendmail"))
+        .map_err(e)?;
+    Ok(Some(Mail { sendmail, from }))
 }
 
 impl Default for SiteSettings {
@@ -98,6 +132,9 @@ impl Default for SiteSettings {
             api: crate::api::ApiSettings::default(),
             ws_echo: None,
             chat: None,
+            register: false,
+            lobby: None,
+            mail: None,
         }
     }
 }
@@ -186,6 +223,9 @@ impl SiteSettings {
             api: crate::api::ApiSettings::from_config(config, !nex_accounts(config))?,
             ws_echo: ws_echo(config)?,
             chat: None,
+            register: false,
+            lobby: None,
+            mail: mail(config)?,
         })
     }
 }
@@ -322,6 +362,7 @@ impl Pages {
             form: form.map(Arc::new),
             editor: None,
             security: None,
+            profile: None,
             chat: String::new(),
         }
     }

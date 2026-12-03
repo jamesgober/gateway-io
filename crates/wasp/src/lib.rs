@@ -2,6 +2,8 @@
 //! profile uses which, the theme, and the web site attached to the gateway.
 //! `main` boots it; the tests open the same wiring on a loopback port.
 
+#[cfg(all(unix, feature = "store-nex"))]
+pub mod admin_socket;
 pub mod api;
 #[cfg(feature = "gatekeeper")]
 pub mod auth;
@@ -14,12 +16,21 @@ pub mod events;
 pub mod hosts;
 pub mod import;
 #[cfg(feature = "store-nex")]
+pub mod install;
+#[cfg(feature = "store-nex")]
 pub mod json;
 #[cfg(feature = "store-nex")]
 pub mod nex;
+#[cfg(feature = "store-nex")]
+mod site_email;
+#[cfg(feature = "store-nex")]
+mod site_forgot;
+#[cfg(feature = "store-nex")]
+mod site_register;
 // Read by the nex-db site; other builds only refuse its tables.
 #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
 pub mod policy;
+pub mod profile;
 #[cfg(any(feature = "gatekeeper", feature = "store-nex"))]
 pub mod secret;
 // The parts both sites share are unused in a build with neither.
@@ -32,6 +43,8 @@ pub mod site;
 pub mod site_account;
 #[cfg(feature = "store-nex")]
 pub mod site_nex;
+#[cfg(feature = "store-nex")]
+mod site_profile;
 pub mod theme;
 pub mod ws;
 
@@ -87,6 +100,9 @@ pub struct Wiring {
     /// before the door, so its last backup comes after the door closed.
     #[cfg(feature = "store-nex")]
     pub backups: Option<backup::Backups>,
+    /// The admin socket (`admin.socket`), with nex-db accounts on Unix.
+    #[cfg(all(unix, feature = "store-nex"))]
+    pub admin_socket: Option<admin_socket::AdminSocket>,
 }
 
 impl std::fmt::Debug for Wiring {
@@ -298,10 +314,15 @@ pub fn import(
 }
 
 /// `wasp password <account> [realm]`: sets an account's password in the
-/// nex-db database, for someone who has lost it. Run it while the site is
-/// stopped: the database takes one process at a time, and this waits
+/// nex-db database, for someone who has lost it. A running site does it
+/// through its admin socket (`admin_socket`, on Unix); this is the way for a
+/// stopped one: the database takes one process at a time, and this waits
 /// `nex.lock_wait` for it like a start does. `realm` is a host profile's
 /// realm; without it, the site's own.
+///
+/// On a new install, before the first start, the boot account (`auth.admin`,
+/// or a host profile's `admin` for its realm) is made by its first password
+/// this way, so the password never has to sit in the environment.
 ///
 /// # Errors
 ///
@@ -330,8 +351,126 @@ pub fn reset_password(
     if let Some(realm) = realm {
         auth = auth.in_realm(realm).map_err(|e| e.to_string())?;
     }
+    let e = |e: content::StoreError| e.to_string();
+    if let Some((key, env)) = boot_setting(config, identifier, realm)?
+        && auth.known(identifier).map_err(e)?.is_none()
+        && auth.boot_user().map_err(e)?.is_none()
+    {
+        return boot_account(
+            &auth,
+            identifier,
+            Some(password),
+            &key,
+            &env,
+            &mut Vec::new(),
+        );
+    }
     auth.reset_password(identifier, password)
         .map_err(|e| e.to_string())?
+}
+
+/// When `identifier` is the boot account the configuration names for
+/// `realm` (`auth.admin`, or the host profile's `admin`): the setting's key
+/// and the environment variable its first password would come from.
+#[cfg(feature = "store-nex")]
+fn boot_setting(
+    config: &Config,
+    identifier: &str,
+    realm: Option<&str>,
+) -> Result<Option<(String, String)>, String> {
+    let same = |admin: &str| admin.trim().eq_ignore_ascii_case(identifier.trim());
+    let get = |key: &str| -> Result<Option<String>, String> {
+        config.get(key).map_err(|e| e.to_string())
+    };
+    let Some(realm) = realm else {
+        return Ok(get("auth.admin")?
+            .filter(|a| same(a))
+            .map(|_| ("auth.admin".to_owned(), ADMIN_PASSWORD_ENV.to_owned())));
+    };
+    for name in config.keys("host") {
+        let at = format!("host.{name}");
+        if get(&format!("{at}.realm"))?.as_deref() == Some(realm)
+            && get(&format!("{at}.admin"))?.is_some_and(|a| same(&a))
+        {
+            return Ok(Some((format!("{at}.admin"), admin_password_env(realm))));
+        }
+    }
+    Ok(None)
+}
+
+/// `wasp account email <account> <new> [realm]` on a stopped site: as
+/// [`reset_password`], giving the account the email `new`.
+///
+/// # Errors
+///
+/// As [`reset_password`], and when another account has `new`.
+#[cfg(feature = "store-nex")]
+pub fn change_email(
+    config: &Config,
+    data_dir: &std::path::Path,
+    identifier: &str,
+    new: &str,
+    realm: Option<&str>,
+) -> Result<String, String> {
+    let kind: String = config
+        .get_or("auth.store", DEFAULT_AUTH_STORE.to_owned())
+        .map_err(|e| e.to_string())?;
+    if kind != "nex" {
+        return Err(format!(
+            "auth.store is `{kind}`: `wasp account email` is for nex-db accounts"
+        ));
+    }
+    let db = nex_db(config, data_dir, &mut Shared::default())?;
+    let mut auth = nex::NexAuth::new(db);
+    if let Some(realm) = realm {
+        auth = auth.in_realm(realm).map_err(|e| e.to_string())?;
+    }
+    change_email_with(&auth, identifier, new)
+}
+
+/// Sets `identifier`'s password in `auth`'s realm: what to tell the
+/// operator, or why not.
+#[cfg(all(unix, feature = "store-nex"))]
+pub(crate) fn set_password_with(
+    auth: &nex::NexAuth,
+    identifier: &str,
+    password: &str,
+) -> Result<String, String> {
+    auth.reset_password(identifier, password)
+        .map_err(|e| e.to_string())??;
+    Ok(format!(
+        "password set for {}: every session it had is signed out",
+        identifier.trim()
+    ))
+}
+
+/// Gives `identifier`'s account in `auth`'s realm the email `new`: what to
+/// tell the operator, or why not.
+#[cfg(feature = "store-nex")]
+pub(crate) fn change_email_with(
+    auth: &nex::NexAuth,
+    identifier: &str,
+    new: &str,
+) -> Result<String, String> {
+    let e = |e: content::StoreError| e.to_string();
+    let Some(user) = auth.known(identifier).map_err(e)? else {
+        return Err(format!("there is no account `{}`", identifier.trim()));
+    };
+    let new = new.trim().to_lowercase();
+    match auth.change_email(user, &new).map_err(e)? {
+        nex::EmailChange::Changed { old } => {
+            if auth.is_boot(user).map_err(e)? {
+                Ok(format!(
+                    "{old} is now {new}. It is the boot account: set its setting (auth.admin, or the host profile's admin) to \"{new}\" in the configuration; until then each start says so, and the account keeps its roles"
+                ))
+            } else {
+                Ok(format!("{old} is now {new}"))
+            }
+        }
+        nex::EmailChange::Same => Ok(format!("{new} has that email already")),
+        nex::EmailChange::Taken => Err(format!("another account has {new}")),
+        nex::EmailChange::Invalid => Err(format!("`{new}` is not an email address")),
+    }
 }
 
 /// The sign-in store when `auth.store` is not set: the gatekeeper when the
@@ -399,6 +538,13 @@ fn site_lanes(base: &str, apis: &[api::ApiSettings]) -> Vec<wasp_core::LaneRule>
 /// Makes the boot account `admin` in `auth`'s realm with the password from
 /// the environment, when there is none yet, and gives it back any of its
 /// roles it lacks. `key` names the setting in a refusal.
+///
+/// The boot account is found by the mark the first boot left on it, not by
+/// its email: when the setting changes, the account takes the new email
+/// (password and roles kept, nothing made twice); when its email was
+/// changed while the setting stayed (`wasp account email`), it keeps its
+/// roles and a notice says to change the setting. An account someone else
+/// holds under the setting's email never gets the boot account's roles.
 #[cfg(feature = "store-nex")]
 fn boot_account(
     auth: &nex::NexAuth,
@@ -406,8 +552,39 @@ fn boot_account(
     password: Option<&str>,
     key: &str,
     env: &str,
+    notices: &mut Vec<String>,
 ) -> Result<(), String> {
     let roles = [nex::MEMBER_ROLE, nex::EDITOR_ROLE, nex::ADMIN_ROLE];
+    let setting = admin.trim().to_lowercase();
+    let e = |e: content::StoreError| e.to_string();
+    if let Some((user, started_as)) = auth.boot_user().map_err(e)? {
+        let email = auth.identifier_of(user).map_err(e)?.unwrap_or_default();
+        if email != setting && started_as != setting {
+            // The setting changed since the last start: the account follows.
+            match auth.change_email(user, &setting).map_err(e)? {
+                nex::EmailChange::Changed { old } => {
+                    notices.push(format!("the boot account {old} is now {setting} ({key})"));
+                }
+                nex::EmailChange::Same => {}
+                nex::EmailChange::Taken => {
+                    return Err(format!(
+                        "{key} is `{admin}`, which another account has; the boot account is `{email}`"
+                    ));
+                }
+                nex::EmailChange::Invalid => {
+                    return Err(format!("{key} `{admin}` is not an email address"));
+                }
+            }
+            auth.mark_boot(user, &setting).map_err(e)?;
+        } else if email != setting {
+            notices.push(format!(
+                "the boot account's email is {email}, but {key} still says {setting}: set {key} = \"{email}\""
+            ));
+        } else if started_as != setting {
+            auth.mark_boot(user, &setting).map_err(e)?;
+        }
+        return auth.grant_roles(user, &roles).map_err(e);
+    }
     // The password is needed only to make the account: once it exists, a
     // boot without it starts as usual.
     match password {
@@ -423,6 +600,9 @@ fn boot_account(
                 "{key} `{admin}` has no account yet: put its password in {env} for the start that makes it"
             ));
         }
+    }
+    if let Some(user) = auth.known(admin).map_err(e)? {
+        auth.mark_boot(user, &setting).map_err(e)?;
     }
     Ok(())
 }
@@ -481,6 +661,20 @@ pub fn wire_in(config: &Config, data_dir: &std::path::Path) -> Result<Wiring, St
     )
 }
 
+/// `wasp check`: the configuration read as a start would read it (a key
+/// this build does not know, a bad value), without opening anything.
+///
+/// # Errors
+///
+/// What a start would refuse, in words.
+pub fn check_config(config: &Config) -> Result<(), String> {
+    check_keys(config)?;
+    check_hosts(config, false)?;
+    site::SiteSettings::from_config(config)?;
+    profile::ProfileFields::from_config(config, "account")?;
+    Ok(())
+}
+
 /// Behind an application server (`port`), `site.hosts` must name the site:
 /// with none it answers only `localhost`, so every visitor would get 421.
 /// `site.development = true` allows it (a local run behind a front end).
@@ -521,7 +715,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("nex", &["lock_wait", "path"]),
-    ("admin", &["custom_theme", "theme"]),
+    ("admin", &["custom_theme", "socket", "theme"]),
     ("api", &["burst", "enabled", "prefix", "rate"]),
     ("backup", &["every", "path"]),
     (
@@ -541,6 +735,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("jobs", &["queue", "threads"]),
+    ("mail", &["from", "sendmail"]),
     ("hello", &["slow_route"]),
 ];
 
@@ -559,6 +754,8 @@ fn check_keys(config: &Config) -> Result<(), String> {
         let known = |k: &str| {
             // `[errors]` checks its own keys (a status or a class each).
             k == "errors"
+                // `[account]` (profile::ProfileFields checks it).
+                || k == "account"
                 // `[host.<name>]` (hosts::HostProfiles checks it).
                 || k == "host"
                 // `[log_rule.<name>]` too (gateway_io::rules).
@@ -798,7 +995,8 @@ fn wire_with(
             )?);
             let a = nex::NexAuth::new(db.clone())
                 .with_policy(cell.clone())
-                .with_revoker(revoker.clone());
+                .with_revoker(revoker.clone())
+                .with_profile(profile::ProfileFields::from_config(config, "account")?);
             // A host profile with a realm of its own signs in there: one
             // authenticator per profile, picked by host in the core.
             nex_realms = match &profiles {
@@ -806,12 +1004,12 @@ fn wire_with(
                     .profiles
                     .iter()
                     .map(|x| {
-                        let realm = if x.realm == "shared" {
-                            nex::DEFAULT_REALM
-                        } else {
-                            x.realm.as_str()
-                        };
-                        a.clone().in_realm(realm)
+                        if x.realm == "shared" {
+                            return a.clone().in_realm(nex::DEFAULT_REALM);
+                        }
+                        a.clone()
+                            .in_realm(&x.realm)
+                            .map(|n| n.with_profile(x.profile.clone()))
                     })
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?,
@@ -840,7 +1038,14 @@ fn wire_with(
             let admin: Option<String> = config.get("auth.admin").map_err(|e| e.to_string())?;
             boot = admin.clone();
             if let Some(admin) = &admin {
-                boot_account(&a, admin, admin_password, "auth.admin", ADMIN_PASSWORD_ENV)?;
+                boot_account(
+                    &a,
+                    admin,
+                    admin_password,
+                    "auth.admin",
+                    ADMIN_PASSWORD_ENV,
+                    &mut notices,
+                )?;
             }
             if let Some(p) = &profiles {
                 for (x, auth) in p.profiles.iter().zip(&nex_realms) {
@@ -854,6 +1059,7 @@ fn wire_with(
                             password.as_deref(),
                             &format!("host.{}.admin", x.name),
                             &admin_password_env(&x.realm),
+                            &mut notices,
                         )?;
                     }
                 }
@@ -890,6 +1096,17 @@ fn wire_with(
                 "auth.store must be `gatekeeper` or `nex`, not `{other}`"
             ));
         }
+    };
+    // The admin socket changes accounts in every realm the site has.
+    #[cfg(all(unix, feature = "store-nex"))]
+    let admin_socket = match (&gates, admin_socket::path(config)?) {
+        (Gates::Nex(a), Some(path)) => Some(admin_socket::AdminSocket::new(
+            path,
+            std::iter::once(a.clone())
+                .chain(nex_realms.iter().cloned())
+                .collect(),
+        )),
+        _ => None,
     };
     let guest_pages = Arc::new(wasp_core::GuestPages::default());
     let builder = stores
@@ -959,6 +1176,8 @@ fn wire_with(
                 }
                 s.api = apis.get(i).cloned().unwrap_or_default();
                 s.chat = chat_paths.get(i).cloned().flatten();
+                s.register = x.register;
+                s.lobby.clone_from(&x.lobby);
                 (
                     s,
                     x.content.clone(),
@@ -995,6 +1214,11 @@ fn wire_with(
         let purge = guest_pages.clone();
         watchers.push(
             theme::ThemeWatcher::new(theme.clone(), s.theme.clone(), s.theme_poll)
+                .named(&if i == 0 {
+                    "theme".to_owned()
+                } else {
+                    format!("theme-{}", i + 1)
+                })
                 .on_change(move || purge.purge())
                 .with_rules(error_rules.clone())
                 .with_own_errors(own_errors),
@@ -1037,6 +1261,10 @@ fn wire_with(
                             chat_settings.clone(),
                         ),
                     );
+                }
+                if let (Some(lobby), Some(chat)) = (&s.lobby, chats.get(&realm_name)) {
+                    chat.keep_lobby(lobby)
+                        .map_err(|e| format!("the lobby room `{lobby}`: {e}"))?;
                 }
                 let boot = if own { own_admin } else { boot.clone() };
                 let app: Box<dyn gateway_io::WebService> = Box::new(site_nex::build(
@@ -1104,6 +1332,8 @@ fn wire_with(
         nex: shared.nex,
         #[cfg(feature = "store-nex")]
         backups,
+        #[cfg(all(unix, feature = "store-nex"))]
+        admin_socket,
         theme,
         more_themes: watchers.collect(),
         auth_policy,

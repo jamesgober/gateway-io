@@ -13,7 +13,10 @@ use std::time::{Duration, SystemTime};
 use nex_db::Patch;
 use wasp_core::UserId;
 
-use super::{MAX_ENTRIES, NexAuth, StoreError, StoreErrorKind, account_of, hex_of, nex};
+use super::{
+    ADMIN_ROLE, DEFAULT_REALM, EDITOR_ROLE, MAX_ENTRIES, MEMBER_ROLE, NexAuth, StoreError,
+    StoreErrorKind, account_of, hex_of, nex, user_of,
+};
 use crate::policy::Rules;
 use wasp_core::SessionId;
 
@@ -83,6 +86,45 @@ pub struct AccountRow {
     pub standing: &'static str,
     /// Whether two-step sign-in is on.
     pub totp: bool,
+    /// The name it shows others (empty when it has none of its own).
+    pub name: String,
+    /// Its level: `member`, `editor`, `admin`, or `""` with none of them.
+    pub level: &'static str,
+}
+
+/// The levels an administrator gives an account, lowest first. A level is
+/// the site's roles and nothing else: each holds the roles of the ones
+/// below it, and any other role an account has is left alone.
+pub const LEVELS: [&str; 3] = [MEMBER_ROLE, EDITOR_ROLE, ADMIN_ROLE];
+
+/// The roles of `level`, when it is one.
+fn level_roles(level: &str) -> Option<&'static [&'static str]> {
+    let at = LEVELS.iter().position(|l| *l == level)?;
+    Some(&LEVELS[..=at])
+}
+
+/// The level of an account holding `roles`: the highest it has.
+#[must_use]
+pub fn level_of(roles: &[String]) -> &'static str {
+    LEVELS
+        .iter()
+        .rev()
+        .find(|l| roles.iter().any(|r| r == **l))
+        .copied()
+        .unwrap_or("")
+}
+
+/// What [`NexAuth::add_account`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Added {
+    /// The new account.
+    Made(UserId),
+    /// Another account has the email: nothing made.
+    Taken,
+    /// The password breaks the level's rules: why.
+    Weak(String),
+    /// Not an email address, or not a level.
+    Invalid,
 }
 
 /// Where a sign-in came from: kept with its session for the account page.
@@ -196,6 +238,22 @@ pub struct SessionRow {
 /// The directory's session records: `/<account>/s/<session>`.
 const SESSION_KIND: &str = "session";
 
+/// What [`NexAuth::change_email`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmailChange {
+    /// The account signs in with the new email now, not with `old`.
+    Changed {
+        /// The email it had.
+        old: String,
+    },
+    /// The account has that email already: nothing changed.
+    Same,
+    /// Another account has the email: nothing changed.
+    Taken,
+    /// Not an email address: nothing changed.
+    Invalid,
+}
+
 /// The suspension reason a disable writes.
 const DISABLED: u32 = 2;
 
@@ -231,7 +289,12 @@ impl NexAuth {
         }))
     }
 
-    fn set_field(&self, user: UserId, name: &str, value: &str) -> Result<(), StoreError> {
+    pub(super) fn set_field(
+        &self,
+        user: UserId,
+        name: &str,
+        value: &str,
+    ) -> Result<(), StoreError> {
         let Some((rid, _)) = self.entry(user)? else {
             return Err(StoreError::new(
                 StoreErrorKind::Invalid,
@@ -251,6 +314,19 @@ impl NexAuth {
         self.field(user, "identifier")
     }
 
+    /// The name `user` shows others: the one it signed up with, else the
+    /// part of its email before the `@` (a boot account, which never signs
+    /// up).
+    pub fn display_name(&self, user: UserId) -> Result<Option<String>, StoreError> {
+        if let Some(name) = self.field(user, "name")? {
+            return Ok(Some(name));
+        }
+        Ok(self
+            .field(user, "identifier")?
+            .and_then(|i| i.split('@').next().map(str::to_owned))
+            .filter(|n| !n.is_empty()))
+    }
+
     /// Whether `user` has two-step sign-in on.
     pub fn totp_on(&self, user: UserId) -> Result<bool, StoreError> {
         Ok(self.field(user, "totp")?.as_deref() == Some("on"))
@@ -268,6 +344,16 @@ impl NexAuth {
             .unwrap_or(0);
         let remember = u64::try_from(rules.remember.as_millis()).unwrap_or(u64::MAX);
         Ok(set_at > after && now_ms() < set_at.saturating_add(remember))
+    }
+
+    /// When `user`'s password last changed or its devices were forgotten,
+    /// in Unix milliseconds (0 when never): a password reset link made
+    /// before then no longer works, so a link works once.
+    pub fn secrets_changed_ms(&self, user: UserId) -> Result<u64, StoreError> {
+        Ok(self
+            .field(user, "devices_after")?
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(0))
     }
 
     /// Every device remembered for `user` until now asks for a code again.
@@ -582,9 +668,11 @@ impl NexAuth {
             rows.push(AccountRow {
                 user,
                 identifier,
+                level: level_of(&roles),
                 roles,
                 standing,
                 totp: self.totp_on(user)?,
+                name: self.field(user, "name")?.unwrap_or_default(),
             });
         }
         rows.sort_by(|a, b| a.identifier.cmp(&b.identifier));
@@ -622,6 +710,7 @@ impl NexAuth {
         self.failures.clear(user);
         self.forget_devices(user)?;
         self.revoke_api_keys(user)?;
+        self.revoker.account_sockets(user.0);
         Ok(Ok(()))
     }
 
@@ -660,6 +749,228 @@ impl NexAuth {
         auth.set_standing(account, nex_db::Standing::Active, Some(account_of(by)))
             .map_err(nex)?;
         Ok(true)
+    }
+
+    /// Gives `user` the email `new` to sign in with, in place of the one it
+    /// has. One commit adds the new email and drops the old one, in the
+    /// account and in the directory, and nex-db refuses an email another
+    /// account has inside that commit: two changes to the same email at
+    /// once can never both win. Sessions, password and roles stay.
+    pub fn change_email(&self, user: UserId, new: &str) -> Result<EmailChange, StoreError> {
+        let new = new.trim().to_lowercase();
+        if !crate::site_register::email_ok(&new) {
+            return Ok(EmailChange::Invalid);
+        }
+        let Some((rid, entry)) = self.entry(user)? else {
+            return Err(StoreError::new(
+                StoreErrorKind::Invalid,
+                "the account is not in the directory",
+            ));
+        };
+        let old = entry
+            .field("identifier")
+            .and_then(nex_db::Value::as_text)
+            .unwrap_or_default()
+            .to_owned();
+        if old == new {
+            return Ok(EmailChange::Same);
+        }
+        let account = account_of(user);
+        let realm = self.realm.clone();
+        let result = self.db.db().commit(|tx| {
+            {
+                let mut auth = if &*realm == DEFAULT_REALM {
+                    tx.auth()
+                } else {
+                    tx.auth_realm(&realm)?
+                };
+                auth.add_identifier(account, &new)?;
+                if !auth.remove_identifier(account, &old)? {
+                    return Err(nex_db::Error::Invalid {
+                        field: "identifier",
+                        reason: "the directory's email is not the account's",
+                    });
+                }
+            }
+            let mut content = tx.content();
+            content.save_draft(rid, Patch::new().set("identifier", new.as_str()))?;
+            content.publish(rid)?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => Ok(EmailChange::Changed { old }),
+            Err(nex_db::Error::AlreadyExists { what: "identifier" }) => Ok(EmailChange::Taken),
+            Err(e) => Err(nex(e)),
+        }
+    }
+
+    /// Makes an account for `email` at `level`, showing `name`, for an
+    /// administrator. Without a password the account gets a random one
+    /// nobody knows, for a set-password link to replace.
+    pub fn add_account(
+        &self,
+        email: &str,
+        name: &str,
+        level: &str,
+        password: Option<&str>,
+    ) -> Result<Added, StoreError> {
+        let email = email.trim().to_lowercase();
+        let Some(roles) = level_roles(level) else {
+            return Ok(Added::Invalid);
+        };
+        if !crate::site_register::email_ok(&email) {
+            return Ok(Added::Invalid);
+        }
+        let random;
+        let password = match password {
+            Some(p) => {
+                if let Some(why) = self.policy().rules_for(roles.iter().copied()).refuse(p) {
+                    return Ok(Added::Weak(why));
+                }
+                p
+            }
+            None => {
+                let key = crypt_io::generate_key()
+                    .map_err(|e| StoreError::other(format!("random password: {e}")))?;
+                random = crypt_io::Zeroizing::new(
+                    key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                );
+                random.as_str()
+            }
+        };
+        if self.known(&email)?.is_some() {
+            return Ok(Added::Taken);
+        }
+        let ids = self.role_ids(roles)?;
+        let auth = self.auth()?;
+        let hashed = auth.hash_password(password).map_err(nex)?;
+        match auth.create_account(&email, &hashed) {
+            Ok(account) => {
+                auth.assign_roles(account, &ids).map_err(nex)?;
+                let name = name.trim();
+                self.record_named(&email, account, (!name.is_empty()).then_some(name))?;
+                Ok(Added::Made(user_of(account)))
+            }
+            Err(nex_db::Error::AlreadyExists { .. }) => Ok(Added::Taken),
+            Err(e) => Err(nex(e)),
+        }
+    }
+
+    /// Gives `user` the level `level`: that level's roles of the three, any
+    /// other role it holds kept. Its open WebSockets end at once; its
+    /// sessions take the new level at their next recheck. `false`, and
+    /// nothing changed, when `level` is not one.
+    pub fn set_level(&self, user: UserId, level: &str) -> Result<bool, StoreError> {
+        let Some(want) = level_roles(level) else {
+            return Ok(false);
+        };
+        let every = self.role_ids(&LEVELS)?;
+        let want = self.role_ids(want)?;
+        let auth = self.auth()?;
+        let account = account_of(user);
+        let mut all: Vec<_> = auth
+            .roles(account)
+            .map_err(nex)?
+            .into_iter()
+            .filter(|id| !every.contains(id))
+            .collect();
+        all.extend(want);
+        auth.assign_roles(account, &all).map_err(nex)?;
+        self.revoker.account_sockets(user.0);
+        Ok(true)
+    }
+
+    /// Sets the name `user` shows others.
+    pub fn set_name(&self, user: UserId, name: &str) -> Result<(), StoreError> {
+        self.set_field(user, "name", name.trim())
+    }
+
+    /// `user`'s name (as [`NexAuth::display_name`]) and the value of each of
+    /// the realm's profile fields, in their order (empty when unset);
+    /// `None` when the directory does not know it.
+    pub fn profile_of(&self, user: UserId) -> Result<Option<(String, Vec<String>)>, StoreError> {
+        let Some((_, e)) = self.entry(user)? else {
+            return Ok(None);
+        };
+        let text = |k: &str| {
+            e.field(k)
+                .and_then(nex_db::Value::as_text)
+                .map(str::to_owned)
+        };
+        let name = text("name")
+            .or_else(|| text("identifier").and_then(|i| i.split('@').next().map(str::to_owned)))
+            .unwrap_or_default();
+        let values = self
+            .profile_fields()
+            .all()
+            .iter()
+            .map(|f| text(&f.key()).unwrap_or_default())
+            .collect();
+        Ok(Some((name, values)))
+    }
+
+    /// Sets `user`'s name and every profile field in one write: `values`
+    /// in the fields' order, a missing one empty. `Ok(Err(why))`, and
+    /// nothing changed, when one is refused.
+    pub fn set_profile(
+        &self,
+        user: UserId,
+        name: &str,
+        values: &[String],
+    ) -> Result<Result<(), String>, StoreError> {
+        let name = name.trim();
+        if !crate::site_register::name_ok(name) {
+            return Ok(Err(
+                "A name is 2 to 32 characters, and not a reserved word.".to_owned(),
+            ));
+        }
+        let mut patch = Patch::new().set("name", name);
+        let empty = String::new();
+        for (i, f) in self.profile_fields().all().iter().enumerate() {
+            // The picture changes only by an upload (`set_picture`).
+            if f.decl.name == crate::profile::AVATAR {
+                continue;
+            }
+            match crate::profile::check(f, values.get(i).unwrap_or(&empty)) {
+                Ok(v) => patch = patch.set(f.key().as_str(), v.as_str()),
+                Err(why) => return Ok(Err(format!("{} {why}.", f.decl.label))),
+            }
+        }
+        let Some((rid, _)) = self.entry(user)? else {
+            return Err(StoreError::new(
+                StoreErrorKind::Invalid,
+                "the account is not in the directory",
+            ));
+        };
+        let content = self.db.db().content();
+        content.save_draft(rid, patch).map_err(nex)?;
+        content.publish(rid).map_err(nex)?;
+        Ok(Ok(()))
+    }
+
+    /// The realm's boot account, found by the mark a boot leaves on it (not
+    /// by its email, which can change), with the boot setting it was last
+    /// started with.
+    pub fn boot_user(&self) -> Result<Option<(UserId, String)>, StoreError> {
+        for (_, user) in self.accounts()? {
+            if let Some(setting) = self.field(user, "boot")?
+                && !setting.is_empty()
+            {
+                return Ok(Some((user, setting)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Marks `user` as the realm's boot account, started with the boot
+    /// setting `setting`.
+    pub fn mark_boot(&self, user: UserId, setting: &str) -> Result<(), StoreError> {
+        self.set_field(user, "boot", setting)
+    }
+
+    /// Whether `user` is the realm's boot account.
+    pub fn is_boot(&self, user: UserId) -> Result<bool, StoreError> {
+        Ok(self.field(user, "boot")?.is_some_and(|b| !b.is_empty()))
     }
 
     /// Removes `user`: the account, its sessions and secrets, and its

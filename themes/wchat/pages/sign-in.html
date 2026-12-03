@@ -1,0 +1,13 @@
+{% extends "base" %}
+{% block content %}
+<h1>Sign in</h1>
+{% if page.message %}<p class="notice" role="status">{{ page.message }}</p>{% endif %}
+{% if page.form.error %}<p class="error" role="alert">{{ page.form.error }}</p>{% endif %}
+{% if page.form.action %}<form class="stack" method="post" action="{{ page.form.action }}">
+<input type="hidden" name="csrf_token" value="{{ page.form.csrf }}">
+<label>Email <input type="email" name="email" value="{{ page.form.email }}" autocomplete="username" inputmode="email" autocapitalize="none" spellcheck="false" required></label>
+<label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+<button type="submit">Sign in</button>
+</form>
+<p class="muted">New here? <a href="{{ page.site.home }}register">Create an account</a>. <a href="{{ page.site.home }}forgot">Forgot your password?</a></p>{% endif %}
+{% endblock %}

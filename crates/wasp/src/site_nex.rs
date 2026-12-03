@@ -573,19 +573,20 @@ pub fn build(
     );
 
     let p = pages.clone();
+    let a = auth.clone();
     let account: NexRoute = get("/account", move |cx: &mut NexCx<'_>| {
-        let user = match cx.identity().identity.subject() {
-            wasp_core::Subject::User(u) => format!("{:032x}", u.0),
-            _ => String::new(),
+        let notice = if cx.query("saved")?.is_some() {
+            "Your profile is saved."
+        } else if let Some(p) = cx.query("picture")? {
+            if p == "0" {
+                "Your picture is taken away."
+            } else {
+                "Your picture is saved."
+            }
+        } else {
+            ""
         };
-        let form = Form {
-            action: cx.url("/sign-out")?,
-            csrf: cx.csrf_token()?,
-            user,
-            editor: cx.identity().identity.perms().contains(EDITOR),
-            ..Form::default()
-        };
-        cx.render(&p.page("Account", None, "", Some(form)))
+        crate::site_profile::account_page(&p, &a, cx, None, "", notice)
     })
     .allow(MEMBER_PAGE)
     .template("account")
@@ -642,7 +643,18 @@ pub fn build(
                 email: email.to_owned(),
                 ..Form::default()
             };
-            cx.render(&p.page("Sign in", None, "", Some(form)))
+            // Back from signing up: the same words whether or not an
+            // account was made.
+            let notice = if !error.is_empty() {
+                ""
+            } else if cx.query("registered")?.is_some() {
+                "If that email was new here, your account is ready: sign in below."
+            } else if cx.query("reset")?.is_some() {
+                "Your password is changed. Sign in with the new one."
+            } else {
+                ""
+            };
+            cx.render(&p.page("Sign in", None, notice, Some(form)))
         }
     };
 
@@ -668,6 +680,16 @@ pub fn build(
         show: Arc::new(sign_in_form),
         spent: Arc::default(),
         api: settings.api.enabled,
+        register: settings.register,
+        signups: Arc::new(Attempts::default()),
+        resets: Arc::new(Attempts::default()),
+        pictures: Arc::new(Attempts::default()),
+        mail: settings.mail.clone(),
+        welcome: if settings.chat.is_some() && chat_page {
+            "/chat".to_owned()
+        } else {
+            "/account".to_owned()
+        },
     };
     let a = auth;
     let sign_out: NexRoute = post("/sign-out", move |cx: &mut NexCx<'_>| {

@@ -572,6 +572,16 @@ pub trait Directory: Send + Sync + 'static {
     fn ban(&self, _account: u128) -> bool {
         false
     }
+    /// The name `account` shows others, when it has one.
+    fn name_of(&self, _account: u128) -> Option<String> {
+        None
+    }
+    /// `account`'s profile card: its name and the fields with a value that
+    /// `viewer` may see there, as (name, label, type, value). `None` when
+    /// the directory does not know it.
+    fn profile_of(&self, _account: u128, _viewer: u128) -> Option<(String, Vec<[String; 4]>)> {
+        None
+    }
 }
 
 impl Directory for crate::nex::NexAuth {
@@ -591,10 +601,40 @@ impl Directory for crate::nex::NexAuth {
     fn ban(&self, account: u128) -> bool {
         crate::nex::NexAuth::ban(self, wasp_core::UserId(account)).is_ok()
     }
+
+    fn name_of(&self, account: u128) -> Option<String> {
+        self.display_name(wasp_core::UserId(account)).ok().flatten()
+    }
+
+    fn profile_of(&self, account: u128, viewer: u128) -> Option<(String, Vec<[String; 4]>)> {
+        let (name, values) = crate::nex::NexAuth::profile_of(self, wasp_core::UserId(account))
+            .ok()
+            .flatten()?;
+        let own = account == viewer;
+        let fields = self
+            .profile_fields()
+            .all()
+            .iter()
+            .zip(values)
+            .filter(|(f, v)| !v.is_empty() && (own || f.others_see()))
+            .map(|(f, v)| {
+                [
+                    f.decl.name.clone(),
+                    f.decl.label.clone(),
+                    f.decl.kind.as_str().to_owned(),
+                    v,
+                ]
+            })
+            .collect();
+        Some((name, fields))
+    }
 }
 
 /// Conversations in one page of the list.
 pub const LIST_PAGE: usize = 50;
+
+/// The most accounts one `names` asks for.
+pub const NAMES_PAGE: usize = 100;
 
 /// How many taken numbers a send steps over before it gives up (another
 /// writer, or a send cut short before it moved the conversation's last
@@ -1171,6 +1211,8 @@ impl ChatConn {
             Some("read") => self.read(&v),
             Some("mute") => self.mute(&v),
             Some("block") => self.block(&v),
+            Some("names") => self.names(&v),
+            Some("profile") => self.profile(&v),
             Some(op) => self.group_op(op, &v),
             None => Err(error("chat.bad_op", "There is no such op.", None)),
         };
@@ -1189,6 +1231,79 @@ impl ChatConn {
                 _ => e,
             },
         }
+    }
+
+    /// The names some accounts show others: `{"op":"names","accounts":[..]}`,
+    /// at most [`NAMES_PAGE`] at once. An account with no name, or none the
+    /// directory knows, is left out.
+    fn names(&self, v: &Value) -> Result<String, String> {
+        let asked = v
+            .get("accounts")
+            .and_then(Value::as_arr)
+            .filter(|a| a.len() <= NAMES_PAGE)
+            .ok_or_else(|| {
+                error(
+                    "chat.bad_names",
+                    "`accounts` is a list of at most 100 account ids.",
+                    None,
+                )
+            })?;
+        self.chat.charge(self.account, 0).map_err(room::slow_down)?;
+        let mut items = Vec::with_capacity(asked.len());
+        for a in asked {
+            let Some(account) = a.as_str().and_then(|h| {
+                (h.len() == 32)
+                    .then(|| u128::from_str_radix(h, 16).ok())
+                    .flatten()
+            }) else {
+                continue;
+            };
+            if let Some(name) = self.chat.directory.name_of(account) {
+                items.push(
+                    Obj::new()
+                        .str("account", &hex(account))
+                        .str("name", &name)
+                        .end(),
+                );
+            }
+        }
+        Ok(Obj::new()
+            .str("op", "names")
+            .raw("items", &list(items))
+            .end())
+    }
+
+    /// One account's profile card: `{"op":"profile","account":".."}`. Only
+    /// a member others can write to has one, and only the fields with a
+    /// value others may see (the caller's own card has them all).
+    fn profile(&self, v: &Value) -> Result<String, String> {
+        let no_such = || error("chat.no_account", "There is no such member.", None);
+        let account = account_of(v, "account").ok_or_else(no_such)?;
+        self.chat.charge(self.account, 0).map_err(room::slow_down)?;
+        let directory = &self.chat.directory;
+        if account != self.account && !directory.reachable(account) {
+            return Err(no_such());
+        }
+        let (name, fields) = directory
+            .profile_of(account, self.account)
+            .ok_or_else(no_such)?;
+        let items = fields
+            .into_iter()
+            .map(|[n, label, kind, value]| {
+                Obj::new()
+                    .str("name", &n)
+                    .str("label", &label)
+                    .str("type", &kind)
+                    .str("value", &value)
+                    .end()
+            })
+            .collect::<Vec<_>>();
+        Ok(Obj::new()
+            .str("op", "profile")
+            .str("account", &hex(account))
+            .str("name", &name)
+            .raw("fields", &list(items))
+            .end())
     }
 
     /// One page of the caller's conversations, the most recent first.
@@ -2539,9 +2654,45 @@ mod tests {
             ))),
             "room_invite"
         );
+        // The invited see the room in their own list; the owner sees who is
+        // on it, and nobody else does.
+        let asked = bob.handle(r#"{"op":"rooms","invited":true}"#);
+        assert!(
+            asked.contains(&secret) && asked.contains(r#""invited":true"#),
+            "{asked}"
+        );
+        assert!(!asked.contains(&help), "{asked}");
+        assert!(
+            !ann.handle(r#"{"op":"rooms","invited":true}"#)
+                .contains(&secret)
+        );
+        let bob_id = format!("{:032x}", 3);
+        let info = ann.handle(&format!(r#"{{"op":"room","room":"{secret}"}}"#));
+        assert!(info.contains(&format!(r#""list":["{bob_id}"]"#)), "{info}");
         assert_eq!(
             op(&bob.handle(&format!(r#"{{"op":"enter","room":"{secret}"}}"#))),
             "room"
+        );
+        let theirs = bob.handle(&format!(r#"{{"op":"room","room":"{secret}"}}"#));
+        assert!(!theirs.contains(r#""list""#), "{theirs}");
+        // Anyone may take themselves off a list, and no one else.
+        let ed_off = ed.handle(&format!(
+            r#"{{"op":"room_uninvite","room":"{secret}","account":"{bob_id}"}}"#
+        ));
+        assert_eq!(code(&ed_off), "chat.not_a_member", "{ed_off}");
+        assert_eq!(
+            op(&bob.handle(&format!(
+                r#"{{"op":"room_uninvite","room":"{secret}","account":"{bob_id}"}}"#
+            ))),
+            "room_uninvite"
+        );
+        assert!(
+            !bob.handle(r#"{"op":"rooms","invited":true}"#)
+                .contains(&secret)
+        );
+        assert_eq!(
+            code(&bob.handle(&format!(r#"{{"op":"enter","room":"{secret}"}}"#))),
+            "chat.not_a_member"
         );
         // Rooms are not in the conversation list.
         assert_eq!(items(&ann.handle(r#"{"op":"conversations"}"#)), 0);

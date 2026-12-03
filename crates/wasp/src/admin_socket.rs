@@ -1,0 +1,417 @@
+//! The admin socket: account changes while the site runs, from the `wasp`
+//! command on the same machine, so setting a password or an email needs
+//! no stop.
+//!
+//! A Unix socket (`admin.socket`, default `run/admin.sock`, relative to the
+//! folder the site runs in) inside a folder only the site's own account may
+//! open: mode 700 and owned by that account, or the socket is not opened.
+//! Each connection carries one request, a line of JSON, and gets one line
+//! back.
+//!
+//! | `op` | fields | does |
+//! |---|---|---|
+//! | `ping` | | answers that the site runs |
+//! | `password` | `account`, `password`, `realm`? | as `wasp password` |
+//! | `email` | `account`, `new`, `realm`? | gives the account a new email |
+//!
+//! The answer is `{"result":"ok"|"refused","message":"..."}`. Every change
+//! writes an audit line by `admin socket`. `realm` is the realm's name
+//! (`users` when left out).
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use wasp_core::suite::config::Config;
+use wasp_core::suite::lifecycle::{Deadline, Failure, Link, Subsystem};
+use wasp_core::suite::log;
+
+use crate::api::Obj;
+use crate::json::{self, Value};
+use crate::nex::{DEFAULT_REALM, NexAuth};
+
+/// Where the socket is when `admin.socket` is not set.
+pub const DEFAULT_PATH: &str = "run/admin.sock";
+
+/// The longest request, in bytes.
+const MAX_REQUEST: u64 = 16 * 1024;
+
+/// How long one connection may take to send its request or read the answer.
+const IO_WAIT: Duration = Duration::from_secs(10);
+
+/// How often the listener looks for a stop between connections.
+const POLL: Duration = Duration::from_millis(200);
+
+/// Who the audit lines name.
+const BY: &str = "admin socket";
+
+/// The socket's path from `admin.socket`: `None` when it is set to `""`.
+pub fn path(config: &Config) -> Result<Option<PathBuf>, String> {
+    let p: String = config
+        .get_or("admin.socket", DEFAULT_PATH.to_owned())
+        .map_err(|e| e.to_string())?;
+    Ok((!p.trim().is_empty()).then(|| PathBuf::from(p.trim())))
+}
+
+/// The admin socket, a kernel subsystem: started with the site, closed
+/// and removed when it stops.
+pub struct AdminSocket {
+    path: PathBuf,
+    realms: Arc<Vec<NexAuth>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// The socket file this process made (device, inode): removed at the
+    /// stop only when it is still this one, not a newer process's.
+    made: Option<(u64, u64)>,
+}
+
+impl std::fmt::Debug for AdminSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminSocket")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AdminSocket {
+    /// The socket at `path`, changing accounts in `realms`.
+    #[must_use]
+    pub fn new(path: PathBuf, realms: Vec<NexAuth>) -> AdminSocket {
+        AdminSocket {
+            path,
+            realms: Arc::new(realms),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            made: None,
+        }
+    }
+
+    /// Opens the socket, once its folder is checked.
+    fn bind(&self) -> Result<(UnixListener, (u64, u64)), String> {
+        let dir = match self.path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let folder = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if folder.mode() & 0o077 != 0 {
+            return Err(format!(
+                "{} may be opened by other accounts (mode {:o}): make it 700",
+                dir.display(),
+                folder.mode() & 0o777
+            ));
+        }
+        // A socket left by a process that is gone, or by the one this
+        // process takes over from (it let go of the database already).
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(m) if m.file_type().is_dir() => {
+                return Err(format!("{} is a folder", self.path.display()));
+            }
+            Ok(_) => {
+                std::fs::remove_file(&self.path)
+                    .map_err(|e| format!("{}: {e}", self.path.display()))?;
+            }
+            Err(_) => {}
+        }
+        let listener =
+            UnixListener::bind(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let file = std::fs::metadata(&self.path).map_err(|e| e.to_string())?;
+        // The socket is this process's: its folder must be this account's.
+        if file.uid() != folder.uid() {
+            let _ = std::fs::remove_file(&self.path);
+            return Err(format!(
+                "{} belongs to another account than this process",
+                dir.display()
+            ));
+        }
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        Ok((listener, (file.dev(), file.ino())))
+    }
+}
+
+impl Subsystem for AdminSocket {
+    fn name(&self) -> &str {
+        "admin-socket"
+    }
+
+    fn start(&mut self, link: &Link) -> Result<(), Failure> {
+        let log = link.foundation().log();
+        let shown = self.path.display().to_string();
+        // A site without its admin socket still serves: say why and go on.
+        let (listener, made) = match self.bind() {
+            Ok(x) => x,
+            Err(reason) => {
+                log::warn!(
+                    log,
+                    "admin socket not opened",
+                    path = shown.as_str(),
+                    reason = reason.as_str()
+                );
+                return Ok(());
+            }
+        };
+        self.made = Some(made);
+        log::info!(log, "admin socket open", path = shown.as_str());
+        let (realms, stop) = (self.realms.clone(), self.stop.clone());
+        let thread = std::thread::Builder::new()
+            .name("wasp-admin-socket".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => serve(&realms, stream),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::park_timeout(POLL);
+                        }
+                        Err(_) => std::thread::park_timeout(POLL),
+                    }
+                }
+            })?;
+        self.thread = Some(thread);
+        Ok(())
+    }
+
+    fn stop(&mut self, _deadline: Deadline) -> Result<(), Failure> {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+        if let Some((dev, ino)) = self.made.take()
+            && std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.dev() == dev && m.ino() == ino)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        Ok(())
+    }
+}
+
+/// One connection: a request line in, an answer line out.
+fn serve(realms: &[NexAuth], stream: UnixStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(IO_WAIT));
+    let _ = stream.set_write_timeout(Some(IO_WAIT));
+    let mut line = String::new();
+    let read = match stream.try_clone() {
+        Ok(s) => BufReader::new(s.take(MAX_REQUEST)).read_line(&mut line),
+        Err(e) => Err(e),
+    };
+    let (ok, message) = match read {
+        Ok(_) if line.ends_with('\n') => match json::parse(line.trim_end()) {
+            Ok(request) => answer(realms, &request),
+            Err(_) => (false, "the request is not JSON".to_owned()),
+        },
+        Ok(_) => (false, "the request is too long or has no end".to_owned()),
+        Err(_) => return,
+    };
+    let reply = Obj::new()
+        .str("result", if ok { "ok" } else { "refused" })
+        .str("message", &message)
+        .end();
+    let mut stream = stream;
+    let _ = stream.write_all(reply.as_bytes());
+    let _ = stream.write_all(b"\n");
+}
+
+/// What a request asks for, done: whether it was, and what to tell the
+/// operator.
+fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
+    let text = |k: &str| request.get(k).and_then(Value::as_str);
+    let op = text("op").unwrap_or_default();
+    if op == "ping" {
+        return (true, "wasp is running".to_owned());
+    }
+    if op != "password" && op != "email" {
+        return (false, format!("unknown op `{op}`"));
+    }
+    let realm = text("realm").unwrap_or(DEFAULT_REALM);
+    let Some(auth) = realms.iter().find(|a| a.realm() == realm) else {
+        return (false, format!("this site has no realm `{realm}`"));
+    };
+    let Some(account) = text("account") else {
+        return (false, "no account named".to_owned());
+    };
+    let result = if op == "password" {
+        let Some(password) = text("password") else {
+            return (false, "no password given".to_owned());
+        };
+        crate::set_password_with(auth, account, password)
+    } else {
+        let Some(new) = text("new") else {
+            return (false, "no new email given".to_owned());
+        };
+        crate::change_email_with(auth, account, new)
+    };
+    match result {
+        Ok(done) => {
+            if op == "password" {
+                crate::events::audit(BY, "password_reset_by_operator", account);
+            } else {
+                crate::events::audit_with(BY, "email_changed", new_of(request), account);
+            }
+            (true, done)
+        }
+        Err(why) => (false, why),
+    }
+}
+
+fn new_of(request: &Value) -> &str {
+    request
+        .get("new")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// Sends `request` to the running site's socket at `path`: `None` when no
+/// site answers there (it is stopped, or has no socket), so the caller can
+/// work on the database itself; else whether it was done, and the message.
+pub fn ask(path: &Path, request: &str) -> Option<(bool, String)> {
+    let mut stream = UnixStream::connect(path).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(IO_WAIT));
+    stream.write_all(request.as_bytes()).ok()?;
+    stream.write_all(b"\n").ok()?;
+    let mut line = String::new();
+    BufReader::new(stream.take(MAX_REQUEST))
+        .read_line(&mut line)
+        .ok()?;
+    let reply = json::parse(line.trim_end()).ok()?;
+    let ok = reply.get("result").and_then(Value::as_str) == Some("ok");
+    let message = reply
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Some((ok, message))
+}
+
+/// The request that sets `account`'s password.
+#[must_use]
+pub fn password_request(account: &str, realm: Option<&str>, password: &str) -> String {
+    let o = Obj::new()
+        .str("op", "password")
+        .str("account", account)
+        .str("password", password);
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
+/// The request that gives `account` the email `new`.
+#[must_use]
+pub fn email_request(account: &str, new: &str, realm: Option<&str>) -> String {
+    let o = Obj::new()
+        .str("op", "email")
+        .str("account", account)
+        .str("new", new);
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_json_lines_the_reader_takes() {
+        let r = password_request("a@b.test", Some("chat"), "pa\"ss\nword");
+        assert!(!r.contains('\n'));
+        let v = json::parse(&r).expect("json");
+        assert_eq!(
+            v.get("password").and_then(Value::as_str),
+            Some("pa\"ss\nword")
+        );
+        assert_eq!(v.get("realm").and_then(Value::as_str), Some("chat"));
+        let e = json::parse(&email_request("a@b.test", "c@d.test", None)).expect("json");
+        assert_eq!(e.get("op").and_then(Value::as_str), Some("email"));
+        assert!(e.get("realm").is_none());
+    }
+
+    #[test]
+    fn an_unknown_op_or_realm_is_refused() {
+        let v = json::parse(r#"{"op":"drop"}"#).expect("json");
+        assert!(!answer(&[], &v).0);
+        let v = json::parse(r#"{"op":"ping"}"#).expect("json");
+        assert!(answer(&[], &v).0);
+        let v =
+            json::parse(r#"{"op":"email","account":"a@b.test","new":"c@d.test"}"#).expect("json");
+        let (ok, why) = answer(&[], &v);
+        assert!(!ok && why.contains("no realm"));
+    }
+
+    #[test]
+    fn a_running_site_sets_a_password_and_an_email_through_the_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::nex::{MEMBER_ROLE, NexDb, PasswordStep};
+        let dir = std::env::temp_dir().join(format!("wasp-admin-socket-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        auth.ensure_account(
+            "ann@example.com",
+            "correct horse battery staple",
+            &[MEMBER_ROLE],
+        )
+        .expect("ann");
+        let path = dir.join("run").join("admin.sock");
+        assert!(ask(&path, &password_request("ann@example.com", None, "x")).is_none());
+
+        let socket = AdminSocket::new(path.clone(), vec![auth.clone()]);
+        let (listener, _) = socket.bind().expect("bind");
+        let folder = std::fs::metadata(dir.join("run")).expect("run");
+        assert_eq!(folder.mode() & 0o777, 0o700);
+        let realms = socket.realms.clone();
+        let server = std::thread::spawn(move || {
+            let mut served = 0;
+            while served < 3 {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        serve(&realms, s);
+                        served += 1;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        let (ok, msg) = ask(
+            &path,
+            &password_request("ann@example.com", None, "a whole new password"),
+        )
+        .expect("answer");
+        assert!(ok, "{msg}");
+        let (ok, msg) = ask(
+            &path,
+            &email_request("ann@example.com", "anna@example.com", Some("users")),
+        )
+        .expect("answer");
+        assert!(ok, "{msg}");
+        let (ok, msg) =
+            ask(&path, &password_request("anna@example.com", None, "short")).expect("answer");
+        assert!(!ok, "{msg}");
+        server.join().expect("server");
+        assert!(matches!(
+            auth.check_password("anna@example.com", "a whole new password")
+                .expect("check"),
+            PasswordStep::Done(_)
+        ));
+        assert_eq!(auth.known("ann@example.com").expect("known"), None);
+
+        // A folder other accounts may open: no socket.
+        std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        assert!(AdminSocket::new(path, Vec::new()).bind().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

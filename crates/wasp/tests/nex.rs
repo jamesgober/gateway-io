@@ -397,6 +397,70 @@ fn a_kind_change_survives_a_restart() {
 }
 
 #[test]
+fn a_new_install_makes_its_boot_account_with_the_first_password() {
+    let dir = temp_dir("first-password");
+    let path = dir.0.join("nex");
+    let conf = Config::from_text(&format!(
+        r#"
+[auth]
+store = "nex"
+admin = "Boss@Example.test"
+
+[nex]
+path = "{}"
+lock_wait = "2s"
+
+[host.chat]
+hosts = ["chat.localhost"]
+realm = "chat"
+admin = "mod@example.test"
+"#,
+        slash(&path)
+    ))
+    .expect("config");
+    let set = |who: &str, realm, password: &str| {
+        wasp::reset_password(&conf, &dir.0, who, realm, password)
+    };
+    // Only the accounts the configuration names are made this way.
+    let e = set("someone@example.test", None, "a long password 1").expect_err("no account");
+    assert!(e.contains("no account"), "{e}");
+    assert!(
+        set("boss@example.test", None, "short").is_err(),
+        "the rules apply"
+    );
+    set("boss@example.test", None, "a long password 1").expect("made");
+    assert!(
+        set("mod@example.test", None, "a long password 2").is_err(),
+        "not this realm's"
+    );
+    set("mod@example.test", Some("chat"), "a long password 2").expect("made");
+    // Made once: the next time it is a reset like any other.
+    set("boss@example.test", None, "a long password 3").expect("reset");
+
+    let auth = NexAuth::new(NexDb::open(&path).expect("db"));
+    assert!(
+        auth.sign_in("boss@example.test", "a long password 3")
+            .expect("sign in")
+            .is_some()
+    );
+    let boss = auth
+        .known("boss@example.test")
+        .expect("store")
+        .expect("boss");
+    assert!(
+        auth.boot_user()
+            .expect("store")
+            .is_some_and(|(u, _)| u == boss)
+    );
+    let chat = auth.in_realm("chat").expect("realm");
+    assert!(
+        chat.sign_in("mod@example.test", "a long password 2")
+            .expect("sign in")
+            .is_some()
+    );
+}
+
+#[test]
 fn a_lost_password_is_set_from_the_command_line() {
     const WHO: &str = "lost@example.test";
     let dir = temp_dir("password");

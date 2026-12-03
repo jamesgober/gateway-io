@@ -36,7 +36,8 @@ use web_net::form_net::{self, Secret};
 use web_net::{get, post};
 
 use crate::nex::{
-    CodeCheck, NexAuth, PRE_COOKIE, PasswordStep, SESSION, SESSION_COOKIE, SignInFrom, cookie,
+    Added, CodeCheck, EmailChange, LEVELS, NexAuth, PRE_COOKIE, PasswordStep, SESSION,
+    SESSION_COOKIE, SignInFrom, cookie, level_of,
 };
 use crate::policy::MfaMode;
 use crate::site::{Pages, query_value};
@@ -56,7 +57,7 @@ const STEP_TTL: Duration = Duration::from_secs(5 * 60);
 const MFA_BUILT: bool = cfg!(feature = "mfa");
 
 /// Any account signed in with a session cookie (never an API key).
-const SIGNED_IN: Rule = Rule::needs(6, SESSION);
+pub(crate) const SIGNED_IN: Rule = Rule::needs(6, SESSION);
 
 /// The accounts page's rule.
 const ADMINING: Rule = Rule::needs(7, PermSet(ADMIN.0 | SESSION.0));
@@ -88,6 +89,14 @@ impl CookieKeys {
     }
 }
 
+impl CookieKeys {
+    /// The key a sign-up form's ticket is sealed with (the step key, under
+    /// an AAD of its own).
+    pub(crate) fn ticket_key(&self) -> &[u8; 32] {
+        &self.step
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -107,14 +116,14 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Option<String> {
+pub(crate) fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Option<String> {
     crypt_io::Crypt::new()
         .seal_with_aad(key, plain, aad)
         .ok()
         .map(|s| hex(&s))
 }
 
-fn open(key: &[u8; 32], aad: &[u8], text: &str) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn open(key: &[u8; 32], aad: &[u8], text: &str) -> Option<Zeroizing<Vec<u8>>> {
     let sealed = unhex(text)?;
     crypt_io::Crypt::new()
         .open_with_aad(key, &sealed, aad)
@@ -122,7 +131,7 @@ fn open(key: &[u8; 32], aad: &[u8], text: &str) -> Option<Zeroizing<Vec<u8>>> {
         .map(Zeroizing::new)
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -376,7 +385,37 @@ form_net::form! {
     ignore = ["csrf_token"];
 }
 
-fn store(_: crate::content::StoreError) -> web_net::Error {
+form_net::form! {
+    /// An administrator's new account: a password, or none for a link.
+    struct AddForm {
+        email: String,
+        name: String,
+        level: String,
+        password: Secret,
+    }
+    ignore = ["csrf_token"];
+}
+
+form_net::form! {
+    /// An administrator's change to an account's level and name.
+    struct EditForm {
+        account: String,
+        name: String,
+        level: String,
+    }
+    ignore = ["csrf_token"];
+}
+
+form_net::form! {
+    /// An administrator's change to an account's email.
+    struct EmailForm {
+        account: String,
+        email: String,
+    }
+    ignore = ["csrf_token"];
+}
+
+pub(crate) fn store(_: crate::content::StoreError) -> web_net::Error {
     web_net::Error::unavailable("auth.unavailable")
 }
 
@@ -412,7 +451,7 @@ fn when(t: SystemTime) -> String {
     )
 }
 
-fn me(cx: &NexCx<'_>) -> Result<UserId, web_net::Error> {
+pub(crate) fn me(cx: &NexCx<'_>) -> Result<UserId, web_net::Error> {
     match cx.identity().identity.subject() {
         Subject::User(u) => Ok(u),
         _ => Err(web_net::Error::forbidden("account.signed_out")),
@@ -451,6 +490,20 @@ pub(crate) struct Accounts {
     pub(crate) spent: Arc<Spent>,
     /// The site has the API: accounts make and revoke keys here.
     pub(crate) api: bool,
+    /// Anyone may make an account at `/register`.
+    pub(crate) register: bool,
+    /// Sign-ups per client address and per email (`/register`).
+    pub(crate) signups: Arc<Attempts>,
+    /// Password reset requests per client address and per email
+    /// (`/forgot`).
+    pub(crate) resets: Arc<Attempts>,
+    /// Picture uploads per account (`/account/picture`).
+    pub(crate) pictures: Arc<Attempts>,
+    /// How the site sends mail; `/forgot` is on with sign-up and this.
+    pub(crate) mail: Option<crate::site::Mail>,
+    /// Where a new account goes after signing in: the messenger, when the
+    /// site has it, else the account page.
+    pub(crate) welcome: String,
 }
 
 impl Accounts {
@@ -502,6 +555,9 @@ impl Accounts {
             ),
             revoke: cx.url("/account/sessions/revoke")?,
             revoke_others: cx.url("/account/sessions/revoke-others")?,
+            mail: self.mail.is_some(),
+            email_change: cx.url("/account/email")?,
+            email_confirm: cx.url("/account/email/confirm")?,
             ..self.keys_view(cx, user)?
         })
     }
@@ -560,7 +616,7 @@ impl Accounts {
         })
     }
 
-    fn security_page(
+    pub(crate) fn security_page(
         &self,
         cx: &mut NexCx<'_>,
         user: UserId,
@@ -579,6 +635,28 @@ impl Accounts {
         )
     }
 
+    /// The security page asking to confirm `new` as the account's email,
+    /// from a followed link.
+    pub(crate) fn email_confirm_page(
+        &self,
+        cx: &mut NexCx<'_>,
+        user: UserId,
+        new: &str,
+        token: &str,
+    ) -> web_net::Result {
+        guard(cx);
+        cx.set_header("referrer-policy", "no-referrer");
+        let view = Security {
+            pending: new.to_owned(),
+            token: token.to_owned(),
+            ..self.view(cx, user)?
+        };
+        cx.render_named(
+            "admin/security",
+            &self.pages.security_page("Security", view),
+        )
+    }
+
     /// Whether `user` may set two-step sign-in up at sign-in: it may sign
     /// in, and has no two-step sign-in on yet.
     #[cfg_attr(not(feature = "mfa"), allow(dead_code))]
@@ -588,7 +666,7 @@ impl Accounts {
     }
 
     /// The email of `user`, for an audit line.
-    fn who(&self, user: UserId) -> String {
+    pub(crate) fn who(&self, user: UserId) -> String {
         self.auth
             .identifier_of(user)
             .ok()
@@ -1346,7 +1424,10 @@ fn two_factor_routes(_acc: &Accounts) -> Vec<NexRoute> {
     Vec::new()
 }
 
-/// The administrator's account routes.
+/// The administrator's account routes: the list (by level), adding an
+/// account, its level and name, its email, and disabling, enabling or
+/// removing it. Nobody changes their own account here, nor the boot
+/// account, and every change is an audit line.
 fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
     let list = |s: &Accounts,
                 cx: &mut NexCx<'_>,
@@ -1355,21 +1436,33 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                 notice: &str|
      -> web_net::Result {
         guard(cx);
+        let filter = cx
+            .query("level")?
+            .map(|l| l.into_owned())
+            .filter(|l| LEVELS.contains(&&**l))
+            .unwrap_or_default();
         let boot = s.boot.as_deref().map(|b| b.trim().to_lowercase());
         let rows = s.auth.account_rows().map_err(store)?;
-        let accounts = rows
-            .into_iter()
-            .map(|r| {
-                Arc::new(AccountView {
-                    id: format!("{:032x}", r.user.0),
-                    managed: r.user != user && boot.as_deref() != Some(r.identifier.as_str()),
-                    identifier: r.identifier,
-                    roles: r.roles.join(", "),
-                    standing: r.standing.to_owned(),
-                    totp: r.totp,
-                })
-            })
-            .collect();
+        let mut accounts = Vec::with_capacity(rows.len());
+        for r in rows {
+            if !filter.is_empty() && r.level != filter {
+                continue;
+            }
+            let managed = r.user != user
+                && boot.as_deref() != Some(r.identifier.as_str())
+                && !s.auth.is_boot(r.user).map_err(store)?;
+            accounts.push(Arc::new(AccountView {
+                id: format!("{:032x}", r.user.0),
+                managed,
+                levels: levels(r.level),
+                level: r.level.to_owned(),
+                name: r.name,
+                identifier: r.identifier,
+                roles: r.roles.join(", "),
+                standing: r.standing.to_owned(),
+                totp: r.totp,
+            }));
+        }
         let view = Security {
             error: error.to_owned(),
             notice: notice.to_owned(),
@@ -1377,6 +1470,12 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
             disable: cx.url("/admin/accounts/disable")?,
             enable: cx.url("/admin/accounts/enable")?,
             remove: cx.url("/admin/accounts/remove")?,
+            add: cx.url("/admin/accounts/add")?,
+            edit: cx.url("/admin/accounts/edit")?,
+            email: cx.url("/admin/accounts/email")?,
+            levels: levels(&filter),
+            filter,
+            mail: s.mail.is_some(),
             ..s.view(cx, user)?
         };
         cx.render_named("admin/accounts", &s.pages.security_page("Accounts", view))
@@ -1391,33 +1490,47 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
     .template("admin/accounts")
     .name("admin-accounts");
 
+    // The account a form names, when this administrator may change it.
+    let target = move |s: &Accounts,
+                       cx: &mut NexCx<'_>,
+                       user: UserId,
+                       account: &str|
+          -> Result<Result<(UserId, String), web_net::Result>, web_net::Error> {
+        let target = u128::from_str_radix(account.trim(), 16)
+            .ok()
+            .filter(|_| account.trim().len() == 32)
+            .map(UserId)
+            .ok_or_else(|| web_net::Error::unprocessable("admin.account"))?;
+        let Some(identifier) = s.auth.identifier_of(target).map_err(store)? else {
+            return Err(web_net::Error::not_found("admin.unknown_account"));
+        };
+        let boot = s
+            .boot
+            .as_deref()
+            .is_some_and(|b| b.trim().eq_ignore_ascii_case(&identifier))
+            || s.auth.is_boot(target).map_err(store)?;
+        if target == user || boot {
+            cx.status(403);
+            return Ok(Err(list(
+                s,
+                cx,
+                user,
+                "Your own account and the boot account cannot be changed here.",
+                "",
+            )));
+        }
+        Ok(Ok((target, identifier)))
+    };
+
     let action = |path: &'static str, name: &'static str, what: &'static str| {
         let s = acc.clone();
         post(path, move |cx: &mut NexCx<'_>| {
             let user = me(cx)?;
             let form: AccountForm = cx.form()?;
-            let target = u128::from_str_radix(form.account.trim(), 16)
-                .ok()
-                .filter(|_| form.account.trim().len() == 32)
-                .map(UserId)
-                .ok_or_else(|| web_net::Error::unprocessable("admin.account"))?;
-            let Some(identifier) = s.auth.identifier_of(target).map_err(store)? else {
-                return Err(web_net::Error::not_found("admin.unknown_account"));
+            let (target, identifier) = match target(&s, cx, user, &form.account)? {
+                Ok(t) => t,
+                Err(page) => return page,
             };
-            let boot = s
-                .boot
-                .as_deref()
-                .is_some_and(|b| b.trim().eq_ignore_ascii_case(&identifier));
-            if target == user || boot {
-                cx.status(403);
-                return list(
-                    &s,
-                    cx,
-                    user,
-                    "Your own account and the boot account cannot be changed here.",
-                    "",
-                );
-            }
             let notice = match what {
                 "disable" => {
                     s.auth.disable(target, user).map_err(store)?;
@@ -1453,8 +1566,163 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
         .name(name)
     };
 
+    let s = acc.clone();
+    let add: NexRoute = post("/admin/accounts/add", move |cx: &mut NexCx<'_>| {
+        let user = me(cx)?;
+        let form: AddForm = cx.form()?;
+        let email = form.email.trim().to_lowercase();
+        let name = form.name.trim().to_owned();
+        if !name.is_empty() && !crate::site_register::name_ok(&name) {
+            cx.status(422);
+            return list(
+                &s,
+                cx,
+                user,
+                "A name is 2 to 32 characters, and not a reserved word.",
+                "",
+            );
+        }
+        let password = form.password.expose();
+        let link = password.is_empty();
+        if link && s.mail.is_none() {
+            cx.status(422);
+            return list(
+                &s,
+                cx,
+                user,
+                "Give the account a password: this site has no mail to send a link with.",
+                "",
+            );
+        }
+        // Argon2id runs here, on this worker, at most a few at once.
+        let Some(_slot) = hash_slot(&s.hashing) else {
+            cx.set_header("retry-after", "2");
+            return Err(web_net::Error::unavailable("auth.busy"));
+        };
+        let made = s
+            .auth
+            .add_account(&email, &name, form.level.trim(), (!link).then_some(password))
+            .map_err(store)?;
+        let new = match made {
+            Added::Made(new) => new,
+            Added::Taken => {
+                cx.status(422);
+                return list(&s, cx, user, "Another account has that email.", "");
+            }
+            Added::Weak(why) => {
+                cx.status(422);
+                return list(&s, cx, user, &why, "");
+            }
+            Added::Invalid => {
+                cx.status(422);
+                return list(
+                    &s,
+                    cx,
+                    user,
+                    "Give an email address and a level for the account.",
+                    "",
+                );
+            }
+        };
+        let by = s.who(user);
+        crate::events::audit_with(&by, "account_added", &email, form.level.trim());
+        let notice = if link {
+            if crate::site_forgot::mail_link(&s, cx, new, &email, true)? {
+                crate::events::audit(&by, "set_password_link_sent", &email);
+                "The account is made, and a link to choose its password is on its way to it."
+            } else {
+                "The account is made, but the link could not be sent. Set its password with `wasp password`."
+            }
+        } else {
+            "The account is made."
+        };
+        list(&s, cx, user, "", notice)
+    })
+    .allow(ADMINING)
+    .template("admin/accounts")
+    .name("admin-accounts-add")
+    // Argon2id: answered on the gateway's CPU pool, off the worker.
+    .work(serve_net::WorkClass::Cpu);
+
+    let s = acc.clone();
+    let edit: NexRoute = post("/admin/accounts/edit", move |cx: &mut NexCx<'_>| {
+        let user = me(cx)?;
+        let form: EditForm = cx.form()?;
+        let (who, identifier) = match target(&s, cx, user, &form.account)? {
+            Ok(t) => t,
+            Err(page) => return page,
+        };
+        let name = form.name.trim().to_owned();
+        if !name.is_empty() && !crate::site_register::name_ok(&name) {
+            cx.status(422);
+            return list(
+                &s,
+                cx,
+                user,
+                "A name is 2 to 32 characters, and not a reserved word.",
+                "",
+            );
+        }
+        let by = s.who(user);
+        let before = level_of(&s.auth.role_names(who).map_err(store)?);
+        let level = form.level.trim();
+        if level != before {
+            if !s.auth.set_level(who, level).map_err(store)? {
+                cx.status(422);
+                return list(&s, cx, user, "That is not a level.", "");
+            }
+            crate::events::audit_with(
+                &by,
+                "level_changed",
+                &identifier,
+                &format!("{before} to {level}"),
+            );
+        }
+        let old = s.auth.display_name(who).map_err(store)?.unwrap_or_default();
+        if !name.is_empty() && name != old {
+            s.auth.set_name(who, &name).map_err(store)?;
+            crate::events::audit_with(&by, "name_changed", &identifier, &name);
+        }
+        cx.redirect(303, "/admin/accounts")
+    })
+    .allow(ADMINING)
+    .template("admin/accounts")
+    .name("admin-accounts-edit");
+
+    let s = acc.clone();
+    let email: NexRoute = post("/admin/accounts/email", move |cx: &mut NexCx<'_>| {
+        let user = me(cx)?;
+        let form: EmailForm = cx.form()?;
+        let (who, identifier) = match target(&s, cx, user, &form.account)? {
+            Ok(t) => t,
+            Err(page) => return page,
+        };
+        let error = match s.auth.change_email(who, &form.email).map_err(store)? {
+            EmailChange::Changed { .. } => {
+                crate::events::audit_with(
+                    &s.who(user),
+                    "email_changed",
+                    &form.email.trim().to_lowercase(),
+                    &identifier,
+                );
+                return cx.redirect(303, "/admin/accounts");
+            }
+            EmailChange::Same => return cx.redirect(303, "/admin/accounts"),
+            EmailChange::Taken => "Another account has that email.",
+            EmailChange::Invalid => "That email address does not look right.",
+        };
+        cx.status(422);
+        list(&s, cx, user, error, "")
+    })
+    .allow(ADMINING)
+    .template("admin/accounts")
+    .name("admin-accounts-email");
+
     vec![
         page,
+        add,
+        edit,
+        email,
         action(
             "/admin/accounts/disable",
             "admin-accounts-disable",
@@ -1465,10 +1733,29 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
     ]
 }
 
+/// The levels as choices, `selected` the chosen one.
+fn levels(selected: &str) -> Arc<Vec<Arc<Choice>>> {
+    Arc::new(
+        LEVELS
+            .iter()
+            .map(|l| {
+                Arc::new(Choice {
+                    value: (*l).to_owned(),
+                    selected: *l == selected,
+                })
+            })
+            .collect(),
+    )
+}
+
 /// Every account and sign-in security route.
 #[must_use]
 pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     let mut all = sign_in_routes(acc);
+    all.extend(crate::site_register::routes(acc));
+    all.extend(crate::site_forgot::routes(acc));
+    all.extend(crate::site_email::routes(acc));
+    all.extend(crate::site_profile::routes(acc));
     all.extend(own_routes(acc));
     all.extend(admin_routes(acc));
     all

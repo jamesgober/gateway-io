@@ -60,6 +60,7 @@ fn main() {
             form: None,
             editor: None,
             security: None,
+            profile: None,
             chat: String::new(),
         });
     });
@@ -73,6 +74,7 @@ fn main() {
         form: None,
         editor: None,
         security: None,
+        profile: None,
         chat: String::new(),
     };
     let post_cost = measure(|| {

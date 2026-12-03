@@ -46,7 +46,7 @@ HTTPS served by wasp itself is the `tls` feature, in the default build. It uses 
 cargo run -p wasp
 ```
 
-It reads `wasp.conf` from the working directory (or the file named by `WASP_CONFIG`) and listens on `127.0.0.1:8080` by default. Run as root or administrator, it reads only the file `WASP_CONFIG` names: a working directory is easy for someone else to plant a file in. With no file found it starts on the defaults and says so in a warning. Ctrl+C (or SIGTERM) closes the door first, drains, then stops the core and the kernel.
+It reads `wasp.conf` from the working directory (or the file named by `WASP_CONFIG`) and listens on `127.0.0.1:8080` by default. Run as root or administrator, it reads only the file `WASP_CONFIG` names: a working directory is easy for someone else to plant a file in. With no file found it starts on the defaults and says so in a warning. Ctrl+C (or SIGTERM) closes the door first, drains, then stops the core and the kernel. Last, it closes the database, which writes a checkpoint so the next start has nothing to replay, and says `wasp: the database closed cleanly` on standard error. A process killed outright (SIGKILL, a crash) skips that step; the next start replays the database's log.
 
 To sign in, name a boot account and give its password in the environment (never in the configuration):
 
@@ -63,13 +63,30 @@ Accounts and sessions are in memory: a restart signs everyone out, and the boot 
 
 With nex-db (below) accounts are kept: `WASP_ADMIN_PASSWORD` is needed only for the start that makes the boot account. Once it exists, a start without the variable boots as usual; a start that names an account not made yet refuses with that reason.
 
-A lost password, with nex-db: stop the site, then set a new one from the command line, in the folder wasp runs from.
+A lost password, with nex-db: set a new one from the command line, in the folder wasp runs from. The site can keep running.
 
 ```bash
 ./wasp password you@example.com
 ```
 
-It asks for the new password (or reads `WASP_NEW_PASSWORD`, or the first line of its input), checks it against the sign-in settings, signs out every session the account had, forgets its remembered devices, revokes its API keys, and lifts a lockout. A realm's account takes the realm after it: `./wasp password you@example.com blog`. It refuses while the site runs, since the database is the running site's.
+It asks for the new password twice without showing it (or reads `WASP_NEW_PASSWORD`, or the first line of its input), checks it against the sign-in settings, signs out every session the account had, forgets its remembered devices, revokes its API keys, and lifts a lockout. A realm's account takes the realm after it: `./wasp password you@example.com blog`.
+
+On a new install, before the first start, the same command makes the boot account (`auth.admin`, or a host profile's `admin` with its realm after it), so its password never has to sit in the environment.
+
+To change the email an account signs in with:
+
+```bash
+./wasp account email old@example.com new@example.com [realm]
+```
+
+The account keeps its password, roles and sessions. Another account's email is refused, even when two changes to it come at the same moment: nex-db checks it inside the commit that makes the change.
+
+The boot account (`auth.admin`, or a host profile's `admin`) is known by a mark the first start leaves on it, not by its email. Change its email either way:
+
+- Change the setting and restart: the same account takes the new email, with its password and roles.
+- Or run `wasp account email` while the site runs, then change the setting to match. Until you do, each start says so in the log. The account keeps its roles, and nothing is made under the old email: someone who later signs up with it gets a member account, never the boot account's roles.
+
+On Unix, a running site takes both commands through its admin socket (`admin.socket`, default `run/admin.sock`), in a folder only the site's own account may open. The site refuses to open the socket when the folder is open to other accounts. Without a running site, both commands open the database themselves.
 
 The stores are cargo features of `wasp`: `gatekeeper` (on by default) and `store-nex` (off). A site on nex-db alone, with durable accounts and no C dependency:
 
@@ -86,6 +103,24 @@ curl -i http://127.0.0.1:8080/account
 ```
 
 The site: `/`, `/posts/:slug`, `/about` and every other page at `/:slug` (from the content store: in memory by default, or a bison-db file that survives restarts), `/account` (signed in only: guests get a 303 to `/sign-in?next=/account`), `/sign-in` (the form, and `POST` to sign in), `/sign-out` (`POST`), `/admin` (the content editor, below), `/health`, `/ready` (503 while a store cannot serve), `/theme/site.css`. Pages and error pages (404, 405, 500) are rendered by Luminess from `themes/default`; edit a template while the server runs and the next request has it (a template that does not compile is refused and the running theme stays).
+
+### Install, upgrade, roll back
+
+On a cPanel server, unpack the bundle and run, as root, from its folder:
+
+```bash
+./wasp install --account <cPanel account> --domain example.com --admin you@example.com
+```
+
+Add `--domain` again for each more domain the same site serves (they share one process and one database). It says what it found (the cPanel version, the newest Node from 18 on, whether nginx is in front, each domain's document root and Force HTTPS) and what it will do, asks for the admin password twice without showing it, and asks before changing anything. Then it lays out `~/wasp` (owner-only), writes `wasp.conf`, makes the admin account, registers the Passenger application with that Node, keeps one instance running, sends nginx's `/ws/` to the start shim, turns on Force HTTPS, checks that AutoSSL's challenge files are still served, sets the folders private, starts the site and checks `/ready`, the sign-in page and a WebSocket. Every file it changes is copied to `/root/wasp-install-backups/<time>/` first, each step is a line in `~/wasp/install.log`, and running it again does only what is not done yet. `--dry-run` says what it would do and changes nothing.
+
+To put a new build in, with the bundle and its `.sha256` beside it:
+
+```bash
+./wasp upgrade wasp-<commit>-x86_64-linux-musl.tar.gz --dir ~/wasp
+```
+
+It checks the checksum, has the new binary read `wasp.conf` first (`wasp check`), keeps the running files in `previous/`, puts the new ones in, restarts the application (Passenger, or `--service <unit>` for systemd) and waits for every site's `/ready`. A site that does not answer puts the previous files back by itself. `./wasp rollback` does that by hand; run it again to go forward. `wasp check` alone reads the configuration as a start would and opens nothing. A word wasp has no command for is refused, never taken as a start: an older binary asked to `rollback` says so instead of booting where it was run.
 
 ### Upgrading an install
 
@@ -185,7 +220,8 @@ fields = ["path", "referrer"]
 | `content` | the profile's name | its content: a site of its own in nex-db, its own file with bison-db; `default` is the content from before profiles |
 | `realm` | `shared` | the accounts and sessions: `shared` (the site's realm, with `auth.admin`), or a name for a realm of its own; profiles naming the same realm share it |
 | `api` | `[api]` | the profile's own API, `[host.<name>.api]` with `enabled` and `prefix`; the budget is the process's |
-| `chat` | `[chat]` | the profile's own messenger switch, `[host.<name>.chat]` with `enabled` and `path`; the limits are the process's |
+| `chat` | `[chat]` | the profile's own messenger switch, `[host.<name>.chat]` with `enabled`, `path` and `lobby` (a public room the site keeps, by name, for everyone to meet in); the limits are the process's |
+| `register` | false | anyone may make an account at `/register`, for a realm of its own only. See [Sign-up](#sign-up) |
 | `admin` | none | the boot account of a realm of its own. Its password comes from the realm's own variable, `WASP_ADMIN_PASSWORD_<REALM>` (`WASP_ADMIN_PASSWORD_BLOG` for `blog`), needed until it exists. It never takes `WASP_ADMIN_PASSWORD`, so one leaked password never opens another realm |
 
 An exact name wins over a wildcard, and the longest wildcard wins. A host belongs to one profile only. A host no profile names gets `[host] default`, or 421 when there is none, and never another profile's pages. A profile's `[host.<name>.errors.*]` and `[host.<name>.log_rule.*]` replace the top-level tables for its hosts; without them it uses `[errors]` and `[log_rule]`. The guest cache keeps every host's pages apart. A realm of its own has its own accounts, sessions, keys and account directory: a session of one realm is no one on a profile of another, and an account of one cannot sign in on the other. Without any `[host.*]` the site is the one `[site]` describes, as before.
@@ -243,16 +279,65 @@ The editor shows the fields of the entry's kind. A theme reads them in `page.ent
 With nex-db, every signed-in account has `/account/security`:
 
 - **Password.** Change it with the current one. Every other session ends, and the account's API keys are revoked.
+- **Email.** With `[mail]` set, change the email you sign in with. It takes your password and mails a link to the new address; nothing changes until you open the link signed in to the same account and press the button. The link works once, for an hour, and dies with a password change. The answer is the same whether or not another account has the address, and the change itself is refused if another account has it by then. The old address gets a note that it changed. Three requests an hour per account.
 - **Sessions.** Every session of the account, with the device and address it signed in from, when it signed in and when it was last used. Sign out any one of them, or all but this one.
 - **Sign out everywhere.** Ends every session of the account, this one too, forgets its remembered devices, and revokes its API keys.
 - **API keys.** With the API on, make a key for a program, with a label, its scopes and an expiry, and revoke it. See [API](#api).
 - **Two-step sign-in.** Turn it on with an authenticator app and your password. You get the key to type in and its setup link, then a code to confirm, then recovery codes shown once. With it on, signing in asks for a code, or a recovery code, on a second page. "Don't ask on this device" skips the code for `auth.mfa.remember_device`. A password change, turning two-step off, signing out everywhere and "Forget remembered devices" undo that.
 
-An account with the `admin` role has `/admin/accounts`. It lists every account with its roles and standing, and disables or removes one, or enables one that is disabled or locked out (a ban stays). Disabling ends its sessions. Neither your own account nor the boot account can be changed there.
+An account with the `admin` role has `/admin/accounts`. It lists every account with its email, name, level and standing, and can show one level at a time. From there an administrator:
+
+- **Adds an account** with an email, a name, a level and a password. With `[mail]` set, leave the password empty and the account gets a link to choose its own, which works once, for three days.
+- **Changes an account's** name, level or email. A new email is refused when another account has it, and that check holds when two changes race.
+- **Disables, enables or removes** one. Disabling ends its sessions; a ban stays. Removing asks you to confirm.
+
+The levels are `member`, `editor` (edits the content) and `admin` (manages the accounts too). A level change keeps any other roles the account has, ends its chat connections, and takes effect for its sessions at their next check. Neither your own account nor the boot account can be changed there.
 
 Every one of these writes an `audit` line to the log: who, what, and which account.
 
 These pages come from the admin theme, so a site theme can't change them, and they are never cached.
+
+### Profiles
+
+`/account` has a profile form: the name others see, and the fields the realm declares. The shared realm declares them in `[account]`, and a profile with a realm of its own in `[host.<name>.account]`. A field takes the same types and checks as a [custom field](#custom-fields), plus two keys:
+
+- `visible`: who sees it. `everyone`, `members` (the default), or `me`, which keeps it on your own account page.
+- `show`: where others see it. `["chat"]` (the default) is the card that opens from a name in the messenger; `[]` shows it nowhere else.
+
+`avatar = true` adds a picture each account uploads on its account page: a PNG, JPEG or WebP of up to 512 KB, up to 20 uploads a day. The type is read from the file's first bytes, never from its name or what the browser says, and a file that is anything else is refused. Pictures are kept on the site with the account, one each, and served only to signed-in members of the realm, with their own content type, `nosniff`, and a content policy that lets nothing run. A new picture gets a new address, so browsers can keep the old one as long as they like. The form says under each field who sees it, a bad value is refused with what was typed kept, and every save is an `audit` line. In the messenger, a name in the online list or on a message opens that person's card, with what they share and a button to message them.
+
+```toml
+[host.chat.account]
+avatar = true
+
+[host.chat.account.fields.location]
+type = "text"
+label = "Location"
+
+[host.chat.account.fields.phone]
+type = "text"
+label = "Phone"
+visible = "me"
+show = []
+```
+
+### Sign-up
+
+A profile with a realm of its own and `register = true` has `/register`: a name others see, an email to sign in with, and a password under the realm's rules. The new account is a member and signs in like any other. To keep it from being abused:
+
+- Five sign-ups an hour from one address, and three a day for one email.
+- A bot check that never leaves the server: a field people don't see, which form-filling bots fill in, and a sealed ticket saying when the form was shown. A form sent back in under three seconds is a bot's, and one older than two hours has expired.
+- The same answer whether or not the email has an account, so the form never tells anyone who is here. The password is hashed either way, so the answer takes as long.
+- The realm's boot account can't be signed up for, and names like `admin` or `support` are refused.
+- An `audit` line for every account made and every refusal.
+
+With `[mail]` set too, the sign-in page links to `/forgot`. It mails a link to set a new password, through the server's own `sendmail`. The answer is the same whether or not the email has an account, and the mail goes out after the answer. A link works for an hour, and only once: setting the password, here or anywhere else, ends every older link. It also ends the account's sessions and open sockets. Five requests an hour from one address and three for one email, never for the boot account, and every request and reset is an `audit` line. The theme needs `pages/register.html`, `forgot.html` and `reset.html`; `themes/wchat` has them.
+
+```toml
+[mail]
+from = "Chat <no-reply@chat.example.com>"
+# sendmail = "/usr/sbin/sendmail"
+```
 
 ### Sign-in settings
 
@@ -479,6 +564,8 @@ Every frame is one JSON object with an `op`. Account and conversation ids are 32
 | `{"op":"read","conversation":..,"number":n}` | `{"op":"read","conversation":..,"member":..,"number":n}`, with the marker as it stands (it never goes back) |
 | `{"op":"mute","conversation":..,"on":true}` | `{"op":"muted","conversation":..,"on":true}` |
 | `{"op":"block","account":..,"on":true}` | `{"op":"blocked","account":..,"on":true}` |
+| `{"op":"names","accounts":[..]}` | `{"op":"names","items":[{"account":..,"name":..}]}`: the names accounts show others (the one they signed up with, else the part of the email before `@`), up to 100 at a time; an account it does not know is left out |
+| `{"op":"profile","account":".."}` | `{"op":"profile","account":..,"name":..,"fields":[{"name":..,"label":..,"type":..,"value":..}]}`: a member's card, with only the [profile fields](#profiles) that have a value and that others may see (your own card has them all); `chat.no_account` for anyone others can't write to |
 
 A message is `{"conversation","number","author","at","body"}`: messages are numbered from 1 in each conversation and `at` is milliseconds since 1970. Every open connection of each member gets `{"op":"message","message":..}` when one is sent. The other member gets `{"op":"read",..}` when your read marker moves, but not across a block. A member who muted a conversation gets no pushes from it, but its history is the same. A connection that stops reading its pushes misses them: it is closed with 1013 at once, with the close handshake, and catches up when it connects again.
 
@@ -516,12 +603,14 @@ A room is a place people walk into, and it's about who is in it right now. A con
 
 A room is `public` (listed in the directory, open to anyone signed in whose site role reaches the room's `role`, members by default), `unlisted` (the same, but entered by id and never listed) or `private` (entered only by the owner, its moderators and the accounts on its list). It's `persistent` (it keeps its messages, and people page back up to its `scroll`, while it keeps its last `keep`) or ephemeral (it keeps nothing, and `history` is empty). Who may make rooms is per role: `[chat.role.<role>] rooms` is `none`, `private` (private and unlisted rooms) or `public` (any). Members get `private` and editors and admins get `public` by default.
 
+In `themes/wchat`, the owner or a moderator of a private room has an Invite button over it. It lists who is invited, with Remove, and who is in the chatroom now, with Invite; a profile card offers "Invite to" the room on screen too. An invite shows up under Invitations, now or the next time the person connects, with Join and No thanks.
+
 | Send | Who | Answer |
 |---|---|---|
-| `{"op":"rooms","category":..,"q":..,"after":n}` | anyone | `{"op":"rooms","items":[{"id","name","topic","category","persistent","people"}],"more":n}`: the public rooms open to you, the busiest first, 50 a page; `q` searches the name and topic |
+| `{"op":"rooms","category":..,"q":..,"after":n}` | anyone | `{"op":"rooms","items":[{"id","name","topic","category","persistent","people"}],"more":n}`: the public rooms open to you, the busiest first, 50 a page; `q` searches the name and topic. With `"invited":true`, the private rooms whose list has you instead, and the answer says `"invited":true` |
 | `{"op":"categories"}` | anyone | `{"op":"categories","items":[{"name","rooms"}]}` |
 | `{"op":"create_room","name":..,"topic":..,"category":..,"access":"public","role":"member","persistent":true}` | by `rooms` | the room's record; it counts as a conversation started |
-| `{"op":"room","room":..}` | who may enter | `{"op":"room","id","name","topic","category","access","role","owner","moderators","persistent","scroll","keep","marks","slow","people"}`, with `words` for its moderators |
+| `{"op":"room","room":..}` | who may enter | `{"op":"room","id","name","topic","category","access","role","owner","moderators","persistent","scroll","keep","marks","slow","people"}`, with `words` for its moderators, and `list` (who may come in) for the owner and moderators of a private room |
 | `{"op":"enter","room":..}` / `exit` | who may enter | the room's record / `{"op":"exited"}` |
 | `{"op":"who","room":..,"after":n}` | someone in the room | `{"op":"who","items":[accounts],"more":n}`, 200 a page |
 | `{"op":"send","conversation":<room>,..}` | someone in the room | as for any conversation |
@@ -529,7 +618,7 @@ A room is `public` (listed in the directory, open to anyone signed in whose site
 | `{"op":"room_kick","room":..,"account":..,"minutes":5}` | moderators | out now, and back after `minutes` |
 | `{"op":"room_ban","room":..,"account":..,"minutes":n}` / `room_unban` | moderators | out, and kept out until it ends; `minutes` 0 (the default for mutes and bans) is until lifted |
 | `{"op":"room_role","room":..,"account":..,"role":"moderator"}` | the owner | the room's record; `member` takes it back |
-| `{"op":"room_invite","room":..,"account":..}` / `room_uninvite` | moderators of a private room | onto or off its list; the account gets `{"op":"room_invited"}` |
+| `{"op":"room_invite","room":..,"account":..}` / `room_uninvite` | moderators of a private room | onto or off its list; the account gets `{"op":"room_invited"}`. Anyone may take themselves off a list, which is how an invite is turned down |
 | `{"op":"room_settings","room":..,..}` | the owner: any of `name`, `category`, `access`, `role`, `persistent`, `scroll`, `keep`, `marks`; moderators too: `topic`, `slow`, `words` | the room's record |
 | `{"op":"delete_room","room":..}` | the owner, or a site admin (any room) | `{"op":"room_closed"}`, also pushed to everyone in it |
 | `{"op":"ban_account","account":..,"room":..}` | a site admin | `{"op":"account_banned"}`: the account is banned from the whole site, and its sessions, keys and connections end. Never another admin. `room`, when given, goes in the audit line |
@@ -583,6 +672,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `site.theme_poll` | `1s` | how often the theme folder is checked for changes (`0s` turns live reload off) |
 | `admin.theme` | `builtin` | the admin pages' theme: `builtin`, or a folder (`pages/`, `static/`) when `admin.custom_theme` allows it |
 | `admin.custom_theme` | false | whether `admin.theme` may name a folder; without it a folder refuses the boot |
+| `admin.socket` | `run/admin.sock` | (Unix, nex-db) the socket `wasp password` and `wasp account email` use on a running site; its folder must be mode 700. `""` turns it off |
 | `content.store` | `memory` | where content is kept: `memory` (lost at exit), `bison` (a bison-db file), or `nex` (a nex-db database, feature `store-nex`: one entity per entry, published at its route); the durable stores allow one process at a time (a second instance refuses to boot); an empty store is given the sample content |
 | `content.recovery` | `strict` | a bison-db file damaged before its end refuses to boot and is left as it was; after backing it up, start once with `salvage` to keep every record that still verifies (bison-db keeps a copy as `<path>.damaged`) |
 | `content.path` | `<data folder>/content.bison` | the bison-db file |
@@ -603,6 +693,8 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `ws.rate` | 20 | messages a second per account, across its connections; `0` for no budget |
 | `ws.burst` | twice `ws.rate` | the most messages at once after a quiet spell |
 | `ws.recheck` | `15s` | how often an open connection's caller is checked again |
+| `mail.from` | none | the sender of the site's mail (password reset links), like `Chat <no-reply@chat.example.com>`; without it there is no `/forgot` |
+| `mail.sendmail` | `/usr/sbin/sendmail` | the program the mail is handed to (`-t -i`, the message on standard input) |
 | `chat.enabled` | false | the messenger, with nex-db accounts |
 | `chat.path` | `/ws/chat` | the messenger's WebSocket route, under `site.base` |
 | `chat.max_length` | 4000 | characters in one message |

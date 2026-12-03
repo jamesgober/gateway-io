@@ -185,7 +185,6 @@ impl Fields {
     /// The fields `[content.fields.post.*]` and `[content.fields.page.*]`
     /// declare. A bad declaration is refused with its key.
     pub fn from_config(config: &Config) -> Result<Fields, String> {
-        let e = |e: wasp_core::suite::Error| e.to_string();
         if let Some(k) = config
             .keys("content.fields")
             .into_iter()
@@ -205,73 +204,7 @@ impl Fields {
             }
             for name in names {
                 let at = format!("content.fields.{kind}.{name}");
-                let ok = name.len() <= MAX_FIELD_NAME
-                    && name.starts_with(|c: char| c.is_ascii_lowercase())
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-                if !ok {
-                    return Err(format!(
-                        "{at}: a field name is lower case letters, digits and `_`, starting with a letter, at most {MAX_FIELD_NAME} characters"
-                    ));
-                }
-                if let Some(k) = config.keys(&at).into_iter().find(|k| {
-                    !matches!(
-                        *k,
-                        "help" | "label" | "options" | "order" | "required" | "type"
-                    )
-                }) {
-                    return Err(format!(
-                        "unknown key `{at}.{k}`: the keys of a field are help, label, options, order, required, type"
-                    ));
-                }
-                // Every declaration says what it holds (the configuration
-                // reader drops an empty table, so a field always has a key).
-                let Some(type_name) = config.get::<String>(&format!("{at}.type")).map_err(e)?
-                else {
-                    return Err(format!("{at}.type is missing"));
-                };
-                let Some(field_type) = FieldType::parse(&type_name) else {
-                    return Err(format!(
-                        "{at}.type is `{type_name}`: text, textarea, url, number, bool, date, select, or media"
-                    ));
-                };
-                let options: Vec<String> = config
-                    .get_or(&format!("{at}.options"), Vec::new())
-                    .map_err(e)?;
-                if field_type == FieldType::Select {
-                    if options.is_empty() || options.len() > MAX_OPTIONS {
-                        return Err(format!(
-                            "{at}.options: a select needs 1 to {MAX_OPTIONS} options"
-                        ));
-                    }
-                    if let Some(o) = options.iter().find(|o| {
-                        o.trim().is_empty()
-                            || o.chars().count() > 100
-                            || o.chars().any(char::is_control)
-                    }) {
-                        return Err(format!(
-                            "{at}.options: `{o}` must be one line of 1 to 100 characters"
-                        ));
-                    }
-                } else if !options.is_empty() {
-                    return Err(format!("{at}.options: only a select has options"));
-                }
-                let label: String = config
-                    .get_or(&format!("{at}.label"), name.to_owned())
-                    .map_err(e)?;
-                let help: String = config
-                    .get_or(&format!("{at}.help"), String::new())
-                    .map_err(e)?;
-                list.push(FieldDecl {
-                    name: name.to_owned(),
-                    label,
-                    kind: field_type,
-                    required: config.get_or(&format!("{at}.required"), false).map_err(e)?,
-                    help,
-                    options,
-                    order: config.get_or(&format!("{at}.order"), 0_i64).map_err(e)?,
-                });
+                list.push(field_decl(config, &at, name, &[])?);
             }
             list.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
         }
@@ -279,9 +212,87 @@ impl Fields {
     }
 }
 
+/// The field `[<at>]` declares, named `name`; `extra` are keys the caller
+/// reads itself. A bad declaration is refused with its key.
+pub(crate) fn field_decl(
+    config: &Config,
+    at: &str,
+    name: &str,
+    extra: &[&str],
+) -> Result<FieldDecl, String> {
+    let e = |e: wasp_core::suite::Error| e.to_string();
+    let ok = name.len() <= MAX_FIELD_NAME
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if !ok {
+        return Err(format!(
+            "{at}: a field name is lower case letters, digits and `_`, starting with a letter, at most {MAX_FIELD_NAME} characters"
+        ));
+    }
+    const KEYS: [&str; 6] = ["help", "label", "options", "order", "required", "type"];
+    if let Some(k) = config
+        .keys(at)
+        .into_iter()
+        .find(|k| !KEYS.contains(k) && !extra.contains(k))
+    {
+        let mut all: Vec<&str> = KEYS.iter().chain(extra).copied().collect();
+        all.sort_unstable();
+        return Err(format!(
+            "unknown key `{at}.{k}`: the keys of a field are {}",
+            all.join(", ")
+        ));
+    }
+    // Every declaration says what it holds (the configuration
+    // reader drops an empty table, so a field always has a key).
+    let Some(type_name) = config.get::<String>(&format!("{at}.type")).map_err(e)? else {
+        return Err(format!("{at}.type is missing"));
+    };
+    let Some(field_type) = FieldType::parse(&type_name) else {
+        return Err(format!(
+            "{at}.type is `{type_name}`: text, textarea, url, number, bool, date, select, or media"
+        ));
+    };
+    let options: Vec<String> = config
+        .get_or(&format!("{at}.options"), Vec::new())
+        .map_err(e)?;
+    if field_type == FieldType::Select {
+        if options.is_empty() || options.len() > MAX_OPTIONS {
+            return Err(format!(
+                "{at}.options: a select needs 1 to {MAX_OPTIONS} options"
+            ));
+        }
+        if let Some(o) = options.iter().find(|o| {
+            o.trim().is_empty() || o.chars().count() > 100 || o.chars().any(char::is_control)
+        }) {
+            return Err(format!(
+                "{at}.options: `{o}` must be one line of 1 to 100 characters"
+            ));
+        }
+    } else if !options.is_empty() {
+        return Err(format!("{at}.options: only a select has options"));
+    }
+    let label: String = config
+        .get_or(&format!("{at}.label"), name.to_owned())
+        .map_err(e)?;
+    let help: String = config
+        .get_or(&format!("{at}.help"), String::new())
+        .map_err(e)?;
+    Ok(FieldDecl {
+        name: name.to_owned(),
+        label,
+        kind: field_type,
+        required: config.get_or(&format!("{at}.required"), false).map_err(e)?,
+        help,
+        options,
+        order: config.get_or(&format!("{at}.order"), 0_i64).map_err(e)?,
+    })
+}
+
 /// `value` for `decl`, checked and in the form it is kept: `Err` with the
 /// reason in words for the author.
-fn field_value(decl: &FieldDecl, value: &str) -> Result<String, String> {
+pub(crate) fn field_value(decl: &FieldDecl, value: &str) -> Result<String, String> {
     let one_line = || value.split_whitespace().collect::<Vec<_>>().join(" ");
     let v = match decl.kind {
         FieldType::Text => {

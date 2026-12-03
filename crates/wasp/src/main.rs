@@ -51,6 +51,70 @@ fn main() -> ExitCode {
         };
     }
 
+    // `wasp install`, `wasp upgrade <bundle>`, `wasp rollback`: putting the
+    // site on a host and keeping it current (see `wasp::install`).
+    #[cfg(all(unix, feature = "store-nex"))]
+    {
+        let done = |r: Result<String, String>| match r {
+            Ok(said) => {
+                println!("{said}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                ExitCode::from(REFUSED)
+            }
+        };
+        match args.first().map(String::as_str) {
+            Some("install") => return done(wasp::install::install(&args[1..])),
+            Some("upgrade") => return done(wasp::install::upgrade(&args[1..])),
+            Some("rollback") => return done(wasp::install::rollback(&args[1..])),
+            _ => {}
+        }
+    }
+
+    // `wasp check`: reads the configuration (`WASP_CONFIG`, or `wasp.conf`
+    // here) as a start would, opens nothing, and says what it refuses.
+    if args.first().map(String::as_str) == Some("check") {
+        let path = std::env::var("WASP_CONFIG").unwrap_or_else(|_| "wasp.conf".to_owned());
+        let checked = std::fs::read_to_string(&path)
+            .map_err(|e| format!("{path}: {e}"))
+            .and_then(|text| {
+                wasp_core::suite::config::Config::from_text(&text)
+                    .map_err(|e| format!("{path}: {e}"))
+            })
+            .and_then(|config| wasp::check_config(&config));
+        return match checked {
+            Ok(()) => {
+                println!("{path}: ok");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("{path}: {why}");
+                ExitCode::from(REFUSED)
+            }
+        };
+    }
+
+    // A word this build has no command for never starts the site: an older
+    // binary asked to `rollback` would otherwise boot where it was run.
+    if let Some(first) = args.first() {
+        let mut commands = vec!["check", "import"];
+        if cfg!(feature = "store-nex") {
+            commands.extend(["password", "account", "restore"]);
+        }
+        if cfg!(all(unix, feature = "store-nex")) {
+            commands.extend(["install", "upgrade", "rollback"]);
+        }
+        if !commands.contains(&first.as_str()) {
+            eprintln!(
+                "wasp: no command `{first}` in this build; it has: {}. With no command, wasp starts the site.",
+                commands.join(", ")
+            );
+            return ExitCode::from(64);
+        }
+    }
+
     // PHASE 0: the foundation and the kernel. Nothing is open yet.
     // No single-instance lock: a restart behind an application server
     // overlaps the old process's drain, and the database has its own lock.
@@ -105,11 +169,12 @@ fn main() -> ExitCode {
 
     // `wasp password <account> [realm]`: a new password for an account,
     // read from WASP_NEW_PASSWORD or the first line of standard input, never
-    // from the command line (other accounts can read that).
+    // from the command line (other accounts can read that). A running site
+    // takes it through its admin socket; a stopped one, in its database.
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("password") {
         let Some(account) = args.get(1) else {
-            eprintln!("usage: wasp password <account email> [realm], with the site stopped");
+            eprintln!("usage: wasp password <account email> [realm]");
             return ExitCode::from(64);
         };
         let password = match new_password() {
@@ -119,6 +184,18 @@ fn main() -> ExitCode {
                 return ExitCode::from(64);
             }
         };
+        #[cfg(unix)]
+        if let Some(done) = ask_running(
+            &boot.foundation().config(),
+            &wasp::admin_socket::password_request(
+                account,
+                args.get(2).map(String::as_str),
+                &password,
+            ),
+            "password not set",
+        ) {
+            return done;
+        }
         let data = boot.foundation().paths().data().to_path_buf();
         return match wasp::reset_password(
             &boot.foundation().config(),
@@ -138,10 +215,43 @@ fn main() -> ExitCode {
         };
     }
 
+    // `wasp account email <account> <new> [realm]`: the email an account
+    // signs in with. Through the admin socket when the site runs.
+    #[cfg(feature = "store-nex")]
+    if args.first().map(String::as_str) == Some("account") {
+        let (Some("email"), Some(account), Some(new)) =
+            (args.get(1).map(String::as_str), args.get(2), args.get(3))
+        else {
+            eprintln!("usage: wasp account email <account email> <new email> [realm]");
+            return ExitCode::from(64);
+        };
+        let realm = args.get(4).map(String::as_str);
+        #[cfg(unix)]
+        if let Some(done) = ask_running(
+            &boot.foundation().config(),
+            &wasp::admin_socket::email_request(account, new, realm),
+            "email not changed",
+        ) {
+            return done;
+        }
+        let data = boot.foundation().paths().data().to_path_buf();
+        return match wasp::change_email(&boot.foundation().config(), &data, account, new, realm) {
+            Ok(done) => {
+                println!("{done}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("email not changed: {why}");
+                ExitCode::from(REFUSED)
+            }
+        };
+    }
+
     // PHASES 1 to 3: the core, its services and profiles, the site.
     wasp::events::connect(boot.foundation());
     let data = boot.foundation().paths().data().to_path_buf();
-    let wiring = match wasp::wire_in(&boot.foundation().config(), &data) {
+    #[cfg_attr(not(feature = "store-nex"), allow(unused_mut))]
+    let mut wiring = match wasp::wire_in(&boot.foundation().config(), &data) {
         Ok(wiring) => wiring,
         Err(reason) => {
             log::error!(
@@ -160,6 +270,10 @@ fn main() -> ExitCode {
             notice = notice.as_str()
         );
     }
+    // Kept to close the database after the stop, once everything else let
+    // go of it.
+    #[cfg(feature = "store-nex")]
+    let nex = wiring.nex.take();
     if let Err(error) = boot.start(CoreSubsystem::new(wiring.core.clone())) {
         return failed(boot.foundation(), &error);
     }
@@ -177,13 +291,21 @@ fn main() -> ExitCode {
         return failed(boot.foundation(), &error);
     }
 
-    watch_providers(boot.foundation(), wiring.core.clone());
+    watch_providers(boot.foundation(), &wiring.core);
 
     // Backups start before the door, so they stop after it: the last one
     // is made when nothing more is written.
     #[cfg(feature = "store-nex")]
     if let Some(backups) = wiring.backups
         && let Err(error) = boot.start(backups)
+    {
+        return failed(boot.foundation(), &error);
+    }
+
+    // The admin socket: account changes while the site runs.
+    #[cfg(all(unix, feature = "store-nex"))]
+    if let Some(admin) = wiring.admin_socket
+        && let Err(error) = boot.start(admin)
     {
         return failed(boot.foundation(), &error);
     }
@@ -210,12 +332,49 @@ fn main() -> ExitCode {
     };
     // Parked until a stop signal; then the shutdown order runs in reverse of
     // the start order: gateway, core, members, kernel.
-    system.run()
+    let code = system.run();
+    #[cfg(feature = "store-nex")]
+    if let Some(nex) = nex {
+        close_database(nex);
+    }
+    code
+}
+
+/// Closes the database after the stop: its checkpoint means the next start
+/// replays nothing. Said on standard error, since the log has stopped.
+#[cfg(feature = "store-nex")]
+fn close_database(nex: wasp::nex::NexDb) {
+    match nex.close(std::time::Duration::from_secs(5)) {
+        Ok(()) => eprintln!("wasp: the database closed cleanly"),
+        Err(held) => eprintln!(
+            "wasp: the database did not close: {held} handle(s) still held after the stop; the next start replays its log"
+        ),
+    }
 }
 
 /// The exit code when the configuration names something that cannot be
 /// loaded (`EX_CONFIG`).
 const REFUSED: u8 = 78;
+
+/// Sends `request` to the running site's admin socket and says what it
+/// answered: `None` when no site answers there (it is stopped), so the
+/// command works on the database itself.
+#[cfg(all(unix, feature = "store-nex"))]
+fn ask_running(
+    config: &wasp_core::suite::config::Config,
+    request: &str,
+    refused: &str,
+) -> Option<ExitCode> {
+    let path = wasp::admin_socket::path(config).ok()??;
+    let (ok, message) = wasp::admin_socket::ask(&path, request)?;
+    if ok {
+        println!("{message}");
+        Some(ExitCode::SUCCESS)
+    } else {
+        eprintln!("{refused}: {message}");
+        Some(ExitCode::from(REFUSED))
+    }
+}
 
 /// A subsystem that did not start, in the log as well as on standard error.
 fn failed(foundation: &wasp_core::suite::Foundation, error: &wasp_core::suite::Error) -> ExitCode {
@@ -241,20 +400,27 @@ fn new_password() -> Result<String, String> {
         return Ok(p);
     }
     let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        eprint!("New password (it shows as you type): ");
-        let _ = std::io::stderr().flush();
+    if !stdin.is_terminal() {
+        let mut line = String::new();
+        stdin
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| format!("reading it: {e}"))?;
+        let p = line.trim_end_matches(['\r', '\n']);
+        if p.is_empty() {
+            return Err("no password given: set WASP_NEW_PASSWORD or type it".to_owned());
+        }
+        return Ok(p.to_owned());
     }
-    let mut line = String::new();
-    stdin
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| format!("reading it: {e}"))?;
-    let p = line.trim_end_matches(['\r', '\n']);
-    if p.is_empty() {
-        return Err("no password given: set WASP_NEW_PASSWORD or type it".to_owned());
+    let first = wasp::install::read_hidden("New password: ")?;
+    if first.is_empty() {
+        return Err("no password given".to_owned());
     }
-    Ok(p.to_owned())
+    if wasp::install::read_hidden("The same again: ")? != first {
+        return Err("the two did not match".to_owned());
+    }
+    let _ = std::io::stderr().flush();
+    Ok(first)
 }
 
 fn say_how_to_fix_a_folder(error: &wasp_core::suite::Error) {
@@ -293,8 +459,11 @@ fn say_how_to_fix_a_folder(error: &wasp_core::suite::Error) {
 /// after a restart.
 fn watch_providers(
     foundation: &wasp_core::suite::Foundation,
-    core: std::sync::Arc<wasp_core::Core>,
+    core: &std::sync::Arc<wasp_core::Core>,
 ) {
+    // Weak: the core (and the database it holds) closes at the stop, and
+    // this thread ends with it.
+    let core = std::sync::Arc::downgrade(core);
     let f = foundation.clone();
     let _ = std::thread::Builder::new()
         .name("wasp-providers".into())
@@ -302,6 +471,9 @@ fn watch_providers(
             let mut down: Vec<String> = Vec::new();
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(5));
+                let Some(core) = core.upgrade() else {
+                    return;
+                };
                 for p in core.providers() {
                     let name = p.name().to_owned();
                     let was_down = down.contains(&name);

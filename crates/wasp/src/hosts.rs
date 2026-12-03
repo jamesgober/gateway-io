@@ -58,6 +58,15 @@ pub struct HostProfile {
     pub realm: String,
     /// The boot account of a realm of its own.
     pub admin: Option<String>,
+    /// Anyone may make an account at `/register` (a realm of its own
+    /// only).
+    pub register: bool,
+    /// The public room the site keeps for everyone
+    /// (`[host.<name>.chat] lobby`).
+    pub lobby: Option<String>,
+    /// The realm's profile fields (`[host.<name>.account]`, a realm of its
+    /// own only).
+    pub profile: std::sync::Arc<crate::profile::ProfileFields>,
 }
 
 /// Every profile, and the default one.
@@ -70,7 +79,8 @@ pub struct HostProfiles {
 }
 
 const PROFILE_KEYS: &[&str] = &[
-    "admin", "api", "chat", "content", "errors", "hosts", "log_rule", "name", "realm", "theme",
+    "account", "admin", "api", "chat", "content", "errors", "hosts", "log_rule", "name", "realm",
+    "register", "theme",
 ];
 
 /// The keys of a profile's `[host.<name>.api]` (the budget is the
@@ -79,7 +89,10 @@ const PROFILE_API_KEYS: &[&str] = &["enabled", "prefix"];
 
 /// The keys of a profile's `[host.<name>.chat]` (the limits are the
 /// process's, in `[chat]`).
-const PROFILE_CHAT_KEYS: &[&str] = &["enabled", "path"];
+const PROFILE_CHAT_KEYS: &[&str] = &["enabled", "lobby", "path"];
+
+/// The longest lobby name: a room's name (`chat::room::NAME_MAX`).
+const LOBBY_MAX: usize = 60;
 
 /// `host` as profiles compare it: lower case, without a port or a trailing
 /// dot.
@@ -219,6 +232,30 @@ impl HostProfiles {
                     "{at}.admin is for a realm of its own; the shared realm's boot account is auth.admin"
                 ));
             }
+            let register: bool = config.get_or(&format!("{at}.register"), false).map_err(e)?;
+            if register && realm == "shared" {
+                return Err(format!(
+                    "{at}.register opens sign-up to anyone: it is for a realm of its own, not the shared one"
+                ));
+            }
+            let lobby: Option<String> = config.get(&format!("{at}.chat.lobby")).map_err(e)?;
+            if let Some(l) = &lobby
+                && (l.trim().is_empty()
+                    || l.chars().count() > LOBBY_MAX
+                    || l.chars().any(char::is_control))
+            {
+                return Err(format!(
+                    "{at}.chat.lobby is a room name of 1 to {} characters",
+                    LOBBY_MAX
+                ));
+            }
+            let profile =
+                crate::profile::ProfileFields::from_config(config, &format!("{at}.account"))?;
+            if realm == "shared" && !config.keys(&format!("{at}.account")).is_empty() {
+                return Err(format!(
+                    "[{at}.account] is for a realm of its own; the shared realm's profile fields are [account]"
+                ));
+            }
             let content: String = config
                 .get_or(&format!("{at}.content"), name.to_owned())
                 .map_err(e)?;
@@ -236,6 +273,9 @@ impl HostProfiles {
                 content,
                 realm,
                 admin,
+                register,
+                lobby,
+                profile,
             });
         }
         let default = match config.get::<String>("host.default").map_err(e)? {

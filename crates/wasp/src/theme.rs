@@ -61,7 +61,12 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("codes", include_str!("../admin/pages/codes.html")),
     ("code", include_str!("../admin/pages/code.html")),
     ("accounts", include_str!("../admin/pages/accounts.html")),
+    ("reset", include_str!("../admin/pages/reset.html")),
 ];
+
+/// Site pages the admin theme stands in for when a site theme has none:
+/// the set-password page, there whenever the site has mail.
+const ADMIN_FALLBACK: &[&str] = &["reset"];
 
 /// The built-in admin theme's error page (`errors/error.html`).
 const ADMIN_ERRORS: &[(&str, &str)] = &[("error", include_str!("../admin/errors/error.html"))];
@@ -122,9 +127,13 @@ pub struct Form {
     pub user: String,
     /// Whether the visitor may edit the content (a link to the editor).
     pub editor: bool,
+    /// The name to fill in again after a refused sign-up, or empty.
+    pub name: String,
+    /// The sign-up form's ticket, for the hidden `ticket` field.
+    pub ticket: String,
 }
 
-luminess::view!(Form as "form" { action: text, csrf: text, error: text, email: text, user: text, editor: bool });
+luminess::view!(Form as "form" { action: text, csrf: text, error: text, email: text, user: text, editor: bool, name: text, ticket: text });
 
 /// The content editor (`page.editor`): every entry, and the entry form with
 /// what the editor typed (kept after a refusal).
@@ -261,9 +270,15 @@ pub struct AccountView {
     pub standing: String,
     /// Whether two-step sign-in is on.
     pub totp: bool,
-    /// Whether it may be disabled or removed from here (not the viewer's own
-    /// account, not the boot account).
+    /// Whether it may be changed, disabled or removed from here (not the
+    /// viewer's own account, not the boot account).
     pub managed: bool,
+    /// The name it shows others, or empty.
+    pub name: String,
+    /// Its level: `member`, `editor`, `admin`, or empty.
+    pub level: String,
+    /// The levels, its own selected, for its edit form.
+    pub levels: Arc<Vec<Arc<Choice>>>,
 }
 
 luminess::view!(AccountView as "account" {
@@ -273,6 +288,9 @@ luminess::view!(AccountView as "account" {
     standing: text,
     totp: bool,
     managed: bool,
+    name: text,
+    level: text,
+    levels: list(object(Choice)),
 });
 
 /// The account and sign-in security pages (`page.security`): the password
@@ -335,6 +353,27 @@ pub struct Security {
     pub enable: String,
     /// The remove button's address (administrator only).
     pub remove: String,
+    /// The add-an-account form's address (administrator only).
+    pub add: String,
+    /// The edit-an-account form's address (administrator only).
+    pub edit: String,
+    /// The change-an-email form's address (administrator only).
+    pub email: String,
+    /// The level the list shows, or empty for every account.
+    pub filter: String,
+    /// The levels, the shown one selected (administrator only).
+    pub levels: Arc<Vec<Arc<Choice>>>,
+    /// The site has mail: a new account may get a set-password link, and
+    /// an account may change its own email.
+    pub mail: bool,
+    /// The change-my-email form's address (with mail).
+    pub email_change: String,
+    /// The confirm-my-new-email form's address (with mail).
+    pub email_confirm: String,
+    /// The new email a followed link asks to confirm, or empty.
+    pub pending: String,
+    /// That link's token, for the confirm button.
+    pub token: String,
     /// The account's sessions, newest first.
     pub sessions: Arc<Vec<Arc<SessionView>>>,
     /// The revoke-one button's address.
@@ -450,6 +489,16 @@ luminess::view!(Security as "security" {
     disable: text,
     enable: text,
     remove: text,
+    add: text,
+    edit: text,
+    email: text,
+    filter: text,
+    levels: list(object(Choice)),
+    mail: bool,
+    email_change: text,
+    email_confirm: text,
+    pending: text,
+    token: text,
     sessions: list(object(SessionView)),
     revoke: text,
     revoke_others: text,
@@ -461,6 +510,48 @@ luminess::view!(Security as "security" {
     scopes: list(object(ScopeView)),
     expiries: list(object(Choice)),
     max_keys: int,
+});
+
+/// The profile form on the account page (`page.profile`): the name the
+/// account shows others and the realm's profile fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileView {
+    /// Where the form posts.
+    pub action: String,
+    /// The form's token.
+    pub csrf: String,
+    /// The name it shows others.
+    pub name: String,
+    /// The fields, filled in (`help` says who sees each).
+    pub fields: Arc<Vec<Arc<FieldInput>>>,
+    /// Why the last save was refused.
+    pub error: String,
+    /// What the last save did.
+    pub notice: String,
+    /// The realm has pictures (`[account] avatar = true`).
+    pub pictures: bool,
+    /// The account's picture address, or empty.
+    pub picture: String,
+    /// Where a new picture is posted.
+    pub picture_action: String,
+    /// Where the picture is taken away.
+    pub picture_remove: String,
+    /// The largest picture, in KB.
+    pub picture_max_kb: u64,
+}
+
+luminess::view!(ProfileView as "profile" {
+    action: text,
+    csrf: text,
+    name: text,
+    fields: list(object(FieldInput)),
+    error: text,
+    notice: text,
+    pictures: bool,
+    picture: text,
+    picture_action: text,
+    picture_remove: text,
+    picture_max_kb: int,
 });
 
 /// What a page's `<head>` says to search engines and when it is shared
@@ -524,6 +615,8 @@ pub struct Page {
     pub editor: Option<Arc<Editor>>,
     /// The account and sign-in security pages.
     pub security: Option<Arc<Security>>,
+    /// The profile form, on the account page.
+    pub profile: Option<Arc<ProfileView>>,
     /// The messenger's socket address, on the chat page; empty elsewhere.
     pub chat: String,
 }
@@ -538,6 +631,7 @@ luminess::view!(Page as "page" {
     form: object(Form),
     editor: object(Editor),
     security: object(Security),
+    profile: object(ProfileView),
     chat: text,
 });
 
@@ -1037,7 +1131,15 @@ impl web_net::Render for SiteRender {
                 .filter(|t| t.0 & ADMIN_TEMPLATE == 0)
                 .map(|t| web_net::TemplateId(t.0 | ADMIN_TEMPLATE)),
             None => web_net::Render::template(&self.site.pages, name)
-                .filter(|t| t.0 & ADMIN_TEMPLATE == 0),
+                .filter(|t| t.0 & ADMIN_TEMPLATE == 0)
+                .or_else(|| {
+                    ADMIN_FALLBACK
+                        .contains(&name)
+                        .then(|| web_net::Render::template(&self.admin.pages, name))
+                        .flatten()
+                        .filter(|t| t.0 & ADMIN_TEMPLATE == 0)
+                        .map(|t| web_net::TemplateId(t.0 | ADMIN_TEMPLATE))
+                }),
         }
     }
 
@@ -1308,6 +1410,9 @@ pub fn fingerprint(dir: &Path) -> u64 {
 /// `poll`, when not zero) and reloads on any change, and recompiles on a
 /// configuration reload. Started before the gateway, stopped after it.
 pub struct ThemeWatcher {
+    /// The subsystem's name: `theme`, and `theme-2` and on for the themes
+    /// of the other host profiles.
+    name: String,
     theme: SiteTheme,
     dir: PathBuf,
     poll: Duration,
@@ -1334,6 +1439,7 @@ impl ThemeWatcher {
     pub fn new(theme: SiteTheme, dir: PathBuf, poll: Duration) -> ThemeWatcher {
         let seen = fingerprint(&dir);
         ThemeWatcher {
+            name: "theme".to_owned(),
             theme,
             dir,
             poll,
@@ -1384,6 +1490,13 @@ impl ThemeWatcher {
         &self.theme
     }
 
+    /// The same watcher, under another subsystem name (each needs its own).
+    #[must_use]
+    pub fn named(mut self, name: &str) -> ThemeWatcher {
+        name.clone_into(&mut self.name);
+        self
+    }
+
     /// The theme folder.
     #[must_use]
     pub fn dir(&self) -> &Path {
@@ -1423,7 +1536,7 @@ fn reload_and_log(
 
 impl Subsystem for ThemeWatcher {
     fn name(&self) -> &str {
-        "theme"
+        &self.name
     }
 
     fn start(&mut self, link: &Link) -> Result<(), Failure> {

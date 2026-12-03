@@ -31,3 +31,8 @@ label.check { display: flex; gap: 0.5rem; align-items: center; }
 code.secret { font-size: 1.1rem; letter-spacing: 0.05em; word-break: break-all; }
 ul.codes { columns: 2; font-size: 1.1rem; }
 code.uri { word-break: break-all; font-size: 0.85rem; }
+
+/* The accounts page: each account's changes fold under "Change". */
+details { margin-top: 0.3rem; }
+details summary { cursor: pointer; color: var(--muted); }
+details form { display: flex; flex-wrap: wrap; align-items: end; gap: 0.4rem; margin: 0.4rem 0; }

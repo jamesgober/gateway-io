@@ -47,6 +47,13 @@ const socket = process.env.WASP_SOCKET || path.join(here, 'run', 'wasp.sock');
 const scheme = process.env.WASP_SCHEME === 'http' ? 'http' : 'https';
 
 const underPassenger = typeof PhusionPassenger !== 'undefined';
+// Two servers listen (Passenger's, and the WebSocket socket below), so the
+// first is named for Passenger rather than installed on its own. A Passenger
+// without configure() takes the first server that listens, which is
+// Passenger's one here too, so the start goes on without it.
+if (underPassenger && typeof PhusionPassenger.configure === 'function') {
+  PhusionPassenger.configure({ autoInstall: false });
+}
 let warnedNoClient = false;
 
 // The request's fields for wasp: the client added to X-Forwarded-For, the
@@ -138,10 +145,12 @@ async function main() {
   });
 
   let stopping = false;
+  let stopFront = () => {};
   const stop = () => {
     if (stopping) return;
     stopping = true;
     if (server && server.listening) server.close();
+    stopFront();
     child.stdin.end();
     child.kill('SIGTERM');
     setTimeout(() => child.kill('SIGKILL'), stopTimeout * 1000).unref();
@@ -189,36 +198,86 @@ async function main() {
   // A WebSocket (the messenger): the upgrade request goes to wasp as it
   // came, with the same forwarded fields, and then the two connections are
   // joined both ways until either closes.
-  server.on('upgrade', (req, client, head) => {
-    const headers = forwarded(req);
-    const up = net.connect({ path: socket });
-    const refuse = () => {
-      if (client.writable) {
-        client.end('HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n');
-      }
-      up.destroy();
-    };
-    up.once('error', refuse);
-    client.on('error', () => up.destroy());
-    client.on('close', () => up.destroy());
-    up.once('connect', () => {
-      up.removeListener('error', refuse);
-      up.on('error', () => client.destroy());
-      let text = `${req.method} ${req.url} HTTP/1.1\r\n`;
-      for (const [name, value] of Object.entries(headers)) {
-        for (const one of [].concat(value)) text += `${name}: ${one}\r\n`;
-      }
-      up.write(`${text}\r\n`);
-      if (head && head.length) up.write(head);
-      up.pipe(client);
-      client.pipe(up);
-      // One side gone, abruptly or not, ends the other: nothing is left
-      // half open.
-      up.on('close', () => client.destroy());
+  server.on('upgrade', (req, client, head) => tunnel(req, client, head, forwarded(req)));
+
+  // Passenger under Apache cannot carry a WebSocket: what wasp sends after
+  // the 101 reaches the browser chunked, and what the browser sends never
+  // arrives. So when a folder `run-ws` sits beside this file, the shim also
+  // listens on `run-ws/ws.sock` for upgrades only, and the front end (nginx)
+  // sends /ws/ there directly. Only this account and the front end's user
+  // may open that socket: the folder's access list says who (see
+  // deploy/CPANEL.md), and the socket is made 0660. The front end names the
+  // client in `x-wasp-client`, which it always sets, so a visitor cannot.
+  const wsDir = path.join(here, 'run-ws');
+  let front = null;
+  if (fs.existsSync(wsDir)) {
+    const wsSocket = path.join(wsDir, 'ws.sock');
+    front = http.createServer((req, res) => {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('404 Not Found\n');
     });
-  });
+    front.on('upgrade', (req, client, head) => tunnel(req, client, head, fromFront(req)));
+    front.on('error', (e) => console.error(`wasp shim: ${wsSocket}: ${e.message}`));
+    stopFront = () => {
+      if (front.listening) front.close();
+    };
+    try {
+      fs.unlinkSync(wsSocket);
+    } catch (_) {
+      // Not there: nothing to clear.
+    }
+  }
   await accepting(Date.now() + startTimeout * 1000);
-  if (!stopping) server.listen(process.env.PORT || 3000);
+  if (stopping) return;
+  server.listen(underPassenger ? 'passenger' : process.env.PORT || 3000);
+  if (front) {
+    const wsSocket = path.join(wsDir, 'ws.sock');
+    front.listen(wsSocket, () => fs.chmodSync(wsSocket, 0o660));
+  }
+}
+
+// The fields for an upgrade that came straight from the front end: its
+// `x-wasp-client` is the client, and any X-Forwarded-For a visitor sent is
+// dropped, since this socket has no Passenger to vouch for it.
+function fromFront(req) {
+  const headers = {};
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (name.startsWith('!~') || name === 'x-forwarded-for' || name === 'x-wasp-client') continue;
+    headers[name] = value;
+  }
+  const client = String(req.headers['x-wasp-client'] || '').trim();
+  if (net.isIP(client)) headers['x-forwarded-for'] = client;
+  headers['x-forwarded-proto'] = scheme;
+  return headers;
+}
+
+// Join an upgrade request to wasp: the request goes as it came, with
+// `headers`, and then the two connections are joined both ways. One side
+// gone, abruptly or not, ends the other: nothing is left half open.
+function tunnel(req, client, head, headers) {
+  const up = net.connect({ path: socket });
+  const refuse = () => {
+    if (client.writable) {
+      client.end('HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n');
+    }
+    up.destroy();
+  };
+  up.once('error', refuse);
+  client.on('error', () => up.destroy());
+  client.on('close', () => up.destroy());
+  up.once('connect', () => {
+    up.removeListener('error', refuse);
+    up.on('error', () => client.destroy());
+    let text = `${req.method} ${req.url} HTTP/1.1\r\n`;
+    for (const [name, value] of Object.entries(headers)) {
+      for (const one of [].concat(value)) text += `${name}: ${one}\r\n`;
+    }
+    up.write(`${text}\r\n`);
+    if (head && head.length) up.write(head);
+    up.pipe(client);
+    client.pipe(up);
+    up.on('close', () => client.destroy());
+  });
 }
 
 main().catch((e) => {

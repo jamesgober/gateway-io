@@ -166,19 +166,21 @@ impl Got {
     }
 }
 
-fn send(addr: SocketAddr, request: &str) -> Got {
+fn send(addr: SocketAddr, request: impl AsRef<[u8]>) -> Got {
+    let request = request.as_ref();
     let t = Instant::now();
     let mut s = TcpStream::connect(addr).expect("connect");
     let connected = t.elapsed();
     s.set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
-    s.write_all(request.as_bytes()).expect("write");
+    s.write_all(request).expect("write");
     let written = t.elapsed();
     let mut buf = Vec::new();
     let read = s.read_to_end(&mut buf);
     if buf.is_empty() {
         // No reply: say what the client saw, for the server's trace.
-        let first = request.lines().next().unwrap_or("");
+        let text = String::from_utf8_lossy(request);
+        let first = text.lines().next().unwrap_or("");
         let line = format!(
             "{:?} client NO REPLY to `{first}` from {:?}: connected after {connected:?}, written after {written:?}, read ended after {:?} with {read:?}\n",
             std::time::SystemTime::now()
@@ -224,7 +226,7 @@ fn get(addr: SocketAddr, target: &str, cookies: &[&str]) -> Got {
     };
     send(
         addr,
-        &format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n{c}Connection: close\r\n\r\n"),
+        format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n{c}Connection: close\r\n\r\n"),
     )
 }
 
@@ -236,7 +238,7 @@ fn post(addr: SocketAddr, target: &str, cookies: &[&str], body: &str) -> Got {
     };
     send(
         addr,
-        &format!(
+        format!(
             "POST {target} HTTP/1.1\r\nHost: localhost\r\n{c}Sec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         ),
@@ -592,6 +594,149 @@ fn an_administrator_disables_enables_and_removes_accounts() {
             .body
             .contains(MEMBER)
     );
+    drop(door);
+}
+
+#[test]
+fn an_administrator_adds_accounts_and_sets_levels_names_and_emails() {
+    let data = temp_dir("admin-manage");
+    let conf = config(&data.0, "");
+    let (door, addr) = open(&conf);
+    let admin = sign_in(addr, ADMIN, PASSWORD);
+    let send_form = |path: &str, body: &str| {
+        let csrf = get(addr, "/admin/accounts", &[&admin]).csrf();
+        post(
+            addr,
+            path,
+            &[&admin],
+            &format!("{body}&csrf_token={}", encode(&csrf)),
+        )
+    };
+    let id_of = |email: &str| {
+        let page = get(addr, "/admin/accounts", &[&admin]);
+        let row = &page.body[page.body.find(&format!("<td>{email}</td>")).expect("row")..];
+        let at = row.find("name=\"account\" value=\"").map(|i| i + 22);
+        at.map(|i| row[i..i + 32].to_owned())
+    };
+
+    // Added with a password and a level.
+    let made = send_form(
+        "/admin/accounts/add",
+        &format!(
+            "email=Cat%40Example.com&name=Cat&level=editor&password={}",
+            encode(PASSWORD)
+        ),
+    );
+    assert_eq!(made.status, 200, "{made:?}");
+    assert!(made.body.contains("The account is made."), "{}", made.body);
+    let list = get(addr, "/admin/accounts", &[&admin]);
+    assert!(
+        list.body
+            .contains("<td>cat@example.com</td><td>Cat</td><td>editor</td>")
+    );
+    let cat = sign_in(addr, "cat@example.com", PASSWORD);
+    assert!(signed_in(addr, &cat));
+
+    // The list by level.
+    let editors = get(addr, "/admin/accounts?level=editor", &[&admin]);
+    assert!(
+        editors.body.contains("cat@example.com")
+            && !editors.body.contains(&format!("<td>{MEMBER}</td>"))
+    );
+    let members = get(addr, "/admin/accounts?level=member", &[&admin]);
+    assert!(members.body.contains(MEMBER) && !members.body.contains("<td>cat@example.com</td>"));
+
+    // Refused: a taken email, a weak password, no password without mail,
+    // not a level.
+    let taken = send_form(
+        "/admin/accounts/add",
+        &format!(
+            "email={}&name=&level=member&password={}",
+            encode(MEMBER),
+            encode(PASSWORD)
+        ),
+    );
+    assert_eq!(taken.status, 422);
+    assert!(
+        taken.body.contains("Another account has that email."),
+        "{}",
+        taken.body
+    );
+    let weak = send_form(
+        "/admin/accounts/add",
+        "email=dot%40example.com&name=&level=member&password=short",
+    );
+    assert_eq!(weak.status, 422);
+    let no_mail = send_form(
+        "/admin/accounts/add",
+        "email=dot%40example.com&name=&level=member&password=",
+    );
+    assert_eq!(no_mail.status, 422);
+    assert!(no_mail.body.contains("no mail"));
+    let no_level = send_form(
+        "/admin/accounts/add",
+        &format!(
+            "email=dot%40example.com&name=&level=owner&password={}",
+            encode(PASSWORD)
+        ),
+    );
+    assert_eq!(no_level.status, 422);
+
+    // Level and name.
+    let cat_id = id_of("cat@example.com").expect("cat's forms");
+    let edited = send_form(
+        "/admin/accounts/edit",
+        &format!("account={cat_id}&name=Cathy&level=admin"),
+    );
+    assert_eq!(edited.status, 303, "{edited:?}");
+    let list = get(addr, "/admin/accounts", &[&admin]);
+    assert!(
+        list.body
+            .contains("<td>cat@example.com</td><td>Cathy</td><td>admin</td>"),
+        "{}",
+        list.body
+    );
+    let down = send_form(
+        "/admin/accounts/edit",
+        &format!("account={cat_id}&name=Cathy&level=member"),
+    );
+    assert_eq!(down.status, 303);
+    assert!(
+        get(addr, "/admin/accounts", &[&admin])
+            .body
+            .contains("<td>Cathy</td><td>member</td>")
+    );
+
+    // The email: another account's is refused; a free one signs in.
+    let clash = send_form(
+        "/admin/accounts/email",
+        &format!("account={cat_id}&email={}", encode(MEMBER)),
+    );
+    assert_eq!(clash.status, 422);
+    assert!(clash.body.contains("Another account has that email."));
+    let moved = send_form(
+        "/admin/accounts/email",
+        &format!("account={cat_id}&email=kit%40example.com"),
+    );
+    assert_eq!(moved.status, 303);
+    sign_in(addr, "kit@example.com", PASSWORD);
+    let (old, _) = password_step(addr, "cat@example.com", PASSWORD, &[]);
+    assert_eq!(old.status, 401, "the old email no longer signs in");
+
+    // Never the viewer's own account.
+    let own = get(addr, "/admin/accounts", &[&admin]);
+    assert!(own.body.contains(&format!("<td>{ADMIN}</td>")));
+    let admin_id = {
+        let auth_page = get(addr, "/admin/accounts?level=admin", &[&admin]);
+        assert_eq!(auth_page.status, 200);
+        // The id is not on the page for the viewer's own row: forge one.
+        format!("{:032x}", 1u128)
+    };
+    let forged = send_form(
+        "/admin/accounts/edit",
+        &format!("account={admin_id}&name=Root&level=member"),
+    );
+    assert!(forged.status == 404 || forged.status == 403, "{forged:?}");
     drop(door);
 }
 
@@ -1099,5 +1244,401 @@ fn the_setup_step_refuses_a_disabled_account_and_is_good_once() {
     );
     assert_eq!(replay.status, 303, "{replay:?}");
     assert!(replay.cookie("__Host-nex").is_none(), "no second session");
+    drop(door);
+}
+
+/// Mail through a stand-in `sendmail` that keeps each message as a file.
+#[cfg(unix)]
+fn mail_config(data: &Path) -> (Config, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let outbox = data.join("outbox");
+    std::fs::create_dir_all(&outbox).expect("outbox");
+    let script = data.join("sendmail");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncat > \"{}/.m-$$\" && mv \"{}/.m-$$\" \"{}/m-$$-$(date +%s%N)\"\n",
+            outbox.display(),
+            outbox.display(),
+            outbox.display()
+        ),
+    )
+    .expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let conf = config(
+        data,
+        &format!(
+            "[mail]\nfrom = \"Test <no-reply@example.com>\"\nsendmail = \"{}\"\n",
+            script.display()
+        ),
+    );
+    (conf, outbox)
+}
+
+/// The mails sent so far, waiting up to five seconds for `count`.
+#[cfg(unix)]
+fn mails(outbox: &Path, count: usize) -> Vec<String> {
+    let t = Instant::now();
+    loop {
+        let mut names: Vec<PathBuf> = std::fs::read_dir(outbox)
+            .expect("outbox")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("m-"))
+            })
+            .collect();
+        if names.len() >= count || t.elapsed() > Duration::from_secs(5) {
+            names.sort();
+            return names
+                .iter()
+                .map(|p| std::fs::read_to_string(p).expect("mail"))
+                .collect();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn link_in(mail: &str, path: &str) -> String {
+    let start = format!("http://localhost{path}?t=");
+    let at = mail.find(&start).expect("link") + start.len();
+    mail[at..]
+        .split_whitespace()
+        .next()
+        .expect("token")
+        .to_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn an_account_changes_its_own_email_through_a_link_to_the_new_address() {
+    let data = temp_dir("self-email");
+    let (conf, outbox) = mail_config(&data.0);
+    let (door, addr) = open(&conf);
+    let ann = sign_in(addr, MEMBER, PASSWORD);
+    let ask = |email: &str, password: &str| {
+        let csrf = token(addr, &ann);
+        post(
+            addr,
+            "/account/email",
+            &[&ann],
+            &format!(
+                "email={}&password={}&csrf_token={}",
+                encode(email),
+                encode(password),
+                encode(&csrf)
+            ),
+        )
+    };
+    let page = get(addr, "/account/security", &[&ann]);
+    assert!(page.body.contains("Send the link"), "{}", page.body);
+
+    // The password is needed.
+    let wrong = ask("new@example.com", "not the password");
+    assert_eq!(wrong.status, 422);
+    assert!(wrong.body.contains("The password is not right."));
+
+    // An email another account has: the same answer, and no mail.
+    let taken = ask(ADMIN, PASSWORD);
+    assert_eq!(taken.status, 200, "{taken:?}");
+    assert!(taken.body.contains("A link to confirm is on its way"));
+
+    // The link goes to the new address; nothing changes yet.
+    let asked = ask("New@Example.com", PASSWORD);
+    assert_eq!(asked.status, 200, "{asked:?}");
+    assert!(asked.body.contains("on its way to new@example.com"));
+    let sent = mails(&outbox, 1);
+    assert_eq!(sent.len(), 1, "one mail, not one for the taken email");
+    assert!(sent[0].contains("To: new@example.com\n"), "{}", sent[0]);
+    let t = link_in(&sent[0], "/account/email/confirm");
+    assert!(signed_in(addr, &sign_in(addr, MEMBER, PASSWORD)));
+
+    // Another account's session can't use it.
+    let admin = sign_in(addr, ADMIN, PASSWORD);
+    let other = get(addr, &format!("/account/email/confirm?t={t}"), &[&admin]);
+    assert_eq!(other.status, 410, "{other:?}");
+
+    // Opening it only asks; the button changes it.
+    let shown = get(addr, &format!("/account/email/confirm?t={t}"), &[&ann]);
+    assert_eq!(shown.status, 200, "{shown:?}");
+    assert!(shown.body.contains("Use <strong>new@example.com</strong>"));
+    let confirm = |session: &str| {
+        let csrf = token(addr, session);
+        post(
+            addr,
+            "/account/email/confirm",
+            &[session],
+            &format!("token={}&csrf_token={}", encode(&t), encode(&csrf)),
+        )
+    };
+    let done = confirm(&ann);
+    assert_eq!(done.status, 200, "{done:?}");
+    assert!(done.body.contains("Your email is now new@example.com."));
+    let sent = mails(&outbox, 2);
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent.iter()
+            .any(|m| m.contains(&format!("To: {MEMBER}\n")) && m.contains("new@example.com")),
+        "the old address is told"
+    );
+    assert!(signed_in(addr, &sign_in(addr, "new@example.com", PASSWORD)));
+    let (old, _) = password_step(addr, MEMBER, PASSWORD, &[]);
+    assert!(
+        old.cookie("__Host-nex").is_none(),
+        "the old email no longer signs in"
+    );
+
+    // Used once: the same link is dead now.
+    let again = confirm(&ann);
+    assert_eq!(again.status, 410, "{again:?}");
+    drop(door);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_account_made_without_a_password_gets_a_set_password_link() {
+    let data = temp_dir("invite");
+    let (conf, outbox) = mail_config(&data.0);
+    let (door, addr) = open(&conf);
+    let admin = sign_in(addr, ADMIN, PASSWORD);
+    let csrf = get(addr, "/admin/accounts", &[&admin]).csrf();
+    let made = post(
+        addr,
+        "/admin/accounts/add",
+        &[&admin],
+        &format!(
+            "email=dot%40example.com&name=Dot&level=member&password=&csrf_token={}",
+            encode(&csrf)
+        ),
+    );
+    assert_eq!(made.status, 200, "{made:?}");
+    let sent = mails(&outbox, 1);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("To: dot@example.com\n") && sent[0].contains("three days"));
+    let t = link_in(&sent[0], "/reset");
+    let first = get(addr, &format!("/reset?t={t}"), &[]);
+    assert_eq!(first.status, 303, "{first:?}");
+    let pre = first.cookie("__Host-nexpre").expect("pre-session cookie");
+    let page = get(addr, &format!("/reset?t={t}"), &[&pre]);
+    assert_eq!(page.status, 200, "{page:?}");
+    let set = post(
+        addr,
+        "/reset",
+        &[&pre],
+        &format!(
+            "token={}&password={}&csrf_token={}",
+            encode(&t),
+            encode(PASSWORD),
+            encode(&page.csrf())
+        ),
+    );
+    assert_eq!(set.status, 303, "{set:?}");
+    assert!(signed_in(addr, &sign_in(addr, "dot@example.com", PASSWORD)));
+    drop(door);
+}
+
+const PROFILE: &str = "[account]\navatar = true\n\n\
+    [account.fields.city]\ntype = \"text\"\nlabel = \"City\"\norder = 1\n\n\
+    [account.fields.age]\ntype = \"number\"\nlabel = \"Age\"\norder = 2\n\n\
+    [account.fields.phone]\ntype = \"text\"\nlabel = \"Phone\"\nvisible = \"me\"\nshow = []\norder = 3\n";
+
+#[test]
+fn an_account_edits_its_profile_and_others_see_only_what_is_shared() {
+    let data = temp_dir("profile");
+    let conf = config(&data.0, PROFILE);
+    let (door, addr, auth) = open_with_auth(&conf);
+    let ann = sign_in(addr, MEMBER, PASSWORD);
+    let page = get(addr, "/account", &[&ann]);
+    assert_eq!(page.status, 200, "{page:?}");
+    for want in [
+        "name=\"image\"",
+        "name=\"f_city\"",
+        "name=\"f_phone\"",
+        "Members see this on your profile.",
+        "Only you see this.",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    let save = |body: &str| {
+        let csrf = get(addr, "/account", &[&ann]).csrf();
+        post(
+            addr,
+            "/account/profile",
+            &[&ann],
+            &format!("{body}&csrf_token={}", encode(&csrf)),
+        )
+    };
+
+    // A refused value changes nothing and keeps what was typed.
+    let bad = save("name=Ann&f_city=Paris&f_age=ten");
+    assert_eq!(bad.status, 422, "{bad:?}");
+    assert!(bad.body.contains("value=\"Paris\""), "{}", bad.body);
+    let bad = save("name=Ann&f_age=ten");
+    assert_eq!(bad.status, 422, "{bad:?}");
+    assert!(bad.body.contains("Age must be a number"), "{}", bad.body);
+    let bad = save("name=Ann&f_nope=1");
+    assert_eq!(bad.status, 422, "{bad:?}");
+    assert!(bad.body.contains("There is no field"), "{}", bad.body);
+    let bad = save("name=x");
+    assert_eq!(bad.status, 422, "{bad:?}");
+
+    let good = save(
+        "name=Ann+Lee&f_city=Paris&f_age=30&f_phone=555&f_avatar=https%3A%2F%2Fx.test%2Fa.png",
+    );
+    assert_eq!(good.status, 303, "{good:?}");
+    assert_eq!(good.field("location"), Some("/account?saved=1"));
+    let page = get(addr, "/account?saved=1", &[&ann]);
+    assert!(
+        page.body.contains("Your profile is saved."),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("value=\"Ann Lee\""), "{}", page.body);
+    assert!(page.body.contains("value=\"555\""), "{}", page.body);
+
+    // The messenger's card: the phone only on Ann's own.
+    let fields = wasp::profile::ProfileFields::from_config(&conf, "account").expect("fields");
+    let auth = auth.with_profile(fields);
+    let ann_id = auth.known(MEMBER).expect("store").expect("ann").0;
+    let root_id = auth.known(ADMIN).expect("store").expect("root").0;
+    let card = |viewer| {
+        let (name, fields) =
+            wasp::chat::Directory::profile_of(&auth, ann_id, viewer).expect("card");
+        (
+            name,
+            fields
+                .into_iter()
+                .map(|[n, _, _, v]| format!("{n}={v}"))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        card(root_id),
+        (
+            "Ann Lee".to_owned(),
+            vec!["city=Paris".to_owned(), "age=30".to_owned()]
+        )
+    );
+    assert!(card(ann_id).1.contains(&"phone=555".to_owned()));
+
+    // Clearing a field empties it; the card leaves it out.
+    let cleared = save("name=Ann+Lee&f_city=");
+    assert_eq!(cleared.status, 303, "{cleared:?}");
+    assert_eq!(card(root_id).1, Vec::<String>::new());
+    drop(door);
+}
+
+/// A `multipart/form-data` POST of one file, `image`, with the CSRF token.
+fn upload(addr: SocketAddr, cookie: &str, csrf: &str, file: &[u8]) -> Got {
+    let b = "wasptestboundary";
+    let mut body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\n{csrf}\r\n--{b}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"me.svg\"\r\nContent-Type: image/png\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(file);
+    body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    let mut req = format!(
+        "POST /account/picture HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: multipart/form-data; boundary={b}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    send(addr, req)
+}
+
+#[test]
+fn a_picture_is_uploaded_checked_by_its_bytes_and_served_to_members_only() {
+    let data = temp_dir("picture");
+    let conf = config(&data.0, PROFILE);
+    let (door, addr, _auth) = open_with_auth(&conf);
+    let ann = sign_in(addr, MEMBER, PASSWORD);
+    let csrf = || get(addr, "/account", &[&ann]).csrf();
+
+    // Refused by what the bytes are, whatever the browser said.
+    for (file, says) in [
+        (
+            &b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"[..],
+            "not a PNG, JPEG or WebP",
+        ),
+        (&b"GIF89a......"[..], "not a PNG, JPEG or WebP"),
+    ] {
+        let r = upload(addr, &ann, &csrf(), file);
+        assert_eq!(r.status, 422, "{r:?}");
+        assert!(r.body.contains(says), "{}", r.body);
+    }
+    let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+    big.resize(wasp::nex::PICTURE_MAX + 1, b'x');
+    let r = upload(addr, &ann, &csrf(), &big);
+    assert_eq!(r.status, 422, "{r:?}");
+    assert!(r.body.contains("too big"), "{}", r.body);
+    // Without the token, nothing is kept.
+    let r = upload(addr, &ann, "nope", b"\x89PNG\r\n\x1a\nabc");
+    assert_eq!(r.status, 403, "{r:?}");
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend((0..300u32).map(|i| (i * 7) as u8));
+    let r = upload(addr, &ann, &csrf(), &png);
+    assert_eq!(r.status, 303, "{r:?}");
+    assert_eq!(r.field("location"), Some("/account?picture=1"));
+    let page = get(addr, "/account?picture=1", &[&ann]);
+    assert!(
+        page.body.contains("Your picture is saved."),
+        "{}",
+        page.body
+    );
+    let src = page
+        .between("<img class=\"picture\" src=\"", "\"")
+        .expect("the picture on the page");
+    assert!(src.starts_with("/account/picture/"), "{src}");
+    let src = src.replace("&amp;", "&");
+
+    // Served as what it is, never sniffed, to members only.
+    let got = get(addr, &src, &[&ann]);
+    assert_eq!(got.status, 200, "{got:?}");
+    assert_eq!(got.field("content-type"), Some("image/png"));
+    assert_eq!(got.field("x-content-type-options"), Some("nosniff"));
+    assert_eq!(
+        got.field("content-security-policy"),
+        Some("default-src 'none'; sandbox")
+    );
+    assert_eq!(got.body, String::from_utf8_lossy(&png));
+    let root = sign_in(addr, ADMIN, PASSWORD);
+    assert_eq!(get(addr, &src, &[&root]).status, 200);
+    assert_ne!(get(addr, &src, &[]).status, 200);
+    assert_eq!(get(addr, "/account/picture/nothex", &[&ann]).status, 404);
+
+    // The profile form never sets the picture.
+    let save = post(
+        addr,
+        "/account/profile",
+        &[&ann],
+        &format!("name=Ann&f_avatar=%2Fx.png&csrf_token={}", encode(&csrf())),
+    );
+    assert_eq!(save.status, 303, "{save:?}");
+    assert_eq!(get(addr, &src, &[&ann]).status, 200);
+    let page = get(addr, "/account", &[&ann]);
+    assert!(
+        page.body.contains(&src.replace('&', "&amp;")) || page.body.contains(&src),
+        "{}",
+        page.body
+    );
+
+    // Taken away.
+    let r = post(
+        addr,
+        "/account/picture/remove",
+        &[&ann],
+        &format!("csrf_token={}", encode(&csrf())),
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    assert_eq!(get(addr, &src, &[&ann]).status, 404);
+    let page = get(addr, "/account", &[&ann]);
+    assert!(
+        !page.body.contains("<img class=\"picture\""),
+        "{}",
+        page.body
+    );
     drop(door);
 }

@@ -34,10 +34,14 @@ use crate::policy::{MfaMode, Policy, PolicyCell, Rules};
 mod accounts;
 pub mod chat;
 mod keys;
-pub use accounts::{AccountRow, CodeCheck, SessionRow, SignInFrom};
+mod pictures;
+pub use accounts::{
+    AccountRow, Added, CodeCheck, EmailChange, LEVELS, SessionRow, SignInFrom, level_of,
+};
 pub use keys::{
     DEFAULT_EXPIRY, EXPIRIES, KeyRow, MAX_KEYS, MAX_LABEL, NewKey, SCOPES, SESSION, Scope, Scopes,
 };
+pub use pictures::{PICTURE_MAX, PictureRefused, PictureType};
 
 /// The site in nex-db's routes.
 const SITE: &str = nex_db::DEFAULT_SITE;
@@ -64,6 +68,21 @@ pub const PRE_COOKIE: &str = "__Host-nexpre";
 
 /// The role every account that may use the site holds.
 pub const MEMBER_ROLE: &str = "member";
+
+/// What [`NexAuth::register`] did. Whoever signs up is told the same thing
+/// for [`Made`](Registered::Made) and [`Taken`](Registered::Taken).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Registered {
+    /// A new member account.
+    Made(UserId),
+    /// The email has an account already: nothing changed.
+    Taken,
+    /// The password breaks the members' rules: why.
+    Weak(String),
+}
+
+/// The longest name an account shows others, in characters.
+pub const NAME_MAX: usize = 32;
 
 /// The role that may edit the content.
 pub const EDITOR_ROLE: &str = "editor";
@@ -293,6 +312,28 @@ impl NexDb {
         let mut db = NexDb::open(&dir)?;
         db.temporary = Some(Arc::new(guard));
         Ok(db)
+    }
+
+    /// Closes the database once this is its last handle, waiting at most
+    /// `wait` for the others to be let go: the close writes a checkpoint, so
+    /// the next start replays nothing and every realm's records are on
+    /// disk. `Err` with the number of handles still held when they were not
+    /// let go in time (the database then closes when the process ends,
+    /// without that checkpoint).
+    pub fn close(self, wait: Duration) -> Result<(), usize> {
+        let until = std::time::Instant::now() + wait;
+        loop {
+            // Only this handle: nothing else can clone it now.
+            let others = Arc::strong_count(&self.db) - 1;
+            if others == 0 {
+                drop(self);
+                return Ok(());
+            }
+            if std::time::Instant::now() >= until {
+                return Err(others);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The database, for this adapter only: nothing outside it names nex-db.
@@ -568,6 +609,8 @@ pub struct NexAuth {
     /// Ends open WebSockets (and running requests) when an account, a
     /// session or a key is revoked.
     revoker: gateway_io::Revoker,
+    /// The realm's profile fields (`[account]`, or a host profile's own).
+    profile: Arc<crate::profile::ProfileFields>,
 }
 
 /// What a session's last recheck read (its account's permissions and
@@ -648,6 +691,7 @@ impl NexAuth {
             realm: Arc::from(DEFAULT_REALM),
             directory: Arc::from(DIRECTORY),
             revoker: gateway_io::Revoker::new(),
+            profile: Arc::default(),
         }
     }
 
@@ -692,6 +736,20 @@ impl NexAuth {
     pub fn with_revoker(mut self, revoker: gateway_io::Revoker) -> NexAuth {
         self.revoker = revoker;
         self
+    }
+
+    /// The same authenticator, its accounts having the profile fields
+    /// `fields`.
+    #[must_use]
+    pub fn with_profile(mut self, fields: Arc<crate::profile::ProfileFields>) -> NexAuth {
+        self.profile = fields;
+        self
+    }
+
+    /// The realm's profile fields.
+    #[must_use]
+    pub fn profile_fields(&self) -> &crate::profile::ProfileFields {
+        &self.profile
     }
 
     /// The same authenticator, reading its settings from `policy`.
@@ -835,6 +893,12 @@ impl NexAuth {
         }
     }
 
+    /// Gives `user` every role in `roles` it lacks.
+    pub fn grant_roles(&self, user: UserId, roles: &[&str]) -> Result<(), StoreError> {
+        let ids = self.role_ids(roles)?;
+        self.grant(account_of(user), &ids)
+    }
+
     /// Gives the account `identifier` names every role in `roles` it lacks;
     /// `false` when the directory does not know it.
     pub fn ensure_roles(&self, identifier: &str, roles: &[&str]) -> Result<bool, StoreError> {
@@ -846,8 +910,51 @@ impl NexAuth {
         Ok(true)
     }
 
+    /// Makes a member account for someone signing up: `identifier` with
+    /// `password`, showing `name` to others. The password is hashed first
+    /// whether or not the email is free, so a taken email takes as long to
+    /// answer as a new one, and the account that has it is not touched (no
+    /// failed sign-in is counted against it). The password must keep the
+    /// members' `[auth.password]` rules: [`Registered::Weak`] says why not.
+    pub fn register(
+        &self,
+        identifier: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<Registered, StoreError> {
+        let identifier = identifier.trim().to_lowercase();
+        if let Some(why) = self.policy().rules_for([MEMBER_ROLE]).refuse(password) {
+            return Ok(Registered::Weak(why));
+        }
+        let ids = self.role_ids(&[MEMBER_ROLE])?;
+        let auth = self.auth()?;
+        let hashed = auth.hash_password(password).map_err(nex)?;
+        if self.known(&identifier)?.is_some() {
+            return Ok(Registered::Taken);
+        }
+        match auth.create_account(&identifier, &hashed) {
+            Ok(account) => {
+                auth.assign_roles(account, &ids).map_err(nex)?;
+                self.record_named(&identifier, account, Some(name))?;
+                Ok(Registered::Made(user_of(account)))
+            }
+            Err(nex_db::Error::AlreadyExists { .. }) => Ok(Registered::Taken),
+            Err(e) => Err(nex(e)),
+        }
+    }
+
     /// Puts `identifier`'s account in the directory, when it is not there.
     fn record(&self, identifier: &str, account: nex_db::AccountId) -> Result<(), StoreError> {
+        self.record_named(identifier, account, None)
+    }
+
+    /// [`record`](Self::record), with the name the account shows others.
+    fn record_named(
+        &self,
+        identifier: &str,
+        account: nex_db::AccountId,
+        name: Option<&str>,
+    ) -> Result<(), StoreError> {
         let content = self.db.db().content();
         let path = format!("/{}", hex_of(account));
         if content
@@ -861,6 +968,10 @@ impl NexAuth {
             .site(self.directory.as_ref())
             .path(path)
             .field("identifier", identifier.trim().to_lowercase());
+        let entity = match name {
+            Some(n) => entity.field("name", n.to_owned()),
+            None => entity,
+        };
         match content.put(entity) {
             // Two sign-ins of a new account at once: the other one wrote it.
             Ok(_) | Err(nex_db::Error::AlreadyExists { .. } | nex_db::Error::Conflict) => Ok(()),
