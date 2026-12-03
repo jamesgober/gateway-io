@@ -25,6 +25,13 @@ form_net::form! {
 }
 
 /// The signed-in account.
+/// The largest upload body for files of at most `max` bytes: the form
+/// takes one a little over the largest, so one just over it is told so in
+/// words. The gateway lets `/chat/files` carry this much.
+pub(crate) fn body_max(max: u64) -> u64 {
+    2 * max + 16 * 1024
+}
+
 fn user_of(cx: &NexCx<'_>) -> web_net::Result<u128> {
     match cx.identity().identity.subject() {
         Subject::User(u) => Ok(u.0),
@@ -82,7 +89,7 @@ pub(crate) fn routes(chat: &Arc<Chat>) -> Vec<NexRoute> {
         .with_max_files(1)
         .with_max_fields(4)
         .with_max_file_bytes(2 * max)
-        .with_max_body_bytes(2 * max + 16 * 1024);
+        .with_max_body_bytes(body_max(max));
     let c = Arc::clone(chat);
     let upload: NexRoute = post("/chat/files", move |cx: &mut NexCx<'_>| {
         let user = user_of(cx)?;

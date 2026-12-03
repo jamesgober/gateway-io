@@ -84,6 +84,15 @@ fn open_with_auth(conf: &Config) -> (Door, SocketAddr, NexAuth) {
         // These tests are about accounts, not the door's budgets: bursts of
         // sign-ins from one address are expected here.
         exempt: vec![std::net::IpAddr::from([127, 0, 0, 1])],
+        // The upload paths, as `wasp` gives them to its gateway.
+        large_bodies: wiring
+            .large_bodies
+            .iter()
+            .map(|(path, max)| gateway_io::LargeBody {
+                path: (*path).to_owned(),
+                max: *max,
+            })
+            .collect(),
         ..Settings::default()
     };
     // `WASP_TEST_TRACE=<file>`: every finished request, as the server saw
@@ -1570,6 +1579,12 @@ fn a_picture_is_uploaded_checked_by_its_bytes_and_served_to_members_only() {
     }
     let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
     big.resize(wasp::nex::PICTURE_MAX + 1, b'x');
+    let r = upload(addr, &ann, &csrf(), &big);
+    assert_eq!(r.status, 422, "{r:?}");
+    assert!(r.body.contains("too big"), "{}", r.body);
+    // One well over the gateway's usual body limit is told so too, not
+    // cut off with a bare 413.
+    big.resize(2 * wasp::nex::PICTURE_MAX, b'x');
     let r = upload(addr, &ann, &csrf(), &big);
     assert_eq!(r.status, 422, "{r:?}");
     assert!(r.body.contains("too big"), "{}", r.body);

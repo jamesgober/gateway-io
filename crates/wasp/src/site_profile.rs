@@ -252,6 +252,10 @@ form_net::form! {
 const PICTURES_PER_DAY: u32 = 20;
 
 /// The picture routes: upload, remove, and serve.
+/// The largest picture upload body; the gateway lets `/account/picture`
+/// carry this much.
+pub(crate) const PICTURE_BODY: u64 = 2 * PICTURE_MAX as u64 + 16 * 1024;
+
 fn picture_routes(acc: &Accounts) -> Vec<NexRoute> {
     // One file, a little over the largest picture, so a picture just over
     // it is told so in words rather than refused by the parser.
@@ -259,7 +263,7 @@ fn picture_routes(acc: &Accounts) -> Vec<NexRoute> {
         .with_max_files(1)
         .with_max_fields(4)
         .with_max_file_bytes(2 * PICTURE_MAX as u64)
-        .with_max_body_bytes(2 * PICTURE_MAX as u64 + 16 * 1024);
+        .with_max_body_bytes(PICTURE_BODY);
     let s = acc.clone();
     let upload: NexRoute = post("/account/picture", move |cx: &mut NexCx<'_>| {
         let user = user_of(cx)?;

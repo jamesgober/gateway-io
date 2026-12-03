@@ -48,7 +48,7 @@ pub use crate::observe::{ServerTime, ServerTimeSummary, TimeObserver};
 pub use crate::pipeline::{PassportAdmit, Pipeline};
 pub use crate::rules::LogRules;
 pub use crate::settings::{
-    Driver, H2c, IngressMode, LaneRate, Settings, SettingsError, TlsSettings,
+    Driver, H2c, IngressMode, LaneRate, LargeBody, Settings, SettingsError, TlsSettings,
 };
 pub use crate::stages::StageTimes;
 pub use crate::tickets::RequestTickets;

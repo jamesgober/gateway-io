@@ -79,6 +79,10 @@ pub struct Settings {
     /// Budgets per caller on some lanes (none by default): the application
     /// sets them (wasp's `[api] rate`), never the configuration reader.
     pub lane_rates: Vec<LaneRate>,
+    /// Paths that take a bigger body than `max_body` (none by default): the
+    /// application sets them (wasp's file and picture uploads), never the
+    /// configuration reader. Every other request keeps `max_body`.
+    pub large_bodies: Vec<LargeBody>,
     /// WebSockets (`[ws]`): sizes, keepalive, budgets, the recheck.
     pub ws: crate::ws::WsSettings,
     /// TLS termination (`[tls]`, G-90): `None` unless `tls.enabled`.
@@ -95,6 +99,16 @@ pub struct LaneRate {
     pub per_second: u32,
     /// The most at once after a quiet spell, at least `per_second`.
     pub burst: u32,
+}
+
+/// A path whose requests may carry a bigger body than `gateway.max_body`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LargeBody {
+    /// The path, matched whole or as the end of the request's path (a site
+    /// served under a prefix).
+    pub path: String,
+    /// The largest body it takes, at most 64 MiB.
+    pub max: u64,
 }
 
 /// Cleartext HTTP/2 with prior knowledge (RFC 9113 section 3.3): a
@@ -264,9 +278,22 @@ impl Default for Settings {
             ingress: IngressMode::Direct,
             h2c: H2c::Auto,
             lane_rates: Vec::new(),
+            large_bodies: Vec::new(),
             ws: crate::ws::WsSettings::default(),
             tls: None,
         }
+    }
+}
+
+impl Settings {
+    /// The most any request may buffer: `max_body`, or a large body path's
+    /// own limit when that is more.
+    #[must_use]
+    pub fn buffer_max(&self) -> u64 {
+        self.large_bodies
+            .iter()
+            .map(|l| l.max)
+            .fold(self.max_body, u64::max)
     }
 }
 
@@ -430,6 +457,7 @@ impl Settings {
                 Some(false) => H2c::Off,
             },
             lane_rates: Vec::new(),
+            large_bodies: Vec::new(),
             ws: ws_settings(config)?,
             tls: tls_settings(config)?,
         };

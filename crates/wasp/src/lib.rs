@@ -97,6 +97,9 @@ pub struct Wiring {
     /// The API's budget per caller, for the gateway (`None` when no site has
     /// the API or `api.rate = 0`).
     pub api_budget: Option<gateway_io::LaneRate>,
+    /// The upload paths that take a bigger body than `gateway.max_body`,
+    /// with how much each takes, for the gateway.
+    pub large_bodies: Vec<(&'static str, u64)>,
     /// Ends open WebSockets on account events; attach it to the gateway
     /// once it is open.
     pub revoker: gateway_io::Revoker,
@@ -1341,6 +1344,25 @@ fn wire_with(
     if config.contains("backup.path") {
         return Err("backup.path needs nex-db: build wasp with the `store-nex` feature".to_owned());
     }
+    // Uploads are bigger than the gateway's usual body: the picture and the
+    // messenger's files paths take what their forms do, nothing else does.
+    #[allow(unused_mut)]
+    let mut large_bodies = Vec::new();
+    #[cfg(feature = "store-nex")]
+    {
+        if matches!(gates, Gates::Nex(_)) {
+            large_bodies.push(("/account/picture", site_profile::PICTURE_BODY));
+        }
+        if let Some(max) = chats
+            .values()
+            .map(|c| c.file_settings())
+            .filter(|f| f.on())
+            .map(|f| f.max_bytes)
+            .max()
+        {
+            large_bodies.push(("/chat/files", site_files::body_max(max)));
+        }
+    }
     Ok(Wiring {
         core,
         site,
@@ -1360,6 +1382,7 @@ fn wire_with(
         stages,
         notices,
         revoker,
+        large_bodies,
         api_budget: (api_budget.per_second > 0 && apis.iter().any(|a| a.enabled)).then_some(
             gateway_io::LaneRate {
                 lane: wasp_core::Lane::BULK,
