@@ -134,6 +134,19 @@ jobs:
       - name: Install, run again, upgrade, uninstall on made-up servers
         run: sudo bash dev/ci/rehearse-install.sh dist
 
+  whm-rehearsal:
+    name: WHM page rehearsal
+    needs: musl
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasp-bundle-x86_64-linux-musl
+          path: dist
+      - name: Every account read as itself, nothing of root's on the page
+        run: sudo bash dev/ci/rehearse-whm.sh dist
+
   app-rehearsal:
     name: wasp app rehearsal (wchat as a bundle)
     runs-on: ubuntu-latest

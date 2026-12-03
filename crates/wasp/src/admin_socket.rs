@@ -445,8 +445,14 @@ fn new_of(request: &Value) -> &str {
 /// site answers there (it is stopped, or has no socket), so the caller can
 /// work on the database itself; else whether it was done, and the message.
 pub fn ask(path: &Path, request: &str) -> Option<(bool, String)> {
+    ask_within(path, request, Duration::from_secs(60))
+}
+
+/// [`ask`], giving up when no answer comes within `wait`.
+#[must_use]
+pub fn ask_within(path: &Path, request: &str, wait: Duration) -> Option<(bool, String)> {
     let mut stream = UnixStream::connect(path).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_read_timeout(Some(wait));
     let _ = stream.set_write_timeout(Some(IO_WAIT));
     stream.write_all(request.as_bytes()).ok()?;
     stream.write_all(b"\n").ok()?;
