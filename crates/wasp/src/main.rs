@@ -96,6 +96,25 @@ fn main() -> ExitCode {
         };
     }
 
+    // A word this build has no command for never starts the site: an older
+    // binary asked to `rollback` would otherwise boot where it was run.
+    if let Some(first) = args.first() {
+        let mut commands = vec!["check", "import"];
+        if cfg!(feature = "store-nex") {
+            commands.extend(["password", "account", "restore"]);
+        }
+        if cfg!(all(unix, feature = "store-nex")) {
+            commands.extend(["install", "upgrade", "rollback"]);
+        }
+        if !commands.contains(&first.as_str()) {
+            eprintln!(
+                "wasp: no command `{first}` in this build; it has: {}. With no command, wasp starts the site.",
+                commands.join(", ")
+            );
+            return ExitCode::from(64);
+        }
+    }
+
     // PHASE 0: the foundation and the kernel. Nothing is open yet.
     // No single-instance lock: a restart behind an application server
     // overlaps the old process's drain, and the database has its own lock.
