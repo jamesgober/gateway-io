@@ -85,6 +85,36 @@ pub struct SiteSettings {
     pub register: bool,
     /// The public room the site keeps (`[host.<name>.chat] lobby`).
     pub lobby: Option<String>,
+    /// How the site sends mail (`[mail]`): password reset links.
+    pub mail: Option<Mail>,
+}
+
+/// Mail out (`[mail]`): handed to the server's own `sendmail`, which
+/// delivers it. `from` is the sender people see.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mail {
+    /// The `sendmail` program (`mail.sendmail`, default `/usr/sbin/sendmail`).
+    pub sendmail: PathBuf,
+    /// The From line (`mail.from`), like `wchat <no-reply@example.com>`.
+    pub from: String,
+}
+
+/// `[mail]`, when `mail.from` is set.
+fn mail(config: &Config) -> Result<Option<Mail>, String> {
+    let e = |e: wasp_core::suite::Error| e.to_string();
+    let Some(from) = config.get::<String>("mail.from").map_err(e)? else {
+        return Ok(None);
+    };
+    let from = from.trim().to_owned();
+    if from.is_empty() || !from.contains('@') || from.chars().any(char::is_control) {
+        return Err(format!(
+            "mail.from must be an address like `Name <me@example.com>`, not `{from}`"
+        ));
+    }
+    let sendmail: PathBuf = config
+        .get_or("mail.sendmail", PathBuf::from("/usr/sbin/sendmail"))
+        .map_err(e)?;
+    Ok(Some(Mail { sendmail, from }))
 }
 
 impl Default for SiteSettings {
@@ -104,6 +134,7 @@ impl Default for SiteSettings {
             chat: None,
             register: false,
             lobby: None,
+            mail: None,
         }
     }
 }
@@ -194,6 +225,7 @@ impl SiteSettings {
             chat: None,
             register: false,
             lobby: None,
+            mail: mail(config)?,
         })
     }
 }

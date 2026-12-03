@@ -1,0 +1,437 @@
+//! A forgotten password, for a site with open sign-up and mail
+//! (`[host.<name>] register = true` and `[mail] from`): `/forgot` asks for
+//! the email and mails a link, and the link's `/reset` page sets a new
+//! password.
+//!
+//! - The answer is the same whether or not the email has an account, and
+//!   the mail goes out after the answer, so neither the words nor the time
+//!   tell anyone who is here.
+//! - Five requests an hour from one client address, and three an hour for
+//!   one email.
+//! - A link is sealed (the account and when it was made), works for an
+//!   hour, and only once: setting the password moves the account's
+//!   "secrets changed" time past it, and every older link dies with it.
+//! - Setting the password ends every session and open socket of the
+//!   account, like `wasp password`.
+//! - The realm's boot account is never reset from here.
+//! - Every request and every reset is an audit line.
+
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use wasp_core::UserId;
+use web_net::form_net::{self, Secret};
+use web_net::{get, post};
+
+use crate::nex::PRE_COOKIE;
+use crate::site::{Mail, query_value};
+use crate::site_account::{Accounts, open, seal};
+use crate::site_nex::{NexCx, NexRoute, hash_slot};
+use crate::site_register::{email_key, email_ok};
+use crate::theme::Form;
+
+/// The link's AAD: nothing else sealed with the same key opens as a link.
+const LINK_AAD: &[u8] = b"wasp password reset link v1";
+/// How long a link works, in milliseconds.
+const LINK_MS: u64 = 3_600_000;
+/// Requests from one client address per hour.
+const PER_ADDRESS: u32 = 5;
+/// Requests for one email per hour.
+const PER_EMAIL: u32 = 3;
+
+form_net::form! {
+    /// The request form.
+    struct ForgotForm {
+        email: String,
+    }
+    ignore = ["csrf_token"];
+}
+
+form_net::form! {
+    /// The new password, with the link's token.
+    struct ResetForm {
+        token: String,
+        password: Secret,
+    }
+    ignore = ["csrf_token"];
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A link's token for `user`, made at `at` (Unix milliseconds).
+fn token(acc: &Accounts, user: UserId, at: u64) -> Option<String> {
+    let mut plain = [0u8; 24];
+    plain[..16].copy_from_slice(&user.0.to_be_bytes());
+    plain[16..].copy_from_slice(&at.to_be_bytes());
+    seal(acc.keys.ticket_key(), LINK_AAD, &plain)
+}
+
+/// The account and the time in a token, when it is one.
+fn read_token(acc: &Accounts, text: &str) -> Option<(UserId, u64)> {
+    let plain = open(acc.keys.ticket_key(), LINK_AAD, text.trim())?;
+    if plain.len() != 24 {
+        return None;
+    }
+    let user = u128::from_be_bytes(<[u8; 16]>::try_from(&plain[..16]).ok()?);
+    let at = u64::from_be_bytes(<[u8; 8]>::try_from(&plain[16..]).ok()?);
+    Some((UserId(user), at))
+}
+
+/// Whether a link made at `at` still works at `now`, for an account whose
+/// secrets last changed at `changed`.
+fn link_works(at: u64, now: u64, changed: u64) -> bool {
+    at > changed && at <= now.saturating_add(60_000) && now.saturating_sub(at) <= LINK_MS
+}
+
+/// The account a link is for, when the link still works.
+fn link_user(acc: &Accounts, text: &str) -> Result<Option<UserId>, web_net::Error> {
+    let Some((user, at)) = read_token(acc, text) else {
+        return Ok(None);
+    };
+    let unavailable = |_| web_net::Error::unavailable("auth.unavailable");
+    let changed = acc.auth.secrets_changed_ms(user).map_err(unavailable)?;
+    if !link_works(at, now_ms(), changed) || !acc.auth.may_sign_in(user).map_err(unavailable)? {
+        return Ok(None);
+    }
+    Ok(Some(user))
+}
+
+/// The mail with the link: plain text, handed to `sendmail -t -i`.
+fn message(mail: &Mail, to: &str, site: &str, link: &str) -> Option<String> {
+    if to.chars().any(char::is_control) || site.chars().any(char::is_control) {
+        return None;
+    }
+    Some(format!(
+        "From: {from}\nTo: {to}\nSubject: Set a new password for {site}\nMIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\nAuto-Submitted: auto-generated\n\nSomeone asked to set a new password for your account on {site}.\n\nTo set one, open this link. It works once, for an hour:\n\n{link}\n\nIf it wasn't you, ignore this mail: your password stays as it is.\n",
+        from = mail.from,
+    ))
+}
+
+/// Hands `text` to the server's `sendmail`; the reason when it fails.
+fn send(mail: &Mail, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(&mail.sendmail)
+        .args(["-t", "-i"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{}: {e}", mail.sendmail.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} exited with {}: {}",
+            mail.sendmail.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// A page with the form (or only a message), after the pre-session cookie
+/// its token is bound to. `back` is the address to come back to for that.
+#[allow(clippy::too_many_arguments)]
+fn page(
+    acc: &Accounts,
+    cx: &mut NexCx<'_>,
+    title: &str,
+    back: &str,
+    notice: &str,
+    error: &str,
+    form: Option<(&str, &str, &str)>,
+) -> web_net::Result {
+    cx.set_header("cache-control", "no-store");
+    cx.set_header("referrer-policy", "no-referrer");
+    if web_net::Identity::csrf_binding(cx.identity()).is_none() {
+        if cx.query("cookies")?.is_some() {
+            cx.status(400);
+            let f = Form {
+                error: "This needs cookies. Please allow cookies for this site, then try again."
+                    .to_owned(),
+                ..Form::default()
+            };
+            return cx.render(&acc.pages.page(title, None, "", Some(f)));
+        }
+        let pre = crypt_io::generate_key().map_err(|_| web_net::Error::internal("random"))?;
+        let pre: String = pre[..16].iter().map(|b| format!("{b:02x}")).collect();
+        cx.set_header(
+            "set-cookie",
+            format!("{PRE_COOKIE}={pre}; Path=/; Secure; HttpOnly; SameSite=Lax"),
+        );
+        let sep = if back.contains('?') { '&' } else { '?' };
+        return cx.redirect(303, &format!("{back}{sep}cookies=1"));
+    }
+    let f = match form {
+        Some((action, email, token)) => Form {
+            action: cx.url(action)?,
+            csrf: cx.csrf_token()?,
+            error: error.to_owned(),
+            email: email.to_owned(),
+            ticket: token.to_owned(),
+            ..Form::default()
+        },
+        None => Form {
+            error: error.to_owned(),
+            ..Form::default()
+        },
+    };
+    cx.render(&acc.pages.page(title, None, notice, Some(f)))
+}
+
+const FORGOT: &str = "Forgot your password?";
+const RESET: &str = "Set a new password";
+const SENT: &str = "If that email has an account here, a link to set a new password is on its way. It works once, for an hour. If nothing comes, look in your spam folder.";
+const DEAD: &str = "This link has expired or was already used. Ask for a new one.";
+
+/// The reset routes, when the site has sign-up and mail.
+pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
+    let Some(mail) = acc.mail.clone() else {
+        return Vec::new();
+    };
+    if !acc.register {
+        return Vec::new();
+    }
+    let s = acc.clone();
+    let ask: NexRoute = get("/forgot", move |cx: &mut NexCx<'_>| {
+        if !cx.identity().identity.is_guest() {
+            return cx.redirect(303, "/account");
+        }
+        if cx.query("sent")?.is_some() {
+            return page(&s, cx, FORGOT, "/forgot?sent=1", SENT, "", None);
+        }
+        page(&s, cx, FORGOT, "/forgot", "", "", Some(("/forgot", "", "")))
+    })
+    .public()
+    .template("forgot")
+    .name("forgot");
+
+    let s = acc.clone();
+    let request: NexRoute = post("/forgot", move |cx: &mut NexCx<'_>| {
+        if !cx.identity().identity.is_guest() {
+            return cx.redirect(303, "/account");
+        }
+        let form: ForgotForm = cx.form()?;
+        let client = cx.request().client().addr();
+        let from = client.map_or_else(|| "-".to_owned(), |a| a.to_string());
+        let email = form.email.trim().to_lowercase();
+        let now = Instant::now();
+        if let Some(c) = client
+            && !s
+                .resets
+                .admit(c, now, PER_ADDRESS, Duration::from_secs(3600))
+        {
+            cx.status(429);
+            cx.set_header("retry-after", "3600");
+            crate::events::audit(&from, "password_reset_refused_address", &email);
+            return page(
+                &s,
+                cx,
+                FORGOT,
+                "/forgot",
+                "",
+                "Too many requests from your address. Please try again later.",
+                Some(("/forgot", &email, "")),
+            );
+        }
+        if !email_ok(&email) {
+            cx.status(422);
+            return page(
+                &s,
+                cx,
+                FORGOT,
+                "/forgot",
+                "",
+                "That email address does not look right.",
+                Some(("/forgot", &email, "")),
+            );
+        }
+        let sent = |cx: &mut NexCx<'_>| cx.redirect(303, "/forgot?sent=1");
+        if !s
+            .resets
+            .admit(email_key(&email), now, PER_EMAIL, Duration::from_secs(3600))
+        {
+            crate::events::audit(&from, "password_reset_refused_email", &email);
+            return sent(cx);
+        }
+        if s.boot
+            .as_deref()
+            .is_some_and(|b| b.trim().eq_ignore_ascii_case(&email))
+        {
+            crate::events::audit(&from, "password_reset_refused_boot", &email);
+            return sent(cx);
+        }
+        let unavailable = |_| web_net::Error::unavailable("auth.unavailable");
+        let user = match s.auth.known(&email).map_err(unavailable)? {
+            Some(u) if s.auth.may_sign_in(u).map_err(unavailable)? => u,
+            _ => {
+                crate::events::audit(&from, "password_reset_unknown", &email);
+                return sent(cx);
+            }
+        };
+        // The host the router already matched to this site.
+        let host = String::from_utf8_lossy(cx.header("host").unwrap_or_default()).into_owned();
+        if host.is_empty()
+            || host
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '/')
+        {
+            return sent(cx);
+        }
+        let name = crate::hosts::normalize(&host);
+        let scheme = if name == "localhost" || name.ends_with(".localhost") {
+            "http"
+        } else {
+            "https"
+        };
+        let tok =
+            token(&s, user, now_ms()).ok_or_else(|| web_net::Error::internal("forgot.seal"))?;
+        let link = format!(
+            "{scheme}://{host}{}?t={}",
+            cx.url("/reset")?,
+            query_value(&tok)
+        );
+        let Some(text) = message(&mail, &email, &name, &link) else {
+            return sent(cx);
+        };
+        let m = mail.clone();
+        let who = email.clone();
+        // After the answer: how long sendmail takes tells nobody anything.
+        std::thread::spawn(move || {
+            if let Err(why) = send(&m, &text) {
+                crate::events::warn(format!(
+                    "a password reset mail to {who} was not sent: {why}"
+                ));
+            }
+        });
+        crate::events::audit(&from, "password_reset_sent", &email);
+        sent(cx)
+    })
+    .public()
+    .template("forgot")
+    .name("forgot-post");
+
+    let s = acc.clone();
+    let form_page: NexRoute = get("/reset", move |cx: &mut NexCx<'_>| {
+        if !cx.identity().identity.is_guest() {
+            return cx.redirect(303, "/account");
+        }
+        let tok = cx.query("t")?.unwrap_or_default();
+        let back = format!("/reset?t={}", query_value(&tok));
+        if link_user(&s, &tok)?.is_none() {
+            cx.status(410);
+            return page(&s, cx, RESET, &back, "", DEAD, None);
+        }
+        page(&s, cx, RESET, &back, "", "", Some(("/reset", "", &tok)))
+    })
+    .public()
+    .template("reset")
+    .name("reset");
+
+    let s = acc.clone();
+    let set: NexRoute = post("/reset", move |cx: &mut NexCx<'_>| {
+        if !cx.identity().identity.is_guest() {
+            return cx.redirect(303, "/account");
+        }
+        let form: ResetForm = cx.form()?;
+        let client = cx.request().client().addr();
+        let from = client.map_or_else(|| "-".to_owned(), |a| a.to_string());
+        let Some(user) = link_user(&s, &form.token)? else {
+            cx.status(410);
+            return page(&s, cx, RESET, "/forgot", "", DEAD, None);
+        };
+        let unavailable = |_| web_net::Error::unavailable("auth.unavailable");
+        let Some(email) = s.auth.identifier_of(user).map_err(unavailable)? else {
+            cx.status(410);
+            return page(&s, cx, RESET, "/forgot", "", DEAD, None);
+        };
+        // Argon2id runs here, on this worker, at most a few at once.
+        let Some(_slot) = hash_slot(&s.hashing) else {
+            cx.set_header("retry-after", "2");
+            return Err(web_net::Error::unavailable("auth.busy"));
+        };
+        if let Err(why) = s
+            .auth
+            .reset_password(&email, form.password.expose())
+            .map_err(unavailable)?
+        {
+            cx.status(422);
+            return page(
+                &s,
+                cx,
+                RESET,
+                "/forgot",
+                "",
+                &why,
+                Some(("/reset", "", &form.token)),
+            );
+        }
+        crate::events::audit(&from, "password_reset", &email);
+        let to = format!(
+            "/sign-in?reset=1&next={}",
+            query_value(&cx.url(&s.welcome)?)
+        );
+        cx.redirect(303, &to)
+    })
+    .public()
+    .template("reset")
+    .name("reset-post")
+    // Argon2id: answered on the gateway's CPU pool, off the worker.
+    .work(serve_net::WorkClass::Cpu);
+
+    vec![ask, request, form_page, set]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_works_for_an_hour_and_until_the_password_changes() {
+        let at = 1_000_000;
+        assert!(link_works(at, at, 0));
+        assert!(link_works(at, at + LINK_MS, 0));
+        assert!(!link_works(at, at + LINK_MS + 1, 0));
+        // Used: the reset moved the account's time past the link.
+        assert!(!link_works(at, at + 5, at + 2));
+        assert!(!link_works(at, at, at));
+        // From the future (a clock far off): refused.
+        assert!(!link_works(at + 120_000, at, 0));
+    }
+
+    #[test]
+    fn the_mail_refuses_a_header_with_a_line_break() {
+        let mail = Mail {
+            sendmail: "/usr/sbin/sendmail".into(),
+            from: "wchat <no-reply@example.com>".to_owned(),
+        };
+        assert!(
+            message(
+                &mail,
+                "ann@example.com\nBcc: x@example.com",
+                "example.com",
+                "https://x"
+            )
+            .is_none()
+        );
+        let text = message(
+            &mail,
+            "ann@example.com",
+            "example.com",
+            "https://example.com/reset?t=ab",
+        )
+        .unwrap();
+        assert!(text.starts_with("From: wchat <no-reply@example.com>\nTo: ann@example.com\n"));
+        assert!(text.contains("\n\nhttps://example.com/reset?t=ab\n\n"));
+    }
+}

@@ -463,6 +463,11 @@ pub(crate) struct Accounts {
     pub(crate) register: bool,
     /// Sign-ups per client address and per email (`/register`).
     pub(crate) signups: Arc<Attempts>,
+    /// Password reset requests per client address and per email
+    /// (`/forgot`).
+    pub(crate) resets: Arc<Attempts>,
+    /// How the site sends mail; `/forgot` is on with sign-up and this.
+    pub(crate) mail: Option<crate::site::Mail>,
     /// Where a new account goes after signing in: the messenger, when the
     /// site has it, else the account page.
     pub(crate) welcome: String,
@@ -1485,6 +1490,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
 pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     let mut all = sign_in_routes(acc);
     all.extend(crate::site_register::routes(acc));
+    all.extend(crate::site_forgot::routes(acc));
     all.extend(own_routes(acc));
     all.extend(admin_routes(acc));
     all

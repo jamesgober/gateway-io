@@ -283,6 +283,16 @@ impl NexAuth {
         Ok(set_at > after && now_ms() < set_at.saturating_add(remember))
     }
 
+    /// When `user`'s password last changed or its devices were forgotten,
+    /// in Unix milliseconds (0 when never): a password reset link made
+    /// before then no longer works, so a link works once.
+    pub fn secrets_changed_ms(&self, user: UserId) -> Result<u64, StoreError> {
+        Ok(self
+            .field(user, "devices_after")?
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(0))
+    }
+
     /// Every device remembered for `user` until now asks for a code again.
     pub fn forget_devices(&self, user: UserId) -> Result<(), StoreError> {
         self.set_field(user, "devices_after", &now_ms().to_string())
@@ -635,6 +645,7 @@ impl NexAuth {
         self.failures.clear(user);
         self.forget_devices(user)?;
         self.revoke_api_keys(user)?;
+        self.revoker.account_sockets(user.0);
         Ok(Ok(()))
     }
 

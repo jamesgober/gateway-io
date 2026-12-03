@@ -79,7 +79,7 @@ fn name_ok(name: &str) -> bool {
 
 /// Whether `email` reads as an address: one `@`, something either side, a
 /// dot in the domain, no spaces.
-fn email_ok(email: &str) -> bool {
+pub(crate) fn email_ok(email: &str) -> bool {
     let Some((local, domain)) = email.split_once('@') else {
         return false;
     };
@@ -94,7 +94,7 @@ fn email_ok(email: &str) -> bool {
 
 /// The per-email counter's key: the email's hash, as an address (the
 /// tracker counts by address; this one is never a real client's).
-fn email_key(email: &str) -> std::net::IpAddr {
+pub(crate) fn email_key(email: &str) -> std::net::IpAddr {
     let digest = crypt_io::hash::blake3(format!("wasp sign-up {email}").as_bytes());
     let mut b = [0u8; 16];
     b.copy_from_slice(&digest[..16]);

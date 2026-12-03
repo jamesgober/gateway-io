@@ -18,6 +18,8 @@ pub mod json;
 #[cfg(feature = "store-nex")]
 pub mod nex;
 #[cfg(feature = "store-nex")]
+mod site_forgot;
+#[cfg(feature = "store-nex")]
 mod site_register;
 // Read by the nex-db site; other builds only refuse its tables.
 #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
@@ -543,6 +545,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("jobs", &["queue", "threads"]),
+    ("mail", &["from", "sendmail"]),
     ("hello", &["slow_route"]),
 ];
 

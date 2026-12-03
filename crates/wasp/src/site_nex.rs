@@ -644,8 +644,12 @@ pub fn build(
             };
             // Back from signing up: the same words whether or not an
             // account was made.
-            let notice = if error.is_empty() && cx.query("registered")?.is_some() {
+            let notice = if !error.is_empty() {
+                ""
+            } else if cx.query("registered")?.is_some() {
                 "If that email was new here, your account is ready: sign in below."
+            } else if cx.query("reset")?.is_some() {
+                "Your password is changed. Sign in with the new one."
             } else {
                 ""
             };
@@ -677,6 +681,8 @@ pub fn build(
         api: settings.api.enabled,
         register: settings.register,
         signups: Arc::new(Attempts::default()),
+        resets: Arc::new(Attempts::default()),
+        mail: settings.mail.clone(),
         welcome: if settings.chat.is_some() && chat_page {
             "/chat".to_owned()
         } else {
