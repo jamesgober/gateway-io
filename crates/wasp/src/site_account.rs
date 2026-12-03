@@ -865,7 +865,7 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
             CodeCheck::Recovery => {
                 s.finish(cx, user, form.remember)?;
                 let who = s.who(user);
-                crate::events::audit(&who, "recovery_code_used", &who);
+                crate::events::audit(s.auth.realm(), &who, "recovery_code_used", &who);
                 cx.redirect(303, "/account/security?used=recovery")
             }
             CodeCheck::Wrong => {
@@ -969,7 +969,7 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
                 }
                 s.finish(cx, user, false)?;
                 let who = s.who(user);
-                crate::events::audit(&who, "two_step_on", &who);
+                crate::events::audit(s.auth.realm(), &who, "two_step_on", &who);
                 let next = cx.next_path()?.unwrap_or_else(|| "/account".to_owned());
                 guard(cx);
                 let view = Security {
@@ -1043,7 +1043,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
             Ok(set) => {
                 cx.set_header("set-cookie", set);
                 let who = s.who(user);
-                crate::events::audit(&who, "password_changed", &who);
+                crate::events::audit(s.auth.realm(), &who, "password_changed", &who);
                 s.security_page(
                     cx,
                     user,
@@ -1068,7 +1068,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
         let user = me(cx)?;
         let who = s.who(user);
         s.auth.sign_out_everywhere(user).map_err(store)?;
-        crate::events::audit(&who, "signed_out_everywhere", &who);
+        crate::events::audit(s.auth.realm(), &who, "signed_out_everywhere", &who);
         cx.set_header("set-cookie", clear(SESSION_COOKIE));
         cx.set_header("set-cookie", clear(DEVICE_COOKIE));
         cx.redirect(303, "/")
@@ -1081,7 +1081,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
         let user = me(cx)?;
         s.auth.forget_devices(user).map_err(store)?;
         let who = s.who(user);
-        crate::events::audit(&who, "devices_forgotten", &who);
+        crate::events::audit(s.auth.realm(), &who, "devices_forgotten", &who);
         cx.set_header("set-cookie", clear(DEVICE_COOKIE));
         s.security_page(
             cx,
@@ -1103,7 +1103,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
             .revoke_session(user, form.session.trim())
             .map_err(store)?
         {
-            crate::events::audit(&who, "session_revoked", &who);
+            crate::events::audit(s.auth.realm(), &who, "session_revoked", &who);
             s.security_page(cx, user, "", "That session is signed out.")
         } else {
             cx.status(404);
@@ -1126,7 +1126,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
                 .ok_or_else(|| web_net::Error::forbidden("account.no_session"))?;
             let n = s.auth.revoke_others(user, this).map_err(store)?;
             let who = s.who(user);
-            crate::events::audit(&who, "other_sessions_revoked", &who);
+            crate::events::audit(s.auth.realm(), &who, "other_sessions_revoked", &who);
             let notice = match n {
                 0 => "There were no other sessions.".to_owned(),
                 1 => "One other session is signed out.".to_owned(),
@@ -1181,6 +1181,7 @@ fn key_routes(acc: &Accounts) -> Vec<NexRoute> {
             Ok(new) => {
                 let who = s.who(user);
                 crate::events::audit_with(
+                    s.auth.realm(),
                     &who,
                     "api_key_made",
                     &who,
@@ -1215,7 +1216,13 @@ fn key_routes(acc: &Accounts) -> Vec<NexRoute> {
         match s.auth.revoke_api_key(user, id).map_err(store)? {
             Some(label) => {
                 let who = s.who(user);
-                crate::events::audit_with(&who, "api_key_revoked", &who, &format!("{id} {label}"));
+                crate::events::audit_with(
+                    s.auth.realm(),
+                    &who,
+                    "api_key_revoked",
+                    &who,
+                    &format!("{id} {label}"),
+                );
                 s.security_page(
                     cx,
                     user,
@@ -1315,7 +1322,7 @@ fn two_factor_routes(acc: &Accounts) -> Vec<NexRoute> {
         match s.auth.confirm_totp(user, &form.code).map_err(store)? {
             Some(codes) => {
                 let who = s.who(user);
-                crate::events::audit(&who, "two_step_on", &who);
+                crate::events::audit(s.auth.realm(), &who, "two_step_on", &who);
                 guard(cx);
                 let view = Security {
                     codes,
@@ -1373,7 +1380,7 @@ fn two_factor_routes(acc: &Accounts) -> Vec<NexRoute> {
         }
         s.auth.remove_totp(user).map_err(store)?;
         let who = s.who(user);
-        crate::events::audit(&who, "two_step_off", &who);
+        crate::events::audit(s.auth.realm(), &who, "two_step_off", &who);
         cx.set_header("set-cookie", clear(DEVICE_COOKIE));
         s.security_page(cx, user, "", "Two-step sign-in is off.")
     })
@@ -1404,7 +1411,7 @@ fn two_factor_routes(acc: &Accounts) -> Vec<NexRoute> {
         }
         let codes = s.auth.recovery_codes(user).map_err(store)?;
         let who = s.who(user);
-        crate::events::audit(&who, "recovery_codes_made", &who);
+        crate::events::audit(s.auth.realm(), &who, "recovery_codes_made", &who);
         guard(cx);
         let view = Security {
             codes,
@@ -1565,7 +1572,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                     "account_removed"
                 }
             };
-            crate::events::audit(&s.who(user), notice, &identifier);
+            crate::events::audit(s.auth.realm(), &s.who(user), notice, &identifier);
             cx.redirect(303, "/admin/accounts")
         })
         .allow(ADMINING)
@@ -1632,10 +1639,10 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
             }
         };
         let by = s.who(user);
-        crate::events::audit_with(&by, "account_added", &email, form.level.trim());
+        crate::events::audit_with(s.auth.realm(), &by, "account_added", &email, form.level.trim());
         let notice = if link {
             if crate::site_forgot::mail_link(&s, cx, new, &email, true)? {
-                crate::events::audit(&by, "set_password_link_sent", &email);
+                crate::events::audit(s.auth.realm(), &by, "set_password_link_sent", &email);
                 "The account is made, and a link to choose its password is on its way to it."
             } else {
                 "The account is made, but the link could not be sent. Set its password with `wasp password`."
@@ -1679,6 +1686,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                 return list(&s, cx, user, "That is not a level.", "");
             }
             crate::events::audit_with(
+                s.auth.realm(),
                 &by,
                 "level_changed",
                 &identifier,
@@ -1688,7 +1696,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
         let old = s.auth.display_name(who).map_err(store)?.unwrap_or_default();
         if !name.is_empty() && name != old {
             s.auth.set_name(who, &name).map_err(store)?;
-            crate::events::audit_with(&by, "name_changed", &identifier, &name);
+            crate::events::audit_with(s.auth.realm(), &by, "name_changed", &identifier, &name);
         }
         cx.redirect(303, "/admin/accounts")
     })
@@ -1707,6 +1715,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
         let error = match s.auth.change_email(who, &form.email).map_err(store)? {
             EmailChange::Changed { .. } => {
                 crate::events::audit_with(
+                    s.auth.realm(),
                     &s.who(user),
                     "email_changed",
                     &form.email.trim().to_lowercase(),

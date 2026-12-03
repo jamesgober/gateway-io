@@ -240,6 +240,7 @@ fn main() -> ExitCode {
                 keep_audit(
                     &boot.foundation().config(),
                     &data,
+                    args.get(2).map(String::as_str),
                     "password_reset_by_operator",
                     account,
                     "",
@@ -338,6 +339,7 @@ fn main() -> ExitCode {
                 keep_audit(
                     &boot.foundation().config(),
                     &data,
+                    realm,
                     "email_changed",
                     new,
                     account,
@@ -466,12 +468,16 @@ fn close_database(nex: wasp::nex::NexDb) {
 fn keep_audit(
     config: &wasp_core::suite::config::Config,
     data: &std::path::Path,
+    realm: Option<&str>,
     action: &str,
     account: &str,
     detail: &str,
 ) {
     let file = wasp::audit::folder(config, data).join(wasp::events::AUDIT_FILE);
-    if let Err(why) = wasp::events::append_audit(&file, "command line", action, account, detail) {
+    let realm = realm.unwrap_or(wasp::nex::DEFAULT_REALM);
+    if let Err(why) =
+        wasp::events::append_audit(&file, realm, "command line", action, account, detail)
+    {
         eprintln!("wasp: the audit line was not kept: {why}");
     }
 }

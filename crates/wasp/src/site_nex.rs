@@ -731,7 +731,10 @@ pub fn build(
     for route in crate::site_account::routes(&accounts) {
         builder = builder.route(route);
     }
-    for route in crate::site_admin::routes(&accounts) {
+    for route in crate::site_admin::audit_routes(&accounts)
+        .into_iter()
+        .chain(crate::site_admin::routes(&accounts))
+    {
         builder = builder.route(route);
     }
     if settings.api.enabled {

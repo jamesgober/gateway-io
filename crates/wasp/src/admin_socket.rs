@@ -283,10 +283,20 @@ fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
     match result {
         Ok(done) => {
             match op {
-                "password" => crate::events::audit(BY, "password_reset_by_operator", account),
-                "email" => crate::events::audit_with(BY, "email_changed", new_of(request), account),
-                "account_add" => crate::events::audit_with(BY, "account_added", account, level),
-                _ => crate::events::audit(BY, "account_removed", account),
+                "password" => {
+                    crate::events::audit(auth.realm(), BY, "password_reset_by_operator", account);
+                }
+                "email" => crate::events::audit_with(
+                    auth.realm(),
+                    BY,
+                    "email_changed",
+                    new_of(request),
+                    account,
+                ),
+                "account_add" => {
+                    crate::events::audit_with(auth.realm(), BY, "account_added", account, level);
+                }
+                _ => crate::events::audit(auth.realm(), BY, "account_removed", account),
             }
             (true, done)
         }

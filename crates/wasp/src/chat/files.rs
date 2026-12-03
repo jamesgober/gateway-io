@@ -380,6 +380,25 @@ impl Chat {
         Ok(file)
     }
 
+    /// What the realm's blob store holds, and how many blobs wait to be
+    /// swept: `None` when it keeps no files.
+    ///
+    /// # Errors
+    ///
+    /// The blob store's or the chat store's.
+    pub fn file_usage(&self) -> Result<Option<(crate::blob::BlobUsage, u64)>, String> {
+        let Some(blobs) = self.blobs.get() else {
+            return Ok(None);
+        };
+        let usage = blobs.usage().map_err(|e| e.to_string())?;
+        let waiting = self
+            .store
+            .unreferenced_blobs()
+            .map_err(|e| e.to_string())?
+            .len();
+        Ok(Some((usage, waiting as u64)))
+    }
+
     /// Lets the messenger keep files' bytes in `blobs` from now on (G-113).
     /// Files kept the old way move there the first time they are read.
     pub fn use_blobs(&self, blobs: Arc<dyn BlobStore>) {

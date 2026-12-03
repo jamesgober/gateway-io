@@ -301,10 +301,11 @@ impl ChatConn {
         let by_moderator = message.author != self.account;
         if by_moderator {
             crate::events::audit_with(
+                &chat.realm,
                 &hex(self.account),
                 "chat.message_deleted",
                 &hex(message.author),
-                &format!("realm={} conversation={id} number={number}", chat.realm),
+                &format!("conversation={id} number={number}"),
             );
         }
         let push = Obj::new()

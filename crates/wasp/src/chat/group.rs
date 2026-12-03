@@ -350,10 +350,11 @@ impl super::Chat {
     /// Writes an audit line for a moderation step.
     pub(super) fn audit(&self, by: u128, action: &'static str, account: u128, id: &ConvId) {
         crate::events::audit_with(
+            &self.realm,
             &hex(by),
             action,
             &hex(account),
-            &format!("realm={} conversation={id}", self.realm),
+            &format!("conversation={id}"),
         );
     }
 }

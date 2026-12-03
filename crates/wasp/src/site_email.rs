@@ -175,7 +175,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         ) {
             cx.status(429);
             cx.set_header("retry-after", "3600");
-            crate::events::audit(&who, "email_change_refused_often", &new);
+            crate::events::audit(s.auth.realm(), &who, "email_change_refused_often", &new);
             return s.security_page(
                 cx,
                 user,
@@ -200,7 +200,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             "A link to confirm is on its way to {new}. It works for an hour, and your email stays as it is until you follow it. If nothing comes, look in its spam folder, or the address may be in use here already."
         );
         if s.auth.known(&new).map_err(store)?.is_some() {
-            crate::events::audit(&who, "email_change_refused_taken", &new);
+            crate::events::audit(s.auth.realm(), &who, "email_change_refused_taken", &new);
             return s.security_page(cx, user, "", &notice);
         }
         let Some((origin, name)) = origin(cx) else {
@@ -223,7 +223,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         ) {
             send_later(&m, text, &new);
         }
-        crate::events::audit(&who, "email_change_requested", &new);
+        crate::events::audit(s.auth.realm(), &who, "email_change_requested", &new);
         s.security_page(cx, user, "", &notice)
     })
     .allow(SIGNED_IN)
@@ -268,7 +268,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         };
         match s.auth.change_email(user, &new).map_err(store)? {
             EmailChange::Changed { old } => {
-                crate::events::audit_with(&new, "email_changed", &new, &old);
+                crate::events::audit_with(s.auth.realm(), &new, "email_changed", &new, &old);
                 if let Some((_, name)) = origin(cx)
                     && let Some(text) = mail_text(
                         &mail,
