@@ -32,6 +32,10 @@ def connect(target, source=None):
     scheme, rest = target.split("://", 1)
     host, _, port = rest.partition(":")
     port = int(port) if port else (443 if scheme == "https" else 80)
+    # A real front end always names a client, never loopback (wasp refuses
+    # a request whose only hops are trusted ones), so a run can set
+    # SITE_SOURCE to connect from another loopback address by default.
+    source = source or os.environ.get("SITE_SOURCE")
     bind = (source, 0) if source else None
     s = socket.create_connection(("127.0.0.1", port), timeout=15, source_address=bind)
     if scheme == "https":
