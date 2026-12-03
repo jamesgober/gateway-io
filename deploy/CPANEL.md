@@ -106,52 +106,78 @@ To see one line per request for a while, set `access_log = true` under `[gateway
 - **Restart:** use **Restart** on the application's page in cPanel.
 - **Update:**
   1. Stop the application.
-  2. Replace `wasp`, `app.js` and `themes/default` with the new bundle's. Keep `wasp.conf` and `data/`. `run/` may stay; a socket left in it is replaced at the next start.
+  2. Replace `wasp`, `app.js` and the theme folders you use with the new bundle's. Keep `wasp.conf`, `data/` and `run-ws/`. `run/` may stay; a socket left in it is replaced at the next start.
   3. Start it again.
 - **Back up:** add `[backup] path = "/home/<account>/wasp-backups"` (outside `data/` and outside `public_html`) to `wasp.conf`, and wasp backs itself up while it runs: at start, every hour (`every`), and at a clean stop. Copy that folder off the server on a schedule. To restore, stop the application, run `./wasp restore /home/<account>/wasp-backups /home/<account>/wasp-data-restored`, then set `nex.path = "/home/<account>/wasp-data-restored/nex"` in `wasp.conf` and start the application. [BACKUP.md](BACKUP.md) has the whole procedure and what a restore can't bring back. Never copy `data/nex` while wasp runs: a copy made mid-write is not a backup.
 - **A full disk:** when the account's quota fills, the database stops taking writes: sign-in and saves answer 503, and `/ready` answers 503. Free some space, then restart the application.
 
 ## 9. The messenger when nginx is in front
 
-Many cPanel servers run nginx in front of Apache (EasyApache's `ea-nginx`). Its proxy settings talk to Apache over HTTP/1.0 and drop the `Upgrade` header, so a WebSocket can't open through it: pages and sign-in work, but the chat page never connects. Skip this step if the messenger is off, or if the server has no nginx (`rpm -q ea-nginx` says it is not installed).
+Many cPanel servers run nginx in front of Apache (EasyApache's `ea-nginx`). A WebSocket can't get through Apache's Passenger: nginx's proxy to Apache talks HTTP/1.0 and drops `Upgrade`, and even with that fixed, Passenger under Apache sends what follows the `101` back chunked and never passes on what the browser sends. Pages and sign-in work, but the chat page never connects. So nginx sends `/ws/` straight to the start shim instead. Skip this step if the messenger is off, or if the server has no nginx (`rpm -q ea-nginx` says it is not installed).
 
-It needs root (WHM's **Terminal**, or SSH as root), and changes only the one domain. Put this in `/etc/nginx/conf.d/users/<account>/<domain>/wasp-ws.conf`, with your cPanel account name and the site's domain in the path, mode `644`, owned by root:
+It needs root (WHM's **Terminal**, or SSH as root), and changes only your account and the one domain.
 
-```nginx
-# wasp: WebSocket upgrades for the messenger (/ws/chat).
-# cPanel's cpanel-proxy.conf talks HTTP/1.0 to Apache and hides Upgrade,
-# so a WebSocket cannot open through it. This location proxies the same
-# way, with HTTP/1.1 and the upgrade headers. See deploy/CPANEL.md in the
-# wasp repository.
-location /ws/ {
-    proxy_pass $CPANEL_APACHE_PROXY_PASS;
-    proxy_http_version 1.1;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection "upgrade";
-    proxy_set_header Host $host;
-    proxy_set_header Proxy "";
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Host $host;
-    proxy_set_header X-Forwarded-Port $server_port;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_ssl_server_name on;
-    proxy_ssl_name $host;
-    proxy_ssl_session_reuse off;
-    proxy_connect_timeout 300s;
-    proxy_read_timeout 3600s;
-    proxy_send_timeout 3600s;
-    # The client address for Apache's mod_remoteip, as cPanel sends it.
-    include conf.d/includes-optional/cpanel-proxy-xt.conf;
-}
-```
+1. Make the shim's WebSocket folder, owner-only, and let nginx's user (`nobody` on cPanel) in:
 
-Then check the configuration, rebuild the account's nginx files, and reload nginx (a reload, not a restart):
+   ```bash
+   sudo -u <account> mkdir -m 700 /home/<account>/wasp/run-ws
+   setfacl -m u:nobody:x /home/<account>/wasp/run-ws
+   setfacl -d -m u:nobody:rw /home/<account>/wasp/run-ws
+   ```
 
-```bash
-nginx -t
-/usr/local/cpanel/scripts/ea-nginx config <account> --no-reload
-nginx -t && /usr/local/cpanel/scripts/ea-nginx reload
-```
+   When that folder exists, the shim also listens on `run-ws/ws.sock`, for WebSocket upgrades only, and makes it `0660`. The folder's access list lets only your account and nginx open it. Restart the application so the shim makes the socket.
+
+2. Put this in `/etc/nginx/conf.d/users/<account>/<domain>/wasp-ws.conf`, with your cPanel account name and the site's domain in the path, mode `644`, owned by root:
+
+   ```nginx
+   # wasp: WebSocket upgrades for the messenger (/ws/chat), straight to
+   # the start shim's own socket. See deploy/CPANEL.md in the wasp
+   # repository.
+   location /ws/ {
+       proxy_pass http://unix:/home/<account>/wasp/run-ws/ws.sock:;
+       proxy_http_version 1.1;
+       proxy_set_header Upgrade $http_upgrade;
+       proxy_set_header Connection "upgrade";
+       proxy_set_header Host $host;
+       proxy_set_header Proxy "";
+       proxy_set_header X-Wasp-Client $remote_addr;
+       proxy_set_header X-Forwarded-For "";
+       proxy_buffering off;
+       proxy_connect_timeout 30s;
+       proxy_read_timeout 3600s;
+       proxy_send_timeout 3600s;
+   }
+   ```
+
+   nginx always sets `X-Wasp-Client` to the visitor's address, so a visitor can't send their own, and the shim believes it only on this socket.
+
+3. Check the configuration, rebuild the account's nginx files, and reload nginx (a reload, not a restart):
+
+   ```bash
+   nginx -t
+   /usr/local/cpanel/scripts/ea-nginx config <account> --no-reload
+   nginx -t && /usr/local/cpanel/scripts/ea-nginx reload
+   ```
 
 cPanel keeps files in that folder when it rebuilds the nginx configuration, so this survives updates. On a fresh server, do it again. If `chat.path` is not under `/ws/`, change the `location` to match.
+
+## 10. A second domain on the same wasp
+
+With host profiles, one wasp can serve several domains (a site and a chat on a subdomain, say). Keep it one process, so they share the database and its lock:
+
+1. Add the profile to `wasp.conf` (see the README's "Host profiles"), and the domain in cPanel with Force HTTPS on.
+2. Register the domain as a second application on the same folder (cPanel's form, or `uapi --user=<account> PassengerApps register_application name=<name> path=/home/<account>/wasp domain=<domain> base_uri=/ deployment_mode=production enabled=1`).
+3. Make the second domain use the first one's process. As root, put this in `/etc/apache2/conf.d/userdata/std/2_4/<account>/<domain>/zz-wasp-shared.conf` and the same under `ssl/`, with the first application's group name (`<account> - <first application's name>`):
+
+   ```apache
+   <Location "/">
+       <IfModule mod_passenger.c>
+           PassengerAppGroupName "<account> - wasp"
+       </IfModule>
+   </Location>
+   ```
+
+   Then `/usr/local/cpanel/scripts/rebuildhttpdconf` and `apachectl -t`, and restart Apache the way cPanel does. `passenger-status` should show one process.
+4. Add step 9's `wasp-ws.conf` for the new domain too.
+
+wasp keeps the database closed while another process holds it, so two processes on one folder would only wait for each other. One group keeps it to one.

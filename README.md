@@ -185,7 +185,8 @@ fields = ["path", "referrer"]
 | `content` | the profile's name | its content: a site of its own in nex-db, its own file with bison-db; `default` is the content from before profiles |
 | `realm` | `shared` | the accounts and sessions: `shared` (the site's realm, with `auth.admin`), or a name for a realm of its own; profiles naming the same realm share it |
 | `api` | `[api]` | the profile's own API, `[host.<name>.api]` with `enabled` and `prefix`; the budget is the process's |
-| `chat` | `[chat]` | the profile's own messenger switch, `[host.<name>.chat]` with `enabled` and `path`; the limits are the process's |
+| `chat` | `[chat]` | the profile's own messenger switch, `[host.<name>.chat]` with `enabled`, `path` and `lobby` (a public room the site keeps, by name, for everyone to meet in); the limits are the process's |
+| `register` | false | anyone may make an account at `/register`, for a realm of its own only. See [Sign-up](#sign-up) |
 | `admin` | none | the boot account of a realm of its own. Its password comes from the realm's own variable, `WASP_ADMIN_PASSWORD_<REALM>` (`WASP_ADMIN_PASSWORD_BLOG` for `blog`), needed until it exists. It never takes `WASP_ADMIN_PASSWORD`, so one leaked password never opens another realm |
 
 An exact name wins over a wildcard, and the longest wildcard wins. A host belongs to one profile only. A host no profile names gets `[host] default`, or 421 when there is none, and never another profile's pages. A profile's `[host.<name>.errors.*]` and `[host.<name>.log_rule.*]` replace the top-level tables for its hosts; without them it uses `[errors]` and `[log_rule]`. The guest cache keeps every host's pages apart. A realm of its own has its own accounts, sessions, keys and account directory: a session of one realm is no one on a profile of another, and an account of one cannot sign in on the other. Without any `[host.*]` the site is the one `[site]` describes, as before.
@@ -253,6 +254,24 @@ An account with the `admin` role has `/admin/accounts`. It lists every account w
 Every one of these writes an `audit` line to the log: who, what, and which account.
 
 These pages come from the admin theme, so a site theme can't change them, and they are never cached.
+
+### Sign-up
+
+A profile with a realm of its own and `register = true` has `/register`: a name others see, an email to sign in with, and a password under the realm's rules. The new account is a member and signs in like any other. To keep it from being abused:
+
+- Five sign-ups an hour from one address, and three a day for one email.
+- A bot check that never leaves the server: a field people don't see, which form-filling bots fill in, and a sealed ticket saying when the form was shown. A form sent back in under three seconds is a bot's, and one older than two hours has expired.
+- The same answer whether or not the email has an account, so the form never tells anyone who is here. The password is hashed either way, so the answer takes as long.
+- The realm's boot account can't be signed up for, and names like `admin` or `support` are refused.
+- An `audit` line for every account made and every refusal.
+
+With `[mail]` set too, the sign-in page links to `/forgot`. It mails a link to set a new password, through the server's own `sendmail`. The answer is the same whether or not the email has an account, and the mail goes out after the answer. A link works for an hour, and only once: setting the password, here or anywhere else, ends every older link. It also ends the account's sessions and open sockets. Five requests an hour from one address and three for one email, never for the boot account, and every request and reset is an `audit` line. The theme needs `pages/register.html`, `forgot.html` and `reset.html`; `themes/wchat` has them.
+
+```toml
+[mail]
+from = "Chat <no-reply@chat.example.com>"
+# sendmail = "/usr/sbin/sendmail"
+```
 
 ### Sign-in settings
 
@@ -479,6 +498,7 @@ Every frame is one JSON object with an `op`. Account and conversation ids are 32
 | `{"op":"read","conversation":..,"number":n}` | `{"op":"read","conversation":..,"member":..,"number":n}`, with the marker as it stands (it never goes back) |
 | `{"op":"mute","conversation":..,"on":true}` | `{"op":"muted","conversation":..,"on":true}` |
 | `{"op":"block","account":..,"on":true}` | `{"op":"blocked","account":..,"on":true}` |
+| `{"op":"names","accounts":[..]}` | `{"op":"names","items":[{"account":..,"name":..}]}`: the names accounts show others (the one they signed up with, else the part of the email before `@`), up to 100 at a time; an account it does not know is left out |
 
 A message is `{"conversation","number","author","at","body"}`: messages are numbered from 1 in each conversation and `at` is milliseconds since 1970. Every open connection of each member gets `{"op":"message","message":..}` when one is sent. The other member gets `{"op":"read",..}` when your read marker moves, but not across a block. A member who muted a conversation gets no pushes from it, but its history is the same. A connection that stops reading its pushes misses them: it is closed with 1013 at once, with the close handshake, and catches up when it connects again.
 
@@ -603,6 +623,8 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `ws.rate` | 20 | messages a second per account, across its connections; `0` for no budget |
 | `ws.burst` | twice `ws.rate` | the most messages at once after a quiet spell |
 | `ws.recheck` | `15s` | how often an open connection's caller is checked again |
+| `mail.from` | none | the sender of the site's mail (password reset links), like `Chat <no-reply@chat.example.com>`; without it there is no `/forgot` |
+| `mail.sendmail` | `/usr/sbin/sendmail` | the program the mail is handed to (`-t -i`, the message on standard input) |
 | `chat.enabled` | false | the messenger, with nex-db accounts |
 | `chat.path` | `/ws/chat` | the messenger's WebSocket route, under `site.base` |
 | `chat.max_length` | 4000 | characters in one message |
