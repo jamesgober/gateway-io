@@ -211,6 +211,8 @@ PID=$!
 # here does too: one without it is refused, as it should be.
 PCLIENT='!~Passenger-Client-Address: 198.51.100.9'
 wait_ready "unix:$STUB@$HOST" --header "$PCLIENT"
+grep -q 'passenger-stub configure {"autoInstall":false}' "$LOG" || fail "the shim did not turn off Passenger's auto-install"
+echo "ok: the shim names its server for Passenger (autoInstall false)"
 expect 200 site "unix:$STUB@$HOST" get /health?passenger \
     --header '!~Passenger-Client-Address: 198.51.100.7' --header 'X-Forwarded-For: 203.0.113.67, 198.51.100.7'
 sleep 1
