@@ -81,7 +81,7 @@ fn stty(_mode: &str) -> bool {
 pub use unix::{install, rollback, uninstall, upgrade};
 
 #[cfg(unix)]
-mod unix {
+pub(crate) mod unix {
     use std::fmt::Write as _;
     use std::fs;
     use std::io::Write as _;
@@ -215,7 +215,7 @@ mod unix {
 
     /// Owns `path` as `uid:gid` (only root can; otherwise the files are
     /// the caller's already).
-    fn own(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
+    pub(crate) fn own(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
         if effective_uid() != 0 {
             return Ok(());
         }
@@ -223,7 +223,7 @@ mod unix {
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    fn own_tree(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
+    pub(crate) fn own_tree(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
         own(path, uid, gid)?;
         if path.is_dir() && !path.is_symlink() {
             for entry in fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
@@ -234,7 +234,7 @@ mod unix {
         Ok(())
     }
 
-    fn chmod(path: &Path, mode: u32) -> Result<(), String> {
+    pub(crate) fn chmod(path: &Path, mode: u32) -> Result<(), String> {
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
             .map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -258,7 +258,7 @@ mod unix {
         }
     }
 
-    fn remove(path: &Path) -> Result<(), String> {
+    pub(crate) fn remove(path: &Path) -> Result<(), String> {
         match fs::symlink_metadata(path) {
             Err(_) => Ok(()),
             Ok(m) if m.is_dir() => fs::remove_dir_all(path),
@@ -316,7 +316,7 @@ mod unix {
 
     /// The first name of each site the configuration serves: `site.hosts`
     /// and every host profile's `hosts`.
-    fn site_names(config: &Config) -> Vec<String> {
+    pub(crate) fn site_names(config: &Config) -> Vec<String> {
         let first = |key: &str| -> Option<String> {
             config
                 .get::<Vec<String>>(key)
@@ -419,7 +419,11 @@ mod unix {
     /// Waits up to `within` for every site's `/ready` to answer 200 (over
     /// https, or straight from wasp on `local`): the ones that did not,
     /// with what they answered.
-    fn check_sites(names: &[String], local: Option<&str>, within: Duration) -> Vec<(String, u16)> {
+    pub(crate) fn check_sites(
+        names: &[String],
+        local: Option<&str>,
+        within: Duration,
+    ) -> Vec<(String, u16)> {
         let until = Instant::now() + within;
         let mut left: Vec<(String, u16)> = names.iter().map(|n| (n.clone(), 0)).collect();
         loop {
@@ -439,7 +443,7 @@ mod unix {
 
     /// Restarts the application in `dir`: through Passenger when it runs
     /// it, else the systemd unit `service`.
-    fn restart(dir: &Path, service: Option<&str>) -> Result<String, String> {
+    pub(crate) fn restart(dir: &Path, service: Option<&str>) -> Result<String, String> {
         if let Some(unit) = service {
             run("systemctl", &["restart", unit])?;
             return Ok(format!("systemctl restart {unit}"));
@@ -464,7 +468,7 @@ mod unix {
 
     /// The configuration of the install in `dir`: `wasp.conf` beside the
     /// binary (cPanel), else `/etc/wasp/wasp.conf` (systemd).
-    fn config_of(dir: &Path) -> PathBuf {
+    pub(crate) fn config_of(dir: &Path) -> PathBuf {
         let beside = dir.join("wasp.conf");
         if beside.is_file() {
             beside
@@ -473,14 +477,14 @@ mod unix {
         }
     }
 
-    fn read_config(path: &Path) -> Result<Config, String> {
+    pub(crate) fn read_config(path: &Path) -> Result<Config, String> {
         let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Config::from_text(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// The data folder of the install in `dir`: `data/` beside the binary
     /// (cPanel), else `/var/lib/wasp` (systemd).
-    fn data_of(dir: &Path) -> PathBuf {
+    pub(crate) fn data_of(dir: &Path) -> PathBuf {
         let beside = dir.join("data");
         if beside.is_dir() {
             beside
@@ -492,7 +496,7 @@ mod unix {
     /// An audit line by the installer in the install's audit file (the one
     /// the site writes its own to), owned like the data folder. A line that
     /// can't be kept is said, never fatal.
-    fn audit(data: &Path, action: &str, detail: &str) {
+    pub(crate) fn audit(data: &Path, action: &str, detail: &str) {
         let Ok(meta) = fs::metadata(data) else {
             return;
         };
@@ -507,14 +511,14 @@ mod unix {
 
     /// The systemd unit an install in `dir` runs as, when it has no
     /// `wasp.conf` of its own and the unit is there.
-    fn service_of(dir: &Path, given: Option<String>) -> Option<String> {
+    pub(crate) fn service_of(dir: &Path, given: Option<String>) -> Option<String> {
         given.or_else(|| {
             (!dir.join("wasp.conf").is_file() && sys(UNIT).is_file()).then(|| "wasp".to_owned())
         })
     }
 
     /// Where wasp listens, for checking it with no server in front.
-    fn listen_of(config: &Config) -> String {
+    pub(crate) fn listen_of(config: &Config) -> String {
         config
             .get_or("gateway.listen", "127.0.0.1:8080".to_owned())
             .unwrap_or_else(|_| "127.0.0.1:8080".to_owned())
@@ -757,7 +761,7 @@ mod unix {
         }
     }
 
-    fn said(failing: &[(String, u16)]) -> String {
+    pub(crate) fn said(failing: &[(String, u16)]) -> String {
         failing
             .iter()
             .map(|(n, c)| {

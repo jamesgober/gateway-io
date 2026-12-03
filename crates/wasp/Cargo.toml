@@ -44,6 +44,10 @@ store-nex = ["dep:nex-db", "dep:crypt-io"]
 # Two-step sign-in (TOTP) for nex-db accounts, through nex-db's `totp`:
 # pure Rust, so the static musl build has it too.
 mfa = ["store-nex", "nex-db/totp"]
+# App bundles (`wasp app`, G-115): signed with Ed25519, which crypt-io
+# takes from AWS-LC (C) for now, so the static musl build leaves it out
+# until crypt-io has a pure Rust one.
+apps = ["store-nex", "crypt-io/sign-ed25519", "crypt-io/hash-sha2"]
 # An echo WebSocket route (`site.ws_echo`), for tests and trials: off by
 # default, so no build ships a WebSocket route it was not asked for.
 ws-echo = ["store-nex"]

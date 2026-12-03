@@ -109,9 +109,52 @@ fn parse(text: &str) -> Result<Parsed, String> {
 /// Reads `<from>/posts` and `<from>/pages` into `manifest` (and so its
 /// store). A missing folder of the two is skipped; `from` itself must exist.
 pub fn import_into(manifest: &mut Manifest, from: &Path) -> Result<Report, String> {
+    import_some(manifest, from, None).map(|(report, _)| report)
+}
+
+/// An app's seed content (`[host.<name>] seeds`, a folder as
+/// [`import_into`] reads it) into `manifest`, each file once: `marker`
+/// lists the files seeded before (`pages/<slug>`, one a line), and a slug
+/// the store has already is left as it is. So a page the site's people
+/// changed or deleted stays that way, and an upgrade's new seeds come in.
+///
+/// # Errors
+///
+/// When the folder or the marker can't be read or written.
+pub fn seed(manifest: &mut Manifest, from: &Path, marker: &Path) -> Result<Report, String> {
+    let before = match std::fs::read_to_string(marker) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", marker.display())),
+    };
+    let done: std::collections::BTreeSet<&str> = before.lines().map(str::trim).collect();
+    let (report, seen) = import_some(manifest, from, Some(&done))?;
+    let new: Vec<&String> = seen.iter().filter(|s| !done.contains(s.as_str())).collect();
+    if !new.is_empty() {
+        if let Some(parent) = marker.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let mut text = before.clone();
+        for s in new {
+            text.push_str(s);
+            text.push('\n');
+        }
+        std::fs::write(marker, text).map_err(|e| format!("{}: {e}", marker.display()))?;
+    }
+    Ok(report)
+}
+
+/// [`import_into`]; with `done`, only the files it does not list and whose
+/// slug the store does not hold. Also the files looked at (`pages/<slug>`).
+fn import_some(
+    manifest: &mut Manifest,
+    from: &Path,
+    done: Option<&std::collections::BTreeSet<&str>>,
+) -> Result<(Report, Vec<String>), String> {
     if !from.is_dir() {
         return Err(format!("{} is not a folder", from.display()));
     }
+    let mut seen_ids = Vec::new();
     let mut report = Report::default();
     let mut seen = 0;
     for (folder, kind) in [("posts", Kind::Post), ("pages", Kind::Page)] {
@@ -140,6 +183,16 @@ pub fn import_into(manifest: &mut Manifest, from: &Path) -> Result<Report, Strin
                     .push((shown, "the file name is not UTF-8".into()));
                 continue;
             };
+            if let Some(done) = done {
+                let id = format!("{folder}/{slug}");
+                if done.contains(id.as_str()) {
+                    continue;
+                }
+                seen_ids.push(id);
+                if manifest.get(kind, &slug).is_some() {
+                    continue;
+                }
+            }
             let meta = match std::fs::symlink_metadata(&path) {
                 Ok(m) if m.file_type().is_symlink() => {
                     report
@@ -185,12 +238,71 @@ pub fn import_into(manifest: &mut Manifest, from: &Path) -> Result<Report, Strin
             }
         }
     }
-    Ok(report)
+    Ok((report, seen_ids))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeds_go_in_once_and_never_over_a_change() {
+        use std::sync::Arc;
+
+        use crate::content::{ContentStore, MemoryStore};
+        let dir = std::env::temp_dir().join(format!("wasp-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("seeds/pages")).expect("dir");
+        std::fs::write(
+            dir.join("seeds/pages/about.md"),
+            "title: About
+
+Seeded.",
+        )
+        .expect("w");
+        let marker = dir.join("data/apps/x.seeded");
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryStore::new());
+        let mut m = Manifest::open(store, "", false).expect("manifest");
+
+        let r = seed(&mut m, &dir.join("seeds"), &marker).expect("seed");
+        assert_eq!(r.saved, ["about"]);
+        // Deleted by the site's people: not put back.
+        assert!(m.remove("about").expect("remove"));
+        let r = seed(&mut m, &dir.join("seeds"), &marker).expect("again");
+        assert!(r.saved.is_empty());
+        assert!(m.get(Kind::Page, "about").is_none());
+        // A new seed (an upgrade's) comes in; one whose slug is taken
+        // leaves the page as it is.
+        std::fs::write(
+            dir.join("seeds/pages/help.md"),
+            "title: Help
+
+Seeded.",
+        )
+        .expect("w");
+        std::fs::write(
+            dir.join("seeds/pages/home.md"),
+            "title: Home
+
+Seeded.",
+        )
+        .expect("w");
+        let draft = Draft {
+            kind: Kind::Page,
+            slug: "home",
+            title: "Ours",
+            summary: "",
+            body: "Ours.",
+            date: "",
+            meta: Meta::default(),
+            fields: Vec::new(),
+        };
+        m.save(&draft).expect("save");
+        let r = seed(&mut m, &dir.join("seeds"), &marker).expect("upgrade");
+        assert_eq!(r.saved, ["help"]);
+        assert_eq!(m.get(Kind::Page, "home").expect("home").title, "Ours");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_header_then_a_body() {

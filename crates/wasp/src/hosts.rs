@@ -67,6 +67,9 @@ pub struct HostProfile {
     /// The realm's profile fields (`[host.<name>.account]`, a realm of its
     /// own only).
     pub profile: std::sync::Arc<crate::profile::ProfileFields>,
+    /// Content an app bundle brings (`seeds`, a folder of `pages/` and
+    /// `posts/`), put in the profile's content site once per file.
+    pub seeds: Option<PathBuf>,
 }
 
 /// Every profile, and the default one.
@@ -80,7 +83,7 @@ pub struct HostProfiles {
 
 const PROFILE_KEYS: &[&str] = &[
     "account", "admin", "api", "chat", "content", "errors", "hosts", "log_rule", "name", "realm",
-    "register", "theme",
+    "register", "seeds", "theme",
 ];
 
 /// The keys of a profile's `[host.<name>.api]` (the budget is the
@@ -276,6 +279,7 @@ impl HostProfiles {
                 register,
                 lobby,
                 profile,
+                seeds: config.get(&format!("{at}.seeds")).map_err(e)?,
             });
         }
         let default = match config.get::<String>("host.default").map_err(e)? {
