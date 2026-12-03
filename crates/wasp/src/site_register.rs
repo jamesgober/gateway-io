@@ -1,0 +1,311 @@
+//! Open sign-up, for a site whose accounts are a realm of its own
+//! (`[host.<name>] register = true`): `GET /register` shows the form, and
+//! `POST /register` makes a member account.
+//!
+//! What keeps it from being abused:
+//!
+//! - five sign-ups an hour from one client address, and three a day for one
+//!   email;
+//! - a bot check that never leaves this server: a field hidden from people
+//!   that a form-filling bot fills in, and a sealed ticket that says when
+//!   the form was shown (sent back in under three seconds is a bot, after
+//!   two hours the form has expired);
+//! - the same answer whether or not the email has an account already, so
+//!   the form tells nobody who is here, and the password is hashed either
+//!   way, so the answer takes as long;
+//! - the realm's boot account can never be signed up for;
+//! - an audit line for every account made and every refusal past the
+//!   typos.
+//!
+//! A new account then signs in like any other.
+
+use std::time::{Duration, Instant};
+
+use web_net::form_net::{self, Secret};
+use web_net::{get, post};
+
+use crate::nex::{NAME_MAX, PRE_COOKIE, Registered};
+use crate::site::query_value;
+use crate::site_account::{Accounts, now_secs, open, seal};
+use crate::site_nex::{NexCx, NexRoute, hash_slot};
+use crate::theme::Form;
+
+/// The ticket's AAD: a sealed sign-in step never opens as a ticket.
+const TICKET_AAD: &[u8] = b"wasp sign-up ticket v1";
+/// A form sent back sooner than this after it was shown is a bot's.
+const TICKET_MIN: u64 = 3;
+/// A form older than this has expired.
+const TICKET_MAX: u64 = 2 * 3600;
+/// Sign-ups from one client address per hour.
+const PER_ADDRESS: u32 = 5;
+/// Sign-ups for one email per day.
+const PER_EMAIL: u32 = 3;
+/// The longest email, in bytes.
+const EMAIL_MAX: usize = 254;
+/// Names nobody signs up as: they would pass for the site's own.
+const RESERVED: &[&str] = &[
+    "admin",
+    "administrator",
+    "moderator",
+    "mod",
+    "staff",
+    "support",
+    "system",
+    "root",
+    "wasp",
+];
+
+form_net::form! {
+    /// The sign-up form. `website` is the field people never see; `ticket`
+    /// says when the form was shown.
+    struct RegisterForm {
+        name: String,
+        email: String,
+        password: Secret,
+        website: String,
+        ticket: String,
+    }
+    ignore = ["csrf_token"];
+}
+
+/// The name, when it is one: 2 to [`NAME_MAX`] characters, no control
+/// characters, not one of the [`RESERVED`].
+fn name_ok(name: &str) -> bool {
+    let n = name.chars().count();
+    (2..=NAME_MAX).contains(&n)
+        && !name.chars().any(char::is_control)
+        && !RESERVED.contains(&name.to_lowercase().as_str())
+}
+
+/// Whether `email` reads as an address: one `@`, something either side, a
+/// dot in the domain, no spaces.
+fn email_ok(email: &str) -> bool {
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    email.len() <= EMAIL_MAX
+        && !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains('@')
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// The per-email counter's key: the email's hash, as an address (the
+/// tracker counts by address; this one is never a real client's).
+fn email_key(email: &str) -> std::net::IpAddr {
+    let digest = crypt_io::hash::blake3(format!("wasp sign-up {email}").as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    std::net::IpAddr::V6(std::net::Ipv6Addr::from(b))
+}
+
+/// A ticket for a form shown now.
+fn ticket(acc: &Accounts) -> Option<String> {
+    seal(acc.keys.ticket_key(), TICKET_AAD, &now_secs().to_be_bytes())
+}
+
+/// How old the form whose ticket this is, in seconds; `None` when it is not
+/// a ticket.
+fn ticket_age(acc: &Accounts, text: &str) -> Option<u64> {
+    let plain = open(acc.keys.ticket_key(), TICKET_AAD, text.trim())?;
+    let shown = u64::from_be_bytes(<[u8; 8]>::try_from(&plain[..]).ok()?);
+    Some(now_secs().saturating_sub(shown))
+}
+
+/// The form, with a message and what was typed (never the password).
+fn page(
+    acc: &Accounts,
+    cx: &mut NexCx<'_>,
+    error: &str,
+    name: &str,
+    email: &str,
+) -> web_net::Result {
+    cx.set_header("cache-control", "no-store");
+    if web_net::Identity::csrf_binding(cx.identity()).is_none() {
+        if cx.query("cookies")?.is_some() {
+            cx.status(400);
+            let form = Form {
+                error: "Making an account needs cookies. Please allow cookies for this site, then try again."
+                    .to_owned(),
+                ..Form::default()
+            };
+            return cx.render(&acc.pages.page("Create an account", None, "", Some(form)));
+        }
+        // The first visit: the pre-session cookie the form's token is bound
+        // to, then the same page.
+        let pre = crypt_io::generate_key().map_err(|_| web_net::Error::internal("random"))?;
+        let pre: String = pre[..16].iter().map(|b| format!("{b:02x}")).collect();
+        cx.set_header(
+            "set-cookie",
+            format!("{PRE_COOKIE}={pre}; Path=/; Secure; HttpOnly; SameSite=Lax"),
+        );
+        return cx.redirect(303, "/register?cookies=1");
+    }
+    let form = Form {
+        action: cx.url("/register")?,
+        csrf: cx.csrf_token()?,
+        error: error.to_owned(),
+        name: name.to_owned(),
+        email: email.to_owned(),
+        ticket: ticket(acc).ok_or_else(|| web_net::Error::internal("register.seal"))?,
+        ..Form::default()
+    };
+    cx.render(&acc.pages.page("Create an account", None, "", Some(form)))
+}
+
+/// The sign-up routes, when the site has sign-up on.
+pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
+    if !acc.register {
+        return Vec::new();
+    }
+    let s = acc.clone();
+    let form_page: NexRoute = get("/register", move |cx: &mut NexCx<'_>| {
+        if !cx.identity().identity.is_guest() {
+            return cx.redirect(303, &s.welcome);
+        }
+        page(&s, cx, "", "", "")
+    })
+    .public()
+    .template("register")
+    .name("register");
+
+    let s = acc.clone();
+    let submit: NexRoute = post("/register", move |cx: &mut NexCx<'_>| {
+        if !cx.identity().identity.is_guest() {
+            return cx.redirect(303, &s.welcome);
+        }
+        let form: RegisterForm = cx.form()?;
+        let client = cx.request().client().addr();
+        let from = client.map_or_else(|| "-".to_owned(), |a| a.to_string());
+        let name = form.name.trim().to_owned();
+        let email = form.email.trim().to_lowercase();
+        // Every outcome that must not say whether the email is taken ends
+        // here: the sign-in page, with the same notice.
+        let done = |cx: &mut NexCx<'_>| {
+            let to = format!(
+                "/sign-in?registered=1&next={}",
+                query_value(&cx.url(&s.welcome)?)
+            );
+            cx.redirect(303, &to)
+        };
+        let now = Instant::now();
+        if let Some(c) = client
+            && !s
+                .signups
+                .admit(c, now, PER_ADDRESS, Duration::from_secs(3600))
+        {
+            cx.status(429);
+            cx.set_header("retry-after", "3600");
+            crate::events::audit(&from, "register_refused_address", &email);
+            return page(
+                &s,
+                cx,
+                "Too many new accounts from your address. Please try again later.",
+                &name,
+                &email,
+            );
+        }
+        match ticket_age(&s, &form.ticket) {
+            Some(age) if form.website.is_empty() && age >= TICKET_MIN => {
+                if age > TICKET_MAX {
+                    cx.status(422);
+                    return page(
+                        &s,
+                        cx,
+                        "The form was open too long. Please try again.",
+                        &name,
+                        &email,
+                    );
+                }
+            }
+            // A bot: told what a person is told, and nothing is made.
+            _ => {
+                crate::events::audit(&from, "register_refused_bot", &email);
+                return done(cx);
+            }
+        }
+        if !name_ok(&name) {
+            cx.status(422);
+            return page(
+                &s,
+                cx,
+                &format!("Your name must be 2 to {NAME_MAX} characters, and not a name the site uses itself."),
+                &name,
+                &email,
+            );
+        }
+        if !email_ok(&email) {
+            cx.status(422);
+            return page(&s, cx, "That email address does not look right.", &name, &email);
+        }
+        if !s
+            .signups
+            .admit(email_key(&email), now, PER_EMAIL, Duration::from_secs(86_400))
+        {
+            crate::events::audit(&from, "register_refused_email", &email);
+            return done(cx);
+        }
+        if s
+            .boot
+            .as_deref()
+            .is_some_and(|b| b.trim().eq_ignore_ascii_case(&email))
+        {
+            crate::events::audit(&from, "register_refused_boot", &email);
+            return done(cx);
+        }
+        // Argon2id runs here, on this worker, at most a few at once.
+        let Some(_slot) = hash_slot(&s.hashing) else {
+            cx.set_header("retry-after", "2");
+            return Err(web_net::Error::unavailable("auth.busy"));
+        };
+        match s
+            .auth
+            .register(&email, &name, form.password.expose())
+            .map_err(|_| web_net::Error::unavailable("auth.unavailable"))?
+        {
+            Registered::Made(_) => crate::events::audit(&email, "registered", &email),
+            Registered::Taken => crate::events::audit(&from, "register_taken", &email),
+            Registered::Weak(why) => {
+                cx.status(422);
+                return page(&s, cx, &why, &name, &email);
+            }
+        }
+        done(cx)
+    })
+    .public()
+    .template("register")
+    .name("register-post")
+    // Argon2id: answered on the gateway's CPU pool, off the worker.
+    .work(serve_net::WorkClass::Cpu);
+
+    vec![form_page, submit]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_emails_are_checked() {
+        assert!(name_ok("Matt"));
+        assert!(name_ok("Ann Lee"));
+        assert!(!name_ok("A"));
+        assert!(!name_ok("Admin"));
+        assert!(!name_ok("bad\u{7}name"));
+        assert!(!name_ok(&"x".repeat(NAME_MAX + 1)));
+        assert!(email_ok("ann@example.com"));
+        assert!(!email_ok("ann@example"));
+        assert!(!email_ok("ann example@example.com"));
+        assert!(!email_ok("@example.com"));
+        assert!(!email_ok("ann@@example.com"));
+        assert!(!email_ok("ann@.example.com"));
+    }
+
+    #[test]
+    fn an_email_key_is_fixed_and_its_own() {
+        assert_eq!(email_key("ann@example.com"), email_key("ann@example.com"));
+        assert_ne!(email_key("ann@example.com"), email_key("bob@example.com"));
+    }
+}

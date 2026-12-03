@@ -1,0 +1,10 @@
+{% extends "base" %}
+{% block content %}
+<h1>Your account</h1>
+<p class="actions"><a class="button" href="{{ page.site.home }}chat">Back to the chatroom</a></p>
+<p><a href="{{ page.site.account }}/security">Password and sessions</a></p>
+<form method="post" action="{{ page.form.action }}">
+<input type="hidden" name="csrf_token" value="{{ page.form.csrf }}">
+<button type="submit" class="quiet">Sign out</button>
+</form>
+{% endblock %}

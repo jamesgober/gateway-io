@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{ error.status }} {{ error.title }}</title>
+<link rel="stylesheet" href="{{ error.base }}/theme/site.css">
+<link rel="icon" type="image/svg+xml" href="{{ error.base }}/theme/favicon.svg">
+</head>
+<body class="plain">
+<main class="card">
+<h1>{{ error.status }} {{ error.title }}</h1>
+<p>{{ error.message }}</p>
+<p><a href="{{ error.base }}/">Go to the home page</a></p>
+<p class="muted">Reference: {{ error.reference }}{% if error.code %} ({{ error.code }}){% endif %}</p>
+</main>
+</body>
+</html>

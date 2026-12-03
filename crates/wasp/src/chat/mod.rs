@@ -572,6 +572,10 @@ pub trait Directory: Send + Sync + 'static {
     fn ban(&self, _account: u128) -> bool {
         false
     }
+    /// The name `account` shows others, when it has one.
+    fn name_of(&self, _account: u128) -> Option<String> {
+        None
+    }
 }
 
 impl Directory for crate::nex::NexAuth {
@@ -591,10 +595,17 @@ impl Directory for crate::nex::NexAuth {
     fn ban(&self, account: u128) -> bool {
         crate::nex::NexAuth::ban(self, wasp_core::UserId(account)).is_ok()
     }
+
+    fn name_of(&self, account: u128) -> Option<String> {
+        self.display_name(wasp_core::UserId(account)).ok().flatten()
+    }
 }
 
 /// Conversations in one page of the list.
 pub const LIST_PAGE: usize = 50;
+
+/// The most accounts one `names` asks for.
+pub const NAMES_PAGE: usize = 100;
 
 /// How many taken numbers a send steps over before it gives up (another
 /// writer, or a send cut short before it moved the conversation's last
@@ -1171,6 +1182,7 @@ impl ChatConn {
             Some("read") => self.read(&v),
             Some("mute") => self.mute(&v),
             Some("block") => self.block(&v),
+            Some("names") => self.names(&v),
             Some(op) => self.group_op(op, &v),
             None => Err(error("chat.bad_op", "There is no such op.", None)),
         };
@@ -1189,6 +1201,46 @@ impl ChatConn {
                 _ => e,
             },
         }
+    }
+
+    /// The names some accounts show others: `{"op":"names","accounts":[..]}`,
+    /// at most [`NAMES_PAGE`] at once. An account with no name, or none the
+    /// directory knows, is left out.
+    fn names(&self, v: &Value) -> Result<String, String> {
+        let asked = v
+            .get("accounts")
+            .and_then(Value::as_arr)
+            .filter(|a| a.len() <= NAMES_PAGE)
+            .ok_or_else(|| {
+                error(
+                    "chat.bad_names",
+                    "`accounts` is a list of at most 100 account ids.",
+                    None,
+                )
+            })?;
+        self.chat.charge(self.account, 0).map_err(room::slow_down)?;
+        let mut items = Vec::with_capacity(asked.len());
+        for a in asked {
+            let Some(account) = a.as_str().and_then(|h| {
+                (h.len() == 32)
+                    .then(|| u128::from_str_radix(h, 16).ok())
+                    .flatten()
+            }) else {
+                continue;
+            };
+            if let Some(name) = self.chat.directory.name_of(account) {
+                items.push(
+                    Obj::new()
+                        .str("account", &hex(account))
+                        .str("name", &name)
+                        .end(),
+                );
+            }
+        }
+        Ok(Obj::new()
+            .str("op", "names")
+            .raw("items", &list(items))
+            .end())
     }
 
     /// One page of the caller's conversations, the most recent first.

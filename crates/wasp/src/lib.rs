@@ -17,6 +17,8 @@ pub mod import;
 pub mod json;
 #[cfg(feature = "store-nex")]
 pub mod nex;
+#[cfg(feature = "store-nex")]
+mod site_register;
 // Read by the nex-db site; other builds only refuse its tables.
 #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
 pub mod policy;
@@ -959,6 +961,8 @@ fn wire_with(
                 }
                 s.api = apis.get(i).cloned().unwrap_or_default();
                 s.chat = chat_paths.get(i).cloned().flatten();
+                s.register = x.register;
+                s.lobby.clone_from(&x.lobby);
                 (
                     s,
                     x.content.clone(),
@@ -995,6 +999,11 @@ fn wire_with(
         let purge = guest_pages.clone();
         watchers.push(
             theme::ThemeWatcher::new(theme.clone(), s.theme.clone(), s.theme_poll)
+                .named(&if i == 0 {
+                    "theme".to_owned()
+                } else {
+                    format!("theme-{}", i + 1)
+                })
                 .on_change(move || purge.purge())
                 .with_rules(error_rules.clone())
                 .with_own_errors(own_errors),
@@ -1037,6 +1046,10 @@ fn wire_with(
                             chat_settings.clone(),
                         ),
                     );
+                }
+                if let (Some(lobby), Some(chat)) = (&s.lobby, chats.get(&realm_name)) {
+                    chat.keep_lobby(lobby)
+                        .map_err(|e| format!("the lobby room `{lobby}`: {e}"))?;
                 }
                 let boot = if own { own_admin } else { boot.clone() };
                 let app: Box<dyn gateway_io::WebService> = Box::new(site_nex::build(

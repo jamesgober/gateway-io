@@ -88,6 +88,14 @@ impl CookieKeys {
     }
 }
 
+impl CookieKeys {
+    /// The key a sign-up form's ticket is sealed with (the step key, under
+    /// an AAD of its own).
+    pub(crate) fn ticket_key(&self) -> &[u8; 32] {
+        &self.step
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -107,14 +115,14 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Option<String> {
+pub(crate) fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Option<String> {
     crypt_io::Crypt::new()
         .seal_with_aad(key, plain, aad)
         .ok()
         .map(|s| hex(&s))
 }
 
-fn open(key: &[u8; 32], aad: &[u8], text: &str) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn open(key: &[u8; 32], aad: &[u8], text: &str) -> Option<Zeroizing<Vec<u8>>> {
     let sealed = unhex(text)?;
     crypt_io::Crypt::new()
         .open_with_aad(key, &sealed, aad)
@@ -122,7 +130,7 @@ fn open(key: &[u8; 32], aad: &[u8], text: &str) -> Option<Zeroizing<Vec<u8>>> {
         .map(Zeroizing::new)
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -451,6 +459,13 @@ pub(crate) struct Accounts {
     pub(crate) spent: Arc<Spent>,
     /// The site has the API: accounts make and revoke keys here.
     pub(crate) api: bool,
+    /// Anyone may make an account at `/register`.
+    pub(crate) register: bool,
+    /// Sign-ups per client address and per email (`/register`).
+    pub(crate) signups: Arc<Attempts>,
+    /// Where a new account goes after signing in: the messenger, when the
+    /// site has it, else the account page.
+    pub(crate) welcome: String,
 }
 
 impl Accounts {
@@ -1469,6 +1484,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
 #[must_use]
 pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     let mut all = sign_in_routes(acc);
+    all.extend(crate::site_register::routes(acc));
     all.extend(own_routes(acc));
     all.extend(admin_routes(acc));
     all

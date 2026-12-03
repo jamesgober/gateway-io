@@ -1,0 +1,15 @@
+{% extends "base" %}
+{% block content %}
+<h1>Create an account</h1>
+{% if page.form.error %}<p class="error" role="alert">{{ page.form.error }}</p>{% endif %}
+{% if page.form.action %}<form class="stack" method="post" action="{{ page.form.action }}">
+<input type="hidden" name="csrf_token" value="{{ page.form.csrf }}">
+<input type="hidden" name="ticket" value="{{ page.form.ticket }}">
+<label>Your name <small>(what others see)</small> <input name="name" value="{{ page.form.name }}" minlength="2" maxlength="32" autocomplete="nickname" required></label>
+<label>Email <small>(only for signing in)</small> <input type="email" name="email" value="{{ page.form.email }}" autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false" required></label>
+<label>Password <input type="password" name="password" autocomplete="new-password" minlength="8" required></label>
+<div class="hp" aria-hidden="true"><label>Website <input name="website" tabindex="-1" autocomplete="off"></label></div>
+<button type="submit">Create the account</button>
+</form>
+<p class="muted">Already have one? <a href="{{ page.site.home }}sign-in?next=/chat">Sign in</a>.</p>{% endif %}
+{% endblock %}

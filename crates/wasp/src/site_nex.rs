@@ -642,7 +642,14 @@ pub fn build(
                 email: email.to_owned(),
                 ..Form::default()
             };
-            cx.render(&p.page("Sign in", None, "", Some(form)))
+            // Back from signing up: the same words whether or not an
+            // account was made.
+            let notice = if error.is_empty() && cx.query("registered")?.is_some() {
+                "If that email was new here, your account is ready: sign in below."
+            } else {
+                ""
+            };
+            cx.render(&p.page("Sign in", None, notice, Some(form)))
         }
     };
 
@@ -668,6 +675,13 @@ pub fn build(
         show: Arc::new(sign_in_form),
         spent: Arc::default(),
         api: settings.api.enabled,
+        register: settings.register,
+        signups: Arc::new(Attempts::default()),
+        welcome: if settings.chat.is_some() && chat_page {
+            "/chat".to_owned()
+        } else {
+            "/account".to_owned()
+        },
     };
     let a = auth;
     let sign_out: NexRoute = post("/sign-out", move |cx: &mut NexCx<'_>| {

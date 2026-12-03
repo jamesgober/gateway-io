@@ -65,6 +65,21 @@ pub const PRE_COOKIE: &str = "__Host-nexpre";
 /// The role every account that may use the site holds.
 pub const MEMBER_ROLE: &str = "member";
 
+/// What [`NexAuth::register`] did. Whoever signs up is told the same thing
+/// for [`Made`](Registered::Made) and [`Taken`](Registered::Taken).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Registered {
+    /// A new member account.
+    Made(UserId),
+    /// The email has an account already: nothing changed.
+    Taken,
+    /// The password breaks the members' rules: why.
+    Weak(String),
+}
+
+/// The longest name an account shows others, in characters.
+pub const NAME_MAX: usize = 32;
+
 /// The role that may edit the content.
 pub const EDITOR_ROLE: &str = "editor";
 
@@ -846,8 +861,51 @@ impl NexAuth {
         Ok(true)
     }
 
+    /// Makes a member account for someone signing up: `identifier` with
+    /// `password`, showing `name` to others. The password is hashed first
+    /// whether or not the email is free, so a taken email takes as long to
+    /// answer as a new one, and the account that has it is not touched (no
+    /// failed sign-in is counted against it). The password must keep the
+    /// members' `[auth.password]` rules: [`Registered::Weak`] says why not.
+    pub fn register(
+        &self,
+        identifier: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<Registered, StoreError> {
+        let identifier = identifier.trim().to_lowercase();
+        if let Some(why) = self.policy().rules_for([MEMBER_ROLE]).refuse(password) {
+            return Ok(Registered::Weak(why));
+        }
+        let ids = self.role_ids(&[MEMBER_ROLE])?;
+        let auth = self.auth()?;
+        let hashed = auth.hash_password(password).map_err(nex)?;
+        if self.known(&identifier)?.is_some() {
+            return Ok(Registered::Taken);
+        }
+        match auth.create_account(&identifier, &hashed) {
+            Ok(account) => {
+                auth.assign_roles(account, &ids).map_err(nex)?;
+                self.record_named(&identifier, account, Some(name))?;
+                Ok(Registered::Made(user_of(account)))
+            }
+            Err(nex_db::Error::AlreadyExists { .. }) => Ok(Registered::Taken),
+            Err(e) => Err(nex(e)),
+        }
+    }
+
     /// Puts `identifier`'s account in the directory, when it is not there.
     fn record(&self, identifier: &str, account: nex_db::AccountId) -> Result<(), StoreError> {
+        self.record_named(identifier, account, None)
+    }
+
+    /// [`record`](Self::record), with the name the account shows others.
+    fn record_named(
+        &self,
+        identifier: &str,
+        account: nex_db::AccountId,
+        name: Option<&str>,
+    ) -> Result<(), StoreError> {
         let content = self.db.db().content();
         let path = format!("/{}", hex_of(account));
         if content
@@ -861,6 +919,10 @@ impl NexAuth {
             .site(self.directory.as_ref())
             .path(path)
             .field("identifier", identifier.trim().to_lowercase());
+        let entity = match name {
+            Some(n) => entity.field("name", n.to_owned()),
+            None => entity,
+        };
         match content.put(entity) {
             // Two sign-ins of a new account at once: the other one wrote it.
             Ok(_) | Err(nex_db::Error::AlreadyExists { .. } | nex_db::Error::Conflict) => Ok(()),

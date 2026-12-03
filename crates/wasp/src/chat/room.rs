@@ -479,6 +479,58 @@ impl super::Chat {
         Ok(r)
     }
 
+    /// Keeps a public room named `name` that the site itself owns (owner
+    /// `0`), whose messages are kept: made when there is none yet, so a site
+    /// always has somewhere to talk (`[host.<name>.chat] lobby`). Its id.
+    ///
+    /// # Errors
+    ///
+    /// An error frame's text when the store cannot be read or written.
+    pub fn keep_lobby(&self, name: &str) -> Result<ConvId, String> {
+        if let Some(id) = self.room_cache()?.as_ref().and_then(|c| {
+            c.iter()
+                .filter(|(_, r)| r.owner == 0 && r.access == RoomAccess::Public && r.name == name)
+                .map(|(id, _)| *id)
+                .min()
+        }) {
+            return Ok(id);
+        }
+        let s = &self.settings.rooms;
+        let id = ConvId::random().ok_or_else(unavailable)?;
+        let c = Conversation {
+            id,
+            kind: ConvKind::Room,
+            members: Vec::new(),
+            last: 0,
+            at_ms: 0,
+        };
+        if !self.store.create(&c).map_err(|_| unavailable())? {
+            return Err(unavailable());
+        }
+        self.keep_room(
+            &id,
+            Room {
+                name: name.to_owned(),
+                topic: String::new(),
+                category: s.categories[0].clone(),
+                access: RoomAccess::Public,
+                rank: 0,
+                owner: 0,
+                moderators: Vec::new(),
+                list: Vec::new(),
+                persistent: true,
+                scroll: 0,
+                keep: s.max_keep.min(10_000),
+                advanced: false,
+                slow_secs: 0,
+                words: Vec::new(),
+                bans: Vec::new(),
+                mutes: Vec::new(),
+            },
+        )?;
+        Ok(id)
+    }
+
     /// How many people are in room `id` now.
     fn people(&self, id: &ConvId) -> usize {
         lock(&self.presence).get(id).map_or(0, HashMap::len)
@@ -817,6 +869,7 @@ impl ChatConn {
                                 .str("name", &r.name)
                                 .str("topic", &r.topic)
                                 .str("category", &r.category)
+                                .str("owner", &hex(r.owner))
                                 .raw("persistent", if r.persistent { "true" } else { "false" })
                                 .num("people", people as u64)
                                 .end();

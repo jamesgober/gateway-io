@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>{% block title %}{{ page.head.title }} | {{ page.site.name }}{% endblock %}</title>
+{% if page.head.description %}<meta name="description" content="{{ page.head.description }}">
+{% endif %}{% if page.head.canonical %}<link rel="canonical" href="{{ page.head.canonical }}">
+{% endif %}{% if page.head.robots %}<meta name="robots" content="{{ page.head.robots }}">
+{% endif %}<meta property="og:type" content="{{ page.head.og_type }}">
+<meta property="og:site_name" content="{{ page.site.name }}">
+<meta property="og:title" content="{{ page.head.og_title }}">
+<link rel="stylesheet" href="{{ page.site.css }}">
+<link rel="icon" type="image/svg+xml" href="{{ page.site.icon }}">
+</head>
+<body class="plain">
+<header class="top">
+<a class="brand" href="{{ page.site.home }}">{{ page.site.name }}</a>
+<nav><a href="{{ page.site.home }}chat">Chatroom</a> <a href="{{ page.site.account }}">Account</a></nav>
+</header>
+<main class="card">
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

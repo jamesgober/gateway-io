@@ -251,6 +251,19 @@ impl NexAuth {
         self.field(user, "identifier")
     }
 
+    /// The name `user` shows others: the one it signed up with, else the
+    /// part of its email before the `@` (a boot account, which never signs
+    /// up).
+    pub fn display_name(&self, user: UserId) -> Result<Option<String>, StoreError> {
+        if let Some(name) = self.field(user, "name")? {
+            return Ok(Some(name));
+        }
+        Ok(self
+            .field(user, "identifier")?
+            .and_then(|i| i.split('@').next().map(str::to_owned))
+            .filter(|n| !n.is_empty()))
+    }
+
     /// Whether `user` has two-step sign-in on.
     pub fn totp_on(&self, user: UserId) -> Result<bool, StoreError> {
         Ok(self.field(user, "totp")?.as_deref() == Some("on"))

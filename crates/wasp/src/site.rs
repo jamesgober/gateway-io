@@ -81,6 +81,10 @@ pub struct SiteSettings {
     pub ws_echo: Option<String>,
     /// The messenger's socket path (`chat.path`), when the messenger is on.
     pub chat: Option<String>,
+    /// Anyone may make an account at `/register` (`[host.<name>] register`).
+    pub register: bool,
+    /// The public room the site keeps (`[host.<name>.chat] lobby`).
+    pub lobby: Option<String>,
 }
 
 impl Default for SiteSettings {
@@ -98,6 +102,8 @@ impl Default for SiteSettings {
             api: crate::api::ApiSettings::default(),
             ws_echo: None,
             chat: None,
+            register: false,
+            lobby: None,
         }
     }
 }
@@ -186,6 +192,8 @@ impl SiteSettings {
             api: crate::api::ApiSettings::from_config(config, !nex_accounts(config))?,
             ws_echo: ws_echo(config)?,
             chat: None,
+            register: false,
+            lobby: None,
         })
     }
 }

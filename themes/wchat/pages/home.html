@@ -1,0 +1,10 @@
+{% extends "base" %}
+{% block content %}
+<h1>{{ page.site.name }}</h1>
+<p class="lead">One room, everyone in it, live.</p>
+<p class="actions">
+<a class="button" href="{{ page.site.home }}chat">Open the chatroom</a>
+<a class="button quiet" href="{{ page.site.home }}register">Create an account</a>
+</p>
+<p class="muted">Have an account? <a href="{{ page.site.home }}sign-in?next=/chat">Sign in</a>.</p>
+{% endblock %}

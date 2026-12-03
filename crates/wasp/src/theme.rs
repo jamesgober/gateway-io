@@ -122,9 +122,13 @@ pub struct Form {
     pub user: String,
     /// Whether the visitor may edit the content (a link to the editor).
     pub editor: bool,
+    /// The name to fill in again after a refused sign-up, or empty.
+    pub name: String,
+    /// The sign-up form's ticket, for the hidden `ticket` field.
+    pub ticket: String,
 }
 
-luminess::view!(Form as "form" { action: text, csrf: text, error: text, email: text, user: text, editor: bool });
+luminess::view!(Form as "form" { action: text, csrf: text, error: text, email: text, user: text, editor: bool, name: text, ticket: text });
 
 /// The content editor (`page.editor`): every entry, and the entry form with
 /// what the editor typed (kept after a refusal).
@@ -1308,6 +1312,9 @@ pub fn fingerprint(dir: &Path) -> u64 {
 /// `poll`, when not zero) and reloads on any change, and recompiles on a
 /// configuration reload. Started before the gateway, stopped after it.
 pub struct ThemeWatcher {
+    /// The subsystem's name: `theme`, and `theme-2` and on for the themes
+    /// of the other host profiles.
+    name: String,
     theme: SiteTheme,
     dir: PathBuf,
     poll: Duration,
@@ -1334,6 +1341,7 @@ impl ThemeWatcher {
     pub fn new(theme: SiteTheme, dir: PathBuf, poll: Duration) -> ThemeWatcher {
         let seen = fingerprint(&dir);
         ThemeWatcher {
+            name: "theme".to_owned(),
             theme,
             dir,
             poll,
@@ -1384,6 +1392,13 @@ impl ThemeWatcher {
         &self.theme
     }
 
+    /// The same watcher, under another subsystem name (each needs its own).
+    #[must_use]
+    pub fn named(mut self, name: &str) -> ThemeWatcher {
+        name.clone_into(&mut self.name);
+        self
+    }
+
     /// The theme folder.
     #[must_use]
     pub fn dir(&self) -> &Path {
@@ -1423,7 +1438,7 @@ fn reload_and_log(
 
 impl Subsystem for ThemeWatcher {
     fn name(&self) -> &str {
-        "theme"
+        &self.name
     }
 
     fn start(&mut self, link: &Link) -> Result<(), Failure> {
