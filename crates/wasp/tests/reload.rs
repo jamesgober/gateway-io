@@ -5,7 +5,7 @@
 #![cfg(any(feature = "gatekeeper", feature = "store-nex"))]
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,16 +13,11 @@ use gateway_io::Gateway;
 use wasp_core::CoreSubsystem;
 use wasp_core::suite::{Member, System};
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .expect("a free port")
-}
-
-fn write_conf(path: &Path, port: u16, door: &str) {
+/// The configuration asks for port 0: the system picks a free one, and the
+/// gateway says which (no port is picked first and raced for).
+fn write_conf(path: &Path, door: &str) {
     let text = format!(
-        "[log]\nlevel = \"warn\"\nstderr = false\nfile = false\n\n[gateway]\nlisten = \"127.0.0.1:{port}\"\nworkers = 2\npassports = 8\n\n[site]\ntheme = \"{theme}\"\ntheme_poll = \"0s\"\n\n[door]\n{door}\n",
+        "[log]\nlevel = \"warn\"\nstderr = false\nfile = false\n\n[gateway]\nlisten = \"127.0.0.1:0\"\nworkers = 2\npassports = 8\n\n[site]\ntheme = \"{theme}\"\ntheme_poll = \"0s\"\n\n[door]\n{door}\n",
         theme = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../themes/default")
             .display()
@@ -79,9 +74,7 @@ fn a_reload_bans_and_lifts_at_the_door() {
     let dir = TempDir(std::env::temp_dir().join(format!("wasp-reload-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).expect("dir");
     let conf = dir.0.join("wasp.conf");
-    let port = free_port();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
-    write_conf(&conf, port, "ban = []");
+    write_conf(&conf, "ban = []");
     private(&conf);
 
     let mut boot = System::builder("wasp-reload-test")
@@ -95,14 +88,16 @@ fn a_reload_bans_and_lifts_at_the_door() {
     let wiring = wasp::wire(&boot.foundation().config()).expect("phases 1 to 3");
     boot.start(CoreSubsystem::new(wiring.core.clone()))
         .expect("core");
-    boot.start(Gateway::new(wiring.core).web("web", wiring.site))
-        .expect("gateway, last");
+    let gateway = Gateway::new(wiring.core).web("web", wiring.site);
+    let bound = gateway.bound();
+    boot.start(gateway).expect("gateway, last");
     let system = boot.ready().expect("ready");
+    let addr: SocketAddr = bound.get().expect("the gateway says where it listens");
 
     assert_eq!(status(addr), Some(200));
 
     // Ban ourselves through the configuration: the door refuses at once.
-    write_conf(&conf, port, "ban = [\"127.0.0.1\"]");
+    write_conf(&conf, "ban = [\"127.0.0.1\"]");
     system.reload().expect("reload");
     assert_eq!(status(addr), None, "refused at the door after the reload");
 
@@ -117,7 +112,7 @@ fn a_reload_bans_and_lifts_at_the_door() {
     );
 
     // Lift it: served again.
-    write_conf(&conf, port, "ban = []");
+    write_conf(&conf, "ban = []");
     system.reload().expect("reload");
     assert_eq!(status(addr), Some(200));
 
