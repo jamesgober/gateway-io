@@ -53,7 +53,7 @@ fn main() -> ExitCode {
 
     // `wasp install`, `wasp upgrade <bundle>`, `wasp rollback`: putting the
     // site on a host and keeping it current (see `wasp::install`).
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "store-nex"))]
     {
         let done = |r: Result<String, String>| match r {
             Ok(said) => {

@@ -15,6 +15,7 @@ pub mod content;
 pub mod events;
 pub mod hosts;
 pub mod import;
+#[cfg(feature = "store-nex")]
 pub mod install;
 #[cfg(feature = "store-nex")]
 pub mod json;
