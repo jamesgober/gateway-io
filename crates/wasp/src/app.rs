@@ -890,6 +890,57 @@ pub fn render_block(
     s
 }
 
+/// `new` (a block just rendered) with the comment lines that sat directly
+/// above a key in `old` (the block or tables it replaces) put back above
+/// the same key, so an operator's note on a value survives a rewrite. A
+/// note on a key the new block no longer has goes with it.
+#[must_use]
+pub fn keep_notes(old: &str, new: &str) -> String {
+    fn key_of(t: &str) -> Option<&str> {
+        if t.starts_with('#') || t.starts_with('[') {
+            return None;
+        }
+        t.split_once('=').map(|(k, _)| k.trim())
+    }
+    let marker = |t: &str| t.starts_with("# >>> app ") || t.starts_with("# <<< app ");
+    let mut notes: Vec<(String, String, String)> = Vec::new();
+    let mut table = String::new();
+    let mut held = String::new();
+    for line in old.lines() {
+        let t = line.trim();
+        if let Some(name) = table_name(t) {
+            table = name.to_owned();
+            held.clear();
+        } else if t.starts_with('#') && !marker(t) {
+            held.push_str(t);
+            held.push('\n');
+        } else if let Some(key) = key_of(t) {
+            if !held.is_empty() {
+                notes.push((table.clone(), key.to_owned(), std::mem::take(&mut held)));
+            }
+        } else {
+            held.clear();
+        }
+    }
+    if notes.is_empty() {
+        return new.to_owned();
+    }
+    let mut out = String::with_capacity(new.len());
+    let mut table = String::new();
+    for line in new.split_inclusive('\n') {
+        let t = line.trim();
+        if let Some(name) = table_name(t) {
+            table = name.to_owned();
+        } else if let Some(key) = key_of(t) {
+            if let Some((_, _, note)) = notes.iter().find(|(s, k, _)| *s == table && k == key) {
+                out.push_str(note);
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// A TOML string.
 #[must_use]
 pub fn quoted(text: &str) -> String {
@@ -1107,8 +1158,8 @@ mod unix {
     use std::time::Duration;
 
     use super::{
-        Bundle, Manifest, Setting, Version, block_settings, check_text, find_block, merge, migrate,
-        name_ok, put_block, quoted, render_block, take_tables, trusted,
+        Bundle, Manifest, Setting, Version, block_settings, check_text, find_block, keep_notes,
+        merge, migrate, name_ok, put_block, quoted, render_block, take_tables, trusted,
     };
     use crate::install::unix as host;
 
@@ -1613,7 +1664,10 @@ mod unix {
         let text = put_block(
             &s.text,
             profile,
-            Some(&render_block(profile, &app, version, &installer, &settings)),
+            Some(&keep_notes(
+                &s.text[start..end],
+                &render_block(profile, &app, version, &installer, &settings),
+            )),
         )?;
         check_text(&text)?;
         s.write_conf(&text)
@@ -1697,7 +1751,10 @@ mod unix {
                 value: quoted(&folder.join("seeds").to_string_lossy()),
             });
         }
-        let block = render_block(&profile, &app, b.manifest.version, &installer, &settings);
+        let block = keep_notes(
+            &s.text[start..end],
+            &render_block(&profile, &app, b.manifest.version, &installer, &settings),
+        );
         let new_text = put_block(&s.text, &profile, Some(&block))?;
         check_text(&new_text)?;
         crate::outln!(
@@ -1792,12 +1849,15 @@ mod unix {
                 value: quoted(&folder.join("seeds").to_string_lossy()),
             });
         }
-        let block = render_block(
-            &profile,
-            &b.manifest.name,
-            b.manifest.version,
-            &installer,
-            &settings,
+        let block = keep_notes(
+            &tables,
+            &render_block(
+                &profile,
+                &b.manifest.name,
+                b.manifest.version,
+                &installer,
+                &settings,
+            ),
         );
         let mut new_text = rest[..at].to_owned();
         if !new_text.is_empty() && !new_text.ends_with("\n\n") {
@@ -2146,6 +2206,73 @@ mod tests {
         let broken = with.replace("[host.chat.chat]", "[gateway]");
         let (start, end, _, _) = find_block(&broken, "chat").expect("find").expect("found");
         assert!(block_settings(&broken[start..end], "chat").is_err());
+    }
+
+    #[test]
+    fn a_note_above_a_value_survives_the_block_being_written_again() {
+        let installer = vec![Setting {
+            section: String::new(),
+            key: "hosts".into(),
+            value: "[\"chat.example.com\"]".into(),
+        }];
+        let settings = fragment(
+            "register = true
+register_verify = \"none\"
+[chat]
+lobby = \"L\"",
+        )
+        .expect("f");
+        let block = render_block("chat", "chat", Version(1, 0, 0), &installer, &settings);
+        let noted = block
+            .replace(
+                "register_verify = \"none\"
+",
+                "# off until reverse DNS is set
+register_verify = \"none\"
+",
+            )
+            .replace(
+                "lobby = ",
+                "# the first room
+# people see
+lobby = ",
+            );
+        assert_ne!(noted, block);
+        // Written again at a new version: both notes stay above their keys,
+        // the marker lines are not copied.
+        let again = keep_notes(
+            &noted,
+            &render_block("chat", "chat", Version(1, 1, 0), &installer, &settings),
+        );
+        assert!(again.contains(
+            "# off until reverse DNS is set
+register_verify = \"none\"
+"
+        ));
+        assert!(again.contains(
+            "# the first room
+# people see
+lobby = \"L\"
+"
+        ));
+        assert_eq!(again.matches("# >>> app").count(), 1);
+        assert_eq!(again.matches("# <<< app").count(), 1);
+        let (_, sets) = block_settings(&again, "chat").expect("read");
+        assert_eq!(sets, settings);
+        // A note on a key that went goes too; a blank line ends a note.
+        let gone = keep_notes(
+            &noted,
+            &render_block("chat", "chat", Version(1, 1, 0), &installer, &settings[..1]),
+        );
+        assert!(!gone.contains("reverse DNS") && !gone.contains("first room"));
+        let apart = noted.replace(
+            "# off until reverse DNS is set
+",
+            "# off until reverse DNS is set
+
+",
+        );
+        assert!(!keep_notes(&apart, &block).contains("reverse DNS"));
     }
 
     #[test]
