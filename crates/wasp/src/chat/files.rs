@@ -19,7 +19,11 @@ use wasp_core::PermSet;
 use wasp_core::suite::config::Config;
 
 use super::store::ChatFile;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
 use super::{Chat, ConvId, Message, Span, error, lock, now_ms, stripe, unavailable};
+use crate::blob::{BlobId, BlobStore};
 
 /// The most characters in a file's name.
 pub const NAME_MAX: usize = 120;
@@ -338,7 +342,9 @@ impl Chat {
             media: media.to_owned(),
             size: bytes.len() as u64,
             at_ms: now_ms(),
+            blob: None,
         };
+        let mut file = file;
         let _quota = lock(stripe(&self.account_locks, account as u64));
         let used = self
             .store
@@ -347,13 +353,125 @@ impl Chat {
         if used.saturating_add(file.size) > s.quota_bytes {
             return Err(Refused::Quota);
         }
-        self.store
-            .put_file(&file, bytes)
-            .map_err(|_| Refused::Unavailable)?;
+        match self.blobs.get() {
+            Some(blobs) => {
+                // The bytes first, then the count, then the record: a record
+                // never names a blob that is not there.
+                let stored = blobs
+                    .put(&mut &bytes[..], s.max_bytes)
+                    .map_err(|_| Refused::Unavailable)?;
+                self.hold_blob(&stored.id)
+                    .map_err(|()| Refused::Unavailable)?;
+                file.blob = Some(stored.id);
+                if self.store.put_file(&file, &[]).is_err() {
+                    self.release_blob(&stored.id);
+                    return Err(Refused::Unavailable);
+                }
+            }
+            None => self
+                .store
+                .put_file(&file, bytes)
+                .map_err(|_| Refused::Unavailable)?,
+        }
         self.store
             .set_files_used(account, used + file.size)
             .map_err(|_| Refused::Unavailable)?;
+        self.sweep_blobs();
         Ok(file)
+    }
+
+    /// Lets the messenger keep files' bytes in `blobs` from now on (G-113).
+    /// Files kept the old way move there the first time they are read.
+    pub fn use_blobs(&self, blobs: Arc<dyn BlobStore>) {
+        let _ = self.blobs.set(blobs);
+    }
+
+    /// One more file points at blob `id`.
+    fn hold_blob(&self, id: &BlobId) -> Result<(), ()> {
+        let _blob = lock(stripe(&self.blob_locks, blob_key(id)));
+        let refs = self.store.blob_refs(id).map_err(|_| ())?;
+        self.store
+            .set_blob_refs(id, refs + 1, now_ms())
+            .map_err(|_| ())
+    }
+
+    /// One file less points at blob `id`; at none, the sweep takes it an
+    /// hour later.
+    fn release_blob(&self, id: &BlobId) {
+        let _blob = lock(stripe(&self.blob_locks, blob_key(id)));
+        if let Ok(refs) = self.store.blob_refs(id) {
+            let _ = self
+                .store
+                .set_blob_refs(id, refs.saturating_sub(1), now_ms());
+        }
+    }
+
+    /// Deletes blobs nothing has pointed at for an hour; at most once a
+    /// minute. The hour means a blob put again meanwhile (here or on another
+    /// node sharing the store) is counted before it could go.
+    pub(super) fn sweep_blobs(&self) {
+        let Some(blobs) = self.blobs.get() else {
+            return;
+        };
+        let now = now_ms();
+        let last = self.last_sweep.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 60_000
+            || self
+                .last_sweep
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let Ok(waiting) = self.store.unreferenced_blobs() else {
+            return;
+        };
+        for (id, since) in waiting {
+            if now.saturating_sub(since) < SWEEP_AFTER_MS {
+                continue;
+            }
+            let _blob = lock(stripe(&self.blob_locks, blob_key(&id)));
+            if self.store.blob_refs(&id).ok() != Some(0) {
+                continue;
+            }
+            if blobs.delete(&id).is_ok() {
+                let _ = self.store.forget_blob(&id);
+            }
+        }
+    }
+
+    /// The bytes of `file`, from the blob store or (for a file from before
+    /// it) beside the record, which then moves it to the blob store.
+    fn bytes_of(&self, file: &ChatFile) -> Result<Option<Vec<u8>>, Refused> {
+        if let (Some(id), Some(blobs)) = (file.blob, self.blobs.get()) {
+            return crate::blob::read_all(blobs.as_ref(), &id).map_err(|_| Refused::Unavailable);
+        }
+        let Some(bytes) = self
+            .store
+            .file_bytes(file.id)
+            .map_err(|_| Refused::Unavailable)?
+        else {
+            return Ok(None);
+        };
+        if let Some(blobs) = self.blobs.get() {
+            // Under its owner's lock, read again: two first reads at once
+            // move it once.
+            let _quota = lock(stripe(&self.account_locks, file.owner as u64));
+            if let Ok(Some(now)) = self.store.file(file.id)
+                && now.blob.is_none()
+                && let Ok(stored) = blobs.put(&mut &bytes[..], u64::MAX)
+                && self.hold_blob(&stored.id).is_ok()
+            {
+                let moved = ChatFile {
+                    blob: Some(stored.id),
+                    ..now
+                };
+                if self.store.file_moved(&moved).is_err() {
+                    self.release_blob(&stored.id);
+                }
+            }
+        }
+        Ok(Some(bytes))
     }
 
     /// File `id` with its bytes, when `account` may read where it was sent
@@ -380,11 +498,7 @@ impl Chat {
         if account != file.owner && self.blocks_of(account).contains(&file.owner) {
             return Ok(None);
         }
-        let Some(bytes) = self
-            .store
-            .file_bytes(id)
-            .map_err(|_| Refused::Unavailable)?
-        else {
+        let Some(bytes) = self.bytes_of(&file)? else {
             return Ok(None);
         };
         // Checked again on the way out: what is served is what its type says.
@@ -433,9 +547,23 @@ impl Chat {
                 let _ = self
                     .store
                     .set_files_used(file.owner, used.saturating_sub(file.size));
+                if let Some(id) = file.blob {
+                    self.release_blob(&id);
+                }
             }
         }
+        self.sweep_blobs();
     }
+}
+
+/// How long a blob nothing points at is kept before the sweep deletes it.
+const SWEEP_AFTER_MS: u64 = 60 * 60 * 1000;
+
+/// A blob's lock stripe.
+fn blob_key(id: &BlobId) -> u64 {
+    let mut k = [0u8; 8];
+    k.copy_from_slice(&id.0[..8]);
+    u64::from_le_bytes(k)
 }
 
 #[cfg(test)]

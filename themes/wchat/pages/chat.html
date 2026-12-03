@@ -52,6 +52,18 @@
 </div>
 <button type="button" id="pill" class="pill" hidden>New messages</button>
 </section>
+<section id="thread" class="thread" aria-label="Thread" hidden>
+<div class="thread-head"><h2>Thread</h2><button type="button" id="thread-follow" aria-pressed="false" title="Following a thread tells you of new replies">Follow</button><button type="button" id="thread-close">Close</button></div>
+<div id="thread-log" class="log">
+<ol id="thread-parent" class="messages thread-parent"></ol>
+<button type="button" id="thread-older" class="older" hidden>Show older replies</button>
+<ol id="thread-list" class="messages" aria-live="polite"></ol>
+</div>
+<form id="thread-form" class="composer" autocomplete="off">
+<textarea id="thread-text" rows="1" maxlength="4000" placeholder="Reply in the thread" aria-label="Reply" enterkeyhint="send"></textarea>
+<button type="submit" class="send">Reply</button>
+</form>
+</section>
 <dialog id="profile" class="profile" aria-labelledby="profile-name">
 <div class="profile-top">
 <img id="profile-pic" class="profile-pic" alt="" referrerpolicy="no-referrer" hidden>

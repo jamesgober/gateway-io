@@ -224,9 +224,11 @@
   const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   const stamp = (ms) => new Date(ms).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 
-  function item(m) {
+  function item(m, inPanel) {
     const li = document.createElement('li');
-    li.className = 'msg' + (m.author === me ? ' mine' : '');
+    li.className = 'msg' + (m.author === me ? ' mine' : '') + (m.thread ? ' reply' : '');
+    li.inPanel = !!inPanel;
+    if (m.thread) li.dataset.thread = m.thread;
     li.dataset.author = m.author;
     li.dataset.at = m.at;
     if (m.number) li.dataset.number = m.number;
@@ -271,11 +273,22 @@
       }
     }
     drawReacts(li);
+    if (m.replies !== undefined) { li.replies = m.replies; li.replyAt = m.reply_at || 0; }
+    drawReplies(li);
     if (m.deleted) {
       body.textContent = m.deleted === 'moderator' ? 'Removed by a moderator' : 'Message deleted';
       return;
     }
     li.body.forEach((s) => body.appendChild(span(s)));
+    if (m.thread && !li.inPanel) {
+      // Classic shows a reply where it came; this goes to its thread.
+      const go = document.createElement('button');
+      go.type = 'button';
+      go.className = 'in-thread';
+      go.textContent = '↳ in thread';
+      go.addEventListener('click', (e) => { e.stopPropagation(); openThread(Number(li.dataset.thread)); });
+      body.appendChild(go);
+    }
     li.classList.toggle('mentions-me', li.body.some((s) => s.account === me && (s.marks || []).includes('mention')));
     if (m.edited) {
       const mark = document.createElement('span');
@@ -316,6 +329,7 @@
   }
   function reacted(f) {
     if (f.conversation !== view) return;
+    for (const copy of threadCopies(f.conversation, f.number)) reactedOn(copy, f);
     const li = shown.get(f.number);
     if (!li || li.classList.contains('gone')) return;
     if (!li.reacts) li.reacts = new Map();
@@ -326,6 +340,15 @@
     const stick = atBottom();
     drawReacts(li);
     if (stick) toBottom(false);
+  }
+  function reactedOn(li, f) {
+    if (li.classList.contains('gone')) return;
+    if (!li.reacts) li.reacts = new Map();
+    const r = li.reacts.get(f.emoji) || { count: 0, mine: false };
+    r.count = f.count;
+    if (f.account === me) r.mine = !!f.on;
+    li.reacts.set(f.emoji, r);
+    drawReacts(li);
   }
   function picker(li, acts) {
     const old = acts.querySelector('.pick');
@@ -379,6 +402,7 @@
       acts.appendChild(b);
     };
     button('React', () => picker(li, acts));
+    if (!li.inPanel && threadsHere()) button('Reply', () => openThread(Number(li.dataset.thread || li.dataset.number)));
     // A message with a file is deleted, never edited: an edit would drop it.
     if (mine && !(li.body || []).some((s) => s.file)) button('Edit', () => startEdit(li));
     if (mine || mayDelete(li)) button('Delete', () => {
@@ -433,6 +457,7 @@
   const editing = new Map(); // nonce -> closes its edit box
   function changed(m) {
     if (m.conversation !== view) return;
+    for (const copy of threadCopies(m.conversation, m.number)) { fill(copy, m, true); actions(copy); }
     const li = shown.get(m.number);
     if (!li) return;
     const stick = atBottom();
@@ -444,7 +469,10 @@
   // A message follows the one before it under the same name when the same
   // person wrote both within a few minutes.
   function group(li) {
-    const prev = li.previousElementSibling;
+    let prev = li.previousElementSibling;
+    if (li.parentNode === list && !root.classList.contains('classic')) {
+      while (prev && prev.classList.contains('reply')) prev = prev.previousElementSibling;
+    }
     const same = prev && prev.dataset.author === li.dataset.author
       && Math.abs(Number(li.dataset.at) - Number(prev.dataset.at)) < GROUP_MS;
     li.classList.toggle('cont', !!same);
@@ -473,6 +501,7 @@
     root.classList.toggle('classic', which === 'classic');
     switches.forEach((b) => b.setAttribute('aria-pressed', b.dataset.layout === which ? 'true' : 'false'));
     if (keep) { try { localStorage.setItem(KEY, which); } catch (_) { /* private mode */ } }
+    regroup(list.firstElementChild);
     if (stick) toBottom(false);
   }
   switches.forEach((b) => b.addEventListener('click', () => layout(b.dataset.layout, true)));
@@ -513,7 +542,7 @@
       const after = [...list.children].find((x) => !x.dataset.number || Number(x.dataset.number) > m.number);
       list.insertBefore(li, after || null);
       if (!first || Number(first.dataset.number) > m.number) first = li;
-      if (m.author !== me) fresh += 1;
+      if (m.author !== me && !(m.thread && !root.classList.contains('classic'))) fresh += 1;
     }
     if (!first) return;
     regroup(first.previousElementSibling || first);
@@ -808,8 +837,8 @@
     roomList.textContent = '';
     let sum = 0;
     for (const [id, r] of rooms) {
-      roomList.appendChild(convButton(id, '# ' + r.name, r.unread, undefined, atMe.get(id)));
-      sum += r.unread;
+      roomList.appendChild(convButton(id, '# ' + r.name, r.unread + threadsIn(id), undefined, atMe.get(id)));
+      sum += r.unread + threadsIn(id);
     }
     // Mentioned in a room you're not in on this page: one click enters it.
     for (const [id, x] of atMe) {
@@ -817,8 +846,8 @@
     }
     const sorted = [...dms].sort((x, y) => y[1].at - x[1].at);
     for (const [id, d] of sorted) {
-      convs.appendChild(convButton(id, '', d.unread, d.other));
-      sum += d.unread;
+      convs.appendChild(convButton(id, '', d.unread + threadsIn(id), d.other));
+      sum += d.unread + threadsIn(id);
     }
     noDms.hidden = dms.size > 0;
     // On a phone the list is in the drawer: the button says what's unread.
@@ -858,6 +887,7 @@
     closeDirectory();
     closeFinder();
     if (!id || id === view) return;
+    if (threadView) closeThread();
     view = id;
     list.textContent = '';
     shown.clear();
@@ -907,6 +937,7 @@
     r.keeps = f.owner === me || (Array.isArray(f.moderators) && f.moderators.includes(me));
     // The server shows a room's words only to whoever moderates it.
     r.moderates = Array.isArray(f.words);
+    r.persistent = f.persistent !== false;
     r.list = Array.isArray(f.list) ? f.list : null;
     rooms.set(f.id, r);
     if (f.id === view) shown.forEach((li) => actions(li));
@@ -1242,7 +1273,9 @@
   function push(nonce) {
     const p = pending.get(nonce);
     if (!p || !p.conv || !room) return;
-    p.sent = send({ op: 'send', conversation: p.conv, body: p.body, nonce });
+    const f = { op: 'send', conversation: p.conv, body: p.body, nonce };
+    if (p.thread) f.thread = p.thread;
+    p.sent = send(f);
   }
   function failed(nonce, why) {
     const p = pending.get(nonce);
@@ -1269,6 +1302,15 @@
     const p = pending.get(nonce);
     if (!p) return;
     pending.delete(nonce);
+    if (p.thread) {
+      threadEarly.delete(number);
+      p.li.classList.remove('pending', 'failed');
+      p.li.dataset.number = number;
+      delete p.li.dataset.nonce;
+      if (threadView && threadView.conv === p.conv) threadView.shown.set(number, p.li);
+      actions(p.li);
+      return;
+    }
     early.delete(number);
     p.li.classList.remove('pending', 'failed');
     p.li.dataset.number = number;
@@ -1535,7 +1577,13 @@
   }
   toggle.addEventListener('click', () => drawer(!people.classList.contains('open')));
   scrim.addEventListener('click', () => drawer(false));
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { drawer(false); closeDirectory(); closeFinder(); } });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    drawer(false);
+    closeDirectory();
+    closeFinder();
+    if (threadView && !e.defaultPrevented && !tPanel.contains(e.target)) closeThread();
+  });
   document.addEventListener('visibilitychange', markRead);
 
   // The page is as tall as what is visible, so the box stays above an
@@ -1554,6 +1602,214 @@
   }
   window.addEventListener('resize', viewport);
   viewport();
+
+  // Threads: the replies to one message, in a panel beside the
+  // conversation (the whole screen on a phone). Classic shows each reply in
+  // the conversation too, with a link to its thread; modern shows only the
+  // count under the message it answers.
+  const tPanel = $('thread');
+  const tLog = $('thread-log');
+  const tList = $('thread-list');
+  const tHead = $('thread-parent');
+  const tOlder = $('thread-older');
+  const tForm = $('thread-form');
+  const tText = $('thread-text');
+  const tFollow = $('thread-follow');
+  let threadView = null; // { conv, parent, more, shown, loaded, older, following, head }
+  const threadUnread = new Map(); // 'conversation parent' -> replies not read
+  const threadEarly = new Map(); // number -> my reply pushed before its `sent`
+  const tKey = (c, p) => c + ' ' + p;
+  // An ephemeral room keeps no threads.
+  const threadsHere = () => { const r = rooms.get(view); return !r || r.persistent !== false; };
+  function threadsIn(id) {
+    let n = 0;
+    for (const [k, c] of threadUnread) if (k.startsWith(id + ' ')) n += c;
+    return n;
+  }
+  // The panel's copies of message `number`: a reply, or the parent.
+  function threadCopies(conv, number) {
+    const v = threadView;
+    if (!v || v.conv !== conv) return [];
+    const out = [];
+    const r = v.shown.get(number);
+    if (r) out.push(r);
+    if (v.head && number === v.parent) out.push(v.head);
+    return out;
+  }
+  function drawReplies(li) {
+    let b = li.querySelector('.replies-link');
+    const n = li.inPanel ? 0 : li.replies || 0;
+    if (!n) { if (b) b.remove(); return; }
+    if (!b) {
+      b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'replies-link';
+      b.addEventListener('click', (e) => { e.stopPropagation(); openThread(Number(li.dataset.number)); });
+      li.appendChild(b);
+    }
+    b.textContent = n === 1 ? '1 reply' : n + ' replies';
+    if (li.replyAt) {
+      const t = document.createElement('time');
+      t.textContent = 'last ' + clock(li.replyAt);
+      t.dateTime = new Date(li.replyAt).toISOString();
+      t.title = stamp(li.replyAt);
+      b.appendChild(t);
+    }
+    const u = threadUnread.get(tKey(view, li.dataset.number)) || 0;
+    if (u) {
+      const c = document.createElement('span');
+      c.className = 'count unread';
+      c.textContent = u > 99 ? '99+' : String(u);
+      b.appendChild(c);
+    }
+    b.setAttribute('aria-label', (n === 1 ? '1 reply' : n + ' replies') + (li.replyAt ? ', the last at ' + stamp(li.replyAt) : '') + (u ? ', ' + u + ' unread' : ''));
+  }
+  function redrawReplies() { shown.forEach((li) => drawReplies(li)); }
+  function openThread(parent) {
+    if (!view || !parent || !threadsHere()) return;
+    if (threadView && threadView.conv === view && threadView.parent === parent) { tText.focus(); return; }
+    if (threadView) closeThread();
+    threadView = { conv: view, parent, more: null, shown: new Map(), loaded: false, older: false, following: false, head: null };
+    tList.textContent = '';
+    tHead.textContent = '';
+    tOlder.hidden = true;
+    tPanel.hidden = false;
+    drawFollow();
+    send({ op: 'thread', conversation: view, parent });
+    threadUnread.delete(tKey(view, parent));
+    redrawReplies();
+    drawConvs();
+    if (!touch) tText.focus();
+  }
+  function closeThread() {
+    threadView = null;
+    tPanel.hidden = true;
+    tList.textContent = '';
+    tHead.textContent = '';
+    threadEarly.clear();
+    for (const [n, p] of [...pending]) if (p.thread) pending.delete(n);
+  }
+  function drawFollow() {
+    const on = !!(threadView && threadView.following);
+    tFollow.textContent = on ? 'Following' : 'Follow';
+    tFollow.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+  const tAtBottom = () => tLog.scrollHeight - tLog.scrollTop - tLog.clientHeight < 80;
+  function placeReplies(messages, how) {
+    const v = threadView;
+    if (!v) return;
+    const stick = tAtBottom();
+    const before = tLog.scrollHeight;
+    const top = tLog.scrollTop;
+    let first = null;
+    for (const m of messages) {
+      if (m.conversation !== v.conv || v.shown.has(m.number)) continue;
+      const li = item(m, true);
+      v.shown.set(m.number, li);
+      actions(li);
+      const after = [...tList.children].find((x) => !x.dataset.number || Number(x.dataset.number) > m.number);
+      tList.insertBefore(li, after || null);
+      if (!first || Number(first.dataset.number) > m.number) first = li;
+    }
+    if (!first) return;
+    regroup(first.previousElementSibling || first);
+    want(messages.map((m) => m.author));
+    if (how === 'older') tLog.scrollTop = top + (tLog.scrollHeight - before);
+    else if (how === 'first' || stick) tLog.scrollTo({ top: tLog.scrollHeight });
+  }
+  // A reply as it comes: the count under its parent, and the panel.
+  function threadMessage(m, replies) {
+    if (m.conversation === view && replies) {
+      const parent = shown.get(m.thread);
+      if (parent) { parent.replies = replies; parent.replyAt = m.at; drawReplies(parent); }
+    }
+    const v = threadView;
+    if (!v || v.conv !== m.conversation || v.parent !== m.thread || v.shown.has(m.number)) return;
+    if (m.author === me && [...pending.values()].some((p) => p.sent && p.thread)) {
+      // Mine, here before the server's `sent`: wait for that a moment.
+      threadEarly.set(m.number, m);
+      setTimeout(() => {
+        if (threadEarly.has(m.number)) { threadEarly.delete(m.number); placeReplies([m], 'live'); }
+      }, 3000);
+      return;
+    }
+    placeReplies([m], 'live');
+  }
+  function threadLoaded(f) {
+    const v = threadView;
+    if (!v || f.conversation !== v.conv || f.parent !== v.parent) return;
+    v.more = f.more === undefined ? null : f.more;
+    v.following = !!f.following;
+    drawFollow();
+    if (!v.loaded) {
+      v.loaded = true;
+      tHead.textContent = '';
+      if (f.message) {
+        v.head = item(f.message, true);
+        actions(v.head);
+        tHead.appendChild(v.head);
+        want([f.message.author]);
+      } else {
+        const gone = document.createElement('li');
+        gone.className = 'msg gone';
+        gone.textContent = 'The message this thread answers is not shown.';
+        tHead.appendChild(gone);
+      }
+      placeReplies(f.replies || [], 'first');
+    } else {
+      placeReplies(f.replies || [], 'older');
+    }
+    v.older = false;
+    tOlder.hidden = v.more === null;
+  }
+  function olderReplies() {
+    const v = threadView;
+    if (!v || v.more === null || v.older) return;
+    v.older = true;
+    send({ op: 'thread', conversation: v.conv, parent: v.parent, before: v.more, limit: PAGE });
+  }
+  tOlder.addEventListener('click', olderReplies);
+  tLog.addEventListener('scroll', () => { if (tLog.scrollTop < 40) olderReplies(); }, { passive: true });
+  $('thread-close').addEventListener('click', closeThread);
+  tFollow.addEventListener('click', () => {
+    const v = threadView;
+    if (v) send({ op: 'follow', conversation: v.conv, parent: v.parent, on: !v.following });
+  });
+  const withCodes = (t) => t.replace(/(^|[\s(]):([a-z0-9_+-]{1,30}):(?=$|[\s.,!?)])/gi,
+    (all, pre, code) => (CODES.has(code.toLowerCase()) ? pre + CODES.get(code.toLowerCase()) : all));
+  function fitReply() {
+    tText.style.height = 'auto';
+    tText.style.height = Math.min(tText.scrollHeight, 160) + 'px';
+  }
+  tText.addEventListener('input', fitReply);
+  tForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const v = threadView;
+    const t = withCodes(tText.value.replace(/\s+$/, ''));
+    if (!v || !t.trim()) return;
+    counter += 1;
+    const nonce = 'n' + Date.now().toString(36) + counter;
+    const body = spansOf(t);
+    const li = item({ conversation: v.conv, number: 0, author: me, at: Date.now(), body, thread: v.parent }, true);
+    li.classList.add('pending');
+    li.dataset.nonce = nonce;
+    tList.appendChild(li);
+    group(li);
+    pending.set(nonce, { li, text: t, body, sent: false, conv: v.conv, thread: v.parent });
+    tLog.scrollTo({ top: tLog.scrollHeight });
+    push(nonce);
+    tText.value = '';
+    fitReply();
+    tText.focus();
+  });
+  tText.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); closeThread(); return; }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !touch) {
+      e.preventDefault();
+      tForm.requestSubmit();
+    }
+  });
+  tForm.querySelector('.send').addEventListener('pointerdown', (e) => { e.preventDefault(); });
 
   // The connection: reconnects with a growing wait, then catches up.
   function connect() {
@@ -1633,7 +1889,7 @@
           room = f.id;
           const old = new Map(rooms);
           rooms.clear();
-          rooms.set(room, { name: LOBBY, topic: f.topic || '', unread: (old.get(room) || {}).unread || 0, entered: true, moderates: Array.isArray(f.words) });
+          rooms.set(room, { name: LOBBY, topic: f.topic || '', unread: (old.get(room) || {}).unread || 0, entered: true, moderates: Array.isArray(f.words), persistent: f.persistent !== false });
           for (const [id, r] of old) if (id !== room) rooms.set(id, r);
           for (const id of savedRooms()) if (!rooms.has(id)) rooms.set(id, { name: 'room', topic: '', unread: 0, entered: false });
           for (const [id, r] of rooms) if (id !== room && !r.entered) send({ op: 'enter', room: id });
@@ -1652,6 +1908,7 @@
           drawConvs();
           send({ op: 'history', conversation: view, limit: PAGE });
           for (const [nonce, p] of pending) if (!p.sent && !p.li.classList.contains('failed')) push(nonce);
+          if (threadView && threadView.conv === view) { const p = threadView.parent; closeThread(); openThread(p); }
           break;
         }
         if (!room) break;
@@ -1689,7 +1946,10 @@
       case 'message': {
         const m = f.message;
         if (!m) break;
+        if (m.thread) threadMessage(m, f.replies);
         if (m.conversation !== view) {
+          // A reply elsewhere counts in its thread, for whoever follows it.
+          if (m.thread) break;
           // Somewhere else: counted, for the list.
           if (m.author === me) {
             if (dms.has(m.conversation)) known(m.conversation, undefined, undefined, m.at, m.number);
@@ -1710,7 +1970,7 @@
         }
         if (dms.has(m.conversation)) known(m.conversation, undefined, undefined, m.at, m.number);
         if (shown.has(m.number)) break;
-        if (m.author === me && [...pending.values()].some((p) => p.sent)) {
+        if (m.author === me && !m.thread && [...pending.values()].some((p) => p.sent && !p.thread)) {
           // Mine, here before the server's `sent`: wait for that a moment.
           early.set(m.number, m);
           setTimeout(() => {
@@ -1767,6 +2027,35 @@
       case 'found':
         drawFound(f);
         break;
+      case 'thread':
+        threadLoaded(f);
+        break;
+      case 'follow':
+        if (threadView && f.conversation === threadView.conv && f.parent === threadView.parent) {
+          threadView.following = !!f.on;
+          drawFollow();
+        }
+        break;
+      case 'thread_read':
+        break;
+      case 'thread_unread': {
+        const v = threadView;
+        if (v && v.conv === f.conversation && v.parent === f.parent && !document.hidden) {
+          send({ op: 'thread_read', conversation: f.conversation, parent: f.parent });
+          break;
+        }
+        threadUnread.set(tKey(f.conversation, f.parent), f.count || 0);
+        redrawReplies();
+        drawConvs();
+        break;
+      }
+      case 'threads':
+        for (const it of f.items || []) {
+          if (it.conversation && it.parent && it.count) threadUnread.set(tKey(it.conversation, it.parent), it.count);
+        }
+        redrawReplies();
+        drawConvs();
+        break;
       case 'mentions':
         for (const it of f.items || []) {
           if (!it.conversation || !it.count) continue;
@@ -1821,6 +2110,13 @@
         rename();
         break;
       case 'error':
+        if (f.code === 'chat.no_thread' || f.code === 'chat.bad_thread' || f.code === 'chat.thread_full') {
+          if (threadView && !threadView.loaded) closeThread();
+          if (f.nonce && pending.has(f.nonce)) { failed(f.nonce, f.message || 'Not sent.'); break; }
+          say(f.message || 'There is no such thread', 'wait');
+          setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
+          break;
+        }
         if (f.nonce && (editing.has(f.nonce) || /^x\d+$/.test(f.nonce))) {
           // An edit or a delete the server turned down: the box stays open.
           editing.delete(f.nonce);

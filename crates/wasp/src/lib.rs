@@ -36,6 +36,8 @@ pub mod profile;
 #[cfg(any(feature = "gatekeeper", feature = "store-nex"))]
 pub mod secret;
 // The parts both sites share are unused in a build with neither.
+#[cfg(feature = "store-nex")]
+pub mod blob;
 #[cfg_attr(
     not(any(feature = "gatekeeper", feature = "store-nex")),
     allow(dead_code)
@@ -726,6 +728,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ("api", &["burst", "enabled", "prefix", "rate"]),
     ("audit_log", &["keep", "max_size"]),
     ("backup", &["every", "path"]),
+    ("blobs", &["path"]),
     (
         "chat",
         &[
@@ -1203,6 +1206,19 @@ fn wire_with(
     #[cfg(feature = "store-nex")]
     let mut chats: std::collections::HashMap<String, Arc<chat::Chat>> =
         std::collections::HashMap::new();
+    // Where files sent in chat are kept (G-113): `[blobs] path`, else
+    // `blobs` beside the database; one store per realm. A database kept
+    // only in memory keeps them in it.
+    #[cfg(feature = "store-nex")]
+    let blob_root: Option<std::path::PathBuf> = match config
+        .get::<std::path::PathBuf>("blobs.path")
+        .map_err(|e| format!("blobs.path: {e}"))?
+    {
+        Some(p) => Some(p),
+        None => secret_dir.map(|d| audit::folder(config, d).join("blobs")),
+    };
+    #[cfg(feature = "store-nex")]
+    let mut blob_stores: backup::Blobs = Vec::new();
     let mut watchers = Vec::new();
     let mut renders = None;
     for (i, (s, label, own_errors, own_admin)) in plans.into_iter().enumerate() {
@@ -1272,6 +1288,23 @@ fn wire_with(
                             chat_settings.clone(),
                         ),
                     );
+                    if let (Some(chat), Some(root)) = (chats.get(&realm_name), &blob_root)
+                        && chat.file_settings().on()
+                    {
+                        if !realm_name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                        {
+                            return Err(format!(
+                                "realm `{realm_name}` can't name a folder for its files"
+                            ));
+                        }
+                        let store = blob::LocalBlobs::open(&root.join(&realm_name))
+                            .map_err(|e| format!("the files of realm `{realm_name}`: {e}"))?;
+                        let store: Arc<dyn blob::BlobStore> = Arc::new(store);
+                        chat.use_blobs(store.clone());
+                        blob_stores.push((realm_name.clone(), store));
+                    }
                 }
                 if let (Some(lobby), Some(chat)) = (&s.lobby, chats.get(&realm_name)) {
                     chat.keep_lobby(lobby)
@@ -1331,7 +1364,8 @@ fn wire_with(
                 db.clone(),
                 master_secret_path(config, secret_dir)?,
             )
-            .with_audit(secret_dir.map(|d| audit::folder(config, d))),
+            .with_audit(secret_dir.map(|d| audit::folder(config, d)))
+            .with_blobs(blob_stores),
         ),
         (Some(_), None) => {
             return Err(

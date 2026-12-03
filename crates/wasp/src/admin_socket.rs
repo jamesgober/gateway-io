@@ -13,6 +13,9 @@
 //! | `ping` | | answers that the site runs |
 //! | `password` | `account`, `password`, `realm`? | as `wasp password` |
 //! | `email` | `account`, `new`, `realm`? | gives the account a new email |
+//! | `account_add` | `account`, `password`, `name`?, `level`?, `realm`? | makes an account (`member` when no level is given) |
+//! | `account_remove` | `account`, `realm`? | removes an account, as the admin page does |
+//! | `account_list` | `match`?, `realm`? | the realm's account emails, one a line (those holding `match` when given) |
 //!
 //! The answer is `{"result":"ok"|"refused","message":"..."}`. Every change
 //! writes an audit line by `admin socket`. `realm` is the realm's name
@@ -32,7 +35,7 @@ use wasp_core::suite::log;
 
 use crate::api::Obj;
 use crate::json::{self, Value};
-use crate::nex::{DEFAULT_REALM, NexAuth};
+use crate::nex::{Added, DEFAULT_REALM, LEVELS, MEMBER_ROLE, NexAuth};
 
 /// Where the socket is when `admin.socket` is not set.
 pub const DEFAULT_PATH: &str = "run/admin.sock";
@@ -230,38 +233,134 @@ fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
     if op == "ping" {
         return (true, "wasp is running".to_owned());
     }
-    if op != "password" && op != "email" {
+    if !matches!(
+        op,
+        "password" | "email" | "account_add" | "account_remove" | "account_list"
+    ) {
         return (false, format!("unknown op `{op}`"));
     }
     let realm = text("realm").unwrap_or(DEFAULT_REALM);
     let Some(auth) = realms.iter().find(|a| a.realm() == realm) else {
         return (false, format!("this site has no realm `{realm}`"));
     };
+    if op == "account_list" {
+        return match list(auth, text("match").unwrap_or_default()) {
+            Ok(said) => (true, said),
+            Err(why) => (false, why),
+        };
+    }
     let Some(account) = text("account") else {
         return (false, "no account named".to_owned());
     };
-    let result = if op == "password" {
-        let Some(password) = text("password") else {
-            return (false, "no password given".to_owned());
-        };
-        crate::set_password_with(auth, account, password)
-    } else {
-        let Some(new) = text("new") else {
-            return (false, "no new email given".to_owned());
-        };
-        crate::change_email_with(auth, account, new)
+    let level = text("level").unwrap_or(MEMBER_ROLE);
+    let result = match op {
+        "password" => {
+            let Some(password) = text("password") else {
+                return (false, "no password given".to_owned());
+            };
+            crate::set_password_with(auth, account, password)
+        }
+        "email" => {
+            let Some(new) = text("new") else {
+                return (false, "no new email given".to_owned());
+            };
+            crate::change_email_with(auth, account, new)
+        }
+        "account_add" => {
+            let Some(password) = text("password") else {
+                return (false, "no password given".to_owned());
+            };
+            add(
+                auth,
+                account,
+                text("name").unwrap_or_default(),
+                level,
+                password,
+            )
+        }
+        _ => remove(auth, account),
     };
     match result {
         Ok(done) => {
-            if op == "password" {
-                crate::events::audit(BY, "password_reset_by_operator", account);
-            } else {
-                crate::events::audit_with(BY, "email_changed", new_of(request), account);
+            match op {
+                "password" => crate::events::audit(BY, "password_reset_by_operator", account),
+                "email" => crate::events::audit_with(BY, "email_changed", new_of(request), account),
+                "account_add" => crate::events::audit_with(BY, "account_added", account, level),
+                _ => crate::events::audit(BY, "account_removed", account),
             }
             (true, done)
         }
         Err(why) => (false, why),
     }
+}
+
+/// Makes `email`'s account in `auth`'s realm at `level`: what to tell the
+/// operator, or why not.
+fn add(
+    auth: &NexAuth,
+    email: &str,
+    name: &str,
+    level: &str,
+    password: &str,
+) -> Result<String, String> {
+    let email = email.trim().to_lowercase();
+    let name = name.trim();
+    if !name.is_empty() && !crate::site_register::name_ok(name) {
+        return Err("a name is 2 to 32 characters, and not a reserved word".to_owned());
+    }
+    match auth
+        .add_account(&email, name, level, Some(password))
+        .map_err(|e| e.to_string())?
+    {
+        Added::Made(_) => Ok(format!("{email} is made, at {level}")),
+        Added::Taken => Err(format!("another account has {email}")),
+        Added::Weak(why) => Err(why),
+        Added::Invalid => Err(format!(
+            "`{email}` is not an email address, or `{level}` is not a level ({})",
+            LEVELS.join(", ")
+        )),
+    }
+}
+
+/// Removes `email`'s account in `auth`'s realm, as the admin page does:
+/// the account, its sessions and its directory entry. The boot account
+/// stays.
+fn remove(auth: &NexAuth, email: &str) -> Result<String, String> {
+    let e = |e: crate::content::StoreError| e.to_string();
+    let email = email.trim();
+    let Some(user) = auth.known(email).map_err(e)? else {
+        return Err(format!("there is no account `{email}`"));
+    };
+    if auth.is_boot(user).map_err(e)? {
+        return Err(format!("{email} is the boot account: it is not removed"));
+    }
+    auth.remove(user).map_err(e)?;
+    Ok(format!("{email} is removed"))
+}
+
+/// The emails of `auth`'s accounts that hold `matching` (all when it is
+/// empty), sorted, one a line, after a count.
+fn list(auth: &NexAuth, matching: &str) -> Result<String, String> {
+    let matching = matching.trim().to_lowercase();
+    let mut emails: Vec<String> = auth
+        .accounts()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(email, _)| email)
+        .filter(|e| e.contains(&matching))
+        .collect();
+    emails.sort();
+    let mut said = format!(
+        "{} account{} in realm {}",
+        emails.len(),
+        if emails.len() == 1 { "" } else { "s" },
+        auth.realm()
+    );
+    for e in &emails {
+        said.push('\n');
+        said.push_str(e);
+    }
+    Ok(said)
 }
 
 fn new_of(request: &Value) -> &str {
@@ -314,6 +413,54 @@ pub fn email_request(account: &str, new: &str, realm: Option<&str>) -> String {
         .str("op", "email")
         .str("account", account)
         .str("new", new);
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
+/// The request that makes `account` with `password`, showing `name`
+/// (none when empty), at `level` (`member` when `None`).
+#[must_use]
+pub fn add_request(
+    account: &str,
+    name: &str,
+    level: Option<&str>,
+    realm: Option<&str>,
+    password: &str,
+) -> String {
+    let mut o = Obj::new()
+        .str("op", "account_add")
+        .str("account", account)
+        .str("password", password);
+    if !name.is_empty() {
+        o = o.str("name", name);
+    }
+    if let Some(l) = level {
+        o = o.str("level", l);
+    }
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
+/// The request that lists the accounts whose email holds `matching`.
+#[must_use]
+pub fn list_request(matching: &str, realm: Option<&str>) -> String {
+    let o = Obj::new().str("op", "account_list").str("match", matching);
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
+/// The request that removes `account`.
+#[must_use]
+pub fn remove_request(account: &str, realm: Option<&str>) -> String {
+    let o = Obj::new()
+        .str("op", "account_remove")
+        .str("account", account);
     match realm {
         Some(r) => o.str("realm", r).end(),
         None => o.end(),
@@ -375,7 +522,7 @@ mod tests {
         let realms = socket.realms.clone();
         let server = std::thread::spawn(move || {
             let mut served = 0;
-            while served < 3 {
+            while served < 9 {
                 match listener.accept() {
                     Ok((s, _)) => {
                         serve(&realms, s);
@@ -400,6 +547,49 @@ mod tests {
         let (ok, msg) =
             ask(&path, &password_request("anna@example.com", None, "short")).expect("answer");
         assert!(!ok, "{msg}");
+
+        // An account made and removed through the socket.
+        let (ok, msg) = ask(
+            &path,
+            &add_request(
+                "check-1@example.invalid",
+                "Check One",
+                None,
+                None,
+                "a long enough password",
+            ),
+        )
+        .expect("answer");
+        assert!(ok, "{msg}");
+        let made = auth
+            .known("check-1@example.invalid")
+            .expect("known")
+            .expect("made");
+        let (ok, msg) = ask(&path, &list_request("check-", None)).expect("answer");
+        assert!(ok, "{msg}");
+        assert_eq!(msg, "1 account in realm users\ncheck-1@example.invalid");
+        let (ok, msg) = ask(&path, &list_request("", None)).expect("answer");
+        assert!(ok && msg.starts_with("2 accounts"), "{msg}");
+        let (ok, msg) = ask(
+            &path,
+            &add_request(
+                "check-1@example.invalid",
+                "",
+                None,
+                None,
+                "a long enough password",
+            ),
+        )
+        .expect("answer");
+        assert!(!ok && msg.contains("another account"), "{msg}");
+        let (ok, msg) =
+            ask(&path, &remove_request("check-1@example.invalid", None)).expect("answer");
+        assert!(ok, "{msg}");
+        assert_eq!(auth.known("check-1@example.invalid").expect("known"), None);
+        assert_eq!(auth.identifier_of(made).expect("identifier"), None);
+        let (ok, msg) =
+            ask(&path, &remove_request("check-1@example.invalid", None)).expect("answer");
+        assert!(!ok && msg.contains("no account"), "{msg}");
         server.join().expect("server");
         assert!(matches!(
             auth.check_password("anna@example.com", "a whole new password")

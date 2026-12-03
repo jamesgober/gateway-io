@@ -13,7 +13,7 @@ use wasp_core::suite::config::Config;
 
 use super::{
     Access, ChatConn, ConvId, ConvKind, Conversation, Message, RoomRight, cannot_write, error, hex,
-    lock, now_ms, number_of, read_spans, spans_json, stripe, unavailable,
+    lock, now_ms, number_of, read_spans, stripe, unavailable,
 };
 
 /// The longest room name, in characters.
@@ -1180,6 +1180,7 @@ impl ChatConn {
         &self,
         id: &ConvId,
         r: &Room,
+        access: &Access,
         v: &Value,
         nonce: Option<&str>,
     ) -> Result<String, String> {
@@ -1221,6 +1222,7 @@ impl ChatConn {
         let body = read_spans(body, self.advanced && r.advanced, chat.settings.max_length)
             .map_err(|why| error("chat.bad_body", why, None))?;
         chat.check_files(self.account, id, &body)?;
+        let thread = self.reply_to(access, id, v)?;
         // The budgets first: a refused message costs a send like any other.
         let others = chat.audience(id, self.account);
         chat.charge(self.account, others).map_err(slow_down)?;
@@ -1249,7 +1251,11 @@ impl ChatConn {
             edited_ms: 0,
             deleted_by: None,
             reactions: Vec::new(),
+            thread,
+            replies: 0,
+            reply_ms: 0,
         };
+        let mut replied = None;
         if r.persistent {
             let _quota = lock(stripe(&chat.account_locks, self.account as u64));
             let mut usage = chat.store.usage(self.account).map_err(|_| unavailable())?;
@@ -1262,6 +1268,7 @@ impl ChatConn {
             }
             {
                 let _numbering = chat.conversation_lock(id);
+                let held = chat.thread_for_reply(id, thread)?;
                 let last = chat
                     .store
                     .conversation(id)
@@ -1282,6 +1289,9 @@ impl ChatConn {
                 chat.store
                     .set_last(id, m.number, m.at_ms)
                     .map_err(|_| unavailable())?;
+                if let Some((p, t)) = held {
+                    replied = Some((p, chat.add_reply(&m, p, t)?));
+                }
                 // The room keeps its last `keep`: the one before them goes.
                 if m.number > r.keep {
                     let n = m.number - r.keep;
@@ -1298,20 +1308,14 @@ impl ChatConn {
         }
         chat.wrote(id, self.account, now);
         chat.mention_in_room(id, r, &m);
-        let push = Obj::new()
-            .str("op", "message")
-            .raw(
-                "message",
-                &Obj::new()
-                    .str("conversation", &id.to_string())
-                    .num("number", m.number)
-                    .str("author", &hex(m.author))
-                    .num("at", m.at_ms)
-                    .raw("body", &spans_json(&m.body))
-                    .end(),
-            )
-            .end();
+        let push = super::threads::message_push(&m, replied.as_ref().map(|(_, (n, _))| *n));
         chat.push_room(id, &push, Some(self.account), None, false);
+        if let Some((parent, (_, followers))) = replied {
+            chat.tell_followers(id, parent, &m, followers, |a| {
+                let rank = if chat.directory.is_admin(a) { 2 } else { 0 };
+                r.may_enter(a, rank, now)
+            });
+        }
         let o = Obj::new()
             .str("op", "sent")
             .str("conversation", &id.to_string())

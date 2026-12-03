@@ -788,6 +788,9 @@ fn a_taken_number_is_never_written_over() {
         edited_ms: 0,
         deleted_by: None,
         reactions: Vec::new(),
+        thread: None,
+        replies: 0,
+        reply_ms: 0,
     };
     assert!(store.append(&planted).expect("append"));
     assert!(!store.append(&planted).expect("append"), "create only");

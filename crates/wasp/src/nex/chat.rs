@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use super::{NexDb, StoreError, nex};
-use crate::chat::store::{ChatFile, ChatStore, Conversation, Usage};
+use crate::blob::BlobId;
+use crate::chat::store::{ChatFile, ChatStore, Conversation, Thread, Usage};
 use crate::chat::{ConvId, Group, Message, Room};
 
 const CONV_KIND: &str = "chat_conv";
@@ -20,12 +21,21 @@ const GROUP_KIND: &str = "chat_group";
 const INVITE_KIND: &str = "chat_invite";
 const ROOM_KIND: &str = "chat_room";
 const MENTION_KIND: &str = "chat_mention";
+/// The replies under a message and who follows them (`/c/<id>/t/<parent>`).
+const THREAD_KIND: &str = "chat_thread";
+/// Replies an account has not read in one thread
+/// (`/a/<account>/u/<id>/<parent>`).
+const THREAD_UNREAD_KIND: &str = "chat_thread_unread";
 const FILE_KIND: &str = "chat_file";
 const BLOB_KIND: &str = "chat_blob";
 /// A file's bytes go in parts of this many: one part, base64, stays under
 /// the content engine's 1 MiB field.
 const PART: usize = 512 * 1024;
 const FILES_USED_KIND: &str = "chat_files_used";
+/// How many files point at a blob (`/b/<blob>`).
+const BLOB_REFS_KIND: &str = "chat_blob_refs";
+/// A blob nothing points at, and since when (`/z/<blob>`).
+const UNREFERENCED_KIND: &str = "chat_blob_unreferenced";
 
 /// The messenger's store for one realm.
 #[derive(Clone, Debug)]
@@ -184,6 +194,13 @@ impl NexChat {
         }
         if !m.reactions.is_empty() {
             fields.push(("reactions", crate::chat::reactions_text(&m.reactions)));
+        }
+        if let Some(parent) = m.thread {
+            fields.push(("thread", parent.to_string()));
+        }
+        if m.replies > 0 {
+            fields.push(("replies", m.replies.to_string()));
+            fields.push(("reply_at", m.reply_ms.to_string()));
         }
         fields
     }
@@ -344,6 +361,9 @@ impl ChatStore for NexChat {
             edited_ms: Self::number(&e, "edited"),
             deleted_by: u128::from_str_radix(&Self::text(&e, "deleted"), 16).ok(),
             reactions: crate::chat::reactions_from_text(&Self::text(&e, "reactions")),
+            thread: Self::text(&e, "thread").parse().ok(),
+            replies: Self::number(&e, "replies"),
+            reply_ms: Self::number(&e, "reply_at"),
         }))
     }
 
@@ -619,9 +639,121 @@ impl ChatStore for NexChat {
         self.remove(&format!("/a/{}/n/{id}", hex(account)))
     }
 
+    fn thread(&self, id: &ConvId, parent: u64) -> Result<Option<Thread>, StoreError> {
+        let Some((_, e)) = self.entry(&format!("/c/{id}/t/{parent:020}"))? else {
+            return Ok(None);
+        };
+        Ok(Some(Thread {
+            replies: Self::text(&e, "replies")
+                .split_whitespace()
+                .filter_map(|n| n.parse().ok())
+                .collect(),
+            followers: Self::text(&e, "followers")
+                .split_whitespace()
+                .filter_map(|h| u128::from_str_radix(h, 16).ok())
+                .collect(),
+        }))
+    }
+
+    fn set_thread(&self, id: &ConvId, parent: u64, thread: &Thread) -> Result<(), StoreError> {
+        let replies = thread
+            .replies
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let followers = thread
+            .followers
+            .iter()
+            .map(|a| hex(*a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.upsert(
+            THREAD_KIND,
+            &format!("/c/{id}/t/{parent:020}"),
+            None,
+            &[("replies", replies), ("followers", followers)],
+        )
+    }
+
+    fn add_thread_unread(
+        &self,
+        account: u128,
+        id: &ConvId,
+        parent: u64,
+        number: u64,
+    ) -> Result<u64, StoreError> {
+        let path = format!("/a/{}/u/{id}/{parent:020}", hex(account));
+        let (count, last) = self.entry(&path)?.map_or((0, 0), |(_, e)| {
+            (Self::number(&e, "count"), Self::number(&e, "last"))
+        });
+        self.upsert(
+            THREAD_UNREAD_KIND,
+            &path,
+            Some(account),
+            &[
+                ("conversation", id.to_string()),
+                ("parent", parent.to_string()),
+                ("count", (count + 1).to_string()),
+                ("last", last.max(number).to_string()),
+            ],
+        )?;
+        Ok(count + 1)
+    }
+
+    fn thread_unread_of(&self, account: u128) -> Result<Vec<(ConvId, u64, u64, u64)>, StoreError> {
+        let content = self.content();
+        let page = content
+            .list(
+                &nex_db::Listing::latest(THREAD_UNREAD_KIND)
+                    .updated()
+                    .site(self.site.as_ref())
+                    .by_author(account_id(account))
+                    .limit(1000),
+            )
+            .map_err(nex)?;
+        let prefix = format!("/a/{}/u/", hex(account));
+        let mut out = Vec::new();
+        for item in page.items() {
+            let Some(path) = item
+                .route()
+                .filter(|(site, _)| *site == &*self.site)
+                .map(|(_, p)| p.to_owned())
+            else {
+                continue;
+            };
+            let Some((id, parent)) = path.strip_prefix(&prefix).and_then(|rest| {
+                let (c, p) = rest.split_once('/')?;
+                Some((c.parse::<ConvId>().ok()?, p.parse::<u64>().ok()?))
+            }) else {
+                continue;
+            };
+            if let Some((_, e)) = self.entry(&path)? {
+                out.push((
+                    id,
+                    parent,
+                    Self::number(&e, "count"),
+                    Self::number(&e, "last"),
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    fn clear_thread_unread(
+        &self,
+        account: u128,
+        id: &ConvId,
+        parent: u64,
+    ) -> Result<(), StoreError> {
+        self.remove(&format!("/a/{}/u/{id}/{parent:020}", hex(account)))
+    }
+
     fn delete_messages(&self, id: &ConvId, from: u64, to: u64) -> Result<(), StoreError> {
         for n in from..=to {
             self.remove(&format!("/c/{id}/m/{n:020}"))?;
+            // A thread goes with its parent.
+            self.remove(&format!("/c/{id}/t/{n:020}"))?;
         }
         Ok(())
     }
@@ -629,7 +761,8 @@ impl ChatStore for NexChat {
     fn put_file(&self, file: &ChatFile, bytes: &[u8]) -> Result<(), StoreError> {
         let id = hex(file.id);
         // The bytes first, in parts: a record never points at nothing, and a
-        // part that fails takes the ones before it away.
+        // part that fails takes the ones before it away. A file in the blob
+        // store has none here.
         for (n, part) in bytes.chunks(PART).enumerate() {
             let blob = nex_db::Entity::new(BLOB_KIND)
                 .site(self.files.as_ref())
@@ -652,9 +785,91 @@ impl ChatStore for NexChat {
                 ("type", file.media.clone()),
                 ("size", file.size.to_string()),
                 ("at", file.at_ms.to_string()),
+                ("blob", file.blob.map(|b| b.to_string()).unwrap_or_default()),
             ],
         )?;
         Ok(())
+    }
+
+    fn file_moved(&self, file: &ChatFile) -> Result<(), StoreError> {
+        let id = hex(file.id);
+        self.upsert(
+            FILE_KIND,
+            &format!("/f/{id}"),
+            Some(file.owner),
+            &[
+                ("owner", hex(file.owner)),
+                ("conversation", file.conversation.to_string()),
+                ("name", file.name.clone()),
+                ("type", file.media.clone()),
+                ("size", file.size.to_string()),
+                ("at", file.at_ms.to_string()),
+                ("blob", file.blob.map(|b| b.to_string()).unwrap_or_default()),
+            ],
+        )?;
+        self.delete_parts(&id)
+    }
+
+    fn blob_refs(&self, id: &BlobId) -> Result<u64, StoreError> {
+        Ok(self
+            .entry(&format!("/b/{id}"))?
+            .map_or(0, |(_, e)| Self::number(&e, "refs")))
+    }
+
+    fn set_blob_refs(&self, id: &BlobId, refs: u64, at_ms: u64) -> Result<(), StoreError> {
+        if refs == 0 {
+            self.remove(&format!("/b/{id}"))?;
+            self.upsert(
+                UNREFERENCED_KIND,
+                &format!("/z/{id}"),
+                None,
+                &[("at", at_ms.to_string())],
+            )
+        } else {
+            self.upsert(
+                BLOB_REFS_KIND,
+                &format!("/b/{id}"),
+                None,
+                &[("refs", refs.to_string())],
+            )?;
+            self.remove(&format!("/z/{id}"))
+        }
+    }
+
+    fn unreferenced_blobs(&self) -> Result<Vec<(BlobId, u64)>, StoreError> {
+        let content = self.content();
+        let page = content
+            .list(
+                &nex_db::Listing::latest(UNREFERENCED_KIND)
+                    .updated()
+                    .site(self.site.as_ref())
+                    .limit(1000),
+            )
+            .map_err(nex)?;
+        let mut out = Vec::new();
+        for item in page.items() {
+            let Some(path) = item
+                .route()
+                .filter(|(site, _)| *site == &*self.site)
+                .map(|(_, path)| path.to_owned())
+            else {
+                continue;
+            };
+            let Some(id) = path
+                .strip_prefix("/z/")
+                .and_then(|h| h.parse::<BlobId>().ok())
+            else {
+                continue;
+            };
+            if let Some((_, e)) = self.entry(&path)? {
+                out.push((id, Self::number(&e, "at")));
+            }
+        }
+        Ok(out)
+    }
+
+    fn forget_blob(&self, id: &BlobId) -> Result<(), StoreError> {
+        self.remove(&format!("/z/{id}"))
     }
 
     fn file(&self, id: u128) -> Result<Option<ChatFile>, StoreError> {
@@ -675,6 +890,7 @@ impl ChatStore for NexChat {
             media: Self::text(&e, "type"),
             size: Self::number(&e, "size"),
             at_ms: Self::number(&e, "at"),
+            blob: Self::text(&e, "blob").parse().ok(),
         }))
     }
 
@@ -795,6 +1011,7 @@ mod tests {
             media: "text/plain; charset=utf-8".to_owned(),
             size: 3,
             at_ms: 1,
+            blob: None,
         };
         chat.put_file(&file, b"hey").expect("put");
         assert_eq!(chat.file(0xabc).expect("read"), Some(file));
@@ -804,6 +1021,38 @@ mod tests {
         chat.delete_file(0xabc).expect("delete");
         assert_eq!(chat.file(0xabc).expect("read"), None);
         assert_eq!(chat.file_bytes(0xabc).expect("read"), None);
+    }
+
+    #[test]
+    fn blob_counts_are_kept_and_an_unreferenced_blob_is_listed() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        let id = BlobId::of(b"x");
+        assert_eq!(chat.blob_refs(&id).expect("refs"), 0);
+        chat.set_blob_refs(&id, 2, 5).expect("set");
+        assert_eq!(chat.blob_refs(&id).expect("refs"), 2);
+        assert!(chat.unreferenced_blobs().expect("list").is_empty());
+        chat.set_blob_refs(&id, 0, 7).expect("none");
+        assert_eq!(chat.blob_refs(&id).expect("refs"), 0);
+        assert_eq!(chat.unreferenced_blobs().expect("list"), vec![(id, 7)]);
+        chat.set_blob_refs(&id, 1, 8).expect("again");
+        assert!(chat.unreferenced_blobs().expect("list").is_empty());
+        chat.set_blob_refs(&id, 0, 9).expect("none");
+        chat.forget_blob(&id).expect("forget");
+        assert!(chat.unreferenced_blobs().expect("list").is_empty());
+        // A file record names its blob.
+        let file = ChatFile {
+            id: 0xf11e,
+            owner: 5,
+            conversation: ConvId([9; 16]),
+            name: "a.txt".to_owned(),
+            media: "text/plain; charset=utf-8".to_owned(),
+            size: 1,
+            at_ms: 1,
+            blob: Some(id),
+        };
+        chat.put_file(&file, &[]).expect("put");
+        assert_eq!(chat.file(0xf11e).expect("read"), Some(file));
     }
 
     #[test]
@@ -823,6 +1072,7 @@ mod tests {
             media: "image/png".to_owned(),
             size: bytes.len() as u64,
             at_ms: 1,
+            blob: None,
         };
         chat.put_file(&file, &bytes).expect("put");
         assert_eq!(chat.file_bytes(0xb16).expect("read"), Some(bytes));
@@ -897,5 +1147,52 @@ mod tests {
         // What a leaver kept goes.
         chat.forget_member(&id, 2).expect("forget");
         assert_eq!(chat.read_marker(&id, 2).expect("read"), 0);
+    }
+
+    #[test]
+    fn threads_and_what_is_unread_in_them_are_kept() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        let id = ConvId([7; 16]);
+        let parent = Message {
+            conversation: id,
+            number: 3,
+            author: 1,
+            at_ms: 5,
+            body: Vec::new(),
+            edited_ms: 0,
+            deleted_by: None,
+            reactions: Vec::new(),
+            thread: None,
+            replies: 2,
+            reply_ms: 9,
+        };
+        let reply = Message {
+            number: 4,
+            thread: Some(3),
+            replies: 0,
+            reply_ms: 0,
+            ..parent.clone()
+        };
+        assert!(chat.append(&parent).expect("append"));
+        assert!(chat.append(&reply).expect("append"));
+        assert_eq!(chat.message(&id, 3).expect("read"), Some(parent));
+        assert_eq!(chat.message(&id, 4).expect("read"), Some(reply));
+        assert_eq!(chat.thread(&id, 3).expect("read"), None);
+        let t = Thread {
+            replies: vec![4, 9],
+            followers: vec![1, 0xabc],
+        };
+        chat.set_thread(&id, 3, &t).expect("put");
+        assert_eq!(chat.thread(&id, 3).expect("read"), Some(t));
+        assert_eq!(chat.add_thread_unread(1, &id, 3, 4).expect("add"), 1);
+        assert_eq!(chat.add_thread_unread(1, &id, 3, 9).expect("add"), 2);
+        assert_eq!(chat.thread_unread_of(1).expect("list"), vec![(id, 3, 2, 9)]);
+        assert!(chat.thread_unread_of(2).expect("list").is_empty());
+        chat.clear_thread_unread(1, &id, 3).expect("clear");
+        assert!(chat.thread_unread_of(1).expect("list").is_empty());
+        // A thread goes with its parent.
+        chat.delete_messages(&id, 3, 3).expect("delete");
+        assert_eq!(chat.thread(&id, 3).expect("read"), None);
     }
 }

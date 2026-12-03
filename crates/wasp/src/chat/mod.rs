@@ -29,6 +29,7 @@ mod reactions;
 pub mod room;
 mod search;
 pub mod store;
+mod threads;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -205,6 +206,12 @@ pub struct Message {
     /// Its reactions: each one's place in [`REACTIONS`], with who gave it
     /// (in order). Only reactions someone gave are there.
     pub reactions: Vec<(u8, Vec<u128>)>,
+    /// The message it replies to, in a thread: that one's number.
+    pub thread: Option<u64>,
+    /// How many replies its thread holds; 0 for none.
+    pub replies: u64,
+    /// When the last reply came, in Unix milliseconds; 0 for none.
+    pub reply_ms: u64,
 }
 
 /// `body` as JSON spans.
@@ -814,6 +821,12 @@ pub struct Chat {
     conversation_locks: Box<[Mutex<()>]>,
     /// Quotas, by account. Taken before a conversation's lock, never after.
     account_locks: Box<[Mutex<()>]>,
+    /// Blob reference counts, by blob. Taken after an account's lock.
+    blob_locks: Box<[Mutex<()>]>,
+    /// Where files' bytes go (G-113); without one they stay in the store.
+    blobs: std::sync::OnceLock<Arc<dyn crate::blob::BlobStore>>,
+    /// When unreferenced blobs were last swept (ms since 1970).
+    last_sweep: AtomicU64,
     /// Group records read or written in this process.
     groups: Mutex<HashMap<ConvId, Arc<Group>>>,
     budgets: Mutex<HashMap<u128, Budget>>,
@@ -892,6 +905,12 @@ fn message_json_for(m: &Message, reader: Option<u128>) -> String {
     if m.edited_ms > 0 {
         o = o.num("edited", m.edited_ms);
     }
+    if let Some(parent) = m.thread {
+        o = o.num("thread", parent);
+    }
+    if m.replies > 0 {
+        o = o.num("replies", m.replies).num("reply_at", m.reply_ms);
+    }
     // Who deleted it says only which: its author, or a moderator.
     match m.deleted_by {
         Some(by) if by == m.author => o.str("deleted", "author").end(),
@@ -939,6 +958,9 @@ impl Chat {
             next: AtomicU64::new(1),
             conversation_locks: (0..64).map(|_| Mutex::new(())).collect(),
             account_locks: (0..64).map(|_| Mutex::new(())).collect(),
+            blob_locks: (0..64).map(|_| Mutex::new(())).collect(),
+            blobs: std::sync::OnceLock::new(),
+            last_sweep: AtomicU64::new(0),
             groups: Mutex::new(HashMap::new()),
             budgets: Mutex::new(HashMap::new()),
             presence: Mutex::new(HashMap::new()),
@@ -1316,6 +1338,9 @@ impl ChatConn {
             Some("edit") => self.edit(&v, nonce.as_deref()),
             Some("delete") => self.delete(&v),
             Some("react") => self.react(&v),
+            Some("thread") => self.thread(&v),
+            Some("follow") => self.follow(&v),
+            Some("thread_read") => self.thread_read(&v),
             Some("search") => self.search(&v),
             Some("read") => self.read(&v),
             Some("mute") => self.mute(&v),
@@ -1657,7 +1682,7 @@ impl ChatConn {
                     .collect(),
                 self.advanced && g.settings.advanced,
             ),
-            Access::Room(_, r) => return self.room_send(&id, r, v, nonce),
+            Access::Room(_, r) => return self.room_send(&id, r, &access, v, nonce),
         };
         let body = v
             .get("body")
@@ -1665,6 +1690,7 @@ impl ChatConn {
         let body = read_spans(body, advanced, chat.settings.max_length)
             .map_err(|why| error("chat.bad_body", why, None))?;
         chat.check_files(self.account, &id, &body)?;
+        let thread = self.reply_to(&access, &id, v)?;
         if let Err(ms) = chat.charge(self.account, chat.connections(&recipients)) {
             return Err(Obj::new()
                 .str("op", "error")
@@ -1676,7 +1702,7 @@ impl ChatConn {
                 .num("retry_ms", ms)
                 .end());
         }
-        let message = {
+        let (message, replied) = {
             let _quota = lock(stripe(&chat.account_locks, self.account as u64));
             let mut usage = chat.store.usage(self.account).map_err(|_| unavailable())?;
             if chat.settings.max_messages > 0 && usage.messages >= chat.settings.max_messages {
@@ -1686,8 +1712,9 @@ impl ChatConn {
                     None,
                 ));
             }
-            let message = {
+            let (message, replied) = {
                 let _numbering = chat.conversation_lock(&id);
+                let held = chat.thread_for_reply(&id, thread)?;
                 let last = chat
                     .store
                     .conversation(&id)
@@ -1702,6 +1729,9 @@ impl ChatConn {
                     edited_ms: 0,
                     deleted_by: None,
                     reactions: Vec::new(),
+                    thread,
+                    replies: 0,
+                    reply_ms: 0,
                 };
                 // Write once: a number already taken (another process, or a
                 // send cut short before it moved `last`) is stepped over.
@@ -1719,11 +1749,15 @@ impl ChatConn {
                 chat.store
                     .set_last(&id, m.number, m.at_ms)
                     .map_err(|_| unavailable())?;
-                m
+                let replied = match held {
+                    Some((p, t)) => Some((p, chat.add_reply(&m, p, t)?)),
+                    None => None,
+                };
+                (m, replied)
             };
             usage.messages += 1;
             let _ = chat.store.set_usage(self.account, usage);
-            message
+            (message, replied)
         };
         // A direct conversation goes to the front of both lists (into the
         // other's with its first message); a group, of the writer's.
@@ -1734,10 +1768,7 @@ impl ChatConn {
             }
         }
         let _ = chat.store.set_read(&id, self.account, message.number);
-        let push = Obj::new()
-            .str("op", "message")
-            .raw("message", &message_json(&message))
-            .end();
+        let push = threads::message_push(&message, replied.as_ref().map(|(_, (n, _))| *n));
         // The writer's own connections, then each member online who did not
         // mute it (nor, in a group, block the writer).
         chat.push(self.account, &push);
@@ -1749,6 +1780,14 @@ impl ChatConn {
                 continue;
             }
             chat.push(member, &push);
+        }
+        if let Some((parent, (_, followers))) = replied {
+            let members: Vec<u128> = match &access {
+                Access::Direct(c) => c.members.clone(),
+                Access::Group(_, g, _) => g.members.iter().map(|m| m.account).collect(),
+                Access::Room(..) => Vec::new(),
+            };
+            chat.tell_followers(&id, parent, &message, followers, |a| members.contains(&a));
         }
         let o = Obj::new()
             .str("op", "sent")
@@ -1884,6 +1923,9 @@ impl WebSocketService for ChatConn {
         let _ = conn.send_text(&summary);
         if let Some(m) = self.chat.mentions_summary(self.account) {
             let _ = conn.send_text(&m);
+        }
+        if let Some(t) = self.threads_summary() {
+            let _ = conn.send_text(&t);
         }
     }
 
@@ -2228,6 +2270,9 @@ mod tests {
             edited_ms: 0,
             deleted_by: None,
             reactions: Vec::new(),
+            thread: None,
+            replies: 0,
+            reply_ms: 0,
         };
         assert!(store.append(&kept).expect("append"));
         assert!(!store.append(&kept).expect("append"), "taken");
@@ -3564,6 +3609,9 @@ mod tests {
             edited_ms: 0,
             deleted_by: None,
             reactions: Vec::new(),
+            thread: None,
+            replies: 0,
+            reply_ms: 0,
         };
         assert!(chat.store.replace(&old).expect("replace"));
         assert_eq!(code(&ann.handle(&edit_frame(&id, 1, "x"))), "chat.too_late");
@@ -3886,6 +3934,91 @@ mod tests {
     }
 
     #[test]
+    fn file_bytes_live_in_the_blob_store_counted_and_swept() {
+        use crate::blob::{BlobId, BlobStore, LocalBlobs};
+        use files::{FileKind, FileSettings};
+        let dir = std::env::temp_dir().join(format!("wasp-chat-blobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blobs: Arc<dyn BlobStore> = Arc::new(LocalBlobs::open(&dir).expect("blobs"));
+        let chat = chat(ChatSettings {
+            files: FileSettings {
+                max_bytes: 4096,
+                quota_bytes: 1 << 20,
+                types: vec![FileKind::Text],
+            },
+            ..ChatSettings::default()
+        });
+        let m = crate::site_nex::MEMBER;
+        let ann = member(&chat, 1);
+        let _bob = member(&chat, 2);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+
+        // A file from before the blob store, its bytes beside its record.
+        let old = chat
+            .upload(1, m, &id, "old.txt", b"kept the old way")
+            .expect("old");
+        assert_eq!(old.blob, None);
+        chat.use_blobs(blobs.clone());
+        // Read once: it moves, and reads the same after.
+        let (_, bytes) = chat.download(2, m, old.id).expect("store").expect("there");
+        assert_eq!(bytes, b"kept the old way");
+        let moved = chat.store.file(old.id).expect("store").expect("record");
+        let old_blob = moved.blob.expect("moved to the blob store");
+        assert_eq!(
+            chat.store.file_bytes(old.id).expect("store"),
+            Some(Vec::new())
+        );
+        assert_eq!(chat.store.blob_refs(&old_blob).expect("refs"), 1);
+        let (_, again) = chat.download(2, m, old.id).expect("store").expect("there");
+        assert_eq!(again, b"kept the old way");
+
+        // The same bytes twice: one blob, counted twice.
+        let one = chat.upload(1, m, &id, "a.txt", b"same bytes").expect("one");
+        let two = chat.upload(1, m, &id, "b.txt", b"same bytes").expect("two");
+        let blob = one.blob.expect("a blob");
+        assert_eq!(two.blob, Some(blob));
+        assert_eq!(blob, BlobId::of(b"same bytes"));
+        assert_eq!(chat.store.blob_refs(&blob).expect("refs"), 2);
+        assert_eq!(blobs.list().expect("list").len(), 2);
+
+        // Each message deleted gives one back; at none the blob waits for
+        // the sweep, which takes it only after the hour.
+        let send = |name: &str, f: u128| {
+            let sent = ann.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"{name}","marks":["file"],"file":"{f:032x}"}}]}}"#
+            ));
+            assert_eq!(op(&sent), "sent", "{sent}");
+            field(&sent, "number")
+                .and_then(|n| n.as_int())
+                .expect("number")
+        };
+        let n1 = send("a.txt", one.id);
+        let n2 = send("b.txt", two.id);
+        let delete = |n: i64| {
+            let gone = ann.handle(&format!(
+                r#"{{"op":"delete","conversation":"{id}","number":{n}}}"#
+            ));
+            assert_eq!(op(&gone), "removed", "{gone}");
+        };
+        delete(n1);
+        assert_eq!(chat.store.blob_refs(&blob).expect("refs"), 1);
+        assert!(chat.download(2, m, two.id).expect("store").is_some());
+        delete(n2);
+        assert_eq!(chat.store.blob_refs(&blob).expect("refs"), 0);
+        chat.last_sweep.store(0, Ordering::Relaxed);
+        chat.sweep_blobs();
+        assert!(blobs.exists(&blob).expect("exists"), "kept for the hour");
+        // An hour on (the mark set back), the sweep takes it.
+        chat.store.set_blob_refs(&blob, 0, 1).expect("refs");
+        chat.last_sweep.store(0, Ordering::Relaxed);
+        chat.sweep_blobs();
+        assert!(!blobs.exists(&blob).expect("exists"), "swept");
+        assert!(chat.store.unreferenced_blobs().expect("list").is_empty());
+        assert!(blobs.exists(&old_blob).expect("exists"), "still sent");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn search_finds_only_what_you_can_read_and_not_from_who_you_blocked() {
         let chat = chat(room_settings());
         let ed = editor(&chat, 1);
@@ -3934,5 +4067,178 @@ mod tests {
         ));
         assert_eq!(code(&f), "chat.not_a_member", "{f}");
         assert_eq!(code(&found("a")), "chat.bad_search");
+    }
+
+    fn reply_frame(id: &str, parent: u64, text: &str) -> String {
+        format!(
+            r#"{{"op":"send","conversation":"{id}","thread":{parent},"body":[{{"text":"{text}"}}]}}"#
+        )
+    }
+
+    fn thread_frame(id: &str, parent: u64, rest: &str) -> String {
+        format!(r#"{{"op":"thread","conversation":"{id}","parent":{parent}{rest}}}"#)
+    }
+
+    #[test]
+    fn a_thread_pages_follows_and_counts_what_is_unread() {
+        let chat = chat(ChatSettings::default());
+        let ann = chat.connection(1, crate::site_nex::MEMBER);
+        let bob = chat.connection(2, crate::site_nex::MEMBER);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"m1"}}]}}"#
+        ));
+        let sent = bob.handle(&reply_frame(&id, 1, "r1"));
+        assert_eq!(op(&sent), "sent", "{sent}");
+        let page = ann.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        assert!(
+            page.contains(r#""number":1,"#)
+                && page.contains(r#""replies":1,"reply_at":"#)
+                && page.contains(r#""thread":1"#),
+            "{page}"
+        );
+        // The parent's author follows; the writer has nothing unread.
+        let summary = ann.threads_summary().expect("unread");
+        assert!(
+            summary.contains(&id) && summary.contains(r#""parent":1,"count":1,"last":2"#),
+            "{summary}"
+        );
+        assert!(bob.threads_summary().is_none());
+        // Opening it reads it.
+        let open = ann.handle(&thread_frame(&id, 1, ""));
+        assert!(
+            open.contains("\"r1\"")
+                && open.contains("\"m1\"")
+                && open.contains(r#""following":true"#),
+            "{open}"
+        );
+        assert!(ann.threads_summary().is_none());
+        // A reply to a reply goes in the same thread.
+        bob.handle(&reply_frame(&id, 2, "r2"));
+        bob.handle(&reply_frame(&id, 1, "r3"));
+        let page = ann.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        assert!(page.contains(r#""replies":3,"#), "{page}");
+        assert!(
+            ann.threads_summary()
+                .expect("unread")
+                .contains(r#""count":2,"last":4"#)
+        );
+        // Pages, newest first.
+        let newest = ann.handle(&thread_frame(&id, 1, r#","limit":2"#));
+        assert!(
+            newest.contains("\"r2\"") && newest.contains("\"r3\"") && !newest.contains("\"r1\""),
+            "{newest}"
+        );
+        assert_eq!(field(&newest, "more").and_then(|v| v.as_int()), Some(3));
+        let rest = ann.handle(&thread_frame(&id, 1, r#","before":3,"limit":2"#));
+        assert!(
+            rest.contains("\"r1\"") && !rest.contains("\"r2\""),
+            "{rest}"
+        );
+        assert!(rest.contains(r#""more":null"#), "{rest}");
+        // Opening a reply, or nothing, is no thread.
+        assert_eq!(
+            code(&ann.handle(&thread_frame(&id, 2, ""))),
+            "chat.no_thread"
+        );
+        assert_eq!(
+            code(&ann.handle(&thread_frame(&id, 99, ""))),
+            "chat.no_thread"
+        );
+        assert_eq!(
+            code(&bob.handle(&reply_frame(&id, 99, "x"))),
+            "chat.no_thread"
+        );
+        // A deleted parent keeps its thread.
+        let gone = ann.handle(&delete_frame(&id, 1));
+        assert_eq!(op(&gone), "removed", "{gone}");
+        let open = bob.handle(&thread_frame(&id, 1, ""));
+        assert!(
+            open.contains(r#""deleted":"author""#)
+                && open.contains("\"r1\"")
+                && !open.contains("\"m1\""),
+            "{open}"
+        );
+        assert_eq!(op(&bob.handle(&reply_frame(&id, 1, "r4"))), "sent");
+        // Who stops following hears no more.
+        ann.handle(&thread_frame(&id, 1, ""));
+        let off = ann.handle(&format!(
+            r#"{{"op":"follow","conversation":"{id}","parent":1,"on":false}}"#
+        ));
+        assert!(off.contains(r#""on":false"#), "{off}");
+        bob.handle(&reply_frame(&id, 1, "r5"));
+        assert!(ann.threads_summary().is_none());
+        // Someone else's conversation has no threads for you.
+        let eve = chat.connection(3, crate::site_nex::MEMBER);
+        assert_eq!(
+            code(&eve.handle(&thread_frame(&id, 1, ""))),
+            "chat.not_a_member"
+        );
+        assert_eq!(
+            code(&eve.handle(&reply_frame(&id, 1, "x"))),
+            "chat.not_a_member"
+        );
+    }
+
+    #[test]
+    fn threads_hold_in_groups_and_rooms_with_their_blocks() {
+        let Group3 {
+            chat: group_chat,
+            id,
+            ann,
+            bob,
+            cara,
+        } = team(ChatSettings::default());
+        ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"plan"}}]}}"#
+        ));
+        assert_eq!(op(&bob.handle(&reply_frame(&id, 1, "bob-says"))), "sent");
+        // Cara opens it and follows; she blocked Bob, so his replies are not
+        // there for her and she is not told of them.
+        cara.handle(r#"{"op":"block","account":"00000000000000000000000000000002","on":true}"#);
+        let open = cara.handle(&thread_frame(&id, 1, ""));
+        assert!(
+            open.contains("\"plan\"")
+                && !open.contains("bob-says")
+                && open.contains(r#""following":true"#),
+            "{open}"
+        );
+        bob.handle(&reply_frame(&id, 1, "again"));
+        assert!(cara.threads_summary().is_none());
+        ann.handle(&reply_frame(&id, 1, "ann-says"));
+        assert!(
+            cara.threads_summary()
+                .expect("unread")
+                .contains(r#""count":1"#)
+        );
+        drop(group_chat);
+
+        let chat = chat(room_settings());
+        let ed = editor(&chat, 1);
+        let bob = member(&chat, 2);
+        let lobby = id_of(&ed.handle(r#"{"op":"create_room","name":"Lobby"}"#));
+        ed.handle(&format!(r#"{{"op":"enter","room":"{lobby}"}}"#));
+        bob.handle(&format!(r#"{{"op":"enter","room":"{lobby}"}}"#));
+        ed.handle(&format!(
+            r#"{{"op":"send","conversation":"{lobby}","body":[{{"text":"hello"}}]}}"#
+        ));
+        assert_eq!(op(&bob.handle(&reply_frame(&lobby, 1, "hi"))), "sent");
+        assert!(ed.threads_summary().expect("unread").contains(&lobby));
+        let open = ed.handle(&thread_frame(&lobby, 1, ""));
+        assert!(open.contains("\"hi\""), "{open}");
+        // An ephemeral room keeps no threads.
+        let now = id_of(&ed.handle(r#"{"op":"create_room","name":"Now","persistent":false}"#));
+        ed.handle(&format!(r#"{{"op":"enter","room":"{now}"}}"#));
+        ed.handle(&format!(
+            r#"{{"op":"send","conversation":"{now}","body":[{{"text":"x"}}]}}"#
+        ));
+        assert_eq!(
+            code(&ed.handle(&reply_frame(&now, 1, "y"))),
+            "chat.not_kept"
+        );
+        assert_eq!(
+            code(&ed.handle(&thread_frame(&now, 1, ""))),
+            "chat.no_thread"
+        );
     }
 }
