@@ -315,7 +315,7 @@ pub fn import(
 
 /// `wasp password <account> [realm]`: sets an account's password in the
 /// nex-db database, for someone who has lost it. A running site does it
-/// through its admin socket (see [`admin_socket`]); this is the way for a
+/// through its admin socket (`admin_socket`, on Unix); this is the way for a
 /// stopped one: the database takes one process at a time, and this waits
 /// `nex.lock_wait` for it like a start does. `realm` is a host profile's
 /// realm; without it, the site's own.

@@ -48,8 +48,12 @@ const scheme = process.env.WASP_SCHEME === 'http' ? 'http' : 'https';
 
 const underPassenger = typeof PhusionPassenger !== 'undefined';
 // Two servers listen (Passenger's, and the WebSocket socket below), so the
-// first is named for Passenger rather than installed on its own.
-if (underPassenger) PhusionPassenger.configure({ autoInstall: false });
+// first is named for Passenger rather than installed on its own. A Passenger
+// without configure() takes the first server that listens, which is
+// Passenger's one here too, so the start goes on without it.
+if (underPassenger && typeof PhusionPassenger.configure === 'function') {
+  PhusionPassenger.configure({ autoInstall: false });
+}
 let warnedNoClient = false;
 
 // The request's fields for wasp: the client added to X-Forwarded-For, the
