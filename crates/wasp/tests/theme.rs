@@ -251,6 +251,8 @@ fn error_pages_for_404_405_and_500() {
             security: None,
             profile: None,
             chat: String::new(),
+            chat_files: String::new(),
+            chat_csrf: String::new(),
         })
     })
     .public()

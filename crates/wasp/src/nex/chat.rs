@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use super::{NexDb, StoreError, nex};
-use crate::chat::store::{ChatStore, Conversation, Usage};
+use crate::chat::store::{ChatFile, ChatStore, Conversation, Usage};
 use crate::chat::{ConvId, Group, Message, Room};
 
 const CONV_KIND: &str = "chat_conv";
@@ -20,12 +20,18 @@ const GROUP_KIND: &str = "chat_group";
 const INVITE_KIND: &str = "chat_invite";
 const ROOM_KIND: &str = "chat_room";
 const MENTION_KIND: &str = "chat_mention";
+const FILE_KIND: &str = "chat_file";
+const BLOB_KIND: &str = "chat_blob";
+const FILES_USED_KIND: &str = "chat_files_used";
 
 /// The messenger's store for one realm.
 #[derive(Clone, Debug)]
 pub struct NexChat {
     db: NexDb,
     site: Arc<str>,
+    /// Where files' bytes are kept (`<site>-files`), so reading the
+    /// messenger's records never reads a file.
+    files: Arc<str>,
 }
 
 fn hex(account: u128) -> String {
@@ -48,6 +54,7 @@ impl NexChat {
         };
         NexChat {
             db,
+            files: Arc::from(format!("{site}-files")),
             site: Arc::from(site),
         }
     }
@@ -615,6 +622,96 @@ impl ChatStore for NexChat {
         }
         Ok(())
     }
+
+    fn put_file(&self, file: &ChatFile, bytes: &[u8]) -> Result<(), StoreError> {
+        let id = hex(file.id);
+        // The bytes first: a record never points at nothing.
+        let blob = nex_db::Entity::new(BLOB_KIND)
+            .site(self.files.as_ref())
+            .path(format!("/{id}"))
+            .author(account_id(file.owner))
+            .field("data", super::pictures::encode(bytes));
+        self.content().put(blob).map_err(nex)?;
+        self.put(
+            FILE_KIND,
+            &format!("/f/{id}"),
+            Some(file.owner),
+            &[
+                ("owner", hex(file.owner)),
+                ("conversation", file.conversation.to_string()),
+                ("name", file.name.clone()),
+                ("type", file.media.clone()),
+                ("size", file.size.to_string()),
+                ("at", file.at_ms.to_string()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn file(&self, id: u128) -> Result<Option<ChatFile>, StoreError> {
+        let Some((_, e)) = self.entry(&format!("/f/{}", hex(id)))? else {
+            return Ok(None);
+        };
+        let (Ok(owner), Ok(conversation)) = (
+            u128::from_str_radix(&Self::text(&e, "owner"), 16),
+            Self::text(&e, "conversation").parse::<ConvId>(),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(ChatFile {
+            id,
+            owner,
+            conversation,
+            name: Self::text(&e, "name"),
+            media: Self::text(&e, "type"),
+            size: Self::number(&e, "size"),
+            at_ms: Self::number(&e, "at"),
+        }))
+    }
+
+    fn file_bytes(&self, id: u128) -> Result<Option<Vec<u8>>, StoreError> {
+        let content = self.content();
+        let Some(route) = content
+            .resolve(&self.files, &format!("/{}", hex(id)))
+            .map_err(nex)?
+        else {
+            return Ok(None);
+        };
+        let Some(e) = content.get(route.entity()).map_err(nex)? else {
+            return Ok(None);
+        };
+        Ok(e.field("data")
+            .and_then(nex_db::Value::as_text)
+            .and_then(super::pictures::decode))
+    }
+
+    fn delete_file(&self, id: u128) -> Result<(), StoreError> {
+        let id = hex(id);
+        self.remove(&format!("/f/{id}"))?;
+        let content = self.content();
+        if let Some(route) = content
+            .resolve(&self.files, &format!("/{id}"))
+            .map_err(nex)?
+        {
+            content.delete(route.entity()).map_err(nex)?;
+        }
+        Ok(())
+    }
+
+    fn files_used(&self, owner: u128) -> Result<u64, StoreError> {
+        Ok(self
+            .entry(&format!("/a/{}/files", hex(owner)))?
+            .map_or(0, |(_, e)| Self::number(&e, "bytes")))
+    }
+
+    fn set_files_used(&self, owner: u128, bytes: u64) -> Result<(), StoreError> {
+        self.upsert(
+            FILES_USED_KIND,
+            &format!("/a/{}/files", hex(owner)),
+            Some(owner),
+            &[("bytes", bytes.to_string())],
+        )
+    }
 }
 
 #[cfg(test)]
@@ -640,6 +737,29 @@ mod tests {
                 members_invite: false,
             },
         }
+    }
+
+    #[test]
+    fn a_file_is_kept_apart_and_deleted_whole() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        let file = ChatFile {
+            id: 0xabc,
+            owner: 5,
+            conversation: ConvId([9; 16]),
+            name: "notes.txt".to_owned(),
+            media: "text/plain; charset=utf-8".to_owned(),
+            size: 3,
+            at_ms: 1,
+        };
+        chat.put_file(&file, b"hey").expect("put");
+        assert_eq!(chat.file(0xabc).expect("read"), Some(file));
+        assert_eq!(chat.file_bytes(0xabc).expect("read"), Some(b"hey".to_vec()));
+        chat.set_files_used(5, 3).expect("used");
+        assert_eq!(chat.files_used(5).expect("used"), 3);
+        chat.delete_file(0xabc).expect("delete");
+        assert_eq!(chat.file(0xabc).expect("read"), None);
+        assert_eq!(chat.file_bytes(0xabc).expect("read"), None);
     }
 
     #[test]

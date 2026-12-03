@@ -1220,6 +1220,7 @@ impl ChatConn {
             .ok_or_else(|| error("chat.bad_body", "`body` is a list of spans.", None))?;
         let body = read_spans(body, self.advanced && r.advanced, chat.settings.max_length)
             .map_err(|why| error("chat.bad_body", why, None))?;
+        chat.check_files(self.account, id, &body)?;
         // The budgets first: a refused message costs a send like any other.
         let others = chat.audience(id, self.account);
         chat.charge(self.account, others).map_err(slow_down)?;

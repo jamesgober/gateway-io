@@ -364,6 +364,8 @@ impl Pages {
             security: None,
             profile: None,
             chat: String::new(),
+            chat_files: String::new(),
+            chat_csrf: String::new(),
         }
     }
 

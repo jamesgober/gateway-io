@@ -1,0 +1,473 @@
+//! Files in chat: a member uploads a file to a conversation they can read
+//! (`POST /chat/files`, the way a profile picture is uploaded), then sends
+//! it as a span `{"text":"<name>","marks":["file"],"file":"<id>"}`.
+//!
+//! A file is checked by its first bytes, never by the name or type the
+//! browser sent, against the site's allowed kinds (`[chat.files] types`):
+//! pictures (PNG, JPEG, WebP, GIF), PDF, ZIP (which covers office
+//! documents), and plain UTF-8 text. One file is at most `max_kb`, and one
+//! account keeps at most `quota_mb` of them; deleting the message that sent
+//! a file deletes the file and gives its room back. An upload costs a send
+//! from the budgets.
+//!
+//! `GET /chat/files/<id>` serves a file to whoever may read its
+//! conversation, never across a block they made: a picture shown in the
+//! page, anything else only as a download (`Content-Disposition:
+//! attachment`), never sniffed, in a sandbox.
+
+use wasp_core::PermSet;
+use wasp_core::suite::config::Config;
+
+use super::store::ChatFile;
+use super::{Chat, ConvId, Message, Span, error, lock, now_ms, stripe, unavailable};
+
+/// The most characters in a file's name.
+pub const NAME_MAX: usize = 120;
+
+/// The kinds of file chat may carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    /// PNG, JPEG, WebP or GIF: shown in the page.
+    Image,
+    /// PDF.
+    Pdf,
+    /// ZIP, and the office documents that are ZIP inside.
+    Zip,
+    /// Plain UTF-8 text.
+    Text,
+}
+
+impl FileKind {
+    /// Every kind, in the order they are named.
+    pub const ALL: [FileKind; 4] = [
+        FileKind::Image,
+        FileKind::Pdf,
+        FileKind::Zip,
+        FileKind::Text,
+    ];
+
+    /// Its name in `[chat.files] types`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            FileKind::Image => "image",
+            FileKind::Pdf => "pdf",
+            FileKind::Zip => "zip",
+            FileKind::Text => "text",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<FileKind> {
+        FileKind::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+/// What `bytes` are, by their first bytes (and for text, all of them):
+/// the kind and the media type it is served as.
+#[must_use]
+pub fn sniff(bytes: &[u8]) -> Option<(FileKind, &'static str)> {
+    let image = |m| Some((FileKind::Image, m));
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        image("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        image("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        image("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        image("image/gif")
+    } else if bytes.starts_with(b"%PDF-") {
+        Some((FileKind::Pdf, "application/pdf"))
+    } else if bytes.starts_with(b"PK\x03\x04") {
+        Some((FileKind::Zip, "application/zip"))
+    } else if !bytes.is_empty()
+        && std::str::from_utf8(bytes).is_ok_and(|t| {
+            !t.chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        })
+    {
+        Some((FileKind::Text, "text/plain; charset=utf-8"))
+    } else {
+        None
+    }
+}
+
+/// A file's name as kept: the last part of a path, without control
+/// characters, quotes or backslashes, at most [`NAME_MAX`] characters;
+/// `file` when nothing is left.
+#[must_use]
+pub fn clean_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let kept: String = last
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '\\'))
+        .take(NAME_MAX)
+        .collect();
+    let kept = kept.trim();
+    if kept.is_empty() || kept.chars().all(|c| c == '.') {
+        "file".to_owned()
+    } else {
+        kept.to_owned()
+    }
+}
+
+/// Files in chat (`[chat.files]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileSettings {
+    /// The largest file, in bytes (`max_kb`, 4,096 KB; 0 turns uploads
+    /// off; at most 16,384 KB).
+    pub max_bytes: u64,
+    /// The most bytes of files one account keeps (`quota_mb`, 100 MB, at
+    /// most 10,240 MB).
+    pub quota_bytes: u64,
+    /// The kinds allowed (`types`, all of `image`, `pdf`, `zip`, `text`).
+    pub types: Vec<FileKind>,
+}
+
+impl Default for FileSettings {
+    fn default() -> FileSettings {
+        FileSettings {
+            max_bytes: 4096 * 1024,
+            quota_bytes: 100 * 1024 * 1024,
+            types: FileKind::ALL.to_vec(),
+        }
+    }
+}
+
+/// The keys of `[chat.files]`.
+pub const FILE_KEYS: &[&str] = &["max_kb", "quota_mb", "types"];
+
+impl FileSettings {
+    /// Reads `[chat.files]`.
+    pub fn from_config(config: &Config) -> Result<FileSettings, String> {
+        let d = FileSettings::default();
+        let e = |e: wasp_core::suite::Error| e.to_string();
+        if let Some(k) = config
+            .keys("chat.files")
+            .into_iter()
+            .find(|k| !FILE_KEYS.contains(k))
+        {
+            return Err(format!(
+                "unknown key `chat.files.{k}`: the keys are {}",
+                FILE_KEYS.join(", ")
+            ));
+        }
+        let max_kb: u64 = config
+            .get_or("chat.files.max_kb", d.max_bytes / 1024)
+            .map_err(e)?;
+        if max_kb > 16_384 {
+            return Err(format!(
+                "chat.files.max_kb must be 0 to 16384, not {max_kb}"
+            ));
+        }
+        let quota_mb: u64 = config
+            .get_or("chat.files.quota_mb", d.quota_bytes / (1024 * 1024))
+            .map_err(e)?;
+        if !(1..=10_240).contains(&quota_mb) {
+            return Err(format!(
+                "chat.files.quota_mb must be 1 to 10240, not {quota_mb}"
+            ));
+        }
+        let names: Option<Vec<String>> = config.get("chat.files.types").map_err(e)?;
+        let types = match names {
+            None => d.types,
+            Some(names) => {
+                let mut types = Vec::new();
+                for n in &names {
+                    let k = FileKind::from_name(n).ok_or_else(|| {
+                        format!("chat.files.types: `{n}` is not one of image, pdf, zip, text")
+                    })?;
+                    if !types.contains(&k) {
+                        types.push(k);
+                    }
+                }
+                types
+            }
+        };
+        Ok(FileSettings {
+            max_bytes: max_kb * 1024,
+            quota_bytes: quota_mb * 1024 * 1024,
+            types,
+        })
+    }
+
+    /// Whether files may be sent at all.
+    #[must_use]
+    pub fn on(&self) -> bool {
+        self.max_bytes > 0 && !self.types.is_empty()
+    }
+}
+
+/// Why an upload was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The site takes no files.
+    Off,
+    /// Empty, or over the largest.
+    Size,
+    /// Not a kind the site allows.
+    Type,
+    /// The account's files would pass its quota.
+    Quota,
+    /// Not a conversation the account can read.
+    Conversation,
+    /// Too many at once: try again in this many milliseconds.
+    SlowDown(u64),
+    /// The store failed.
+    Unavailable,
+}
+
+impl Refused {
+    /// The error code, as the socket's errors have them.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            Refused::Off => "chat.no_files",
+            Refused::Size => "chat.file_size",
+            Refused::Type => "chat.file_type",
+            Refused::Quota => "chat.file_quota",
+            Refused::Conversation => "chat.not_a_member",
+            Refused::SlowDown(_) => "chat.slow_down",
+            Refused::Unavailable => "chat.unavailable",
+        }
+    }
+
+    /// The HTTP status it is answered with.
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        match self {
+            Refused::Off | Refused::Conversation => 404,
+            Refused::Size => 413,
+            Refused::Type => 415,
+            Refused::Quota => 507,
+            Refused::SlowDown(_) => 429,
+            Refused::Unavailable => 503,
+        }
+    }
+
+    /// What to tell the person, in words.
+    #[must_use]
+    pub fn words(&self, s: &FileSettings) -> String {
+        match self {
+            Refused::Off => "This site doesn't take files in chat.".to_owned(),
+            Refused::Size => format!(
+                "That file is empty or too big: the largest is {} KB.",
+                s.max_bytes / 1024
+            ),
+            Refused::Type => {
+                let names: Vec<&str> = s.types.iter().map(|k| k.name()).collect();
+                format!(
+                    "That kind of file can't be sent here. These can: {}.",
+                    names.join(", ")
+                )
+            }
+            Refused::Quota => format!(
+                "You keep {} MB of files already. Delete some messages with files to make room.",
+                s.quota_bytes / (1024 * 1024)
+            ),
+            Refused::Conversation => "There is no such conversation of yours.".to_owned(),
+            Refused::SlowDown(_) => "Too many at once. Try again in a moment.".to_owned(),
+            Refused::Unavailable => "Chat is not available right now.".to_owned(),
+        }
+    }
+}
+
+/// The rank an account's permissions give: 0 member, 1 editor, 2 admin.
+fn rank(perms: PermSet) -> u8 {
+    if perms.contains(crate::site_nex::ADMIN) {
+        2
+    } else {
+        u8::from(perms.contains(crate::site_nex::EDITOR))
+    }
+}
+
+/// The file span `body` names, each once.
+fn files_in(body: &[Span]) -> Vec<u128> {
+    let mut out: Vec<u128> = Vec::new();
+    for f in body.iter().filter_map(|s| s.file) {
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+impl Chat {
+    /// The files settings.
+    #[must_use]
+    pub fn file_settings(&self) -> &FileSettings {
+        &self.settings.files
+    }
+
+    /// Keeps `bytes`, named `name`, as a file `account` may send to
+    /// `conversation`.
+    ///
+    /// # Errors
+    ///
+    /// Why it was refused.
+    pub fn upload(
+        &self,
+        account: u128,
+        perms: PermSet,
+        conversation: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<ChatFile, Refused> {
+        let s = &self.settings.files;
+        if !s.on() {
+            return Err(Refused::Off);
+        }
+        if bytes.is_empty() || bytes.len() as u64 > s.max_bytes {
+            return Err(Refused::Size);
+        }
+        let Some((kind, media)) = sniff(bytes) else {
+            return Err(Refused::Type);
+        };
+        if !s.types.contains(&kind) {
+            return Err(Refused::Type);
+        }
+        let id: ConvId = conversation.parse().map_err(|()| Refused::Conversation)?;
+        self.access(&id, account, rank(perms))
+            .map_err(|_| Refused::Conversation)?;
+        self.charge(account, 0).map_err(Refused::SlowDown)?;
+        let file_id = ConvId::random().ok_or(Refused::Unavailable)?;
+        let file = ChatFile {
+            id: u128::from_be_bytes(file_id.0),
+            owner: account,
+            conversation: id,
+            name: clean_name(name),
+            media: media.to_owned(),
+            size: bytes.len() as u64,
+            at_ms: now_ms(),
+        };
+        let _quota = lock(stripe(&self.account_locks, account as u64));
+        let used = self
+            .store
+            .files_used(account)
+            .map_err(|_| Refused::Unavailable)?;
+        if used.saturating_add(file.size) > s.quota_bytes {
+            return Err(Refused::Quota);
+        }
+        self.store
+            .put_file(&file, bytes)
+            .map_err(|_| Refused::Unavailable)?;
+        self.store
+            .set_files_used(account, used + file.size)
+            .map_err(|_| Refused::Unavailable)?;
+        Ok(file)
+    }
+
+    /// File `id` with its bytes, when `account` may read where it was sent
+    /// and did not block who sent it; `None` otherwise, never saying which.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused::Unavailable`] when the store failed.
+    pub fn download(
+        &self,
+        account: u128,
+        perms: PermSet,
+        id: u128,
+    ) -> Result<Option<(ChatFile, Vec<u8>)>, Refused> {
+        let Some(file) = self.store.file(id).map_err(|_| Refused::Unavailable)? else {
+            return Ok(None);
+        };
+        if self
+            .access(&file.conversation, account, rank(perms))
+            .is_err()
+        {
+            return Ok(None);
+        }
+        if account != file.owner && self.blocks_of(account).contains(&file.owner) {
+            return Ok(None);
+        }
+        let Some(bytes) = self
+            .store
+            .file_bytes(id)
+            .map_err(|_| Refused::Unavailable)?
+        else {
+            return Ok(None);
+        };
+        // Checked again on the way out: what is served is what its type says.
+        if sniff(&bytes).map(|(_, m)| m) != Some(file.media.as_str()) {
+            return Ok(None);
+        }
+        Ok(Some((file, bytes)))
+    }
+
+    /// Refuses a body that names a file `author` did not upload to
+    /// conversation `id`.
+    pub(super) fn check_files(
+        &self,
+        author: u128,
+        id: &ConvId,
+        body: &[Span],
+    ) -> Result<(), String> {
+        for f in files_in(body) {
+            match self.store.file(f).map_err(|_| unavailable())? {
+                Some(file) if file.owner == author && file.conversation == *id => {}
+                _ => {
+                    return Err(error(
+                        "chat.bad_file",
+                        "That file is not one you sent here.",
+                        None,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes the files message `m` sent (its author's own), giving their
+    /// room back.
+    pub(super) fn drop_files(&self, m: &Message) {
+        for f in files_in(&m.body) {
+            let Ok(Some(file)) = self.store.file(f) else {
+                continue;
+            };
+            if file.owner != m.author || file.conversation != m.conversation {
+                continue;
+            }
+            let _quota = lock(stripe(&self.account_locks, file.owner as u64));
+            if self.store.delete_file(f).is_ok() {
+                let used = self.store.files_used(file.owner).unwrap_or(0);
+                let _ = self
+                    .store
+                    .set_files_used(file.owner, used.saturating_sub(file.size));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_are_known_by_their_bytes() {
+        assert_eq!(
+            sniff(b"\x89PNG\r\n\x1a\n..").map(|x| x.1),
+            Some("image/png")
+        );
+        assert_eq!(sniff(b"GIF89a..").map(|x| x.0), Some(FileKind::Image));
+        assert_eq!(sniff(b"%PDF-1.7").map(|x| x.0), Some(FileKind::Pdf));
+        assert_eq!(sniff(b"PK\x03\x04..").map(|x| x.0), Some(FileKind::Zip));
+        assert_eq!(
+            sniff(b"hello\r\nthere\t").map(|x| x.0),
+            Some(FileKind::Text)
+        );
+        assert_eq!(sniff(b"<svg onload=x>").map(|x| x.0), Some(FileKind::Text));
+        assert_eq!(sniff(b"MZ\x90\x00\x03"), None);
+        assert_eq!(sniff(b"\x7fELF"), None);
+        assert_eq!(sniff(b""), None);
+    }
+
+    #[test]
+    fn names_are_cleaned() {
+        assert_eq!(clean_name("C:\\Users\\me\\report.pdf"), "report.pdf");
+        assert_eq!(clean_name("../../etc/passwd"), "passwd");
+        assert_eq!(clean_name("a\"b\u{0}c.txt"), "abc.txt");
+        assert_eq!(clean_name(".."), "file");
+        assert_eq!(clean_name(""), "file");
+        assert_eq!(clean_name(&"x".repeat(500)).chars().count(), NAME_MAX);
+    }
+}

@@ -44,6 +44,8 @@ pub mod site;
 #[cfg(feature = "store-nex")]
 pub mod site_account;
 #[cfg(feature = "store-nex")]
+mod site_files;
+#[cfg(feature = "store-nex")]
 pub mod site_nex;
 #[cfg(feature = "store-nex")]
 mod site_profile;
@@ -729,6 +731,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "edit_minutes",
             "enabled",
             "fanout",
+            "files",
             "group",
             "max_conversations",
             "max_length",
@@ -1279,6 +1282,7 @@ fn wire_with(
                     engine,
                     &s,
                     site_keys(config, secret_dir, boot)?,
+                    chats.get(&realm_name).cloned(),
                     ready,
                 )?);
                 // Its WebSocket routes, when it declares any: the echo route,
