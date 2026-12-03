@@ -64,6 +64,9 @@ pub struct HostProfile {
     /// The public room the site keeps for everyone
     /// (`[host.<name>.chat] lobby`).
     pub lobby: Option<String>,
+    /// The realm's profile fields (`[host.<name>.account]`, a realm of its
+    /// own only).
+    pub profile: std::sync::Arc<crate::profile::ProfileFields>,
 }
 
 /// Every profile, and the default one.
@@ -76,8 +79,8 @@ pub struct HostProfiles {
 }
 
 const PROFILE_KEYS: &[&str] = &[
-    "admin", "api", "chat", "content", "errors", "hosts", "log_rule", "name", "realm", "register",
-    "theme",
+    "account", "admin", "api", "chat", "content", "errors", "hosts", "log_rule", "name", "realm",
+    "register", "theme",
 ];
 
 /// The keys of a profile's `[host.<name>.api]` (the budget is the
@@ -246,6 +249,13 @@ impl HostProfiles {
                     LOBBY_MAX
                 ));
             }
+            let profile =
+                crate::profile::ProfileFields::from_config(config, &format!("{at}.account"))?;
+            if realm == "shared" && !config.keys(&format!("{at}.account")).is_empty() {
+                return Err(format!(
+                    "[{at}.account] is for a realm of its own; the shared realm's profile fields are [account]"
+                ));
+            }
             let content: String = config
                 .get_or(&format!("{at}.content"), name.to_owned())
                 .map_err(e)?;
@@ -265,6 +275,7 @@ impl HostProfiles {
                 admin,
                 register,
                 lobby,
+                profile,
             });
         }
         let default = match config.get::<String>("host.default").map_err(e)? {

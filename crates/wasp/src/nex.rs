@@ -607,6 +607,8 @@ pub struct NexAuth {
     /// Ends open WebSockets (and running requests) when an account, a
     /// session or a key is revoked.
     revoker: gateway_io::Revoker,
+    /// The realm's profile fields (`[account]`, or a host profile's own).
+    profile: Arc<crate::profile::ProfileFields>,
 }
 
 /// What a session's last recheck read (its account's permissions and
@@ -687,6 +689,7 @@ impl NexAuth {
             realm: Arc::from(DEFAULT_REALM),
             directory: Arc::from(DIRECTORY),
             revoker: gateway_io::Revoker::new(),
+            profile: Arc::default(),
         }
     }
 
@@ -731,6 +734,20 @@ impl NexAuth {
     pub fn with_revoker(mut self, revoker: gateway_io::Revoker) -> NexAuth {
         self.revoker = revoker;
         self
+    }
+
+    /// The same authenticator, its accounts having the profile fields
+    /// `fields`.
+    #[must_use]
+    pub fn with_profile(mut self, fields: Arc<crate::profile::ProfileFields>) -> NexAuth {
+        self.profile = fields;
+        self
+    }
+
+    /// The realm's profile fields.
+    #[must_use]
+    pub fn profile_fields(&self) -> &crate::profile::ProfileFields {
+        &self.profile
     }
 
     /// The same authenticator, reading its settings from `policy`.

@@ -1436,3 +1436,103 @@ fn an_account_made_without_a_password_gets_a_set_password_link() {
     assert!(signed_in(addr, &sign_in(addr, "dot@example.com", PASSWORD)));
     drop(door);
 }
+
+const PROFILE: &str = "[account]\navatar = true\n\n\
+    [account.fields.city]\ntype = \"text\"\nlabel = \"City\"\norder = 1\n\n\
+    [account.fields.age]\ntype = \"number\"\nlabel = \"Age\"\norder = 2\n\n\
+    [account.fields.phone]\ntype = \"text\"\nlabel = \"Phone\"\nvisible = \"me\"\nshow = []\norder = 3\n";
+
+#[test]
+fn an_account_edits_its_profile_and_others_see_only_what_is_shared() {
+    let data = temp_dir("profile");
+    let conf = config(&data.0, PROFILE);
+    let (door, addr, auth) = open_with_auth(&conf);
+    let ann = sign_in(addr, MEMBER, PASSWORD);
+    let page = get(addr, "/account", &[&ann]);
+    assert_eq!(page.status, 200, "{page:?}");
+    for want in [
+        "name=\"f_avatar\"",
+        "name=\"f_city\"",
+        "name=\"f_phone\"",
+        "Members see this on your profile.",
+        "Only you see this.",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    let save = |body: &str| {
+        let csrf = get(addr, "/account", &[&ann]).csrf();
+        post(
+            addr,
+            "/account/profile",
+            &[&ann],
+            &format!("{body}&csrf_token={}", encode(&csrf)),
+        )
+    };
+
+    // A refused value changes nothing and keeps what was typed.
+    let bad = save("name=Ann&f_city=Paris&f_avatar=http%3A%2F%2Fx.test%2Fa.png");
+    assert_eq!(bad.status, 422, "{bad:?}");
+    assert!(
+        bad.body.contains("Picture must be an https:// address"),
+        "{}",
+        bad.body
+    );
+    assert!(bad.body.contains("value=\"Paris\""), "{}", bad.body);
+    let bad = save("name=Ann&f_age=ten");
+    assert_eq!(bad.status, 422, "{bad:?}");
+    assert!(bad.body.contains("Age must be a number"), "{}", bad.body);
+    let bad = save("name=Ann&f_nope=1");
+    assert_eq!(bad.status, 422, "{bad:?}");
+    assert!(bad.body.contains("There is no field"), "{}", bad.body);
+    let bad = save("name=x");
+    assert_eq!(bad.status, 422, "{bad:?}");
+
+    let good = save(
+        "name=Ann+Lee&f_city=Paris&f_age=30&f_phone=555&f_avatar=https%3A%2F%2Fx.test%2Fa.png",
+    );
+    assert_eq!(good.status, 303, "{good:?}");
+    assert_eq!(good.field("location"), Some("/account?saved=1"));
+    let page = get(addr, "/account?saved=1", &[&ann]);
+    assert!(
+        page.body.contains("Your profile is saved."),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("value=\"Ann Lee\""), "{}", page.body);
+    assert!(page.body.contains("value=\"555\""), "{}", page.body);
+
+    // The messenger's card: the phone only on Ann's own.
+    let fields = wasp::profile::ProfileFields::from_config(&conf, "account").expect("fields");
+    let auth = auth.with_profile(fields);
+    let ann_id = auth.known(MEMBER).expect("store").expect("ann").0;
+    let root_id = auth.known(ADMIN).expect("store").expect("root").0;
+    let card = |viewer| {
+        let (name, fields) =
+            wasp::chat::Directory::profile_of(&auth, ann_id, viewer).expect("card");
+        (
+            name,
+            fields
+                .into_iter()
+                .map(|[n, _, _, v]| format!("{n}={v}"))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        card(root_id),
+        (
+            "Ann Lee".to_owned(),
+            vec![
+                "avatar=https://x.test/a.png".to_owned(),
+                "city=Paris".to_owned(),
+                "age=30".to_owned()
+            ]
+        )
+    );
+    assert!(card(ann_id).1.contains(&"phone=555".to_owned()));
+
+    // Clearing a field empties it; the card leaves it out.
+    let cleared = save("name=Ann+Lee&f_city=");
+    assert_eq!(cleared.status, 303, "{cleared:?}");
+    assert_eq!(card(root_id).1, Vec::<String>::new());
+    drop(door);
+}

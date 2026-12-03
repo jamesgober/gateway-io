@@ -880,6 +880,65 @@ impl NexAuth {
         self.set_field(user, "name", name.trim())
     }
 
+    /// `user`'s name (as [`NexAuth::display_name`]) and the value of each of
+    /// the realm's profile fields, in their order (empty when unset);
+    /// `None` when the directory does not know it.
+    pub fn profile_of(&self, user: UserId) -> Result<Option<(String, Vec<String>)>, StoreError> {
+        let Some((_, e)) = self.entry(user)? else {
+            return Ok(None);
+        };
+        let text = |k: &str| {
+            e.field(k)
+                .and_then(nex_db::Value::as_text)
+                .map(str::to_owned)
+        };
+        let name = text("name")
+            .or_else(|| text("identifier").and_then(|i| i.split('@').next().map(str::to_owned)))
+            .unwrap_or_default();
+        let values = self
+            .profile_fields()
+            .all()
+            .iter()
+            .map(|f| text(&f.key()).unwrap_or_default())
+            .collect();
+        Ok(Some((name, values)))
+    }
+
+    /// Sets `user`'s name and every profile field in one write: `values`
+    /// in the fields' order, a missing one empty. `Ok(Err(why))`, and
+    /// nothing changed, when one is refused.
+    pub fn set_profile(
+        &self,
+        user: UserId,
+        name: &str,
+        values: &[String],
+    ) -> Result<Result<(), String>, StoreError> {
+        let name = name.trim();
+        if !crate::site_register::name_ok(name) {
+            return Ok(Err(
+                "A name is 2 to 32 characters, and not a reserved word.".to_owned(),
+            ));
+        }
+        let mut patch = Patch::new().set("name", name);
+        let empty = String::new();
+        for (i, f) in self.profile_fields().all().iter().enumerate() {
+            match crate::profile::check(f, values.get(i).unwrap_or(&empty)) {
+                Ok(v) => patch = patch.set(f.key().as_str(), v.as_str()),
+                Err(why) => return Ok(Err(format!("{} {why}.", f.decl.label))),
+            }
+        }
+        let Some((rid, _)) = self.entry(user)? else {
+            return Err(StoreError::new(
+                StoreErrorKind::Invalid,
+                "the account is not in the directory",
+            ));
+        };
+        let content = self.db.db().content();
+        content.save_draft(rid, patch).map_err(nex)?;
+        content.publish(rid).map_err(nex)?;
+        Ok(Ok(()))
+    }
+
     /// The realm's boot account, found by the mark a boot leaves on it (not
     /// by its email, which can change), with the boot setting it was last
     /// started with.

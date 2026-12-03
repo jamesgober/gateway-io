@@ -1753,6 +1753,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     all.extend(crate::site_register::routes(acc));
     all.extend(crate::site_forgot::routes(acc));
     all.extend(crate::site_email::routes(acc));
+    all.extend(crate::site_profile::routes(acc));
     all.extend(own_routes(acc));
     all.extend(admin_routes(acc));
     all

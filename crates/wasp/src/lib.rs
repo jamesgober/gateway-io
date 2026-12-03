@@ -28,6 +28,7 @@ mod site_register;
 // Read by the nex-db site; other builds only refuse its tables.
 #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
 pub mod policy;
+pub mod profile;
 #[cfg(any(feature = "gatekeeper", feature = "store-nex"))]
 pub mod secret;
 // The parts both sites share are unused in a build with neither.
@@ -40,6 +41,8 @@ pub mod site;
 pub mod site_account;
 #[cfg(feature = "store-nex")]
 pub mod site_nex;
+#[cfg(feature = "store-nex")]
+mod site_profile;
 pub mod theme;
 pub mod ws;
 
@@ -688,6 +691,8 @@ fn check_keys(config: &Config) -> Result<(), String> {
         let known = |k: &str| {
             // `[errors]` checks its own keys (a status or a class each).
             k == "errors"
+                // `[account]` (profile::ProfileFields checks it).
+                || k == "account"
                 // `[host.<name>]` (hosts::HostProfiles checks it).
                 || k == "host"
                 // `[log_rule.<name>]` too (gateway_io::rules).
@@ -927,7 +932,8 @@ fn wire_with(
             )?);
             let a = nex::NexAuth::new(db.clone())
                 .with_policy(cell.clone())
-                .with_revoker(revoker.clone());
+                .with_revoker(revoker.clone())
+                .with_profile(profile::ProfileFields::from_config(config, "account")?);
             // A host profile with a realm of its own signs in there: one
             // authenticator per profile, picked by host in the core.
             nex_realms = match &profiles {
@@ -935,12 +941,12 @@ fn wire_with(
                     .profiles
                     .iter()
                     .map(|x| {
-                        let realm = if x.realm == "shared" {
-                            nex::DEFAULT_REALM
-                        } else {
-                            x.realm.as_str()
-                        };
-                        a.clone().in_realm(realm)
+                        if x.realm == "shared" {
+                            return a.clone().in_realm(nex::DEFAULT_REALM);
+                        }
+                        a.clone()
+                            .in_realm(&x.realm)
+                            .map(|n| n.with_profile(x.profile.clone()))
                     })
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?,

@@ -512,6 +512,33 @@ luminess::view!(Security as "security" {
     max_keys: int,
 });
 
+/// The profile form on the account page (`page.profile`): the name the
+/// account shows others and the realm's profile fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileView {
+    /// Where the form posts.
+    pub action: String,
+    /// The form's token.
+    pub csrf: String,
+    /// The name it shows others.
+    pub name: String,
+    /// The fields, filled in (`help` says who sees each).
+    pub fields: Arc<Vec<Arc<FieldInput>>>,
+    /// Why the last save was refused.
+    pub error: String,
+    /// What the last save did.
+    pub notice: String,
+}
+
+luminess::view!(ProfileView as "profile" {
+    action: text,
+    csrf: text,
+    name: text,
+    fields: list(object(FieldInput)),
+    error: text,
+    notice: text,
+});
+
 /// What a page's `<head>` says to search engines and when it is shared
 /// (`page.head`): an entry's search and sharing fields, with the fallbacks
 /// already applied, so a theme writes each one as it is.
@@ -573,6 +600,8 @@ pub struct Page {
     pub editor: Option<Arc<Editor>>,
     /// The account and sign-in security pages.
     pub security: Option<Arc<Security>>,
+    /// The profile form, on the account page.
+    pub profile: Option<Arc<ProfileView>>,
     /// The messenger's socket address, on the chat page; empty elsewhere.
     pub chat: String,
 }
@@ -587,6 +616,7 @@ luminess::view!(Page as "page" {
     form: object(Form),
     editor: object(Editor),
     security: object(Security),
+    profile: object(ProfileView),
     chat: text,
 });
 

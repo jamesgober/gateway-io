@@ -573,19 +573,14 @@ pub fn build(
     );
 
     let p = pages.clone();
+    let a = auth.clone();
     let account: NexRoute = get("/account", move |cx: &mut NexCx<'_>| {
-        let user = match cx.identity().identity.subject() {
-            wasp_core::Subject::User(u) => format!("{:032x}", u.0),
-            _ => String::new(),
+        let notice = if cx.query("saved")?.is_some() {
+            "Your profile is saved."
+        } else {
+            ""
         };
-        let form = Form {
-            action: cx.url("/sign-out")?,
-            csrf: cx.csrf_token()?,
-            user,
-            editor: cx.identity().identity.perms().contains(EDITOR),
-            ..Form::default()
-        };
-        cx.render(&p.page("Account", None, "", Some(form)))
+        crate::site_profile::account_page(&p, &a, cx, None, "", notice)
     })
     .allow(MEMBER_PAGE)
     .template("account")

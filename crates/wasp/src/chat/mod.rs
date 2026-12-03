@@ -576,6 +576,12 @@ pub trait Directory: Send + Sync + 'static {
     fn name_of(&self, _account: u128) -> Option<String> {
         None
     }
+    /// `account`'s profile card: its name and the fields with a value that
+    /// `viewer` may see there, as (name, label, type, value). `None` when
+    /// the directory does not know it.
+    fn profile_of(&self, _account: u128, _viewer: u128) -> Option<(String, Vec<[String; 4]>)> {
+        None
+    }
 }
 
 impl Directory for crate::nex::NexAuth {
@@ -598,6 +604,29 @@ impl Directory for crate::nex::NexAuth {
 
     fn name_of(&self, account: u128) -> Option<String> {
         self.display_name(wasp_core::UserId(account)).ok().flatten()
+    }
+
+    fn profile_of(&self, account: u128, viewer: u128) -> Option<(String, Vec<[String; 4]>)> {
+        let (name, values) = crate::nex::NexAuth::profile_of(self, wasp_core::UserId(account))
+            .ok()
+            .flatten()?;
+        let own = account == viewer;
+        let fields = self
+            .profile_fields()
+            .all()
+            .iter()
+            .zip(values)
+            .filter(|(f, v)| !v.is_empty() && (own || f.others_see()))
+            .map(|(f, v)| {
+                [
+                    f.decl.name.clone(),
+                    f.decl.label.clone(),
+                    f.decl.kind.as_str().to_owned(),
+                    v,
+                ]
+            })
+            .collect();
+        Some((name, fields))
     }
 }
 
@@ -1183,6 +1212,7 @@ impl ChatConn {
             Some("mute") => self.mute(&v),
             Some("block") => self.block(&v),
             Some("names") => self.names(&v),
+            Some("profile") => self.profile(&v),
             Some(op) => self.group_op(op, &v),
             None => Err(error("chat.bad_op", "There is no such op.", None)),
         };
@@ -1240,6 +1270,39 @@ impl ChatConn {
         Ok(Obj::new()
             .str("op", "names")
             .raw("items", &list(items))
+            .end())
+    }
+
+    /// One account's profile card: `{"op":"profile","account":".."}`. Only
+    /// a member others can write to has one, and only the fields with a
+    /// value others may see (the caller's own card has them all).
+    fn profile(&self, v: &Value) -> Result<String, String> {
+        let no_such = || error("chat.no_account", "There is no such member.", None);
+        let account = account_of(v, "account").ok_or_else(no_such)?;
+        self.chat.charge(self.account, 0).map_err(room::slow_down)?;
+        let directory = &self.chat.directory;
+        if account != self.account && !directory.reachable(account) {
+            return Err(no_such());
+        }
+        let (name, fields) = directory
+            .profile_of(account, self.account)
+            .ok_or_else(no_such)?;
+        let items = fields
+            .into_iter()
+            .map(|[n, label, kind, value]| {
+                Obj::new()
+                    .str("name", &n)
+                    .str("label", &label)
+                    .str("type", &kind)
+                    .str("value", &value)
+                    .end()
+            })
+            .collect::<Vec<_>>();
+        Ok(Obj::new()
+            .str("op", "profile")
+            .str("account", &hex(account))
+            .str("name", &name)
+            .raw("fields", &list(items))
             .end())
     }
 

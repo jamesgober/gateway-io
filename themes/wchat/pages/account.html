@@ -2,7 +2,41 @@
 {% block content %}
 <h1>Your account</h1>
 <p class="actions"><a class="button" href="{{ page.site.home }}chat">Back to the chatroom</a></p>
-<p><a href="{{ page.site.account }}/security">Password and sessions</a></p>
+<p><a href="{{ page.site.account }}/security">Password, email and sessions</a></p>
+{% if page.profile %}
+<section>
+<h2>Profile</h2>
+{% if page.profile.error %}<p class="error" role="alert">{{ page.profile.error }}</p>{% endif %}
+{% if page.profile.notice %}<p class="notice" role="status">{{ page.profile.notice }}</p>{% endif %}
+<form class="stack" method="post" action="{{ page.profile.action }}">
+<input type="hidden" name="csrf_token" value="{{ page.profile.csrf }}">
+<label>Name <input name="name" value="{{ page.profile.name }}" minlength="2" maxlength="32" autocomplete="nickname" required><small>The name others see.</small></label>
+{%- for f in page.profile.fields %}
+{%- if f.kind == "textarea" %}
+<label>{{ f.label }} <textarea name="{{ f.name }}" rows="4"{% if f.required %} required{% endif %}>{{ f.value }}</textarea><small>{{ f.help }}</small></label>
+{%- elif f.kind == "bool" %}
+<label class="check"><span><input type="checkbox" name="{{ f.name }}" value="true"{% if f.value == "true" %} checked{% endif %}{% if f.required %} required{% endif %}> {{ f.label }}</span><small>{{ f.help }}</small></label>
+{%- elif f.kind == "select" %}
+<label>{{ f.label }} <select name="{{ f.name }}"{% if f.required %} required{% endif %}>
+<option value="">-</option>
+{%- for o in f.options %}
+<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.value }}</option>
+{%- endfor %}
+</select><small>{{ f.help }}</small></label>
+{%- elif f.kind == "number" %}
+<label>{{ f.label }} <input name="{{ f.name }}" value="{{ f.value }}" inputmode="decimal"{% if f.required %} required{% endif %}><small>{{ f.help }}</small></label>
+{%- elif f.kind == "date" %}
+<label>{{ f.label }} <input type="date" name="{{ f.name }}" value="{{ f.value }}"{% if f.required %} required{% endif %}><small>{{ f.help }}</small></label>
+{%- elif f.kind == "url" or f.kind == "media" %}
+<label>{{ f.label }} <input name="{{ f.name }}" value="{{ f.value }}" placeholder="https://..."{% if f.required %} required{% endif %}><small>{{ f.help }}</small></label>
+{%- else %}
+<label>{{ f.label }} <input name="{{ f.name }}" value="{{ f.value }}" maxlength="500"{% if f.required %} required{% endif %}><small>{{ f.help }}</small></label>
+{%- endif %}
+{%- endfor %}
+<button type="submit">Save</button>
+</form>
+</section>
+{% endif %}
 <form method="post" action="{{ page.form.action }}">
 <input type="hidden" name="csrf_token" value="{{ page.form.csrf }}">
 <button type="submit" class="quiet">Sign out</button>

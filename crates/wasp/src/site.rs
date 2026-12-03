@@ -362,6 +362,7 @@ impl Pages {
             form: form.map(Arc::new),
             editor: None,
             security: None,
+            profile: None,
             chat: String::new(),
         }
     }

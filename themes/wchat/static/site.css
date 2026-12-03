@@ -83,7 +83,7 @@ body.plain { min-height: 100vh; }
 .stack { display: grid; gap: 0.9rem; }
 .stack label { display: grid; gap: 0.3rem; font-weight: 600; }
 .stack small { font-weight: 400; color: var(--muted); }
-.stack input, .stack select, .dir-search input {
+.stack input, .stack select, .stack textarea, .dir-search input {
   width: 100%; padding: 0.65em 0.75em; font-size: 16px; color: var(--text);
   background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
 }
@@ -333,3 +333,18 @@ body.room { overflow: hidden; overscroll-behavior: none; }
   .people { transition: none; }
   .pill { animation: none; }
 }
+
+/* The profile card a name opens. */
+.profile { border: 1px solid var(--line); border-radius: 12px; padding: 1rem 1.2rem; width: min(26rem, calc(100vw - 2rem)); background: var(--panel); color: var(--text); }
+.profile::backdrop { background: #0006; }
+.profile-top { display: flex; align-items: center; gap: 0.8rem; }
+.profile-top h2 { flex: 1; margin: 0; font-size: 1.2rem; overflow-wrap: anywhere; }
+.profile-pic { width: 3.5rem; height: 3.5rem; border-radius: 50%; object-fit: cover; }
+.profile-fields { display: grid; grid-template-columns: max-content 1fr; gap: 0.35rem 0.9rem; margin: 1rem 0 0; }
+.profile-fields dt { font-weight: 600; color: var(--muted); }
+.profile-fields dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.profile .actions { margin: 1rem 0 0; display: flex; gap: 0.5rem; }
+.msg .who[role="button"] { cursor: pointer; }
+.msg .who[role="button"]:hover, .msg .who[role="button"]:focus-visible { text-decoration: underline; }
+.stack textarea { font-family: inherit; resize: vertical; }
+.check span { display: flex; gap: 0.5rem; align-items: center; font-weight: 600; }

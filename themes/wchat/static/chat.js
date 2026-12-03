@@ -170,6 +170,8 @@
     who.className = 'who';
     who.dataset.account = m.author;
     who.textContent = nameOf(m.author);
+    who.tabIndex = 0;
+    who.setAttribute('role', 'button');
     paint(who, m.author);
     const when = document.createElement('time');
     when.textContent = clock(m.at);
@@ -291,20 +293,90 @@
       if (a === me) n.dataset.you = '1';
       paint(n, a);
       n.textContent = nameOf(a) + (a === me ? ' (you)' : '');
-      if (a === me) {
-        li.append(dot, n);
-      } else {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.title = 'Message ' + nameOf(a);
-        b.append(dot, n);
-        b.addEventListener('click', () => talkTo(a));
-        li.appendChild(b);
-      }
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.title = a === me ? 'Your profile' : 'Profile of ' + nameOf(a);
+      b.append(dot, n);
+      b.addEventListener('click', () => openCard(a));
+      li.appendChild(b);
       online.appendChild(li);
     }
     counts.forEach((c) => { c.textContent = String(present.size); });
   }
+
+  // A name opens that person's profile card: what they chose to show
+  // others, and a button to message them.
+  const card = $('profile');
+  const cardName = $('profile-name');
+  const cardPic = $('profile-pic');
+  const cardFields = $('profile-fields');
+  const cardEmpty = $('profile-empty');
+  const cardTalk = $('profile-talk');
+  const cardEdit = $('profile-edit');
+  let cardFor = null;
+  const PICTURE = /^(https:\/\/|\/(?!\/))\S+$/;
+  function openCard(a) {
+    cardFor = a;
+    cardName.dataset.account = a;
+    cardName.textContent = nameOf(a);
+    paint(cardName, a);
+    cardPic.hidden = true;
+    cardPic.removeAttribute('src');
+    cardFields.textContent = '';
+    cardEmpty.hidden = true;
+    cardTalk.hidden = a === me;
+    cardEdit.hidden = a !== me;
+    if (!card.open) card.showModal();
+    send({ op: 'profile', account: a });
+  }
+  function drawCard(f) {
+    if (f.account !== cardFor) return;
+    if (f.name) names.set(f.account, f.name);
+    cardName.textContent = nameOf(f.account);
+    cardFields.textContent = '';
+    for (const x of f.fields || []) {
+      if (x.name === 'avatar' && x.type === 'media') {
+        if (PICTURE.test(x.value)) { cardPic.src = x.value; cardPic.hidden = false; }
+        continue;
+      }
+      const dt = document.createElement('dt');
+      dt.textContent = x.label;
+      const dd = document.createElement('dd');
+      if (x.type === 'bool') {
+        dd.textContent = x.value === 'true' ? 'Yes' : 'No';
+      } else if (x.type === 'url' && /^https?:\/\/\S+$/.test(x.value)) {
+        const l = document.createElement('a');
+        l.href = x.value;
+        l.rel = 'nofollow noopener noreferrer ugc';
+        l.target = '_blank';
+        l.textContent = x.value;
+        dd.appendChild(l);
+      } else {
+        dd.textContent = x.value;
+      }
+      cardFields.append(dt, dd);
+    }
+    if (!cardFields.childNodes.length) {
+      cardEmpty.textContent = f.account === me ? 'Your profile is empty. Others see only your name.' : 'Nothing else shared yet.';
+      cardEmpty.hidden = false;
+    }
+  }
+  cardTalk.addEventListener('click', () => {
+    const a = cardFor;
+    card.close();
+    if (a && a !== me) talkTo(a);
+  });
+  $('profile-close').addEventListener('click', () => card.close());
+  card.addEventListener('click', (e) => { if (e.target === card) card.close(); });
+  function nameClicked(e) {
+    const who = e.target.closest && e.target.closest('.msg .who[data-account]');
+    if (!who) return;
+    if (e.type === 'keydown' && e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    openCard(who.dataset.account);
+  }
+  list.addEventListener('click', nameClicked);
+  list.addEventListener('keydown', nameClicked);
 
   // Private messages: one conversation for any two people. A name in the
   // online list opens it; the list above it shows each one, with how many
@@ -975,11 +1047,20 @@
         if (presence.has(f.room)) presence.get(f.room).delete(f.account);
         drawPeople();
         break;
+      case 'profile':
+        drawCard(f);
+        break;
       case 'names':
         (f.items || []).forEach((x) => { names.set(x.account, x.name); asked.delete(x.account); });
         rename();
         break;
       case 'error':
+        if (f.code === 'chat.no_account' && card.open) {
+          cardEmpty.textContent = f.message || 'There is no such member.';
+          cardEmpty.hidden = false;
+          cardTalk.hidden = true;
+          break;
+        }
         if (making) {
           making = false;
           makeError.textContent = f.message || 'The room was not made.';

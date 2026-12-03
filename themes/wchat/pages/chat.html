@@ -44,6 +44,19 @@
 </div>
 <button type="button" id="pill" class="pill" hidden>New messages</button>
 </section>
+<dialog id="profile" class="profile" aria-labelledby="profile-name">
+<div class="profile-top">
+<img id="profile-pic" class="profile-pic" alt="" referrerpolicy="no-referrer" hidden>
+<h2 id="profile-name"></h2>
+<button type="button" id="profile-close" class="quiet" aria-label="Close">Close</button>
+</div>
+<dl id="profile-fields" class="profile-fields"></dl>
+<p id="profile-empty" class="hint" hidden></p>
+<p class="actions">
+<button type="button" id="profile-talk">Send a private message</button>
+<a id="profile-edit" class="button" href="{{ page.site.account }}" hidden>Edit your profile</a>
+</p>
+</dialog>
 <aside id="people" class="people" aria-label="Conversations and who is online">
 <h2>Rooms</h2>
 <ul id="room-list" class="convs"></ul>
@@ -53,7 +66,7 @@
 <p id="no-dms" class="hint">None yet.</p>
 <h2>Online <span id="online-count-2" class="count">0</span></h2>
 <ul id="online" class="online"></ul>
-<p class="hint">Click a name to message them.</p>
+<p class="hint">Click a name to see their profile and message them.</p>
 <div class="layout" role="group" aria-label="Layout">
 <span class="layout-label">Layout</span>
 <button type="button" data-layout="classic" aria-pressed="false">Classic</button>

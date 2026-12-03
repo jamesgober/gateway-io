@@ -277,6 +277,30 @@ Every one of these writes an `audit` line to the log: who, what, and which accou
 
 These pages come from the admin theme, so a site theme can't change them, and they are never cached.
 
+### Profiles
+
+`/account` has a profile form: the name others see, and the fields the realm declares. The shared realm declares them in `[account]`, and a profile with a realm of its own in `[host.<name>.account]`. A field takes the same types and checks as a [custom field](#custom-fields), plus two keys:
+
+- `visible`: who sees it. `everyone`, `members` (the default), or `me`, which keeps it on your own account page.
+- `show`: where others see it. `["chat"]` (the default) is the card that opens from a name in the messenger; `[]` shows it nowhere else.
+
+`avatar = true` adds a picture: the address of an image, `https://` or a path on the site. The form says under each field who sees it, a bad value is refused with what was typed kept, and every save is an `audit` line. In the messenger, a name in the online list or on a message opens that person's card, with what they share and a button to message them.
+
+```toml
+[host.chat.account]
+avatar = true
+
+[host.chat.account.fields.location]
+type = "text"
+label = "Location"
+
+[host.chat.account.fields.phone]
+type = "text"
+label = "Phone"
+visible = "me"
+show = []
+```
+
 ### Sign-up
 
 A profile with a realm of its own and `register = true` has `/register`: a name others see, an email to sign in with, and a password under the realm's rules. The new account is a member and signs in like any other. To keep it from being abused:
@@ -521,6 +545,7 @@ Every frame is one JSON object with an `op`. Account and conversation ids are 32
 | `{"op":"mute","conversation":..,"on":true}` | `{"op":"muted","conversation":..,"on":true}` |
 | `{"op":"block","account":..,"on":true}` | `{"op":"blocked","account":..,"on":true}` |
 | `{"op":"names","accounts":[..]}` | `{"op":"names","items":[{"account":..,"name":..}]}`: the names accounts show others (the one they signed up with, else the part of the email before `@`), up to 100 at a time; an account it does not know is left out |
+| `{"op":"profile","account":".."}` | `{"op":"profile","account":..,"name":..,"fields":[{"name":..,"label":..,"type":..,"value":..}]}`: a member's card, with only the [profile fields](#profiles) that have a value and that others may see (your own card has them all); `chat.no_account` for anyone others can't write to |
 
 A message is `{"conversation","number","author","at","body"}`: messages are numbered from 1 in each conversation and `at` is milliseconds since 1970. Every open connection of each member gets `{"op":"message","message":..}` when one is sent. The other member gets `{"op":"read",..}` when your read marker moves, but not across a block. A member who muted a conversation gets no pushes from it, but its history is the same. A connection that stops reading its pushes misses them: it is closed with 1013 at once, with the close handshake, and catches up when it connects again.
 
