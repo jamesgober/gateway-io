@@ -26,6 +26,7 @@ pub mod group;
 mod mentions;
 mod reactions;
 pub mod room;
+mod search;
 pub mod store;
 
 use std::collections::HashMap;
@@ -1288,6 +1289,7 @@ impl ChatConn {
             Some("edit") => self.edit(&v, nonce.as_deref()),
             Some("delete") => self.delete(&v),
             Some("react") => self.react(&v),
+            Some("search") => self.search(&v),
             Some("read") => self.read(&v),
             Some("mute") => self.mute(&v),
             Some("block") => self.block(&v),
@@ -1517,6 +1519,29 @@ impl ChatConn {
             .end())
     }
 
+    /// The first message number this caller may read in a conversation:
+    /// its role's depth, the group's, and in a group that keeps them from
+    /// new members, nothing from before it joined. `None` for an ephemeral
+    /// room, which keeps nothing.
+    fn floor(&self, access: &Access) -> Option<u64> {
+        let last = access.conversation().last;
+        let depth = |h: u64| match h {
+            0 => 1,
+            h => last.saturating_sub(h).saturating_add(1).max(1),
+        };
+        let mut floor = depth(self.limits.history);
+        if let Some(r) = access.room() {
+            floor = floor.max(room::floor(r, last)?);
+        }
+        if let Access::Group(_, g, m) = access {
+            floor = floor.max(depth(g.settings.history));
+            if !g.settings.before_join {
+                floor = floor.max(m.joined + 1);
+            }
+        }
+        Some(floor)
+    }
+
     fn history(&self, v: &Value) -> Result<String, String> {
         let Some(id) = conv_of(v) else {
             return Err(bad_conversation());
@@ -1524,34 +1549,15 @@ impl ChatConn {
         let chat = &self.chat;
         let access = chat.access(&id, self.account, self.rank)?;
         let last = access.conversation().last;
-        // How far back this caller may scroll: its role's depth, the
-        // group's, and in a group that keeps them from new members, nothing
-        // from before it joined.
-        let depth = |h: u64| match h {
-            0 => 1,
-            h => last.saturating_sub(h).saturating_add(1).max(1),
+        let Some(floor) = self.floor(&access) else {
+            // An ephemeral room keeps nothing to page through.
+            return Ok(Obj::new()
+                .str("op", "history")
+                .str("conversation", &id.to_string())
+                .raw("messages", "[]")
+                .null("more")
+                .end());
         };
-        let mut floor = depth(self.limits.history);
-        if let Some(r) = access.room() {
-            match room::floor(r, last) {
-                Some(f) => floor = floor.max(f),
-                // An ephemeral room keeps nothing to page through.
-                None => {
-                    return Ok(Obj::new()
-                        .str("op", "history")
-                        .str("conversation", &id.to_string())
-                        .raw("messages", "[]")
-                        .null("more")
-                        .end());
-                }
-            }
-        }
-        if let Access::Group(_, g, m) = &access {
-            floor = floor.max(depth(g.settings.history));
-            if !g.settings.before_join {
-                floor = floor.max(m.joined + 1);
-            }
-        }
         let before = number_of(v, "before").unwrap_or(last + 1).min(last + 1);
         let limit = number_of(v, "limit")
             .map_or(self.limits.page, |n| {
@@ -3775,5 +3781,56 @@ mod tests {
             2
         ));
         assert!(chat.mentions_summary(2).is_none(), "blocked");
+    }
+
+    #[test]
+    fn search_finds_only_what_you_can_read_and_not_from_who_you_blocked() {
+        let chat = chat(room_settings());
+        let ed = editor(&chat, 1);
+        let bob = member(&chat, 2);
+        let carol = member(&chat, 3);
+        let lobby = id_of(&ed.handle(r#"{"op":"create_room","name":"Lobby"}"#));
+        ed.handle(&format!(r#"{{"op":"enter","room":"{lobby}"}}"#));
+        ed.handle(&format!(
+            r#"{{"op":"send","conversation":"{lobby}","body":[{{"text":"Apple pie at noon"}}]}}"#
+        ));
+        let with_ed =
+            id_of(&bob.handle(r#"{"op":"open","with":"00000000000000000000000000000001"}"#));
+        bob.handle(&format!(
+            r#"{{"op":"send","conversation":"{with_ed}","body":[{{"text":"apple juice?"}}]}}"#
+        ));
+        let carol_ed =
+            id_of(&carol.handle(r#"{"op":"open","with":"00000000000000000000000000000001"}"#));
+        carol.handle(&format!(
+            r#"{{"op":"send","conversation":"{carol_ed}","body":[{{"text":"apple secret"}}]}}"#
+        ));
+        let found = |q: &str| bob.handle(&format!(r#"{{"op":"search","q":"{q}"}}"#));
+        let f = found("APPLE");
+        assert_eq!(op(&f), "found", "{f}");
+        assert_eq!(f.matches("\"message\":").count(), 2, "{f}");
+        assert!(
+            f.contains("\"name\":\"Lobby\"") && f.contains("juice"),
+            "{f}"
+        );
+        assert!(!f.contains("secret"), "never someone else's: {f}");
+        assert!(f.contains("\"complete\":true"), "{f}");
+        // The newest first.
+        assert!(f.find("juice") < f.find("pie"), "{f}");
+        // Someone you blocked is left out, in rooms and private alike.
+        bob.handle(r#"{"op":"block","account":"00000000000000000000000000000001","on":true}"#);
+        let f = found("apple");
+        assert_eq!(f.matches("\"message\":").count(), 1, "{f}");
+        assert!(f.contains("juice"), "your own stays: {f}");
+        // A deleted message is not found.
+        bob.handle(&format!(
+            r#"{{"op":"delete","conversation":"{with_ed}","number":1}}"#
+        ));
+        assert_eq!(found("apple").matches("\"message\":").count(), 0);
+        // One conversation, and only one of yours.
+        let f = bob.handle(&format!(
+            r#"{{"op":"search","q":"apple","conversation":"{carol_ed}"}}"#
+        ));
+        assert_eq!(code(&f), "chat.not_a_member", "{f}");
+        assert_eq!(code(&found("a")), "chat.bad_search");
     }
 }

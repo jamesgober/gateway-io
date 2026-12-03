@@ -38,6 +38,13 @@
 </form>
 </details>
 </section>
+<section id="finder" class="directory" aria-label="Search messages" hidden>
+<div class="dir-head"><h2>Search messages</h2><button type="button" id="find-close" class="dir-close">Close</button></div>
+<form id="find-form" class="dir-search" role="search"><input id="find-q" type="search" placeholder="Words to find" aria-label="Words to find" minlength="2" maxlength="100"><button type="submit">Search</button></form>
+<p class="hint">Your private messages and the rooms you can read, newest first.</p>
+<p id="find-note" class="hint" role="status"></p>
+<ul id="find-list" class="dir-list found"></ul>
+</section>
 <div id="log" class="log">
 <button type="button" id="older" class="older" hidden>Show older messages</button>
 <p id="start" class="start" hidden>This is the start of the chatroom.</p>
@@ -80,6 +87,7 @@
 <h2>Rooms</h2>
 <ul id="room-list" class="convs"></ul>
 <button type="button" id="browse" class="browse">Browse rooms</button>
+<button type="button" id="find" class="browse">Search messages</button>
 <h2>Private messages</h2>
 <ul id="convs" class="convs"></ul>
 <p id="no-dms" class="hint">None yet.</p>
