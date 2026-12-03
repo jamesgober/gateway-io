@@ -2,7 +2,8 @@
 # Installs wasp on a made-up systemd host under WASP_INSTALL_ROOT (a
 # stand-in systemctl that runs the real wasp as the user wasp), then puts
 # wchat on it as an app bundle: signed, installed with its own admin,
-# upgraded with a migration and seed content, and removed. Bundles that
+# upgraded with a migration and seed content, and removed; then a profile
+# written by hand is adopted by the bundle and upgraded. Bundles that
 # were changed or signed by a key nobody trusts are refused. Every check
 # that fails is counted, and the run fails if any did.
 #
@@ -142,6 +143,45 @@ check "files kept aside" '[ -f "$R/opt/wasp/apps/wchat.removed/manifest" ] && [ 
 check "data kept" '[ -d "$R/var/lib/wasp/nex" ]'
 check "audit: app_removed" 'grep -q "\"action\":\"app_removed\"" "$R/var/lib/wasp/audit.log"'
 "${app[@]}" list; want 0 $?
+
+echo "== adopt a profile written by hand"
+# As a site set up before apps had it: the profile's tables by hand,
+# and a value the operator changed.
+cat >> "$CONF" <<'X'
+
+[host.wchat]
+hosts = ["chat.a.test"]
+name = "wchat"
+realm = "wchat"
+theme = "themes/wchat"
+register = false
+
+[host.wchat.chat]
+lobby = "The chatroom"
+
+[host.wchat.account]
+avatar = true
+X
+"$S/systemctl" restart
+for _ in $(seq 40); do [ "$(code chat.a.test /ready)" = 200 ] && break; sleep 0.5; done
+check "the hand-written profile serves" '[ "$(code chat.a.test /ready)" = 200 ] && [ "$(code chat.a.test /register)" = 404 ]'
+before="$(sha256sum "$CONF")"
+"${app[@]}" adopt "$B1" --check | tail -4; want 0 "${PIPESTATUS[0]}"
+check "--check changed nothing" '[ "$(sha256sum "$CONF")" = "$before" ] && [ ! -e "$R/opt/wasp/apps/wchat" ]'
+"${app[@]}" adopt "$B1"; want 0 $?
+echo "-- block"; sed -n '/^# >>> app wchat/,/^# <<< app wchat/p' "$CONF"
+blk() { sed -n '/^# >>> app wchat/,/^# <<< app wchat/p' "$CONF"; }
+check "one block, 1.0.0" '[ "$(grep -c "^\[host.wchat" "$CONF")" = "$(blk | grep -c "^\[host.wchat")" ] && grep -q "^# >>> app wchat wchat 1.0.0:" "$CONF"'
+check "values kept" 'blk | grep -qx "register = false" && blk | grep -qx "hosts = \[\"chat.a.test\"\]" && blk | grep -qx "avatar = true" && blk | grep -qx "lobby = \"The chatroom\""'
+check "theme from the bundle" 'blk | grep -q "^theme = \".*/apps/wchat/themes/wchat\"$"'
+check "still serves, sign-up still closed" '[ "$(code chat.a.test /ready)" = 200 ] && [ "$(code chat.a.test /register)" = 404 ] && [ "$(code a.test /ready)" = 200 ]'
+check "admin still in its realm" 'accounts wchat | grep -qx boss@chat.a.test'
+check "audit: app_adopted" 'grep -q "\"action\":\"app_adopted\"" "$R/var/lib/wasp/audit.log"'
+"${app[@]}" list | grep -q "^wchat  wchat 1.0.0"; want 0 $?
+"${app[@]}" adopt "$B1" 2>&1 | tail -1; want 78 "${PIPESTATUS[0]}"
+"${app[@]}" upgrade "$T/out/wchat-1.1.0.wasp"; want 0 $?
+check "after the upgrade: changed values kept" 'blk | grep -qx "register = false" && blk | grep -qx "hosts = \[\"chat.a.test\"\]" && grep -q "^# >>> app wchat wchat 1.1.0:" "$CONF"'
+check "the migration applied" '! blk | grep -q "^avatar"'
 
 echo "-- wasp.log tail"; tail -3 "$S/wasp.log" | cut -c1-200
 echo "== clean up"

@@ -972,6 +972,85 @@ pub fn merge(old_bundle: &[Setting], current: &[Setting], new_bundle: &[Setting]
     out
 }
 
+/// A table header line's name (`[a.b]` gives `a.b`); `None` for any other
+/// line, and for an array of tables (`[[a]]`, which gives an error from
+/// [`take_tables`] when it is the profile's).
+fn table_name(line: &str) -> Option<&str> {
+    let t = line.trim();
+    if t.starts_with("[[") {
+        return None;
+    }
+    t.strip_prefix('[')?.strip_suffix(']').map(str::trim)
+}
+
+/// Takes `profile`'s hand-written tables (`[host.<profile>]` and
+/// `[host.<profile>.*]`, wherever they are in `conf`) out of it, for an app
+/// to adopt: the rest of `conf`, the tables' text, and where in the rest
+/// the first one was. Comments and blank lines just above another table
+/// stay with it. `None` when there are none.
+///
+/// # Errors
+///
+/// An array of tables under the profile, or the profile inside an app's
+/// block already.
+pub fn take_tables(conf: &str, profile: &str) -> Result<Option<(String, String, usize)>, String> {
+    if find_block(conf, profile)?.is_some() {
+        return Err(format!("{profile} is in an app's block already"));
+    }
+    let at = format!("host.{profile}");
+    let ours = |name: &str| name == at || name.starts_with(&format!("{at}."));
+    let mut rest = String::new();
+    let mut tables = String::new();
+    let mut first = None;
+    let mut inside = false;
+    // Comment and blank lines not yet known to be inside a table of ours
+    // or above the next table.
+    let mut held = String::new();
+    for line in conf.split_inclusive('\n') {
+        let t = line.trim();
+        if t.starts_with("[[") && t.trim_start_matches('[').starts_with(&at) {
+            return Err(format!(
+                "wasp.conf has an array of tables under [{at}]: an app can't take it over"
+            ));
+        }
+        if let Some(name) = table_name(line) {
+            // What was held stays between two tables of ours, or goes
+            // with the table that comes next.
+            if inside && ours(name) {
+                tables.push_str(&held);
+            } else {
+                rest.push_str(&held);
+            }
+            held.clear();
+            inside = ours(name);
+            if inside {
+                first.get_or_insert(rest.len());
+                tables.push_str(line);
+            } else {
+                rest.push_str(line);
+            }
+            continue;
+        }
+        if t.is_empty() || t.starts_with('#') {
+            if inside {
+                held.push_str(line);
+            } else {
+                rest.push_str(line);
+            }
+            continue;
+        }
+        if inside {
+            tables.push_str(&held);
+            held.clear();
+            tables.push_str(line);
+        } else {
+            rest.push_str(line);
+        }
+    }
+    rest.push_str(&held);
+    Ok(first.map(|at| (rest, tables, at)))
+}
+
 /// `conf` with `block` in place of `profile`'s block, or added at the end.
 ///
 /// # Errors
@@ -1029,7 +1108,7 @@ mod unix {
 
     use super::{
         Bundle, Manifest, Setting, Version, block_settings, check_text, find_block, merge, migrate,
-        name_ok, put_block, quoted, render_block, trusted,
+        name_ok, put_block, quoted, render_block, take_tables, trusted,
     };
     use crate::install::unix as host;
 
@@ -1044,6 +1123,7 @@ mod unix {
         key: Option<PathBuf>,
         dir: Option<PathBuf>,
         service: Option<String>,
+        check: bool,
     }
 
     fn args(raw: &[String]) -> Result<Args, String> {
@@ -1055,6 +1135,7 @@ mod unix {
             key: None,
             dir: None,
             service: None,
+            check: false,
         };
         let mut it = raw.iter();
         while let Some(x) = it.next() {
@@ -1070,6 +1151,7 @@ mod unix {
                 "--key" => a.key = Some(PathBuf::from(value()?)),
                 "--dir" => a.dir = Some(PathBuf::from(value()?)),
                 "--service" => a.service = Some(value()?),
+                "--check" => a.check = true,
                 s if s.starts_with('-') => return Err(format!("unknown option {s}")),
                 s => a.words.push(s.to_owned()),
             }
@@ -1081,6 +1163,7 @@ mod unix {
        wasp app pack <source folder> <out.wasp> --key <seed file>
        wasp app install <app.wasp> --host <name> [--host <name>...] [--name <profile>] [--admin <email>]
        wasp app upgrade <app.wasp> [--name <profile>]
+       wasp app adopt <app.wasp> [--name <profile>] [--check]
        wasp app remove <profile>
        wasp app list
   (install, upgrade, remove, list: [--dir <application folder>] [--service <systemd unit>])";
@@ -1098,6 +1181,7 @@ mod unix {
             Some("pack") => pack(&a),
             Some("install") => install(&a),
             Some("upgrade") => upgrade(&a),
+            Some("adopt") => adopt(&a),
             Some("remove") => remove(&a),
             Some("list") => list(&a),
             _ => Err(USAGE.to_owned()),
@@ -1652,6 +1736,132 @@ mod unix {
         ))
     }
 
+    /// Puts a profile written by hand under an app: its tables become the
+    /// app's block, every value as it was (the theme apart, which becomes
+    /// the bundle's), and the bundle goes in `apps/<profile>` as an install
+    /// puts it. Its realm, accounts and content are not touched. From then
+    /// on, `upgrade` keeps every value that differs from this bundle's.
+    fn adopt(a: &Args) -> Result<String, String> {
+        let path = a.words.get(1).ok_or(USAGE)?;
+        let s = site(a)?;
+        let b = open_bundle(path, &s)?;
+        let profile = a.name.clone().unwrap_or_else(|| b.manifest.name.clone());
+        if !name_ok(&profile) {
+            return Err(format!(
+                "`{profile}` is not a profile name (lower case letters, digits, `-`)"
+            ));
+        }
+        let folder = s.apps().join(&profile);
+        if folder.exists() {
+            return Err(format!(
+                "{} is there already: `wasp app upgrade` updates an installed app",
+                folder.display()
+            ));
+        }
+        let (rest, tables, at) = take_tables(&s.text, &profile)?.ok_or_else(|| {
+            format!(
+                "wasp.conf has no [host.{profile}] to adopt: `wasp app install` puts in a new one"
+            )
+        })?;
+        let (mut installer, settings) = block_settings(&tables, &profile)?;
+        if !installer.iter().any(|x| x.key == "hosts") {
+            return Err(format!(
+                "[host.{profile}] has no hosts: give it the names it answers on first"
+            ));
+        }
+        let theme = Setting {
+            section: String::new(),
+            key: "theme".to_owned(),
+            value: quoted(
+                &folder
+                    .join("themes")
+                    .join(&b.manifest.theme)
+                    .to_string_lossy(),
+            ),
+        };
+        let was = installer
+            .iter()
+            .find(|x| x.key == "theme")
+            .map(|x| x.value.clone());
+        installer.retain(|x| x.key != "theme" && x.key != "seeds");
+        installer.push(theme);
+        if b.files.keys().any(|p| p.starts_with("seeds/")) {
+            installer.push(Setting {
+                section: String::new(),
+                key: "seeds".to_owned(),
+                value: quoted(&folder.join("seeds").to_string_lossy()),
+            });
+        }
+        let block = render_block(
+            &profile,
+            &b.manifest.name,
+            b.manifest.version,
+            &installer,
+            &settings,
+        );
+        let mut new_text = rest[..at].to_owned();
+        if !new_text.is_empty() && !new_text.ends_with("\n\n") {
+            if !new_text.ends_with('\n') {
+                new_text.push('\n');
+            }
+            new_text.push('\n');
+        }
+        new_text.push_str(&block);
+        let after = &rest[at..];
+        if !after.is_empty() && !after.starts_with('\n') {
+            new_text.push('\n');
+        }
+        new_text.push_str(after);
+        check_text(&new_text)?;
+        // The block holds every value the tables did (the theme apart).
+        let (_, kept) = block_settings(&block, &profile)?;
+        if kept.len() != settings.len()
+            || kept
+                .iter()
+                .zip(&settings)
+                .any(|(x, y)| x.path() != y.path() || x.value != y.value)
+        {
+            return Err("the block would not hold the same values: nothing changed".to_owned());
+        }
+        crate::outln!(
+            "checked   wasp.conf with [host.{profile}] as {} {}: {} values kept, the theme from the bundle (was {})",
+            b.manifest.name,
+            b.manifest.version,
+            settings.len() + installer.len() - 1,
+            was.as_deref().unwrap_or("not set")
+        );
+        if a.check {
+            return Ok(format!(
+                "--check: nothing changed. The block would be:\n{block}"
+            ));
+        }
+
+        let staged = s.stage(&profile, &b)?;
+        fs::rename(&staged, &folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        s.write_conf(&new_text)?;
+        crate::outln!(
+            "put in    {} and the block for [host.{profile}] in wasp.conf",
+            folder.display()
+        );
+        let names = host::site_names(&s.config);
+        let old_text = s.text.clone();
+        let how = s.restart_or(&names, || {
+            s.write_conf(&old_text)?;
+            host::remove(&folder)
+        })?;
+        host::audit(
+            &host::data_of(&s.dir),
+            "app_adopted",
+            &format!("{profile} {} {}", b.manifest.name, b.manifest.version),
+        );
+        Ok(format!(
+            "[host.{profile}] is now {} {} ({how}); {} answer",
+            b.manifest.name,
+            b.manifest.version,
+            names.join(", ")
+        ))
+    }
+
     fn remove(a: &Args) -> Result<String, String> {
         let profile = a.words.get(1).ok_or(USAGE)?.clone();
         let s = site(a)?;
@@ -1722,6 +1932,33 @@ mod tests {
 
     fn seed() -> [u8; 32] {
         [7u8; 32]
+    }
+
+    #[test]
+    fn hand_written_tables_are_taken_out_wherever_they_are() {
+        let conf = "[site]\nname = \"x\"\n\n[host.main]\nhosts = [\"a.test\"]\n\n[host.chat]\nhosts = [\"c.test\"]\nrealm = \"chat\"\n# inside\nregister = true\n\n[host.chat.chat]\nlobby = \"L\"\n\n# About the content store.\n[content]\nstore = \"nex\"\n\n[host.chat.account]\navatar = true\n";
+        let (rest, tables, at) = take_tables(conf, "chat").expect("ok").expect("found");
+        assert_eq!(
+            rest,
+            "[site]\nname = \"x\"\n\n[host.main]\nhosts = [\"a.test\"]\n\n\n# About the content store.\n[content]\nstore = \"nex\"\n\n"
+        );
+        assert_eq!(&rest[at..at + 9], "\n# About ");
+        assert_eq!(
+            tables,
+            "[host.chat]\nhosts = [\"c.test\"]\nrealm = \"chat\"\n# inside\nregister = true\n\n[host.chat.chat]\nlobby = \"L\"\n[host.chat.account]\navatar = true\n"
+        );
+        let (installer, settings) = block_settings(&tables, "chat").expect("settings");
+        assert_eq!(installer.len(), 1);
+        assert_eq!(settings.len(), 4);
+        // [host.chatter] is someone else's.
+        assert!(
+            take_tables("[host.chatter]\nhosts = []\n", "chat")
+                .expect("ok")
+                .is_none()
+        );
+        assert!(take_tables("[[host.chat.x]]\na = 1\n", "chat").is_err());
+        let block = "# >>> app chat chat 1.0.0: x\n[host.chat]\n# <<< app chat\n";
+        assert!(take_tables(block, "chat").is_err());
     }
 
     fn public() -> [u8; 32] {
