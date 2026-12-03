@@ -187,11 +187,24 @@
 
   // A message's text, its edited mark, or what stands in its place once
   // it's deleted. Kept on the element for an edit.
-  function fill(li, m) {
+  // `pushed`: from an edit pushed to everyone, whose reactions don't say
+  // which are mine, so the ones I knew stay.
+  function fill(li, m, pushed) {
     const body = li.querySelector('.text');
     body.textContent = '';
     li.body = m.body || [];
     li.classList.toggle('gone', !!m.deleted);
+    if (m.reactions !== undefined || m.deleted || !pushed) {
+      const was = li.reacts || new Map();
+      li.reacts = new Map();
+      if (!m.deleted) {
+        for (const r of m.reactions || []) {
+          const mine = pushed ? !!(was.get(r.emoji) || {}).mine : !!r.mine;
+          li.reacts.set(r.emoji, { count: r.count, mine });
+        }
+      }
+    }
+    drawReacts(li);
     if (m.deleted) {
       body.textContent = m.deleted === 'moderator' ? 'Removed by a moderator' : 'Message deleted';
       return;
@@ -204,6 +217,67 @@
       mark.title = 'Edited ' + stamp(m.edited);
       body.appendChild(mark);
     }
+  }
+
+  // Reactions: a few emoji anyone here may put on a message, one of each.
+  const REACTIONS = ['\u{1F44D}', '\u{2764}\u{FE0F}', '\u{1F602}', '\u{1F62E}', '\u{1F622}', '\u{1F389}'];
+  function drawReacts(li) {
+    let row = li.querySelector('.reacts');
+    const have = li.reacts ? [...li.reacts].filter(([, r]) => r.count > 0) : [];
+    if (!have.length) { if (row) row.remove(); return; }
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'reacts';
+      li.querySelector('.text').after(row);
+    }
+    row.textContent = '';
+    have.sort(([a], [b]) => REACTIONS.indexOf(a) - REACTIONS.indexOf(b));
+    for (const [emoji, r] of have) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'react' + (r.mine ? ' mine' : '');
+      b.setAttribute('aria-pressed', r.mine ? 'true' : 'false');
+      b.textContent = emoji + ' ' + r.count;
+      b.title = r.mine ? 'Take yours off' : 'Add yours';
+      b.addEventListener('click', (e) => { e.stopPropagation(); react(li, emoji, !r.mine); });
+      row.appendChild(b);
+    }
+  }
+  function react(li, emoji, on) {
+    if (!li.dataset.number) return;
+    send({ op: 'react', conversation: view, number: Number(li.dataset.number), emoji, on });
+  }
+  function reacted(f) {
+    if (f.conversation !== view) return;
+    const li = shown.get(f.number);
+    if (!li || li.classList.contains('gone')) return;
+    if (!li.reacts) li.reacts = new Map();
+    const r = li.reacts.get(f.emoji) || { count: 0, mine: false };
+    r.count = f.count;
+    if (f.account === me) r.mine = !!f.on;
+    li.reacts.set(f.emoji, r);
+    const stick = atBottom();
+    drawReacts(li);
+    if (stick) toBottom(false);
+  }
+  function picker(li, acts) {
+    const old = acts.querySelector('.pick');
+    if (old) { old.remove(); return; }
+    const pick = document.createElement('div');
+    pick.className = 'pick';
+    for (const emoji of REACTIONS) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = emoji;
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const mine = li.reacts && li.reacts.get(emoji);
+        react(li, emoji, !(mine && mine.mine));
+        pick.remove();
+      });
+      pick.appendChild(b);
+    }
+    acts.appendChild(pick);
   }
 
   // The spans back as they'd be typed, for the edit box.
@@ -226,18 +300,19 @@
     if (acts) acts.remove();
     if (!li.dataset.number || li.classList.contains('gone') || li.classList.contains('editing')) return;
     const mine = li.dataset.author === me;
-    if (!mine && !mayDelete(li)) return;
     acts = document.createElement('div');
     acts.className = 'acts';
     const button = (label, act) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.textContent = label;
+      if (label === 'Delete') b.className = 'del';
       b.addEventListener('click', (e) => { e.stopPropagation(); act(); });
       acts.appendChild(b);
     };
+    button('React', () => picker(li, acts));
     if (mine) button('Edit', () => startEdit(li));
-    button('Delete', () => {
+    if (mine || mayDelete(li)) button('Delete', () => {
       if (!window.confirm(mine ? 'Delete your message?' : 'Remove this message for everyone?')) return;
       counter += 1;
       send({ op: 'delete', conversation: view, number: Number(li.dataset.number), nonce: 'x' + counter });
@@ -291,8 +366,10 @@
     if (m.conversation !== view) return;
     const li = shown.get(m.number);
     if (!li) return;
-    fill(li, m);
+    const stick = atBottom();
+    fill(li, m, true);
     actions(li);
+    if (stick) toBottom(false);
   }
 
   // A message follows the one before it under the same name when the same
@@ -1287,6 +1364,10 @@
         break;
       }
       case 'removed':
+      case 'reacted':
+        break;
+      case 'reaction':
+        reacted(f);
         break;
       case 'who': {
         if (!rooms.has(f.room)) break;
