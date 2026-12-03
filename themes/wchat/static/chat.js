@@ -313,6 +313,17 @@
   const cardEmpty = $('profile-empty');
   const cardTalk = $('profile-talk');
   const cardEdit = $('profile-edit');
+  const cardInviteButton = $('profile-invite');
+  // On a private room you keep, the card can put the person on its list.
+  function cardInvite() {
+    const r = keeper(view);
+    const a = cardFor;
+    cardInviteButton.hidden = !r || !a || a === me || r.list.includes(a);
+    if (r) cardInviteButton.textContent = 'Invite to #' + r.name;
+  }
+  cardInviteButton.addEventListener('click', () => {
+    if (keeper(view) && cardFor) send({ op: 'room_invite', room: view, account: cardFor });
+  });
   let cardFor = null;
   const PICTURE = /^(https:\/\/|\/(?!\/))\S+$/;
   function openCard(a) {
@@ -326,6 +337,7 @@
     cardEmpty.hidden = true;
     cardTalk.hidden = a === me;
     cardEdit.hidden = a !== me;
+    cardInvite();
     if (!card.open) card.showModal();
     send({ op: 'profile', account: a });
   }
@@ -459,6 +471,7 @@
       document.title = name + ' | ' + site;
     }
     leave.hidden = !r || view === room;
+    inviteButton.hidden = !keeper(view);
     drawPeople();
   }
   // Puts `id` on screen: its history from the server, read up to its end.
@@ -502,8 +515,105 @@
     r.name = f.name || r.name || 'room';
     r.topic = f.topic || '';
     r.entered = true;
+    r.access = f.access || 'public';
+    r.keeps = f.owner === me || (Array.isArray(f.moderators) && f.moderators.includes(me));
+    r.list = Array.isArray(f.list) ? f.list : null;
     rooms.set(f.id, r);
+    if (r.list) want(r.list);
+    invites.delete(f.id);
+    drawInvites();
     send({ op: 'who', room: f.id });
+  }
+
+  // Private rooms: whoever keeps one (its owner or a moderator) invites
+  // people from the panel or from a profile card; the invited see it under
+  // Invitations, and join or turn it down.
+  const invites = new Map(); // room id -> name
+  const inviteBox = $('invites-box');
+  const inviteList = $('invites');
+  const inviteButton = $('invite');
+  const invitePanel = $('invite-panel');
+  const panelOn = $('invite-on');
+  const panelHere = $('invite-here');
+  const panelNone = $('invite-none');
+  const panelError = $('invite-error');
+  const keeper = (id) => {
+    const r = rooms.get(id);
+    return r && r.access === 'private' && r.keeps && r.list ? r : null;
+  };
+  function drawInvites() {
+    inviteList.textContent = '';
+    for (const [id, name] of invites) {
+      if (rooms.has(id)) continue;
+      const li = document.createElement('li');
+      const n = document.createElement('span');
+      n.className = 'label';
+      n.textContent = '# ' + name;
+      const yes = document.createElement('button');
+      yes.type = 'button';
+      yes.textContent = 'Join';
+      yes.addEventListener('click', () => { wantView = id; send({ op: 'enter', room: id }); });
+      const no = document.createElement('button');
+      no.type = 'button';
+      no.className = 'quiet';
+      no.textContent = 'No thanks';
+      no.addEventListener('click', () => {
+        send({ op: 'room_uninvite', room: id, account: me });
+        invites.delete(id);
+        drawInvites();
+      });
+      li.append(n, yes, no);
+      inviteList.appendChild(li);
+    }
+    inviteBox.hidden = !inviteList.children.length;
+  }
+  function personRow(a, label, act) {
+    const li = document.createElement('li');
+    const n = document.createElement('span');
+    n.className = 'label';
+    n.dataset.account = a;
+    paint(n, a);
+    n.textContent = nameOf(a);
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'quiet';
+    b.textContent = label;
+    b.addEventListener('click', act);
+    li.append(n, b);
+    return li;
+  }
+  function drawList() {
+    const r = keeper(view);
+    if (!r) { if (invitePanel.open) invitePanel.close(); return; }
+    $('invite-title').textContent = 'Who can come in to #' + r.name;
+    panelOn.textContent = '';
+    for (const a of r.list) panelOn.appendChild(personRow(a, 'Remove', () => send({ op: 'room_uninvite', room: view, account: a })));
+    panelNone.hidden = r.list.length > 0;
+    panelHere.textContent = '';
+    const here = [...(presence.get(room) || new Set())].filter((a) => a !== me && !r.list.includes(a));
+    here.sort((x, y) => nameOf(x).localeCompare(nameOf(y)));
+    for (const a of here) panelHere.appendChild(personRow(a, 'Invite', () => send({ op: 'room_invite', room: view, account: a })));
+    if (!here.length) {
+      const li = document.createElement('li');
+      li.className = 'hint';
+      li.textContent = 'Nobody else is in the chatroom right now.';
+      panelHere.appendChild(li);
+    }
+  }
+  inviteButton.addEventListener('click', () => {
+    panelError.hidden = true;
+    drawList();
+    if (keeper(view) && !invitePanel.open) invitePanel.showModal();
+  });
+  $('invite-close').addEventListener('click', () => invitePanel.close());
+  invitePanel.addEventListener('click', (e) => { if (e.target === invitePanel) invitePanel.close(); });
+  function listChanged(f, on) {
+    const r = rooms.get(f.room);
+    if (!r || !r.list) return;
+    r.list = r.list.filter((a) => a !== f.account);
+    if (on) r.list.push(f.account);
+    if (invitePanel.open) drawList();
+    if (card.open && cardFor === f.account) cardInvite();
   }
   function gone(id, why) {
     if (!rooms.has(id) || id === room) return;
@@ -931,6 +1041,11 @@
         break;
       }
       case 'rooms': {
+        if (f.invited) {
+          for (const x of f.items || []) if (!rooms.has(x.id)) invites.set(x.id, x.name);
+          drawInvites();
+          break;
+        }
         if (room) { if (dirOpen) drawDirectory(f); break; }
         const items = f.items || [];
         const r = items.find((x) => x.name === LOBBY && x.owner === SITE) || items.find((x) => x.name === LOBBY);
@@ -960,6 +1075,7 @@
           retry = 0;
           say('Live', 'ok');
           send({ op: 'who', room });
+          send({ op: 'rooms', invited: true });
           if (!view || (!rooms.has(view) && !dms.has(view))) view = room;
           heading();
           drawConvs();
@@ -1036,6 +1152,7 @@
         presence.set(f.room, set);
         want([...set]);
         drawPeople();
+        if (invitePanel.open) drawList();
         break;
       }
       case 'entered': {
@@ -1044,20 +1161,47 @@
         presence.get(f.room).add(f.account);
         want([f.account]);
         drawPeople();
+        if (invitePanel.open) drawList();
         break;
       }
       case 'exited':
         if (presence.has(f.room)) presence.get(f.room).delete(f.account);
         drawPeople();
+        if (invitePanel.open) drawList();
         break;
       case 'profile':
         drawCard(f);
+        break;
+      case 'room_invited':
+        if (!rooms.has(f.room)) {
+          invites.set(f.room, f.name || 'room');
+          drawInvites();
+          say((f.by ? nameOf(f.by) : 'Someone') + ' invited you to #' + (f.name || 'a room'), 'ok');
+          setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
+        }
+        break;
+      case 'room_invite':
+        listChanged(f, true);
+        break;
+      case 'room_uninvite':
+        if (f.account === me) { invites.delete(f.room); drawInvites(); break; }
+        listChanged(f, false);
         break;
       case 'names':
         (f.items || []).forEach((x) => { names.set(x.account, x.name); asked.delete(x.account); });
         rename();
         break;
       case 'error':
+        if (invitePanel.open || (card.open && !cardInviteButton.hidden && f.code !== 'chat.no_account')) {
+          if (invitePanel.open) {
+            panelError.textContent = f.message || 'That did not work.';
+            panelError.hidden = false;
+          } else {
+            cardEmpty.textContent = f.message || 'That did not work.';
+            cardEmpty.hidden = false;
+          }
+          break;
+        }
         if (f.code === 'chat.no_account' && card.open) {
           cardEmpty.textContent = f.message || 'There is no such member.';
           cardEmpty.hidden = false;

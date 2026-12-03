@@ -13,6 +13,7 @@
 <header class="bar">
 <a class="brand" href="{{ page.site.home }}">{{ page.site.name }}</a>
 <span id="room-name" class="room-name"># The chatroom</span>
+<button type="button" id="invite" class="leave" hidden>Invite</button>
 <button type="button" id="leave" class="leave" hidden>Leave</button>
 <span id="conn" class="conn" role="status">Connecting…</span>
 <button type="button" id="people-toggle" class="people-toggle" aria-controls="people" aria-expanded="false">Online <span id="online-count" class="count">0</span><span id="unread-total" class="count unread" hidden></span></button>
@@ -54,10 +55,28 @@
 <p id="profile-empty" class="hint" hidden></p>
 <p class="actions">
 <button type="button" id="profile-talk">Send a private message</button>
+<button type="button" id="profile-invite" class="quiet" hidden>Invite</button>
 <a id="profile-edit" class="button" href="{{ page.site.account }}" hidden>Edit your profile</a>
 </p>
 </dialog>
+<dialog id="invite-panel" class="profile" aria-labelledby="invite-title">
+<div class="profile-top">
+<h2 id="invite-title">Who can come in</h2>
+<button type="button" id="invite-close" class="quiet" aria-label="Close">Close</button>
+</div>
+<p id="invite-error" class="error" role="alert" hidden></p>
+<h3>Invited</h3>
+<ul id="invite-on" class="invite-list"></ul>
+<p id="invite-none" class="hint">Nobody yet.</p>
+<h3>In the chatroom now</h3>
+<ul id="invite-here" class="invite-list"></ul>
+<p class="hint">You can also invite someone from their profile: click their name.</p>
+</dialog>
 <aside id="people" class="people" aria-label="Conversations and who is online">
+<div id="invites-box" hidden>
+<h2>Invitations</h2>
+<ul id="invites" class="invite-list"></ul>
+</div>
 <h2>Rooms</h2>
 <ul id="room-list" class="convs"></ul>
 <button type="button" id="browse" class="browse">Browse rooms</button>

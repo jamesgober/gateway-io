@@ -2654,9 +2654,45 @@ mod tests {
             ))),
             "room_invite"
         );
+        // The invited see the room in their own list; the owner sees who is
+        // on it, and nobody else does.
+        let asked = bob.handle(r#"{"op":"rooms","invited":true}"#);
+        assert!(
+            asked.contains(&secret) && asked.contains(r#""invited":true"#),
+            "{asked}"
+        );
+        assert!(!asked.contains(&help), "{asked}");
+        assert!(
+            !ann.handle(r#"{"op":"rooms","invited":true}"#)
+                .contains(&secret)
+        );
+        let bob_id = format!("{:032x}", 3);
+        let info = ann.handle(&format!(r#"{{"op":"room","room":"{secret}"}}"#));
+        assert!(info.contains(&format!(r#""list":["{bob_id}"]"#)), "{info}");
         assert_eq!(
             op(&bob.handle(&format!(r#"{{"op":"enter","room":"{secret}"}}"#))),
             "room"
+        );
+        let theirs = bob.handle(&format!(r#"{{"op":"room","room":"{secret}"}}"#));
+        assert!(!theirs.contains(r#""list""#), "{theirs}");
+        // Anyone may take themselves off a list, and no one else.
+        let ed_off = ed.handle(&format!(
+            r#"{{"op":"room_uninvite","room":"{secret}","account":"{bob_id}"}}"#
+        ));
+        assert_eq!(code(&ed_off), "chat.not_a_member", "{ed_off}");
+        assert_eq!(
+            op(&bob.handle(&format!(
+                r#"{{"op":"room_uninvite","room":"{secret}","account":"{bob_id}"}}"#
+            ))),
+            "room_uninvite"
+        );
+        assert!(
+            !bob.handle(r#"{"op":"rooms","invited":true}"#)
+                .contains(&secret)
+        );
+        assert_eq!(
+            code(&bob.handle(&format!(r#"{{"op":"enter","room":"{secret}"}}"#))),
+            "chat.not_a_member"
         );
         // Rooms are not in the conversation list.
         assert_eq!(items(&ann.handle(r#"{"op":"conversations"}"#)), 0);

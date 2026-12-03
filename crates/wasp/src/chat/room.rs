@@ -371,8 +371,14 @@ fn room_json(id: &ConvId, r: &Room, people: usize, moderator: bool) -> String {
         .str("marks", if r.advanced { "advanced" } else { "basic" })
         .num("slow", r.slow_secs)
         .num("people", people as u64);
-    if moderator {
-        o.strs("words", r.words.iter().map(String::as_str)).end()
+    if !moderator {
+        return o.end();
+    }
+    let o = o.strs("words", r.words.iter().map(String::as_str));
+    // Who may come in: for the people who keep the list.
+    if r.access == RoomAccess::Private {
+        let on: Vec<String> = r.list.iter().map(|a| hex(*a)).collect();
+        o.strs("list", on.iter().map(String::as_str)).end()
     } else {
         o.end()
     }
@@ -847,6 +853,10 @@ impl ChatConn {
             .map(str::to_lowercase)
             .filter(|q| !q.trim().is_empty());
         let from = number_of(v, "after").unwrap_or(0) as usize;
+        // `invited`: the private rooms whose list has the caller instead.
+        let invited = v.get("invited").and_then(Value::as_bool) == Some(true);
+        let me = self.account;
+        let now = now_ms();
         let mut found: Vec<(usize, String, String)> = {
             let cache = chat.room_cache()?;
             let presence = lock(&chat.presence);
@@ -854,7 +864,16 @@ impl ChatConn {
                 .as_ref()
                 .map(|c| {
                     c.iter()
-                        .filter(|(_, r)| r.access == RoomAccess::Public && self.rank >= r.rank)
+                        .filter(|(_, r)| {
+                            if invited {
+                                r.access == RoomAccess::Private
+                                    && r.owner != me
+                                    && r.list.contains(&me)
+                                    && !r.bans.iter().any(|b| b.account == me && b.on(now))
+                            } else {
+                                r.access == RoomAccess::Public && self.rank >= r.rank
+                            }
+                        })
                         .filter(|(_, r)| category.is_none_or(|k| r.category == k))
                         .filter(|(_, r)| {
                             q.as_deref().is_none_or(|q| {
@@ -889,7 +908,10 @@ impl ChatConn {
             .map(|(_, _, item)| item)
             .collect();
         let next = from + page.len();
-        let o = Obj::new().str("op", "rooms").raw("items", &list(page));
+        let mut o = Obj::new().str("op", "rooms").raw("items", &list(page));
+        if invited {
+            o = o.raw("invited", "true");
+        }
         Ok(if next < total {
             o.num("more", next as u64).end()
         } else {
@@ -1661,7 +1683,8 @@ impl ChatConn {
         Ok(room_json(&id, &r, self.chat.people(&id), true))
     }
 
-    /// Puts `account` on a private room's list, or takes it off.
+    /// Puts `account` on a private room's list, or takes it off (its
+    /// owner or a moderator; anyone may take themselves off).
     fn room_list(&self, v: &Value, on: bool) -> Result<String, String> {
         let id = room_of(v).ok_or_else(bad_room)?;
         let target = super::account_of(v, "account").ok_or_else(|| {
@@ -1679,7 +1702,9 @@ impl ChatConn {
         }
         let cap = chat.settings.rooms.max_present;
         let (name, r) = self.change_room(&id, |r| {
-            if !(r.owner == me || r.moderators.contains(&me)) {
+            // Anyone may take themselves off a list (turning an invite down).
+            let own = !on && target == me;
+            if !(own || r.owner == me || r.moderators.contains(&me)) {
                 return Err(not_allowed());
             }
             if r.access != RoomAccess::Private {

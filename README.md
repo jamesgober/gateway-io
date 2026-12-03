@@ -583,12 +583,14 @@ A room is a place people walk into, and it's about who is in it right now. A con
 
 A room is `public` (listed in the directory, open to anyone signed in whose site role reaches the room's `role`, members by default), `unlisted` (the same, but entered by id and never listed) or `private` (entered only by the owner, its moderators and the accounts on its list). It's `persistent` (it keeps its messages, and people page back up to its `scroll`, while it keeps its last `keep`) or ephemeral (it keeps nothing, and `history` is empty). Who may make rooms is per role: `[chat.role.<role>] rooms` is `none`, `private` (private and unlisted rooms) or `public` (any). Members get `private` and editors and admins get `public` by default.
 
+In `themes/wchat`, the owner or a moderator of a private room has an Invite button over it. It lists who is invited, with Remove, and who is in the chatroom now, with Invite; a profile card offers "Invite to" the room on screen too. An invite shows up under Invitations, now or the next time the person connects, with Join and No thanks.
+
 | Send | Who | Answer |
 |---|---|---|
-| `{"op":"rooms","category":..,"q":..,"after":n}` | anyone | `{"op":"rooms","items":[{"id","name","topic","category","persistent","people"}],"more":n}`: the public rooms open to you, the busiest first, 50 a page; `q` searches the name and topic |
+| `{"op":"rooms","category":..,"q":..,"after":n}` | anyone | `{"op":"rooms","items":[{"id","name","topic","category","persistent","people"}],"more":n}`: the public rooms open to you, the busiest first, 50 a page; `q` searches the name and topic. With `"invited":true`, the private rooms whose list has you instead, and the answer says `"invited":true` |
 | `{"op":"categories"}` | anyone | `{"op":"categories","items":[{"name","rooms"}]}` |
 | `{"op":"create_room","name":..,"topic":..,"category":..,"access":"public","role":"member","persistent":true}` | by `rooms` | the room's record; it counts as a conversation started |
-| `{"op":"room","room":..}` | who may enter | `{"op":"room","id","name","topic","category","access","role","owner","moderators","persistent","scroll","keep","marks","slow","people"}`, with `words` for its moderators |
+| `{"op":"room","room":..}` | who may enter | `{"op":"room","id","name","topic","category","access","role","owner","moderators","persistent","scroll","keep","marks","slow","people"}`, with `words` for its moderators, and `list` (who may come in) for the owner and moderators of a private room |
 | `{"op":"enter","room":..}` / `exit` | who may enter | the room's record / `{"op":"exited"}` |
 | `{"op":"who","room":..,"after":n}` | someone in the room | `{"op":"who","items":[accounts],"more":n}`, 200 a page |
 | `{"op":"send","conversation":<room>,..}` | someone in the room | as for any conversation |
@@ -596,7 +598,7 @@ A room is `public` (listed in the directory, open to anyone signed in whose site
 | `{"op":"room_kick","room":..,"account":..,"minutes":5}` | moderators | out now, and back after `minutes` |
 | `{"op":"room_ban","room":..,"account":..,"minutes":n}` / `room_unban` | moderators | out, and kept out until it ends; `minutes` 0 (the default for mutes and bans) is until lifted |
 | `{"op":"room_role","room":..,"account":..,"role":"moderator"}` | the owner | the room's record; `member` takes it back |
-| `{"op":"room_invite","room":..,"account":..}` / `room_uninvite` | moderators of a private room | onto or off its list; the account gets `{"op":"room_invited"}` |
+| `{"op":"room_invite","room":..,"account":..}` / `room_uninvite` | moderators of a private room | onto or off its list; the account gets `{"op":"room_invited"}`. Anyone may take themselves off a list, which is how an invite is turned down |
 | `{"op":"room_settings","room":..,..}` | the owner: any of `name`, `category`, `access`, `role`, `persistent`, `scroll`, `keep`, `marks`; moderators too: `topic`, `slow`, `words` | the room's record |
 | `{"op":"delete_room","room":..}` | the owner, or a site admin (any room) | `{"op":"room_closed"}`, also pushed to everyone in it |
 | `{"op":"ban_account","account":..,"room":..}` | a site admin | `{"op":"account_banned"}`: the account is banned from the whole site, and its sessions, keys and connections end. Never another admin. `room`, when given, goes in the audit line |
