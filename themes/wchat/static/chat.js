@@ -1,6 +1,6 @@
 // The chatroom: one WebSocket to the messenger, one room the site keeps
-// (its name is the page's data-lobby, its owner the site itself), and
-// private messages with anyone in it. Everything a person wrote goes on the
+// (its name is the page's data-lobby, its owner the site itself), the rooms
+// people make, and private messages with anyone. Everything a person wrote goes on the
 // page as text, never as markup.
 'use strict';
 (function () {
@@ -23,8 +23,19 @@
   const scrim = $('scrim');
   const switches = [...document.querySelectorAll('.layout [data-layout]')];
   const convs = $('convs');
+  const roomList = $('room-list');
+  const noDms = $('no-dms');
   const title = $('room-name');
   const total = $('unread-total');
+  const leave = $('leave');
+  const dir = $('directory');
+  const dirList = $('dir-list');
+  const dirCats = $('dir-cats');
+  const dirMore = $('dir-more');
+  const dirQ = $('dir-q');
+  const make = $('make');
+  const makeCat = $('make-cat');
+  const makeError = $('make-error');
 
   const LOBBY = root.dataset.lobby;
   const SITE = '0'.repeat(32);
@@ -34,11 +45,17 @@
   const touch = window.matchMedia('(pointer: coarse)').matches;
 
   let ws = null;
+  let lobbyId = null;
   let me = '';
-  let room = null; // the chatroom, once entered
-  let view = null; // the conversation on screen: the chatroom or a private one
-  let roomUnread = 0;
+  let room = null; // the chatroom, once entered on this connection
+  let view = null; // the conversation on screen: a room or a private one
   const dms = new Map(); // conversation -> { other, unread, at, last }
+  const rooms = new Map(); // room -> { name, topic, unread, entered } (the chatroom first)
+  const presence = new Map(); // room -> Set of accounts in it
+  const ROOMS_KEY = 'chat.rooms';
+  let dirCat = '';
+  let dirAfter = null;
+  let dirOpen = false;
   let more = null; // where older messages start, or null at the start
   let loadingOlder = false;
   let retry = 0;
@@ -47,7 +64,6 @@
   let unseen = 0;
   const names = new Map(); // account -> name
   const asked = new Set();
-  const present = new Set();
   const shown = new Map(); // number -> li
   const pending = new Map(); // nonce -> { li, text, sent, conv }
   const early = new Map(); // number -> my message pushed before its `sent`
@@ -243,9 +259,11 @@
     start.hidden = more !== null;
   }
 
-  // Who is here.
+  // Who is here: in the room on screen, or the chatroom.
+  const shownRoom = () => (rooms.has(view) ? view : room);
   function drawPeople() {
     online.textContent = '';
+    const present = presence.get(shownRoom()) || new Set();
     const sorted = [...present].sort((a, b) => (a === me ? -1 : b === me ? 1 : nameOf(a).localeCompare(nameOf(b))));
     for (const a of sorted) {
       const li = document.createElement('li');
@@ -305,21 +323,26 @@
       c.textContent = unread > 99 ? '99+' : String(unread);
       b.appendChild(c);
     }
+    b.setAttribute('aria-label', (account ? nameOf(account) : label) + (unread ? ', ' + unread + ' unread' : ''));
     b.addEventListener('click', () => show(id));
     li.appendChild(b);
     return li;
   }
   function drawConvs() {
     convs.textContent = '';
-    if (room) convs.appendChild(convButton(room, '# ' + LOBBY, roomUnread));
-    const sorted = [...dms].sort((x, y) => y[1].at - x[1].at);
+    roomList.textContent = '';
     let sum = 0;
+    for (const [id, r] of rooms) {
+      roomList.appendChild(convButton(id, '# ' + r.name, r.unread));
+      sum += r.unread;
+    }
+    const sorted = [...dms].sort((x, y) => y[1].at - x[1].at);
     for (const [id, d] of sorted) {
       convs.appendChild(convButton(id, '', d.unread, d.other));
       sum += d.unread;
     }
+    noDms.hidden = dms.size > 0;
     // On a phone the list is in the drawer: the button says what's unread.
-    sum += roomUnread;
     total.hidden = sum === 0;
     total.textContent = sum > 99 ? '99+' : String(sum);
     total.title = sum === 1 ? '1 unread message' : sum + ' unread messages';
@@ -327,15 +350,30 @@
   // The heading, the start line and the box's hint say where you are.
   function heading() {
     const d = dms.get(view);
-    const label = d ? nameOf(d.other) : '# ' + LOBBY;
-    title.textContent = d ? '@ ' + label : label;
-    start.textContent = d ? 'This is the start of your conversation with ' + label + '.' : 'This is the start of the chatroom.';
-    text.placeholder = d ? 'Message ' + label : 'Message the chatroom';
-    document.title = (d ? label : LOBBY) + ' | ' + document.title.split(' | ').slice(-1)[0];
+    const r = rooms.get(view);
+    const site = document.title.split(' | ').slice(-1)[0];
+    if (d) {
+      const label = nameOf(d.other);
+      title.textContent = '@ ' + label;
+      title.title = '';
+      start.textContent = 'This is the start of your conversation with ' + label + '.';
+      text.placeholder = 'Message ' + label;
+      document.title = label + ' | ' + site;
+    } else {
+      const name = r ? r.name : LOBBY;
+      title.textContent = '# ' + name;
+      title.title = r && r.topic ? r.topic : '';
+      start.textContent = view === room || !r ? 'This is the start of the chatroom.' : 'This is the start of #' + name + '.';
+      text.placeholder = view === room || !r ? 'Message the chatroom' : 'Message #' + name;
+      document.title = name + ' | ' + site;
+    }
+    leave.hidden = !r || view === room;
+    drawPeople();
   }
   // Puts `id` on screen: its history from the server, read up to its end.
   function show(id) {
     drawer(false);
+    closeDirectory();
     if (!id || id === view) return;
     view = id;
     list.textContent = '';
@@ -346,7 +384,8 @@
     seen();
     older.hidden = true;
     start.hidden = true;
-    if (id === room) roomUnread = 0;
+    const r = rooms.get(id);
+    if (r) r.unread = 0;
     const d = dms.get(id);
     if (d) d.unread = 0;
     heading();
@@ -355,6 +394,142 @@
     for (const [nonce, p] of pending) if (p.conv === id && !p.sent && !p.li.classList.contains('failed')) push(nonce);
     if (!touch) text.focus();
   }
+  // Rooms you joined stay joined in this browser, and are entered again
+  // after a reconnect.
+  function saveRooms() {
+    const ids = [...rooms.keys()].filter((id) => id !== room);
+    try { localStorage.setItem(ROOMS_KEY, JSON.stringify(ids.slice(0, 20))); } catch (_) { /* private mode */ }
+  }
+  function savedRooms() {
+    try {
+      const v = JSON.parse(localStorage.getItem(ROOMS_KEY) || '[]');
+      return Array.isArray(v) ? v.filter((x) => typeof x === 'string' && /^[0-9a-f]{32}$/.test(x)) : [];
+    } catch (_) { return []; }
+  }
+  function joined(f) {
+    const r = rooms.get(f.id) || { unread: 0 };
+    r.name = f.name || r.name || 'room';
+    r.topic = f.topic || '';
+    r.entered = true;
+    rooms.set(f.id, r);
+    send({ op: 'who', room: f.id });
+  }
+  function gone(id, why) {
+    if (!rooms.has(id) || id === room) return;
+    rooms.delete(id);
+    presence.delete(id);
+    saveRooms();
+    if (view === id) {
+      view = null;
+      show(room);
+    }
+    drawConvs();
+    if (why) { say(why, 'wait'); setTimeout(() => { if (room) say('Live', 'ok'); }, 4000); }
+  }
+  leave.addEventListener('click', () => {
+    const id = view;
+    if (!rooms.has(id) || id === room) return;
+    send({ op: 'exit', room: id });
+    gone(id);
+  });
+
+  // The directory: public rooms by category, the busiest first.
+  function openDirectory() {
+    drawer(false);
+    dir.hidden = false;
+    dirOpen = true;
+    send({ op: 'categories' });
+    listRooms(false);
+    dirQ.focus();
+  }
+  function closeDirectory() {
+    dir.hidden = true;
+    dirOpen = false;
+  }
+  function listRooms(more) {
+    const f = { op: 'rooms' };
+    if (dirCat) f.category = dirCat;
+    if (dirQ.value.trim()) f.q = dirQ.value.trim();
+    if (more && dirAfter !== null) f.after = dirAfter;
+    if (!more) { dirList.textContent = ''; dirAfter = null; }
+    send(f);
+  }
+  function drawCategories(items) {
+    dirCats.textContent = '';
+    makeCat.textContent = '';
+    const chip = (value, label) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      b.setAttribute('aria-pressed', dirCat === value ? 'true' : 'false');
+      b.addEventListener('click', () => { dirCat = value; drawCategories(items); listRooms(false); });
+      dirCats.appendChild(b);
+    };
+    chip('', 'All');
+    for (const c of items) {
+      chip(c.name, c.name + (c.rooms ? ' (' + c.rooms + ')' : ''));
+      const o = document.createElement('option');
+      o.value = c.name;
+      o.textContent = c.name;
+      makeCat.appendChild(o);
+    }
+  }
+  function drawDirectory(f) {
+    for (const r of f.items || []) {
+      if (r.id === room) continue;
+      const li = document.createElement('li');
+      const about = document.createElement('div');
+      about.className = 'about';
+      const n = document.createElement('div');
+      n.className = 'name';
+      n.textContent = '# ' + r.name;
+      about.appendChild(n);
+      if (r.topic) {
+        const tp = document.createElement('div');
+        tp.className = 'topic';
+        tp.textContent = r.topic;
+        about.appendChild(tp);
+      }
+      const count = document.createElement('span');
+      count.className = 'people-n';
+      count.textContent = r.people === 1 ? '1 here' : (r.people || 0) + ' here';
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = rooms.has(r.id) ? 'Open' : 'Join';
+      b.addEventListener('click', () => {
+        if (rooms.has(r.id)) { show(r.id); return; }
+        wantView = r.id;
+        send({ op: 'enter', room: r.id });
+      });
+      li.append(about, count, b);
+      dirList.appendChild(li);
+    }
+    dirAfter = f.more === undefined ? null : f.more;
+    dirMore.hidden = dirAfter === null;
+    if (!dirList.children.length) {
+      const li = document.createElement('li');
+      li.className = 'empty';
+      li.textContent = 'No rooms here yet. Make one below.';
+      dirList.appendChild(li);
+    }
+  }
+  let wantView = null; // a room to show once it is entered
+  $('browse').addEventListener('click', openDirectory);
+  $('dir-close').addEventListener('click', closeDirectory);
+  dirMore.addEventListener('click', () => listRooms(true));
+  $('dir-search').addEventListener('submit', (e) => { e.preventDefault(); listRooms(false); });
+  make.addEventListener('submit', (e) => {
+    e.preventDefault();
+    makeError.hidden = true;
+    const name = $('make-name').value.trim();
+    if (!name) return;
+    const f = { op: 'create_room', name, topic: $('make-topic').value.trim(), access: $('make-access').value, persistent: true };
+    if (makeCat.value) f.category = makeCat.value;
+    making = true;
+    send(f);
+  });
+  let making = false;
+
   // Tells the server how far you've read a private conversation.
   function markRead() {
     const d = dms.get(view);
@@ -448,7 +623,7 @@
   }
   toggle.addEventListener('click', () => drawer(!people.classList.contains('open')));
   scrim.addEventListener('click', () => drawer(false));
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') drawer(false); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { drawer(false); closeDirectory(); } });
   document.addEventListener('visibilitychange', markRead);
 
   // The page is as tall as what is visible, so the box stays above an
@@ -482,6 +657,7 @@
     });
     ws.addEventListener('close', (e) => {
       room = null;
+      for (const r of rooms.values()) r.entered = false;
       for (const [nonce, p] of pending) if (p.sent) failed(nonce, 'Not sent.');
       if (e.code === 1008 || e.code === 4401 || e.code === 4403) {
         say('Signed out', 'bad');
@@ -524,23 +700,63 @@
         break;
       }
       case 'rooms': {
+        if (room) { if (dirOpen) drawDirectory(f); break; }
         const items = f.items || [];
         const r = items.find((x) => x.name === LOBBY && x.owner === SITE) || items.find((x) => x.name === LOBBY);
-        if (r) send({ op: 'enter', room: r.id });
-        else say('The chatroom is not open yet', 'bad');
+        if (r) { lobbyId = r.id; send({ op: 'enter', room: r.id }); } else say('The chatroom is not open yet', 'bad');
         break;
       }
-      case 'room':
-        room = f.id;
-        retry = 0;
-        say('Live', 'ok');
-        send({ op: 'who', room });
-        if (!view) view = room;
-        heading();
-        drawConvs();
-        send({ op: 'history', conversation: view, limit: PAGE });
-        for (const [nonce, p] of pending) if (!p.sent && !p.li.classList.contains('failed')) push(nonce);
+      case 'categories':
+        drawCategories(f.items || []);
         break;
+      case 'room': {
+        if (!f.id) break;
+        if (!room && f.id === lobbyId) {
+          // The chatroom: first in the list, then every room joined here.
+          room = f.id;
+          const old = new Map(rooms);
+          rooms.clear();
+          rooms.set(room, { name: LOBBY, topic: f.topic || '', unread: (old.get(room) || {}).unread || 0, entered: true });
+          for (const [id, r] of old) if (id !== room) rooms.set(id, r);
+          for (const id of savedRooms()) if (!rooms.has(id)) rooms.set(id, { name: 'room', topic: '', unread: 0, entered: false });
+          for (const [id, r] of rooms) if (id !== room && !r.entered) send({ op: 'enter', room: id });
+          // A room that won't take you back (closed, or you're kept out)
+          // leaves the list.
+          setTimeout(() => {
+            if (!room) return;
+            for (const [id, r] of [...rooms]) if (id !== room && !r.entered) gone(id);
+          }, 5000);
+          retry = 0;
+          say('Live', 'ok');
+          send({ op: 'who', room });
+          if (!view || (!rooms.has(view) && !dms.has(view))) view = room;
+          heading();
+          drawConvs();
+          send({ op: 'history', conversation: view, limit: PAGE });
+          for (const [nonce, p] of pending) if (!p.sent && !p.li.classList.contains('failed')) push(nonce);
+          break;
+        }
+        if (!room) break;
+        if (making) {
+          // Made: now go in.
+          making = false;
+          make.reset();
+          wantView = f.id;
+          send({ op: 'enter', room: f.id });
+          break;
+        }
+        joined(f);
+        saveRooms();
+        if (wantView === f.id) {
+          wantView = null;
+          show(f.id);
+        } else if (view === f.id) {
+          heading();
+          send({ op: 'history', conversation: f.id, limit: PAGE });
+        }
+        drawConvs();
+        break;
+      }
       case 'history': {
         if (f.conversation !== view) break;
         const firstLoad = shown.size === 0;
@@ -558,8 +774,8 @@
           // Somewhere else: counted, for the list.
           if (m.author === me) {
             if (dms.has(m.conversation)) known(m.conversation, undefined, undefined, m.at, m.number);
-          } else if (m.conversation === room) {
-            roomUnread += 1;
+          } else if (rooms.has(m.conversation)) {
+            rooms.get(m.conversation).unread += 1;
           } else if (!m.group) {
             const d = known(m.conversation, dms.has(m.conversation) ? undefined : m.author, undefined, m.at, m.number);
             d.unread += 1;
@@ -583,22 +799,24 @@
       case 'sent':
         confirmed(f.nonce, f.number);
         break;
-      case 'who':
-        if (f.room !== room) break;
-        present.clear();
-        (f.items || []).forEach((a) => present.add(a));
-        want([...present]);
+      case 'who': {
+        if (!rooms.has(f.room)) break;
+        const set = new Set(f.items || []);
+        presence.set(f.room, set);
+        want([...set]);
         drawPeople();
         break;
-      case 'entered':
-        if (f.room !== room) break;
-        present.add(f.account);
+      }
+      case 'entered': {
+        if (!rooms.has(f.room)) break;
+        if (!presence.has(f.room)) presence.set(f.room, new Set());
+        presence.get(f.room).add(f.account);
         want([f.account]);
         drawPeople();
         break;
+      }
       case 'exited':
-        if (f.room !== room) break;
-        present.delete(f.account);
+        if (presence.has(f.room)) presence.get(f.room).delete(f.account);
         drawPeople();
         break;
       case 'names':
@@ -606,6 +824,18 @@
         rename();
         break;
       case 'error':
+        if (making) {
+          making = false;
+          makeError.textContent = f.message || 'The room was not made.';
+          makeError.hidden = false;
+          break;
+        }
+        if (wantView) {
+          wantView = null;
+          say(f.message || 'You can’t go in there', 'wait');
+          setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
+          break;
+        }
         if (f.code === 'chat.cannot_write' && !f.nonce) {
           say('You can’t message them', 'wait');
           setTimeout(() => { if (room) say('Live', 'ok'); }, 3000);
@@ -627,8 +857,16 @@
         loadingOlder = false;
         break;
       case 'room_closed':
+      case 'room_left':
       case 'kicked':
       case 'banned':
+        if (f.account && f.account !== me) break; // a moderator's answer, not news for me
+        if (f.room && f.room !== room) {
+          gone(f.room, f.op === 'room_closed' ? 'That room was closed' : 'You are out of that room');
+          break;
+        }
+        say('You are out of the chatroom', 'bad');
+        break;
       case 'account_banned':
         say('You are out of the chatroom', 'bad');
         break;

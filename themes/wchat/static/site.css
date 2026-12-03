@@ -83,8 +83,8 @@ body.plain { min-height: 100vh; }
 .stack { display: grid; gap: 0.9rem; }
 .stack label { display: grid; gap: 0.3rem; font-weight: 600; }
 .stack small { font-weight: 400; color: var(--muted); }
-.stack input {
-  width: 100%; padding: 0.65em 0.75em; font-size: 16px;
+.stack input, .stack select, .dir-search input {
+  width: 100%; padding: 0.65em 0.75em; font-size: 16px; color: var(--text);
   background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
 }
 .error { color: var(--bad); }
@@ -178,6 +178,49 @@ body.room { overflow: hidden; overscroll-behavior: none; }
 .online button { padding-top: 0.25rem; padding-bottom: 0.25rem; }
 .online button .label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hint { margin: 0.5rem 0 0; font-size: 0.8rem; color: var(--muted); }
+.convs + .browse { margin: -0.75rem 0 1.25rem; }
+.browse {
+  padding: 0.25em 0.7em; font-size: 0.85rem; font-weight: 600;
+  background: transparent; color: var(--accent); border: 1px solid var(--line);
+}
+#no-dms { margin: -1rem 0 1.25rem; }
+.leave {
+  padding: 0.2em 0.6em; font-size: 0.8rem; font-weight: 600;
+  background: transparent; color: var(--muted); border: 1px solid var(--line);
+}
+
+/* The rooms directory, over the messages. */
+.directory {
+  position: absolute; inset: 0; z-index: 1; overflow-y: auto;
+  background: var(--panel); padding: 0.75rem max(1rem, env(safe-area-inset-left));
+}
+.directory[hidden] { display: none; }
+.dir-head { display: flex; align-items: center; justify-content: space-between; }
+.dir-head h2 { margin: 0; font-size: 1.1rem; }
+.dir-close { background: transparent; color: var(--text); border: 1px solid var(--line); font-size: 0.85rem; }
+.dir-search { display: flex; gap: 0.5rem; margin: 0.75rem 0; }
+.dir-search input { flex: 1; min-width: 0; }
+.dir-cats { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.75rem; }
+.dir-cats button {
+  padding: 0.2em 0.7em; font-size: 0.85rem; background: transparent;
+  color: var(--text); border: 1px solid var(--line); border-radius: 999px;
+}
+.dir-cats button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.dir-list { list-style: none; margin: 0; padding: 0; }
+.dir-list li {
+  display: flex; align-items: center; gap: 0.75rem; padding: 0.55rem 0;
+  border-bottom: 1px solid var(--line); min-width: 0;
+}
+.dir-list .about { flex: 1; min-width: 0; }
+.dir-list .name { font-weight: 700; overflow-wrap: anywhere; }
+.dir-list .topic { font-size: 0.85rem; color: var(--muted); overflow-wrap: anywhere; }
+.dir-list .people-n { font-size: 0.8rem; color: var(--muted); white-space: nowrap; }
+.dir-list button { font-size: 0.85rem; padding: 0.3em 0.8em; }
+.dir-list .empty { color: var(--muted); border: 0; }
+.dir-make { margin-top: 1rem; }
+.dir-make summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+.dir-make form { margin-top: 0.75rem; max-width: 28rem; }
+.dir-make .error { color: var(--bad); margin: 0; }
 .drawer-links { margin-top: 1.5rem; font-size: 0.9rem; }
 @media (min-width: 761px) { .drawer-links { display: none; } }
 .dot { flex: none; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--ok); }

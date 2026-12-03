@@ -13,12 +13,30 @@
 <header class="bar">
 <a class="brand" href="{{ page.site.home }}">{{ page.site.name }}</a>
 <span id="room-name" class="room-name"># The chatroom</span>
+<button type="button" id="leave" class="leave" hidden>Leave</button>
 <span id="conn" class="conn" role="status">Connecting…</span>
 <button type="button" id="people-toggle" class="people-toggle" aria-controls="people" aria-expanded="false">Online <span id="online-count" class="count">0</span><span id="unread-total" class="count unread" hidden></span></button>
 <a class="account-link" href="{{ page.site.account }}" title="Your account">Account</a>
 </header>
 <div class="body">
 <section class="talk">
+<section id="directory" class="directory" aria-label="Rooms" hidden>
+<div class="dir-head"><h2>Rooms</h2><button type="button" id="dir-close" class="dir-close">Close</button></div>
+<form id="dir-search" class="dir-search" role="search"><input id="dir-q" type="search" placeholder="Search rooms" aria-label="Search rooms" maxlength="80"><button type="submit">Search</button></form>
+<div id="dir-cats" class="dir-cats" role="group" aria-label="Categories"></div>
+<ul id="dir-list" class="dir-list"></ul>
+<button type="button" id="dir-more" class="older" hidden>More rooms</button>
+<details class="dir-make"><summary>Make a room</summary>
+<form id="make" class="stack">
+<label>Name <input id="make-name" required maxlength="60"></label>
+<label>Topic <input id="make-topic" maxlength="200"></label>
+<label>Category <select id="make-cat"></select></label>
+<label>Who can come in <select id="make-access"><option value="public">Anyone (listed here)</option><option value="private">Only people I invite</option></select></label>
+<p id="make-error" class="error" role="alert" hidden></p>
+<button type="submit">Make the room</button>
+</form>
+</details>
+</section>
 <div id="log" class="log">
 <button type="button" id="older" class="older" hidden>Show older messages</button>
 <p id="start" class="start" hidden>This is the start of the chatroom.</p>
@@ -27,8 +45,12 @@
 <button type="button" id="pill" class="pill" hidden>New messages</button>
 </section>
 <aside id="people" class="people" aria-label="Conversations and who is online">
-<h2>Conversations</h2>
+<h2>Rooms</h2>
+<ul id="room-list" class="convs"></ul>
+<button type="button" id="browse" class="browse">Browse rooms</button>
+<h2>Private messages</h2>
 <ul id="convs" class="convs"></ul>
+<p id="no-dms" class="hint">None yet.</p>
 <h2>Online <span id="online-count-2" class="count">0</span></h2>
 <ul id="online" class="online"></ul>
 <p class="hint">Click a name to message them.</p>
