@@ -456,7 +456,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -717,9 +717,9 @@ dependencies = [
 
 [[package]]
 name = "luminess"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92bad63136d25a4189d61c3d5f5ae37ade4408a528da63d41bc041b2e35e14d2"
+checksum = "e86083155628920e18059e2aafecf977cae8cd97e2035460049a71793c13eb29"
 dependencies = [
  "web-net",
 ]
@@ -770,7 +770,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1275,9 +1275,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wal-db"
-version = "1.4.0"
+version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7117ecc25dfff5b3866cbe2ad4fc7c7b4425ad70a8b645a89cdd6e9c2c8401b"
+checksum = "a88725280ccd178fd76f75a4847a02a5cdb0de5dd35283b5703852d26be9afc5"
 dependencies = [
  "error-forge",
  "loom",
@@ -1317,9 +1317,9 @@ dependencies = [
 
 [[package]]
 name = "web-net"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b21d84a23617181abeca236771b9c1904d169414d16e82fb93bc5282dff0b32c"
+checksum = "12a110eed58a260304c2e42027eadab701c2879596308cde7b1f06affeee3869"
 dependencies = [
  "compress-lib",
  "cookie-net",

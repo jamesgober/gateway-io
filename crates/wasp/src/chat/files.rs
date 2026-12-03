@@ -95,6 +95,56 @@ pub fn sniff(bytes: &[u8]) -> Option<(FileKind, &'static str)> {
     }
 }
 
+/// As [`sniff`], for the first bytes of a longer file (`whole` false): a
+/// character cut at the end is not counted against text.
+#[must_use]
+pub fn sniff_start(head: &[u8], whole: bool) -> Option<(FileKind, &'static str)> {
+    let head = match std::str::from_utf8(head) {
+        Err(e) if !whole && e.error_len().is_none() => &head[..e.valid_up_to()],
+        _ => head,
+    };
+    sniff(head)
+}
+
+/// How much of a file is read to check it on the way out.
+const HEAD: usize = 4096;
+
+/// A file on its way out: its record, whether it is a picture, and its
+/// bytes as a reader, so a large one never sits whole in memory.
+pub struct Download {
+    /// The file's record.
+    pub file: ChatFile,
+    /// A picture, shown in place; anything else is only downloaded.
+    pub image: bool,
+    /// The bytes, `file.size` of them.
+    pub body: Box<dyn std::io::Read + Send>,
+}
+
+impl std::fmt::Debug for Download {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Download")
+            .field("file", &self.file)
+            .field("image", &self.image)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Up to [`HEAD`] bytes from `r`: fewer only at its end.
+fn head_of(r: &mut dyn std::io::Read) -> std::io::Result<Vec<u8>> {
+    let mut head = vec![0u8; HEAD];
+    let mut got = 0;
+    while got < HEAD {
+        match r.read(&mut head[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    head.truncate(got);
+    Ok(head)
+}
+
 /// A file's name as kept: the last part of a path, without control
 /// characters, quotes or backslashes, at most [`NAME_MAX`] characters;
 /// `file` when nothing is left.
@@ -501,8 +551,9 @@ impl Chat {
         Ok(Some(bytes))
     }
 
-    /// File `id` with its bytes, when `account` may read where it was sent
-    /// and did not block who sent it; `None` otherwise, never saying which.
+    /// File `id` to send, when `account` may read where it was sent and
+    /// did not block who sent it; `None` otherwise, never saying which. A
+    /// file in the blob store is read from there as it is sent.
     ///
     /// # Errors
     ///
@@ -512,7 +563,7 @@ impl Chat {
         account: u128,
         perms: PermSet,
         id: u128,
-    ) -> Result<Option<(ChatFile, Vec<u8>)>, Refused> {
+    ) -> Result<Option<Download>, Refused> {
         let Some(file) = self.store.file(id).map_err(|_| Refused::Unavailable)? else {
             return Ok(None);
         };
@@ -525,14 +576,31 @@ impl Chat {
         if account != file.owner && self.blocks_of(account).contains(&file.owner) {
             return Ok(None);
         }
+        // Checked again on the way out: what is served starts as its type
+        // says (all of it, for a file read whole).
+        let fits = |kind: Option<(FileKind, &'static str)>| {
+            kind.filter(|(_, m)| *m == file.media.as_str())
+                .map(|(k, _)| k == FileKind::Image)
+        };
+        if let (Some(blob), Some(blobs)) = (file.blob, self.blobs.get()) {
+            let Some(mut rest) = blobs.open(&blob).map_err(|_| Refused::Unavailable)? else {
+                return Ok(None);
+            };
+            let head = head_of(&mut rest).map_err(|_| Refused::Unavailable)?;
+            let Some(image) = fits(sniff_start(&head, head.len() < HEAD)) else {
+                return Ok(None);
+            };
+            let body = Box::new(std::io::Read::chain(std::io::Cursor::new(head), rest));
+            return Ok(Some(Download { file, image, body }));
+        }
         let Some(bytes) = self.bytes_of(&file)? else {
             return Ok(None);
         };
-        // Checked again on the way out: what is served is what its type says.
-        if sniff(&bytes).map(|(_, m)| m) != Some(file.media.as_str()) {
+        let Some(image) = fits(sniff(&bytes)) else {
             return Ok(None);
-        }
-        Ok(Some((file, bytes)))
+        };
+        let body = Box::new(std::io::Cursor::new(bytes));
+        Ok(Some(Download { file, image, body }))
     }
 
     /// Refuses a body that names a file `author` did not upload to
@@ -596,6 +664,21 @@ fn blob_key(id: &BlobId) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_start_of_a_long_file_is_checked_without_its_end() {
+        // A character cut by the end of the head is still text.
+        let cut = "caf\u{e9}".as_bytes();
+        let cut = &cut[..cut.len() - 1];
+        assert_eq!(sniff_start(cut, false).map(|x| x.0), Some(FileKind::Text));
+        assert_eq!(sniff_start(cut, true), None, "the whole file ends badly");
+        // A bad byte in the middle is never text, cut or not.
+        assert_eq!(sniff_start(b"ab\xFFcd", false), None);
+        assert_eq!(
+            sniff_start(b"\x89PNG\r\n\x1a\n\xF0", false).map(|x| x.1),
+            Some("image/png")
+        );
+    }
 
     #[test]
     fn files_are_known_by_their_bytes() {
