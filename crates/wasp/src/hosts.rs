@@ -61,6 +61,9 @@ pub struct HostProfile {
     /// Anyone may make an account at `/register` (a realm of its own
     /// only).
     pub register: bool,
+    /// How sign-up is held back (`register_verify`, `register_per_address`,
+    /// `register_per_hour`).
+    pub signup: crate::site::SignupRules,
     /// The public room the site keeps for everyone
     /// (`[host.<name>.chat] lobby`).
     pub lobby: Option<String>,
@@ -82,8 +85,22 @@ pub struct HostProfiles {
 }
 
 const PROFILE_KEYS: &[&str] = &[
-    "account", "admin", "api", "chat", "content", "errors", "hosts", "log_rule", "name", "realm",
-    "register", "seeds", "theme",
+    "account",
+    "admin",
+    "api",
+    "chat",
+    "content",
+    "errors",
+    "hosts",
+    "log_rule",
+    "name",
+    "realm",
+    "register",
+    "register_per_address",
+    "register_per_hour",
+    "register_verify",
+    "seeds",
+    "theme",
 ];
 
 /// The keys of a profile's `[host.<name>.api]` (the budget is the
@@ -93,6 +110,62 @@ const PROFILE_API_KEYS: &[&str] = &["enabled", "prefix"];
 /// The keys of a profile's `[host.<name>.chat]` (the limits are the
 /// process's, in `[chat]`).
 const PROFILE_CHAT_KEYS: &[&str] = &["enabled", "lobby", "path"];
+
+/// `[host.<name>] register_verify` (`email` by default when the server has
+/// mail, else `none`), `register_per_address` and `register_per_hour`, for
+/// a site with sign-up on.
+fn signup_rules(
+    config: &Config,
+    at: &str,
+    register: bool,
+) -> Result<crate::site::SignupRules, String> {
+    use crate::site::{SignupRules, Verify};
+    let e = |e: wasp_core::suite::Error| e.to_string();
+    let verify: Option<String> = config.get(&format!("{at}.register_verify")).map_err(e)?;
+    let per_address: Option<u64> = config
+        .get(&format!("{at}.register_per_address"))
+        .map_err(e)?;
+    let per_hour: Option<u64> = config.get(&format!("{at}.register_per_hour")).map_err(e)?;
+    if !register && (verify.is_some() || per_address.is_some() || per_hour.is_some()) {
+        return Err(format!(
+            "{at}.register_verify, register_per_address and register_per_hour are for a site with {at}.register = true"
+        ));
+    }
+    let mail = config
+        .get::<String>("mail.from")
+        .map_err(e)?
+        .is_some_and(|f| !f.trim().is_empty());
+    let verify = match verify.as_deref().map(str::trim) {
+        None if mail => Verify::Email,
+        None | Some("none") => Verify::None,
+        Some("email") if mail => Verify::Email,
+        Some("email") => {
+            return Err(format!(
+                "{at}.register_verify = \"email\" sends a link, and this server has no mail: set [mail] from, or use \"admin\""
+            ));
+        }
+        Some("admin") => Verify::Admin,
+        Some(other) => {
+            return Err(format!(
+                "{at}.register_verify is `email`, `admin` or `none`, not `{other}`"
+            ));
+        }
+    };
+    let d = SignupRules::default();
+    let per_address = per_address.unwrap_or(u64::from(d.per_address));
+    let per_hour = per_hour.unwrap_or(u64::from(d.per_hour));
+    if !(1..=1000).contains(&per_address) {
+        return Err(format!("{at}.register_per_address is 1 to 1000"));
+    }
+    if !(1..=100_000).contains(&per_hour) {
+        return Err(format!("{at}.register_per_hour is 1 to 100000"));
+    }
+    Ok(SignupRules {
+        verify,
+        per_address: u32::try_from(per_address).unwrap_or(d.per_address),
+        per_hour: u32::try_from(per_hour).unwrap_or(d.per_hour),
+    })
+}
 
 /// The longest lobby name: a room's name (`chat::room::NAME_MAX`).
 const LOBBY_MAX: usize = 60;
@@ -241,6 +314,7 @@ impl HostProfiles {
                     "{at}.register opens sign-up to anyone: it is for a realm of its own, not the shared one"
                 ));
             }
+            let signup = signup_rules(config, &at, register)?;
             let lobby: Option<String> = config.get(&format!("{at}.chat.lobby")).map_err(e)?;
             if let Some(l) = &lobby
                 && (l.trim().is_empty()
@@ -277,6 +351,7 @@ impl HostProfiles {
                 realm,
                 admin,
                 register,
+                signup,
                 lobby,
                 profile,
                 seeds: config.get(&format!("{at}.seeds")).map_err(e)?,
@@ -495,5 +570,52 @@ mod tests {
             .expect("ok")
             .expect("profiles");
         assert_eq!(d.pick("anything.org"), Some(0), "the default");
+    }
+
+    #[test]
+    fn sign_up_holds_by_email_with_mail_and_its_limits_are_checked() {
+        use crate::site::Verify;
+        let site = "[host.a]\nhosts = [\"x.com\"]\nrealm = \"own\"\nregister = true\n";
+        let rules = |extra: &str| {
+            profiles(&format!("{site}{extra}")).map(|p| p.expect("profiles").profiles[0].signup)
+        };
+        let plain = rules("").expect("ok");
+        assert_eq!(
+            (plain.verify, plain.per_address, plain.per_hour),
+            (Verify::None, 5, 60)
+        );
+        let mail = "[mail]\nfrom = \"x <no-reply@x.com>\"\n";
+        assert_eq!(
+            profiles(&format!("{mail}{site}"))
+                .expect("ok")
+                .expect("p")
+                .profiles[0]
+                .signup
+                .verify,
+            Verify::Email,
+            "with mail, email by default"
+        );
+        let r = rules(
+            "register_verify = \"admin\"\nregister_per_address = 2\nregister_per_hour = 500\n",
+        )
+        .expect("ok");
+        assert_eq!(
+            (r.verify, r.per_address, r.per_hour),
+            (Verify::Admin, 2, 500)
+        );
+        for (extra, says) in [
+            ("register_verify = \"email\"\n", "no mail"),
+            ("register_verify = \"maybe\"\n", "not `maybe`"),
+            ("register_per_address = 0\n", "1 to 1000"),
+            ("register_per_hour = 100001\n", "1 to 100000"),
+        ] {
+            let e = rules(extra).expect_err(extra);
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+        let e = profiles(
+            "[host.a]\nhosts = [\"x.com\"]\nrealm = \"own\"\nregister_verify = \"admin\"\n",
+        )
+        .expect_err("no sign-up");
+        assert!(e.contains("register = true"), "{e}");
     }
 }

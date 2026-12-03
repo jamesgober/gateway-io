@@ -48,7 +48,7 @@ fn main() -> ExitCode {
         && wasp_core::suite::sys::process::is_elevated().unwrap_or(false)
     {
         let owner = owner_of_this_install();
-        eprintln!(
+        wasp::errln!(
             "wasp: not starting as root. Run it as {owner} (for example `runuser -u {owner} -- ./wasp ...`), or pass --allow-root if you mean it."
         );
         return ExitCode::from(REFUSED);
@@ -61,16 +61,16 @@ fn main() -> ExitCode {
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("restore") {
         let (Some(from), Some(into)) = (args.get(1), args.get(2)) else {
-            eprintln!("usage: wasp restore <backup folder> <new data folder>");
+            wasp::errln!("usage: wasp restore <backup folder> <new data folder>");
             return ExitCode::from(64);
         };
         return match wasp::backup::restore(std::path::Path::new(from), std::path::Path::new(into)) {
             Ok(done) => {
-                println!("{done}");
+                wasp::outln!("{done}");
                 ExitCode::SUCCESS
             }
             Err(reason) => {
-                eprintln!("restore refused: {reason}");
+                wasp::errln!("restore refused: {reason}");
                 ExitCode::from(REFUSED)
             }
         };
@@ -83,11 +83,11 @@ fn main() -> ExitCode {
     {
         let done = |r: Result<String, String>| match r {
             Ok(said) => {
-                println!("{said}");
+                wasp::outln!("{said}");
                 ExitCode::SUCCESS
             }
             Err(why) => {
-                eprintln!("{why}");
+                wasp::errln!("{why}");
                 ExitCode::from(REFUSED)
             }
         };
@@ -115,11 +115,11 @@ fn main() -> ExitCode {
             .and_then(|config| wasp::check_config(&config));
         return match checked {
             Ok(()) => {
-                println!("{path}: ok");
+                wasp::outln!("{path}: ok");
                 ExitCode::SUCCESS
             }
             Err(why) => {
-                eprintln!("{path}: {why}");
+                wasp::errln!("{path}: {why}");
                 ExitCode::from(REFUSED)
             }
         };
@@ -139,7 +139,7 @@ fn main() -> ExitCode {
             commands.push("app");
         }
         if !commands.contains(&first.as_str()) {
-            eprintln!(
+            wasp::errln!(
                 "wasp: no command `{first}` in this build; it has: {}. With no command, wasp starts the site.",
                 commands.join(", ")
             );
@@ -165,7 +165,7 @@ fn main() -> ExitCode {
     // `wasp import <folder>`: content into the store, then exit.
     if args.first().map(String::as_str) == Some("import") {
         let Some(from) = args.get(1) else {
-            eprintln!("usage: wasp import <folder with posts/ and pages/>");
+            wasp::errln!("usage: wasp import <folder with posts/ and pages/>");
             return ExitCode::from(64);
         };
         let data = boot.foundation().paths().data().to_path_buf();
@@ -176,12 +176,12 @@ fn main() -> ExitCode {
         ) {
             Ok(report) => {
                 for slug in &report.saved {
-                    println!("saved    {slug}");
+                    wasp::outln!("saved    {slug}");
                 }
                 for (file, why) in &report.refused {
-                    println!("refused  {file}: {why}");
+                    wasp::outln!("refused  {file}: {why}");
                 }
-                println!(
+                wasp::outln!(
                     "{} saved, {} refused",
                     report.saved.len(),
                     report.refused.len()
@@ -193,7 +193,7 @@ fn main() -> ExitCode {
                 }
             }
             Err(reason) => {
-                eprintln!("import refused: {reason}");
+                wasp::errln!("import refused: {reason}");
                 ExitCode::from(78)
             }
         };
@@ -206,13 +206,13 @@ fn main() -> ExitCode {
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("password") {
         let Some(account) = args.get(1) else {
-            eprintln!("usage: wasp password <account email> [realm]");
+            wasp::errln!("usage: wasp password <account email> [realm]");
             return ExitCode::from(64);
         };
         let password = match new_password() {
             Ok(p) => p,
             Err(why) => {
-                eprintln!("password not set: {why}");
+                wasp::errln!("password not set: {why}");
                 return ExitCode::from(64);
             }
         };
@@ -245,19 +245,19 @@ fn main() -> ExitCode {
                     account,
                     "",
                 );
-                println!("password set for {account}: every session it had is signed out");
+                wasp::outln!("password set for {account}: every session it had is signed out");
                 ExitCode::SUCCESS
             }
             Err(why) => {
-                eprintln!("password not set: {why}");
+                wasp::errln!("password not set: {why}");
                 ExitCode::from(REFUSED)
             }
         };
     }
 
-    // `wasp account add <email> [name] [realm]` and `wasp account remove
-    // <email> [realm]`: on a running site, through its admin socket. The
-    // password is read as `wasp password` reads it.
+    // `wasp account add <email> [name] [realm] [level]` and `wasp account
+    // remove <email> [realm]`: on a running site, through its admin socket.
+    // The password is read as `wasp password` reads it.
     #[cfg(all(unix, feature = "store-nex"))]
     if args.first().map(String::as_str) == Some("account")
         && matches!(
@@ -272,13 +272,13 @@ fn main() -> ExitCode {
             if let Some(done) = ask_running(&boot.foundation().config(), &request, "no list") {
                 return done;
             }
-            eprintln!("no list: no running site answered on its admin socket");
+            wasp::errln!("no list: no running site answered on its admin socket");
             return ExitCode::from(REFUSED);
         }
         let adding = args.get(1).map(String::as_str) == Some("add");
         let Some(account) = args.get(2) else {
-            eprintln!(
-                "usage: wasp account add <email> [name] [realm], wasp account remove <email> [realm], or wasp account list <text> [realm]"
+            wasp::errln!(
+                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], or wasp account list <text> [realm]"
             );
             return ExitCode::from(64);
         };
@@ -286,15 +286,16 @@ fn main() -> ExitCode {
             let password = match new_password() {
                 Ok(p) => p,
                 Err(why) => {
-                    eprintln!("account not made: {why}");
+                    wasp::errln!("account not made: {why}");
                     return ExitCode::from(64);
                 }
             };
             let name = args.get(3).map_or("", String::as_str);
             let realm = args.get(4).map(String::as_str);
+            let level = args.get(5).map(String::as_str);
             (
                 "account not made",
-                wasp::admin_socket::add_request(account, name, None, realm, &password),
+                wasp::admin_socket::add_request(account, name, level, realm, &password),
             )
         } else {
             let realm = args.get(3).map(String::as_str);
@@ -306,7 +307,7 @@ fn main() -> ExitCode {
         if let Some(done) = ask_running(&boot.foundation().config(), &request, refused) {
             return done;
         }
-        eprintln!(
+        wasp::errln!(
             "{refused}: no running site answered on its admin socket; start the site, or use the admin page"
         );
         return ExitCode::from(REFUSED);
@@ -319,8 +320,8 @@ fn main() -> ExitCode {
         let (Some("email"), Some(account), Some(new)) =
             (args.get(1).map(String::as_str), args.get(2), args.get(3))
         else {
-            eprintln!(
-                "usage: wasp account email <account email> <new email> [realm], wasp account add <email> [name] [realm], wasp account remove <email> [realm], or wasp account list <text> [realm]"
+            wasp::errln!(
+                "usage: wasp account email <account email> <new email> [realm], wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], or wasp account list <text> [realm]"
             );
             return ExitCode::from(64);
         };
@@ -344,11 +345,11 @@ fn main() -> ExitCode {
                     new,
                     account,
                 );
-                println!("{done}");
+                wasp::outln!("{done}");
                 ExitCode::SUCCESS
             }
             Err(why) => {
-                eprintln!("email not changed: {why}");
+                wasp::errln!("email not changed: {why}");
                 ExitCode::from(REFUSED)
             }
         };
@@ -377,6 +378,9 @@ fn main() -> ExitCode {
             notice = notice.as_str()
         );
     }
+    // Why this run started (for /admin/status), from what the last one
+    // left in the data folder.
+    wasp::status::began(&data);
     // Kept to close the database after the stop, once everything else let
     // go of it.
     #[cfg(feature = "store-nex")]
@@ -427,6 +431,7 @@ fn main() -> ExitCode {
         .large_bodies
         .iter()
         .fold(gateway, |g, (path, max)| g.large_body(path, *max));
+    wasp::status::watch(gateway.server_time());
     if let Err(error) = boot.start(gateway) {
         return failed(boot.foundation(), &error);
     }
@@ -443,6 +448,7 @@ fn main() -> ExitCode {
     // Parked until a stop signal; then the shutdown order runs in reverse of
     // the start order: gateway, core, members, kernel.
     let code = system.run();
+    wasp::status::stopped();
     #[cfg(feature = "store-nex")]
     if let Some(nex) = nex {
         close_database(nex);
@@ -455,8 +461,8 @@ fn main() -> ExitCode {
 #[cfg(feature = "store-nex")]
 fn close_database(nex: wasp::nex::NexDb) {
     match nex.close(std::time::Duration::from_secs(5)) {
-        Ok(()) => eprintln!("wasp: the database closed cleanly"),
-        Err(held) => eprintln!(
+        Ok(()) => wasp::errln!("wasp: the database closed cleanly"),
+        Err(held) => wasp::errln!(
             "wasp: the database did not close: {held} handle(s) still held after the stop; the next start replays its log"
         ),
     }
@@ -478,7 +484,7 @@ fn keep_audit(
     if let Err(why) =
         wasp::events::append_audit(&file, realm, "command line", action, account, detail)
     {
-        eprintln!("wasp: the audit line was not kept: {why}");
+        wasp::errln!("wasp: the audit line was not kept: {why}");
     }
 }
 
@@ -526,10 +532,10 @@ fn ask_running(
     let path = wasp::admin_socket::path(config).ok()??;
     let (ok, message) = wasp::admin_socket::ask(&path, request)?;
     if ok {
-        println!("{message}");
+        wasp::outln!("{message}");
         Some(ExitCode::SUCCESS)
     } else {
-        eprintln!("{refused}: {message}");
+        wasp::errln!("{refused}: {message}");
         Some(ExitCode::from(REFUSED))
     }
 }
@@ -596,13 +602,13 @@ fn say_how_to_fix_a_folder(error: &wasp_core::suite::Error) {
                 use std::os::unix::fs::PermissionsExt;
                 if let Ok(meta) = std::fs::metadata(path) {
                     let mode = meta.permissions().mode() & 0o777;
-                    eprintln!(
+                    wasp::errln!(
                         "wasp: {shown} can be reached by other users (mode {mode:o}); run: chmod 700 {shown}"
                     );
                     return;
                 }
             }
-            eprintln!(
+            wasp::errln!(
                 "wasp: {shown} can be reached by other users; make it private to this account"
             );
             return;

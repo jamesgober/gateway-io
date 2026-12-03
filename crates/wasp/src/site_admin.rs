@@ -247,7 +247,57 @@ fn files_page(s: &Accounts, chat: &Chat, cx: &mut NexCx<'_>, user: UserId) -> we
     cx.render_named("admin/files", &s.pages.security_page("Files", view))
 }
 
-/// The audit log route, on every site with accounts.
+/// `/admin/status`: this site's people online and the process's numbers.
+/// It reloads itself every ten seconds.
+fn status_page(s: &Accounts, cx: &mut NexCx<'_>, user: UserId) -> web_net::Result {
+    guard(cx);
+    cx.set_header("refresh", "10");
+    let mut view = crate::theme::Security {
+        ..s.view(cx, user)?
+    };
+    if let Some(chat) = &s.chat {
+        let (people, conns) = chat.online_now();
+        view.status_online = format!(
+            "{people} {} with the chat open ({conns} {})",
+            if people == 1 { "person" } else { "people" },
+            if conns == 1 {
+                "connection"
+            } else {
+                "connections"
+            }
+        );
+    }
+    if let Some(n) = crate::status::snapshot() {
+        view.status_on = true;
+        view.status_requests = n.per_minute.map_or_else(
+            || "measuring: a minute of readings is not in yet".to_owned(),
+            |r| format!("{r} a minute"),
+        );
+        view.status_served = match (n.total, n.times) {
+            (Some(t), Some((p50, p99))) => format!(
+                "{t} since it started; typically {} ms, the slowest 1% over {} ms",
+                p50.as_millis().max(1),
+                p99.as_millis().max(1)
+            ),
+            (Some(t), None) => format!("{t} since it started"),
+            _ => "not yet".to_owned(),
+        };
+        view.status_memory = match (n.memory, n.peak) {
+            (Some(m), Some(p)) => format!("{} now, {} at most", bytes(m), bytes(p)),
+            (Some(m), None) => bytes(m),
+            _ => "the system does not say".to_owned(),
+        };
+        view.status_uptime = format!(
+            "{} (since {})",
+            crate::status::words(n.uptime),
+            crate::site_account::when(n.started)
+        );
+        view.status_restart = n.last_start;
+    }
+    cx.render_named("admin/status", &s.pages.security_page("Status", view))
+}
+
+/// The audit log and status routes, on every site with accounts.
 pub(crate) fn audit_routes(acc: &Accounts) -> Vec<NexRoute> {
     let s = acc.clone();
     let audit: NexRoute = get("/admin/audit", move |cx: &mut NexCx<'_>| {
@@ -257,7 +307,15 @@ pub(crate) fn audit_routes(acc: &Accounts) -> Vec<NexRoute> {
     .allow(ADMINING)
     .template("admin/audit")
     .name("admin-audit");
-    vec![audit]
+    let s = acc.clone();
+    let status: NexRoute = get("/admin/status", move |cx: &mut NexCx<'_>| {
+        let user = me(cx)?;
+        status_page(&s, cx, user)
+    })
+    .allow(ADMINING)
+    .template("admin/status")
+    .name("admin-status");
+    vec![audit, status]
 }
 
 /// The report a form names.

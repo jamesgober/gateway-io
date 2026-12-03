@@ -1264,7 +1264,7 @@ mod unix {
             match done {
                 Ok(how) => Ok(how),
                 Err(why) => {
-                    eprintln!("failed    {why}; putting it back as it was");
+                    crate::errln!("failed    {why}; putting it back as it was");
                     match undo().and_then(|()| host::restart(&self.dir, self.service.as_deref())) {
                         Ok(_) => {
                             let failing = host::check_sites(names, listen.as_deref(), WAIT);
@@ -1338,7 +1338,7 @@ mod unix {
                 Version::wasp()
             ));
         }
-        println!(
+        crate::outln!(
             "checked   {} {}: signed by {}, {} files match",
             b.manifest.name,
             b.manifest.version,
@@ -1451,7 +1451,7 @@ mod unix {
         );
         let new_text = put_block(&text, &profile, Some(&block))?;
         let new_config = check_text(&new_text)?;
-        println!(
+        crate::outln!(
             "checked   wasp.conf with [host.{profile}] for {}",
             a.hosts.join(", ")
         );
@@ -1459,7 +1459,7 @@ mod unix {
         let staged = s.stage(&profile, &b)?;
         fs::rename(&staged, &folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         s.write_conf(&new_text)?;
-        println!(
+        crate::outln!(
             "put in    {} and [host.{profile}] in wasp.conf",
             folder.display()
         );
@@ -1470,7 +1470,7 @@ mod unix {
             s.write_conf(&old_text)?;
             host::remove(&folder)
         })?;
-        println!("restarted {how}; {} answer", names.join(", "));
+        crate::outln!("restarted {how}; {} answer", names.join(", "));
         let mut said = format!(
             "{} {} installed as [host.{profile}] on {}",
             b.manifest.name,
@@ -1616,7 +1616,7 @@ mod unix {
         let block = render_block(&profile, &app, b.manifest.version, &installer, &settings);
         let new_text = put_block(&s.text, &profile, Some(&block))?;
         check_text(&new_text)?;
-        println!(
+        crate::outln!(
             "checked   wasp.conf for {app} {}; changed values kept",
             b.manifest.version
         );
@@ -1627,7 +1627,7 @@ mod unix {
         fs::rename(&folder, &previous).map_err(|e| format!("{}: {e}", folder.display()))?;
         fs::rename(&staged, &folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         s.write_conf(&new_text)?;
-        println!(
+        crate::outln!(
             "put in    {app} {} (the previous in {})",
             b.manifest.version,
             previous.display()

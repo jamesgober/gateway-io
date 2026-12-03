@@ -508,6 +508,55 @@ impl Attempts {
         entry.1 = entry.1.saturating_add(1);
         entry.1 <= limit
     }
+
+    /// How long until `client`'s count starts again, for `Retry-After`.
+    pub(crate) fn wait(
+        &self,
+        client: std::net::IpAddr,
+        now: std::time::Instant,
+        window: std::time::Duration,
+    ) -> std::time::Duration {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&client)
+            .map_or(std::time::Duration::ZERO, |(since, _)| {
+                window.saturating_sub(now.duration_since(*since))
+            })
+    }
+}
+
+/// A pace for a whole site: `per_hour` at most an hour, taken evenly once a
+/// burst of that many is spent, so a wave of sign-ups slows to a trickle
+/// instead of shutting the door for an hour.
+#[derive(Debug, Default)]
+pub(crate) struct Pace(std::sync::Mutex<Option<(std::time::Instant, f64)>>);
+
+impl Pace {
+    /// Takes one: `Err` with how long until the next one when there is
+    /// none left.
+    pub(crate) fn take(
+        &self,
+        now: std::time::Instant,
+        per_hour: u32,
+    ) -> Result<(), std::time::Duration> {
+        let full = f64::from(per_hour.max(1));
+        let per_sec = full / 3600.0;
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (at, tokens) = state.get_or_insert((now, full));
+        let have = (*tokens + now.duration_since(*at).as_secs_f64() * per_sec).min(full);
+        *at = now;
+        if have >= 1.0 {
+            *tokens = have - 1.0;
+            Ok(())
+        } else {
+            *tokens = have;
+            Err(std::time::Duration::from_secs_f64((1.0 - have) / per_sec))
+        }
+    }
 }
 
 /// A slot for hashing one password, given back when dropped.
@@ -578,9 +627,14 @@ pub fn build(
 
     let p = pages.clone();
     let a = auth.clone();
+    let verify = settings.signup.verify;
     let account: NexRoute = get("/account", move |cx: &mut NexCx<'_>| {
         let notice = if cx.query("saved")?.is_some() {
             "Your profile is saved."
+        } else if cx.query("confirmed")?.is_some() {
+            "Your email is confirmed. You can post now."
+        } else if cx.query("sent")?.is_some() {
+            "A new link is on its way to your email. It works for two days."
         } else if let Some(p) = cx.query("picture")? {
             if p == "0" {
                 "Your picture is taken away."
@@ -590,7 +644,7 @@ pub fn build(
         } else {
             ""
         };
-        crate::site_profile::account_page(&p, &a, cx, None, "", notice)
+        crate::site_profile::account_page(&p, &a, verify, cx, None, "", notice)
     })
     .allow(MEMBER_PAGE)
     .template("account")
@@ -652,7 +706,15 @@ pub fn build(
             let notice = if !error.is_empty() {
                 ""
             } else if cx.query("registered")?.is_some() {
-                "If that email was new here, your account is ready: sign in below."
+                match cx.query("confirm")?.as_deref() {
+                    Some("email") => {
+                        "If that email was new here, your account is made and a link to confirm it is on its way. Sign in below: you can read now, and post once you follow the link."
+                    }
+                    Some("admin") => {
+                        "If that email was new here, your account is made. Sign in below: you can read now, and post once an administrator approves it."
+                    }
+                    _ => "If that email was new here, your account is ready: sign in below.",
+                }
             } else if cx.query("reset")?.is_some() {
                 "Your password is changed. Sign in with the new one."
             } else {
@@ -685,6 +747,9 @@ pub fn build(
         spent: Arc::default(),
         api: settings.api.enabled,
         register: settings.register,
+        signup: settings.signup,
+        busy_logged: Arc::default(),
+        pace: Arc::default(),
         signups: Arc::new(Attempts::default()),
         resets: Arc::new(Attempts::default()),
         pictures: Arc::new(Attempts::default()),

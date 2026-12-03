@@ -22,6 +22,10 @@
 </header>
 <div class="body">
 <section class="talk">
+<div id="room-info" class="room-info" hidden>
+<span id="room-topic" class="room-topic"></span>
+<button type="button" id="room-open" class="room-open" aria-controls="room-panel" aria-expanded="false">About and pinned <span id="pin-count" class="count" hidden>0</span></button>
+</div>
 <section id="directory" class="directory" aria-label="Rooms" hidden>
 <div class="dir-head"><h2>Rooms</h2><button type="button" id="dir-close" class="dir-close">Close</button></div>
 <form id="dir-search" class="dir-search" role="search"><input id="dir-q" type="search" placeholder="Search rooms" aria-label="Search rooms" maxlength="80"><button type="submit">Search</button></form>
@@ -32,6 +36,7 @@
 <form id="make" class="stack">
 <label>Name <input id="make-name" required maxlength="60"></label>
 <label>Topic <input id="make-topic" maxlength="200"></label>
+<label>About <small>What the room is for, its rules. You can leave this empty.</small> <textarea id="make-about" rows="3" maxlength="1000"></textarea></label>
 <label>Category <select id="make-cat"></select></label>
 <label>Who can come in <select id="make-access"><option value="public">Anyone (listed here)</option><option value="private">Only people I invite</option></select></label>
 <p id="make-error" class="error" role="alert" hidden></p>
@@ -46,12 +51,26 @@
 <p id="find-note" class="hint" role="status"></p>
 <ul id="find-list" class="dir-list found"></ul>
 </section>
+<section id="room-panel" class="directory" aria-labelledby="room-panel-name" hidden>
+<div class="dir-head"><h2 id="room-panel-name">About</h2><span class="dir-buttons"><button type="button" id="room-edit-open" class="dir-close" hidden>Edit</button><button type="button" id="room-panel-close" class="dir-close">Close</button></span></div>
+<p id="room-about" class="room-about"></p>
+<form id="room-edit" class="stack room-edit" hidden>
+<label>Topic <input id="edit-topic" maxlength="200"></label>
+<label>About <textarea id="edit-about" rows="5" maxlength="1000"></textarea></label>
+<p id="edit-error" class="error" role="alert" hidden></p>
+<p class="actions"><button type="submit">Save</button> <button type="button" id="edit-cancel" class="quiet">Cancel</button></p>
+</form>
+<h3 id="pins-head">Pinned</h3>
+<p id="pins-none" class="hint" hidden>Nothing is pinned here yet.</p>
+<ol id="pins-list" class="messages pins"></ol>
+</section>
 <div id="log" class="log">
 <button type="button" id="older" class="older" hidden>Show older messages</button>
 <p id="start" class="start" hidden>This is the start of the chatroom.</p>
 <ol id="messages" class="messages" aria-live="polite"></ol>
 </div>
 <button type="button" id="pill" class="pill" hidden>New messages</button>
+<p id="unconfirmed" class="unconfirmed" role="status" hidden><span id="unconfirmed-text"></span> <a href="{{ page.site.account }}">Your account</a></p>
 </section>
 <section id="thread" class="thread" aria-label="Thread" hidden>
 <div class="thread-head"><h2>Thread</h2><button type="button" id="thread-follow" aria-pressed="false" title="Following a thread tells you of new replies">Follow</button><button type="button" id="thread-close">Close</button></div>

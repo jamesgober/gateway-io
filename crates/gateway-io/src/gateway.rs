@@ -598,6 +598,20 @@ impl BoundAddress {
     }
 }
 
+/// The door's server time, once the gateway opened: how many requests it
+/// answered, and how long they took. Taken with [`Gateway::server_time`]
+/// before the gateway is handed to the kernel.
+#[derive(Clone, Debug, Default)]
+pub struct ServerTimeHandle(Arc<std::sync::OnceLock<Arc<ServerTime>>>);
+
+impl ServerTimeHandle {
+    /// The door's server time; `None` before it opened.
+    #[must_use]
+    pub fn get(&self) -> Option<&ServerTime> {
+        self.0.get().map(|t| &**t)
+    }
+}
+
 /// The gateway as a kernel subsystem, at [`Position::LAST`]: it opens after
 /// everything else started and is stopped before anything else.
 pub struct Gateway {
@@ -620,6 +634,8 @@ pub struct Gateway {
     revoker: Option<crate::ws::Revoker>,
     /// Set when the door opens.
     bound: BoundAddress,
+    /// Set when the door opens.
+    time: ServerTimeHandle,
 }
 
 impl Gateway {
@@ -638,7 +654,15 @@ impl Gateway {
             large_bodies: Vec::new(),
             revoker: None,
             bound: BoundAddress::default(),
+            time: ServerTimeHandle::default(),
         }
+    }
+
+    /// A handle to the door's server time once it opened: the request
+    /// count an application's status page reads.
+    #[must_use]
+    pub fn server_time(&self) -> ServerTimeHandle {
+        self.time.clone()
     }
 
     /// A handle that says where this gateway listens once it opened.
@@ -740,6 +764,7 @@ impl Subsystem for Gateway {
         if let Some(r) = &self.revoker {
             r.attach_to(&open);
         }
+        let _ = self.time.0.set(open.time.clone());
         if let Some(a) = open.local_addr() {
             let _ = self.bound.0.set(a);
         }

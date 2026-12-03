@@ -36,6 +36,20 @@
   const make = $('make');
   const makeCat = $('make-cat');
   const makeError = $('make-error');
+  const roomInfo = $('room-info');
+  const roomTopic = $('room-topic');
+  const roomOpen = $('room-open');
+  const pinCount = $('pin-count');
+  const roomPanel = $('room-panel');
+  const roomAbout = $('room-about');
+  const roomEdit = $('room-edit');
+  const roomEditOpen = $('room-edit-open');
+  const editTopic = $('edit-topic');
+  const editAbout = $('edit-about');
+  const editError = $('edit-error');
+  const pinsHead = $('pins-head');
+  const pinsList = $('pins-list');
+  const pinsNone = $('pins-none');
 
   const LOBBY = root.dataset.lobby;
   const SITE = '0'.repeat(32);
@@ -56,6 +70,7 @@
   let dirCat = '';
   let dirAfter = null;
   let dirOpen = false;
+  let editingRoom = false; // a change to the room's topic or about, sent
   let more = null; // where older messages start, or null at the start
   let loadingOlder = false;
   let retry = 0;
@@ -75,7 +90,10 @@
   };
 
   // Names.
-  const nameOf = (a) => names.get(a) || 'someone';
+  // A removed account's messages stay, from a "Deleted user"; "someone"
+  // is only a name still on its way.
+  const removed = new Set();
+  const nameOf = (a) => names.get(a) || (removed.has(a) ? 'Deleted user' : 'someone');
   function want(accounts) {
     const need = [...new Set(accounts)].filter((a) => a && a !== SITE && !names.has(a) && !asked.has(a));
     for (let i = 0; i < need.length; i += 100) {
@@ -84,9 +102,16 @@
       send({ op: 'names', accounts: part });
     }
   }
+  // A deleted message from a removed account, with no replies, says
+  // nothing: it isn't shown.
+  function vanish(li) {
+    li.classList.toggle('vanished', li.classList.contains('gone') && removed.has(li.dataset.author) && !(li.replies > 0));
+  }
   function rename() {
+    document.querySelectorAll('li.msg.gone').forEach(vanish);
     document.querySelectorAll('[data-account]').forEach((el) => {
       el.textContent = nameOf(el.dataset.account) + (el.dataset.you ? ' (you)' : '');
+      el.classList.toggle('left', removed.has(el.dataset.account));
     });
     drawPeople();
     drawConvs();
@@ -238,6 +263,7 @@
     who.className = 'who';
     who.dataset.account = m.author;
     who.textContent = nameOf(m.author);
+    who.classList.toggle('left', removed.has(m.author));
     who.tabIndex = 0;
     who.setAttribute('role', 'button');
     paint(who, m.author);
@@ -275,6 +301,7 @@
     drawReacts(li);
     if (m.replies !== undefined) { li.replies = m.replies; li.replyAt = m.reply_at || 0; }
     drawReplies(li);
+    vanish(li);
     if (m.deleted) {
       body.textContent = m.deleted === 'moderator' ? 'Removed by a moderator' : 'Message deleted';
       return;
@@ -408,6 +435,12 @@
     if (!mine) button('Report', () => openReport(
       { conversation: view, number: Number(li.dataset.number) },
       'Report this message from ' + nameOf(li.dataset.author) + ' to the site’s admins.'));
+    const kept = li.inPanel ? null : rooms.get(view);
+    if (kept && kept.moderates && kept.persistent) {
+      const n = Number(li.dataset.number);
+      const on = !(kept.pins || []).includes(n);
+      button(on ? 'Pin' : 'Unpin', () => send({ op: 'pin', room: view, number: n, on }));
+    }
     if (mine || mayDelete(li)) button('Delete', () => {
       if (!window.confirm(mine ? 'Delete your message?' : 'Remove this message for everyone?')) return;
       counter += 1;
@@ -1006,7 +1039,9 @@
     if (notifyOn && document.hidden && Notification.permission === 'granted') {
       const said = (m.body || []).map((s) => s.text).join('');
       try {
-        const n = new Notification(why === 'mention' ? nameOf(m.author) + ' mentioned you' : nameOf(m.author), {
+        const from = nameOf(m.author);
+      const head = why === 'mention' ? from + ' mentioned you' : why === 'everyone' ? from + ' called everyone' : from;
+      const n = new Notification(head, {
           body: said.length > 140 ? said.slice(0, 139) + '…' : said,
           tag: 'chat-' + m.conversation,
         });
@@ -1071,6 +1106,7 @@
     }
     leave.hidden = !r || view === room;
     inviteButton.hidden = !keeper(view);
+    drawRoomInfo();
     drawTitle();
     drawPeople();
   }
@@ -1079,6 +1115,7 @@
     drawer(false);
     closeDirectory();
     closeFinder();
+    closeRoomPanel();
     if (!id || id === view) return;
     if (threadView) closeThread();
     view = id;
@@ -1122,15 +1159,115 @@
       return Array.isArray(v) ? v.filter((x) => typeof x === 'string' && /^[0-9a-f]{32}$/.test(x)) : [];
     } catch (_) { return []; }
   }
+  // The line under the heading: the room's topic, and the way to what it
+  // is about and what is pinned.
+  function drawRoomInfo() {
+    const r = dms.has(view) ? null : rooms.get(view);
+    if (!r) { roomInfo.hidden = true; closeRoomPanel(); return; }
+    const pins = r.persistent ? (r.pins || []).length : 0;
+    roomInfo.hidden = !(r.topic || r.about || pins || r.moderates);
+    roomTopic.textContent = r.topic || '';
+    roomTopic.title = r.topic || '';
+    pinCount.textContent = String(pins);
+    pinCount.hidden = pins === 0;
+    if (!roomPanel.hidden) drawRoomPanel();
+  }
+  function openRoomPanel() {
+    const r = rooms.get(view);
+    if (!r) return;
+    drawer(false);
+    closeDirectory();
+    closeFinder();
+    roomPanel.hidden = false;
+    roomOpen.setAttribute('aria-expanded', 'true');
+    pinsList.textContent = '';
+    pinsNone.hidden = true;
+    drawRoomPanel();
+    if (r.persistent) send({ op: 'pins', room: view });
+  }
+  function closeRoomPanel() {
+    roomPanel.hidden = true;
+    roomOpen.setAttribute('aria-expanded', 'false');
+    roomEdit.hidden = true;
+    editingRoom = false;
+  }
+  function drawRoomPanel() {
+    const r = rooms.get(view);
+    if (!r) return;
+    $('room-panel-name').textContent = '# ' + r.name;
+    roomAbout.textContent = r.about || (r.moderates ? 'Nothing written about this room yet. Edit to say what it is for.' : 'Nothing written about this room yet.');
+    roomAbout.hidden = !roomEdit.hidden;
+    roomEditOpen.hidden = !r.moderates || !roomEdit.hidden;
+    pinsHead.hidden = !r.persistent;
+    if (!r.persistent) { pinsList.textContent = ''; pinsNone.hidden = true; }
+  }
+  roomOpen.addEventListener('click', () => { if (roomPanel.hidden) openRoomPanel(); else closeRoomPanel(); });
+  $('room-panel-close').addEventListener('click', closeRoomPanel);
+  roomEditOpen.addEventListener('click', () => {
+    const r = rooms.get(view);
+    if (!r) return;
+    editTopic.value = r.topic || '';
+    editAbout.value = r.about || '';
+    editError.hidden = true;
+    roomEdit.hidden = false;
+    drawRoomPanel();
+    editTopic.focus();
+  });
+  $('edit-cancel').addEventListener('click', () => { roomEdit.hidden = true; editingRoom = false; drawRoomPanel(); });
+  roomEdit.addEventListener('submit', (e) => {
+    e.preventDefault();
+    editError.hidden = true;
+    editingRoom = true;
+    send({ op: 'room_settings', room: view, topic: editTopic.value.trim(), about: editAbout.value.trim() });
+  });
+  // What is pinned in the room on screen, the latest first.
+  function drawPins(f) {
+    if (f.room !== view || roomPanel.hidden) return;
+    const r = rooms.get(view);
+    const items = f.items || [];
+    pinsList.textContent = '';
+    for (const m of items) {
+      const li = item(m, true);
+      if (r && r.moderates) {
+        const acts = document.createElement('div');
+        acts.className = 'acts';
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = 'Unpin';
+        b.addEventListener('click', () => send({ op: 'pin', room: f.room, number: m.number, on: false }));
+        acts.appendChild(b);
+        li.appendChild(acts);
+      }
+      pinsList.appendChild(li);
+    }
+    want(items.map((m) => m.author));
+    pinsNone.hidden = items.length > 0;
+  }
+  function pinned(f) {
+    const r = rooms.get(f.room);
+    if (!r || !f.number) return;
+    const pins = (r.pins || []).filter((n) => n !== f.number);
+    if (f.on) pins.push(f.number);
+    r.pins = pins;
+    if (f.room !== view) return;
+    const li = shown.get(f.number);
+    if (li) actions(li);
+    drawRoomInfo();
+    if (!roomPanel.hidden) send({ op: 'pins', room: view });
+  }
   function joined(f) {
     const r = rooms.get(f.id) || { unread: 0 };
     r.name = f.name || r.name || 'room';
     r.topic = f.topic || '';
+    r.about = f.about || '';
+    r.pins = Array.isArray(f.pins) ? f.pins : [];
     r.entered = true;
     r.access = f.access || 'public';
     r.keeps = f.owner === me || (Array.isArray(f.moderators) && f.moderators.includes(me));
-    // The server shows a room's words only to whoever moderates it.
-    r.moderates = Array.isArray(f.words);
+    // The server shows a room's words only to whoever moderates it; a
+    // change pushed to everyone leaves them out, so who keeps the room is
+    // read from its owner and moderators too.
+    r.moderates = Array.isArray(f.words) || r.keeps || (siteAdmin && r.access !== 'private');
     r.persistent = f.persistent !== false;
     r.list = Array.isArray(f.list) ? f.list : null;
     rooms.set(f.id, r);
@@ -1254,6 +1391,7 @@
   function openDirectory() {
     drawer(false);
     closeFinder();
+    closeRoomPanel();
     dir.hidden = false;
     dirOpen = true;
     send({ op: 'categories' });
@@ -1345,6 +1483,7 @@
   function openFinder() {
     drawer(false);
     closeDirectory();
+    closeRoomPanel();
     finder.hidden = false;
     findQ.focus();
     findQ.select();
@@ -1436,6 +1575,8 @@
     const name = $('make-name').value.trim();
     if (!name) return;
     const f = { op: 'create_room', name, topic: $('make-topic').value.trim(), access: $('make-access').value, persistent: true };
+    const about = $('make-about').value.trim();
+    if (about) f.about = about;
     if (makeCat.value) f.category = makeCat.value;
     making = true;
     send(f);
@@ -1646,7 +1787,12 @@
       li.setAttribute('aria-selected', i === pick ? 'true' : 'false');
       const g = document.createElement('span');
       g.className = 'glyph';
-      if (p.account) {
+      if (p.everyone) {
+        g.textContent = '@';
+        const what = document.createElement('small');
+        what.textContent = ' ' + p.what;
+        li.append(g, document.createTextNode(p.everyone), what);
+      } else if (p.account) {
         g.textContent = '@';
         li.append(g, document.createTextNode(p.name));
       } else {
@@ -1670,7 +1816,9 @@
   }
   function choose(p) {
     const w = typing();
-    if (w && p && p.account) {
+    if (w && p && p.everyone) {
+      insert('@' + p.everyone + ' ', w.from, w.to);
+    } else if (w && p && p.account) {
       const tag = '@' + p.name;
       insert(tag + ' ', w.from, w.to);
       drafted.set(tag, p.account);
@@ -1693,6 +1841,11 @@
       const l = name.toLowerCase();
       if (!word || l.startsWith(word)) out.unshift({ account: a, name });
       else if (l.includes(word)) out.push({ account: a, name });
+    }
+    // Whoever keeps a room can call on everyone in it.
+    if (r && !d && r.moderates) {
+      const all = [['room', 'everyone in the room'], ['here', 'everyone here now']];
+      for (const [w, what] of all.reverse()) if (w.startsWith(word)) out.unshift({ everyone: w, what });
     }
     return out.slice(0, 6);
   }
@@ -2052,6 +2205,12 @@
         }
         if (Array.isArray(f.blocked)) blocked = new Set(f.blocked);
         if (typeof f.admin === 'boolean') siteAdmin = f.admin;
+        // Waiting to be confirmed after sign-up: reads, and is told why it
+        // can't post.
+        if (Array.isArray(f.blocked)) {
+          $('unconfirmed-text').textContent = f.unconfirmed || '';
+          $('unconfirmed').hidden = !f.unconfirmed;
+        }
         // A new connection starts back; still away, say so again.
         if (Array.isArray(f.blocked) && awaySaid) send({ op: 'away', on: true });
         for (const c of f.items || []) {
@@ -2092,7 +2251,7 @@
           room = f.id;
           const old = new Map(rooms);
           rooms.clear();
-          rooms.set(room, { name: LOBBY, topic: f.topic || '', unread: (old.get(room) || {}).unread || 0, entered: true, moderates: Array.isArray(f.words), persistent: f.persistent !== false });
+          rooms.set(room, { name: LOBBY, topic: f.topic || '', about: f.about || '', pins: Array.isArray(f.pins) ? f.pins : [], unread: (old.get(room) || {}).unread || 0, entered: true, access: f.access || 'public', moderates: Array.isArray(f.words) || siteAdmin, persistent: f.persistent !== false });
           for (const [id, r] of old) if (id !== room) rooms.set(id, r);
           for (const id of savedRooms()) if (!rooms.has(id)) rooms.set(id, { name: 'room', topic: '', unread: 0, entered: false });
           for (const [id, r] of rooms) if (id !== room && !r.entered) send({ op: 'enter', room: id });
@@ -2125,6 +2284,11 @@
         }
         joined(f);
         saveRooms();
+        if (editingRoom && f.id === view) {
+          editingRoom = false;
+          roomEdit.hidden = true;
+          drawRoomPanel();
+        }
         if (wantView === f.id) {
           wantView = null;
           show(f.id);
@@ -2224,12 +2388,18 @@
         x.last = Math.max(x.last, m.number || 0);
         if (f.name) x.name = f.name;
         atMe.set(f.conversation, x);
-        alertFor(m, 'mention');
+        alertFor(m, f.everyone ? 'everyone' : 'mention');
         drawConvs();
         break;
       }
       case 'found':
         drawFound(f);
+        break;
+      case 'pinned':
+        pinned(f);
+        break;
+      case 'pins':
+        drawPins(f);
         break;
       case 'thread':
         threadLoaded(f);
@@ -2320,7 +2490,10 @@
         listChanged(f, false);
         break;
       case 'names':
-        (f.items || []).forEach((x) => { names.set(x.account, x.name); asked.delete(x.account); });
+        (f.items || []).forEach((x) => {
+          if (x.gone) removed.add(x.account); else names.set(x.account, x.name);
+          asked.delete(x.account);
+        });
         rename();
         break;
       case 'error':
@@ -2362,6 +2535,12 @@
           cardEmpty.textContent = f.message || 'There is no such member.';
           cardEmpty.hidden = false;
           cardTalk.hidden = true;
+          break;
+        }
+        if (editingRoom) {
+          editingRoom = false;
+          editError.textContent = f.message || 'That was not saved.';
+          editError.hidden = false;
           break;
         }
         if (making) {

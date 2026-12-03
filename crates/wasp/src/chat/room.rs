@@ -20,6 +20,12 @@ use super::{
 pub const NAME_MAX: usize = 60;
 /// The longest topic, in characters.
 pub const TOPIC_MAX: usize = 200;
+
+/// The longest description, in characters.
+pub const ABOUT_MAX: usize = 1000;
+
+/// The most pinned messages in one room.
+pub const PINS_MAX: usize = 25;
 /// The most words a room's own filter holds.
 pub const ROOM_WORDS: usize = 100;
 /// The most bans, and the most mutes, one room holds at once.
@@ -139,6 +145,10 @@ pub struct Room {
     pub bans: Vec<Hold>,
     /// Who may not send, and until when.
     pub mutes: Vec<Hold>,
+    /// What it is for, at more length than the topic: plain text.
+    pub about: String,
+    /// Its pinned messages, by number, the latest pinned last.
+    pub pins: Vec<u64>,
 }
 
 impl Room {
@@ -199,6 +209,8 @@ impl Room {
             .strs("words", self.words.iter().map(String::as_str))
             .raw("bans", &holds(&self.bans))
             .raw("mutes", &holds(&self.mutes))
+            .str("about", &self.about)
+            .raw("pins", &list(self.pins.iter().map(u64::to_string)))
             .end()
     }
 
@@ -250,6 +262,13 @@ impl Room {
                 .collect::<Option<_>>()?,
             bans: holds("bans")?,
             mutes: holds("mutes")?,
+            // Both came later: a record from before has none.
+            about: text("about").unwrap_or_default(),
+            pins: v
+                .get("pins")
+                .and_then(Value::as_arr)
+                .map(|p| p.iter().filter_map(num).collect())
+                .unwrap_or_default(),
         })
     }
 }
@@ -353,7 +372,7 @@ pub(super) struct Seat {
 pub(super) type Presence = HashMap<ConvId, HashMap<u128, Seat>>;
 
 /// The room's record as people see it; a moderator sees its words too.
-fn room_json(id: &ConvId, r: &Room, people: usize, moderator: bool) -> String {
+pub(super) fn room_json(id: &ConvId, r: &Room, people: usize, moderator: bool) -> String {
     let moderators: Vec<String> = r.moderators.iter().map(|m| hex(*m)).collect();
     let o = Obj::new()
         .str("op", "room")
@@ -370,7 +389,9 @@ fn room_json(id: &ConvId, r: &Room, people: usize, moderator: bool) -> String {
         .num("keep", r.keep)
         .str("marks", if r.advanced { "advanced" } else { "basic" })
         .num("slow", r.slow_secs)
-        .num("people", people as u64);
+        .num("people", people as u64)
+        .str("about", &r.about)
+        .raw("pins", &list(r.pins.iter().map(u64::to_string)));
     if !moderator {
         return o.end();
     }
@@ -402,7 +423,7 @@ fn plain(v: &Value, key: &str, max: usize, empty_ok: bool) -> Result<Option<Stri
     Ok(Some(s.to_owned()))
 }
 
-fn room_of(v: &Value) -> Option<ConvId> {
+pub(super) fn room_of(v: &Value) -> Option<ConvId> {
     v.get("room")
         .or_else(|| v.get("conversation"))?
         .as_str()?
@@ -410,11 +431,11 @@ fn room_of(v: &Value) -> Option<ConvId> {
         .ok()
 }
 
-fn bad_room() -> String {
+pub(super) fn bad_room() -> String {
     error("chat.bad_room", "`room` is a room id.", None)
 }
 
-fn not_here() -> String {
+pub(super) fn not_here() -> String {
     error(
         "chat.not_a_member",
         "There is no such conversation of yours.",
@@ -435,7 +456,7 @@ pub(super) fn slow_down(ms: u64) -> String {
         .end()
 }
 
-fn not_allowed() -> String {
+pub(super) fn not_allowed() -> String {
     error(
         "chat.not_allowed",
         "Your place in the room does not allow that.",
@@ -542,6 +563,8 @@ impl super::Chat {
                 words: Vec::new(),
                 bans: Vec::new(),
                 mutes: Vec::new(),
+                about: String::new(),
+                pins: Vec::new(),
             },
         )?;
         Ok(id)
@@ -791,6 +814,8 @@ impl ChatConn {
             "exit" => self.exit(v),
             "who" => self.who(v),
             "room_settings" => self.room_settings(v),
+            "pin" => self.pin(v),
+            "pins" => self.pins(v),
             "room_mute" => self.hold(v, HoldKind::Mute),
             "room_kick" => self.hold(v, HoldKind::Kick),
             "room_ban" => self.hold(v, HoldKind::Ban),
@@ -814,7 +839,7 @@ impl ChatConn {
     }
 
     /// The room the frame names, when this caller may enter it.
-    fn visible_room(&self, v: &Value) -> Result<(ConvId, Arc<Room>), String> {
+    pub(super) fn visible_room(&self, v: &Value) -> Result<(ConvId, Arc<Room>), String> {
         let id = room_of(v).ok_or_else(bad_room)?;
         match self.chat.room(&id)? {
             Some(r) if r.may_enter(self.account, self.rank, now_ms()) || self.moderates(&r) => {
@@ -833,7 +858,7 @@ impl ChatConn {
     }
 
     /// Changes room `id` under its lock, from its record as kept.
-    fn change_room<T>(
+    pub(super) fn change_room<T>(
         &self,
         id: &ConvId,
         f: impl FnOnce(&mut Room) -> Result<T, String>,
@@ -977,6 +1002,7 @@ impl ChatConn {
         let name = plain(v, "name", NAME_MAX, false)?
             .ok_or_else(|| error("chat.bad_room", "A room needs a `name`.", None))?;
         let topic = plain(v, "topic", TOPIC_MAX, true)?.unwrap_or_default();
+        let about = plain(v, "about", ABOUT_MAX, true)?.unwrap_or_default();
         let category = match v.get("category").and_then(Value::as_str) {
             None => s.categories[0].clone(),
             Some(k) if s.categories.iter().any(|c| c == k) => k.to_owned(),
@@ -1045,6 +1071,8 @@ impl ChatConn {
                 words: Vec::new(),
                 bans: Vec::new(),
                 mutes: Vec::new(),
+                about,
+                pins: Vec::new(),
             },
         )?;
         usage.started += 1;
@@ -1316,6 +1344,11 @@ impl ChatConn {
         }
         chat.wrote(id, self.account, now);
         chat.mention_in_room(id, r, &m);
+        if self.moderates(r)
+            && let Some(which) = super::mentions::everyone(&m)
+        {
+            chat.mention_everyone(id, r, &m, which);
+        }
         let push = super::threads::message_push(&m, replied.as_ref().map(|(_, (n, _))| *n));
         chat.push_room(id, &push, Some(self.account), None, false);
         if let Some((parent, (_, followers))) = replied {
@@ -1341,6 +1374,7 @@ impl ChatConn {
         let s = self.chat.settings.rooms.clone();
         let name = plain(v, "name", NAME_MAX, false)?;
         let topic = plain(v, "topic", TOPIC_MAX, true)?;
+        let about = plain(v, "about", ABOUT_MAX, true)?;
         let bad = |what: &str| error("chat.bad_room", what, None);
         let category = match v.get("category").map(Value::as_str) {
             None => None,
@@ -1429,8 +1463,8 @@ impl ChatConn {
             let owner = r.owner == me;
             let moderator = r.moderators.contains(&me);
             let staff = !owner && !moderator && rank >= 2 && r.access != RoomAccess::Private;
-            // Moderators and site staff may change the topic, slow mode and
-            // words only; the rest is the owner's.
+            // Moderators and site staff may change the topic, description,
+            // slow mode and words only; the rest is the owner's.
             let may = owner || ((moderator || staff) && !owners_only);
             if !may {
                 return Err(not_allowed());
@@ -1451,6 +1485,9 @@ impl ChatConn {
             }
             if let Some(x) = topic {
                 r.topic = x;
+            }
+            if let Some(x) = about {
+                r.about = x;
             }
             if let Some(x) = category {
                 r.category = x;
@@ -1928,6 +1965,8 @@ mod tests {
                 account: 5,
                 until_ms: 9,
             }],
+            about: "All about \"hi\"".to_owned(),
+            pins: vec![3, 7],
         };
         assert_eq!(Room::from_json(&r.to_json()), Some(r));
         let words = vec!["darn".to_owned()];

@@ -15,6 +15,8 @@ pub mod auth;
 pub mod backup;
 #[cfg(feature = "store-nex")]
 pub mod chat;
+#[doc(hidden)]
+pub mod cli;
 pub mod content;
 pub mod events;
 pub mod hosts;
@@ -26,11 +28,14 @@ pub mod json;
 #[cfg(feature = "store-nex")]
 pub mod nex;
 #[cfg(feature = "store-nex")]
+mod site_confirm;
+#[cfg(feature = "store-nex")]
 mod site_email;
 #[cfg(feature = "store-nex")]
 mod site_forgot;
 #[cfg(feature = "store-nex")]
 mod site_register;
+pub mod status;
 // Read by the nex-db site; other builds only refuse its tables.
 #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
 pub mod policy;
@@ -1196,6 +1201,7 @@ fn wire_with(
                 s.api = apis.get(i).cloned().unwrap_or_default();
                 s.chat = chat_paths.get(i).cloned().flatten();
                 s.register = x.register;
+                s.signup = x.signup;
                 s.lobby.clone_from(&x.lobby);
                 (
                     s,

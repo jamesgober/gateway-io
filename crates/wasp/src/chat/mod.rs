@@ -15,6 +15,7 @@
 //! | `{"op":"block","account":..,"on":true}` | `{"op":"blocked","account":..,"on":true}` |
 //! | `{"op":"report",..}` | `{"op":"reported","account":..}` (see [`reports`]) |
 //! | `{"op":"typing",..}`, `{"op":"away",..}` | nothing (see [`presence`]) |
+//! | `{"op":"pin",..}`, `{"op":"pins",..}` | see [`pins`] |
 //!
 //! The first page of conversations also says who the caller blocked
 //! (`blocked`) and whether the caller is one of the site's admins
@@ -31,6 +32,7 @@ mod edit;
 pub mod files;
 pub mod group;
 mod mentions;
+pub mod pins;
 pub mod presence;
 mod reactions;
 pub mod reports;
@@ -681,6 +683,16 @@ pub trait Directory: Send + Sync + 'static {
     fn name_of(&self, _account: u128) -> Option<String> {
         None
     }
+    /// Whether `account` was removed: its messages stay, shown as from a
+    /// deleted user.
+    fn gone(&self, _account: u128) -> bool {
+        false
+    }
+    /// Whether `account` may post: not held after sign-up, waiting for its
+    /// email or an administrator.
+    fn may_post(&self, _account: u128) -> bool {
+        true
+    }
     /// `account`'s profile card: its name and the fields with a value that
     /// `viewer` may see there, as (name, label, type, value). `None` when
     /// the directory does not know it.
@@ -709,6 +721,16 @@ impl Directory for crate::nex::NexAuth {
 
     fn name_of(&self, account: u128) -> Option<String> {
         self.display_name(wasp_core::UserId(account)).ok().flatten()
+    }
+
+    fn gone(&self, account: u128) -> bool {
+        self.exists(wasp_core::UserId(account))
+            .is_ok_and(|here| !here)
+    }
+
+    fn may_post(&self, account: u128) -> bool {
+        self.is_held(wasp_core::UserId(account))
+            .is_ok_and(|held| !held)
     }
 
     fn profile_of(&self, account: u128, viewer: u128) -> Option<(String, Vec<[String; 4]>)> {
@@ -865,6 +887,10 @@ pub struct Chat {
     typing: Mutex<HashMap<(u128, ConvId), u64>>,
     /// Who said they are away, until they are back or gone.
     away: Mutex<std::collections::HashSet<u128>>,
+    /// When each room last had an `@room` or `@here`.
+    everyone_at: Mutex<HashMap<ConvId, u64>>,
+    /// Accounts seen to be confirmed: once confirmed, always.
+    posting: Mutex<std::collections::HashSet<u128>>,
 }
 
 impl std::fmt::Debug for Chat {
@@ -990,8 +1016,26 @@ impl Chat {
             reporting: Mutex::new(()),
             typing: Mutex::new(HashMap::new()),
             away: Mutex::new(std::collections::HashSet::new()),
+            everyone_at: Mutex::new(HashMap::new()),
+            posting: Mutex::new(std::collections::HashSet::new()),
             settings,
         })
+    }
+
+    /// Whether `account` may post (see [`Directory::may_post`]).
+    pub(crate) fn may_post(&self, account: u128) -> bool {
+        if lock(&self.posting).contains(&account) {
+            return true;
+        }
+        let ok = self.directory.may_post(account);
+        if ok {
+            let mut known = lock(&self.posting);
+            if known.len() >= POSTING_KNOWN {
+                known.clear();
+            }
+            known.insert(account);
+        }
+        ok
     }
 
     /// The settings.
@@ -1042,6 +1086,14 @@ impl Chat {
                 live.remove(&account);
             }
         }
+    }
+
+    /// How many accounts have a connection open now, and how many
+    /// connections they have.
+    #[must_use]
+    pub fn online_now(&self) -> (usize, usize) {
+        let live = lock(&self.live);
+        (live.len(), live.values().map(Vec::len).sum())
     }
 
     /// Of `accounts`, the ones with a connection open now.
@@ -1339,6 +1391,30 @@ fn bad_conversation() -> String {
     error("chat.bad_conversation", "`conversation` is an id.", None)
 }
 
+/// What an account held after sign-up may not do until it is confirmed:
+/// everything that writes something others see.
+const POSTING: &[&str] = &[
+    "open",
+    "send",
+    "edit",
+    "react",
+    "create",
+    "invite",
+    "create_room",
+    "room_invite",
+    "pin",
+];
+
+/// Confirmed accounts remembered; past it the list starts again.
+const POSTING_KNOWN: usize = 100_000;
+
+/// The words for an account that may not post yet.
+pub(crate) const UNCONFIRMED: &str = "Your account waits to be confirmed. You can read now, and post once it is: your account page says how.";
+
+fn unconfirmed() -> String {
+    error("chat.unconfirmed", UNCONFIRMED, None)
+}
+
 impl ChatConn {
     /// What one frame from the client asks: the answers for this
     /// connection (pushes to others go out on the way).
@@ -1348,7 +1424,11 @@ impl ChatConn {
             Err(_) => return error("chat.bad_frame", "A frame is one JSON object.", None),
         };
         let nonce = v.get("nonce").and_then(Value::as_str).map(str::to_owned);
-        let answer = match v.get("op").and_then(Value::as_str) {
+        let op = v.get("op").and_then(Value::as_str);
+        let answer = match op {
+            Some(o) if POSTING.contains(&o) && !self.chat.may_post(self.account) => {
+                Err(unconfirmed())
+            }
             Some("conversations") => self.conversations(&v),
             Some("open") => self.open(&v),
             Some("history") => self.history(&v),
@@ -1389,8 +1469,8 @@ impl ChatConn {
     }
 
     /// The names some accounts show others: `{"op":"names","accounts":[..]}`,
-    /// at most [`NAMES_PAGE`] at once. An account with no name, or none the
-    /// directory knows, is left out.
+    /// at most [`NAMES_PAGE`] at once. A removed account comes back as
+    /// `{"account":..,"gone":true}`; one with no name is left out.
     fn names(&self, v: &Value) -> Result<String, String> {
         let asked = v
             .get("accounts")
@@ -1418,6 +1498,13 @@ impl ChatConn {
                     Obj::new()
                         .str("account", &hex(account))
                         .str("name", &name)
+                        .end(),
+                );
+            } else if self.chat.directory.gone(account) {
+                items.push(
+                    Obj::new()
+                        .str("account", &hex(account))
+                        .raw("gone", "true")
                         .end(),
                 );
             }
@@ -1530,9 +1617,15 @@ impl ChatConn {
                     .map(|a| hex(*a))
                     .collect();
                 blocked.sort();
-                o.null("after")
+                let o = o
+                    .null("after")
                     .strs("blocked", blocked.iter().map(String::as_str))
-                    .raw("admin", if self.rank >= 2 { "true" } else { "false" })
+                    .raw("admin", if self.rank >= 2 { "true" } else { "false" });
+                if chat.may_post(self.account) {
+                    o
+                } else {
+                    o.str("unconfirmed", UNCONFIRMED)
+                }
             }
         };
         let o = o.raw("items", &list(items));
@@ -3154,6 +3247,119 @@ mod tests {
         }
     }
 
+    /// A directory where account 1 is Ann and account 9 was removed.
+    struct Leaving;
+    impl Directory for Leaving {
+        fn reachable(&self, account: u128) -> bool {
+            account != 9
+        }
+        fn name_of(&self, account: u128) -> Option<String> {
+            (account == 1).then(|| "Ann".to_owned())
+        }
+        fn gone(&self, account: u128) -> bool {
+            account == 9
+        }
+    }
+
+    #[test]
+    fn a_removed_account_is_named_as_gone() {
+        let chat = Chat::new(
+            Arc::new(MemoryChat::new()),
+            Arc::new(Leaving),
+            "users",
+            ChatSettings::default(),
+        );
+        let ann = member(&chat, 1);
+        let names = ann.handle(
+            r#"{"op":"names","accounts":["00000000000000000000000000000001","00000000000000000000000000000009","00000000000000000000000000000005"]}"#,
+        );
+        assert!(
+            names.contains(r#"{"account":"00000000000000000000000000000001","name":"Ann"}"#),
+            "{names}"
+        );
+        assert!(
+            names.contains(r#"{"account":"00000000000000000000000000000009","gone":true}"#),
+            "{names}"
+        );
+        assert!(
+            !names.contains("00000000000000000000000000000005"),
+            "{names}"
+        );
+    }
+
+    /// A directory that holds account 2 until `confirmed`.
+    #[derive(Default)]
+    struct Holding {
+        confirmed: std::sync::atomic::AtomicBool,
+    }
+    impl Directory for Holding {
+        fn reachable(&self, _account: u128) -> bool {
+            true
+        }
+        fn may_post(&self, account: u128) -> bool {
+            account != 2 || self.confirmed.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn a_held_account_reads_and_posts_only_once_confirmed() {
+        let directory = Arc::new(Holding::default());
+        let chat = Chat::new(
+            Arc::new(MemoryChat::new()),
+            directory.clone(),
+            "users",
+            ChatSettings::default(),
+        );
+        let ann = member(&chat, 1);
+        let new = member(&chat, 2);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        assert_eq!(
+            op(&ann.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"welcome"}}]}}"#
+            ))),
+            "sent"
+        );
+        let first = new.handle(r#"{"op":"conversations"}"#);
+        assert!(first.contains(r#""unconfirmed":""#), "{first}");
+        assert_eq!(
+            texts(&new.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#))),
+            ["welcome"]
+        );
+        let sent = new.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"hi"}}],"nonce":"m1"}}"#
+        ));
+        assert_eq!(
+            (
+                code(&sent),
+                field(&sent, "nonce").and_then(|v| v.as_str().map(str::to_owned))
+            ),
+            ("chat.unconfirmed".to_owned(), Some("m1".to_owned()))
+        );
+        for frame in [
+            r#"{"op":"open","with":"00000000000000000000000000000001"}"#.to_owned(),
+            r#"{"op":"create_room","name":"Mine","access":"unlisted"}"#.to_owned(),
+            format!(r#"{{"op":"react","conversation":"{id}","number":1,"emoji":"👍","on":true}}"#),
+        ] {
+            assert_eq!(code(&new.handle(&frame)), "chat.unconfirmed", "{frame}");
+        }
+        assert_eq!(
+            chat.upload(2, crate::site_nex::MEMBER, &id, "a.txt", b"hi")
+                .map(|_| ()),
+            Err(files::Refused::Unconfirmed)
+        );
+        directory.confirmed.store(true, Ordering::Relaxed);
+        assert_eq!(
+            op(&new.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"hi"}}]}}"#
+            ))),
+            "sent"
+        );
+        assert!(
+            !new.handle(r#"{"op":"conversations"}"#)
+                .contains("unconfirmed")
+        );
+    }
+
     #[test]
     fn a_site_admin_may_ban_an_account_site_wide() {
         let directory = Arc::new(Staffed::default());
@@ -4063,6 +4269,153 @@ mod tests {
             2
         ));
         assert!(chat.mentions_summary(2).is_none(), "blocked");
+    }
+
+    #[test]
+    fn whoever_keeps_a_room_pins_and_everyone_reads_the_pins() {
+        let chat = chat(ChatSettings {
+            burst: 100,
+            ..room_settings()
+        });
+        let ed = editor(&chat, 1);
+        let bob = member(&chat, 2);
+        let carol = member(&chat, 3);
+        let id = id_of(
+            &ed.handle(r#"{"op":"create_room","name":"Pins","about":"What we \"pin\" here"}"#),
+        );
+        let enter = format!(r#"{{"op":"enter","room":"{id}"}}"#);
+        for c in [&ed, &bob, &carol] {
+            assert_eq!(op(&c.handle(&enter)), "room");
+        }
+        let say = |c: &ChatConn, t: &str| {
+            c.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"{t}"}}]}}"#
+            ))
+        };
+        for t in ["one", "two", "three"] {
+            assert_eq!(op(&say(&ed, t)), "sent");
+        }
+        assert_eq!(op(&say(&bob, "four")), "sent");
+        let pin = |c: &ChatConn, n: u64, on: bool| {
+            c.handle(&format!(
+                r#"{{"op":"pin","room":"{id}","number":{n},"on":{on}}}"#
+            ))
+        };
+        assert_eq!(code(&pin(&bob, 1, true)), "chat.not_allowed", "a member");
+        let pinned = pin(&ed, 1, true);
+        assert_eq!(op(&pinned), "pinned", "{pinned}");
+        assert_eq!(op(&pin(&ed, 4, true)), "pinned");
+        assert_eq!(op(&pin(&ed, 4, true)), "pinned", "twice is once");
+        assert_eq!(code(&pin(&ed, 99, true)), "chat.no_message");
+        // Anyone in the room reads them, the latest pinned first, and the
+        // room says which they are and what it is about.
+        let pins = format!(r#"{{"op":"pins","room":"{id}"}}"#);
+        let read = bob.handle(&pins);
+        assert_eq!(items(&read), 2, "{read}");
+        assert!(read.find("four") < read.find("one"), "{read}");
+        let room = bob.handle(&enter);
+        assert!(
+            room.contains(r#""pins":[1,4]"#) && room.contains(r#""about":"What we \"pin\" here""#),
+            "{room}"
+        );
+        // Someone who blocked the author doesn't see the message.
+        carol.handle(r#"{"op":"block","account":"00000000000000000000000000000002","on":true}"#);
+        assert_eq!(items(&carol.handle(&pins)), 1);
+        // A deleted message is left out and can't be pinned.
+        assert_eq!(op(&ed.handle(&delete_frame(&id, 1))), "removed");
+        assert_eq!(items(&bob.handle(&pins)), 1);
+        assert_eq!(code(&pin(&ed, 1, true)), "chat.no_message");
+        assert_eq!(op(&pin(&ed, 4, false)), "pinned");
+        assert_eq!(items(&bob.handle(&pins)), 0);
+        // At most 25 at once.
+        for n in 0..26 {
+            assert_eq!(op(&say(&ed, &format!("m{n}"))), "sent");
+        }
+        for n in 5..30 {
+            assert_eq!(op(&pin(&ed, n, true)), "pinned", "{n}");
+        }
+        assert_eq!(code(&pin(&ed, 30, true)), "chat.full");
+        // A room that keeps nothing has nothing to pin.
+        let passing =
+            id_of(&ed.handle(r#"{"op":"create_room","name":"Passing","persistent":false}"#));
+        assert_eq!(
+            code(&ed.handle(&format!(r#"{{"op":"pin","room":"{passing}","number":1}}"#))),
+            "chat.not_kept"
+        );
+    }
+
+    #[test]
+    fn a_rooms_description_is_set_by_whoever_keeps_it() {
+        let chat = chat(room_settings());
+        let ann = member(&chat, 1);
+        let bob = member(&chat, 2);
+        let id = id_of(&ann.handle(r#"{"op":"create_room","name":"Mine","access":"unlisted"}"#));
+        let set = |c: &ChatConn, about: &str| {
+            c.handle(&format!(
+                r#"{{"op":"room_settings","room":"{id}","about":"{about}"}}"#
+            ))
+        };
+        assert!(!code(&set(&bob, "not mine")).is_empty(), "a member");
+        let done = set(&ann, "Rules: be kind.");
+        assert!(code(&done).is_empty(), "{done}");
+        let room = bob.handle(&format!(r#"{{"op":"enter","room":"{id}"}}"#));
+        assert!(room.contains(r#""about":"Rules: be kind.""#), "{room}");
+        assert!(!code(&set(&ann, &"x".repeat(1001))).is_empty(), "too long");
+    }
+
+    #[test]
+    fn at_room_and_at_here_call_on_everyone_only_from_whoever_keeps_the_room() {
+        let chat = chat(room_settings());
+        let ed = editor(&chat, 1);
+        let bob = member(&chat, 2);
+        let _carol = member(&chat, 3);
+        let dan = member(&chat, 4);
+        let id = id_of(&ed.handle(r#"{"op":"create_room","name":"Team","access":"private"}"#));
+        for n in 2..=4u128 {
+            let invited = ed.handle(&format!(
+                r#"{{"op":"room_invite","room":"{id}","account":"{n:032x}"}}"#
+            ));
+            assert_eq!(op(&invited), "room_invite", "{invited}");
+        }
+        let enter = format!(r#"{{"op":"enter","room":"{id}"}}"#);
+        for c in [&ed, &bob, &dan] {
+            assert_eq!(op(&c.handle(&enter)), "room");
+        }
+        // Carol stays away; Dan blocked the keeper.
+        dan.handle(r#"{"op":"block","account":"00000000000000000000000000000001","on":true}"#);
+        let say = |c: &ChatConn, t: &str| {
+            let sent = c.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"{t}"}}]}}"#
+            ));
+            assert_eq!(op(&sent), "sent", "{sent}");
+        };
+        let count = |n: u128| {
+            chat.mentions_summary(n)
+                .and_then(|s| {
+                    field(&s, "items")?
+                        .as_arr()?
+                        .first()?
+                        .get("count")?
+                        .as_int()
+                })
+                .unwrap_or(0)
+        };
+        // From someone who doesn't keep the room, it's only words.
+        say(&bob, "@room look");
+        assert_eq!((count(1), count(3), count(4)), (0, 0, 0));
+        // Not a word of its own: nobody is called.
+        say(&ed, "mail x@here.test or ask @roomy");
+        assert_eq!(count(2), 0);
+        // `@here` calls whoever is in the room, never across a block.
+        say(&ed, "@HERE: standup");
+        assert_eq!((count(2), count(3), count(4)), (1, 0, 0));
+        // At most once a minute a room.
+        say(&ed, "@room again");
+        assert_eq!((count(2), count(3)), (1, 0), "too soon");
+        lock(&chat.everyone_at).clear();
+        // `@room` also calls the list, whoever is away.
+        say(&ed, "@room, release day");
+        assert_eq!((count(1), count(2), count(3), count(4)), (0, 2, 1, 0));
     }
 
     #[test]

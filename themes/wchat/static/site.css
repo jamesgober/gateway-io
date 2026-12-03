@@ -250,6 +250,27 @@ form.edit button { padding: 0.2rem 0.8rem; font-size: 0.85rem; }
 .msg.flash { background: color-mix(in srgb, var(--accent) 16%, transparent); transition: background 0.6s; }
 .dir-head { display: flex; align-items: center; justify-content: space-between; }
 .dir-head h2 { margin: 0; font-size: 1.1rem; }
+.dir-buttons { display: flex; gap: 0.4rem; }
+/* The room's topic and the way to what it is about and what is pinned. */
+.room-info {
+  display: flex; align-items: center; gap: 0.6rem; padding: 0.3rem max(1rem, env(safe-area-inset-left));
+  border-bottom: 1px solid var(--line); font-size: 0.85rem; color: var(--muted); min-height: 2rem;
+}
+.room-info[hidden] { display: none; }
+.room-topic { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.room-open { margin-left: auto; padding: 0.1rem 0.6rem; font-size: 0.8rem; background: transparent; color: var(--accent); border: 1px solid var(--line); }
+.room-about { white-space: pre-wrap; overflow-wrap: anywhere; }
+.room-edit { margin: 0.75rem 0; }
+.pins { padding: 0; }
+/* An account that waits to be confirmed reads, and is told why it can't post. */
+.unconfirmed {
+  margin: 0; padding: 0.45rem max(1rem, env(safe-area-inset-left));
+  border-top: 1px solid var(--line); font-size: 0.85rem; color: var(--muted);
+}
+.unconfirmed[hidden] { display: none; }
+.confirm { border: 1px solid var(--line); border-radius: 8px; padding: 0.75rem 1rem; margin: 1rem 0; }
+.confirm h2 { margin-top: 0; }
+.pins .acts { display: flex; }
 .dir-close { background: transparent; color: var(--text); border: 1px solid var(--line); font-size: 0.85rem; }
 .dir-search { display: flex; gap: 0.5rem; margin: 0.75rem 0; }
 .dir-search input { flex: 1; min-width: 0; }
@@ -467,3 +488,7 @@ form.edit button { padding: 0.2rem 0.8rem; font-size: 0.85rem; }
 .text .shot { display: block; margin-top: 0.25rem; max-width: min(320px, 100%); }
 .text .shot img { display: block; max-width: 100%; max-height: 260px; border-radius: 8px; border: 1px solid var(--line); }
 .text a.file { display: inline-block; padding: 0.2em 0.6em; border: 1px solid var(--line); border-radius: 6px; text-decoration: none; overflow-wrap: anywhere; }
+
+/* A removed account's name, and its deleted messages nobody replied to. */
+li.msg.vanished { display: none; }
+[data-account].left, .classic [data-account].left { color: var(--muted); font-weight: 400; font-style: italic; }

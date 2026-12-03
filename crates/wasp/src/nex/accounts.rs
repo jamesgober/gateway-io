@@ -361,6 +361,53 @@ impl NexAuth {
         self.set_field(user, "devices_after", &now_ms().to_string())
     }
 
+    /// Holds `user`, just signed up, until its email is confirmed or an
+    /// administrator approves it: it signs in and reads, and may not post.
+    pub fn hold_new(&self, user: UserId) -> Result<(), StoreError> {
+        self.auth()?
+            .set_standing(
+                account_of(user),
+                nex_db::Standing::PendingVerification,
+                None,
+            )
+            .map_err(nex)?;
+        Ok(())
+    }
+
+    /// Whether `user` is held, waiting to be confirmed.
+    pub fn is_held(&self, user: UserId) -> Result<bool, StoreError> {
+        Ok(matches!(
+            self.auth()?.standing(account_of(user)).map_err(nex)?,
+            Some(nex_db::Standing::PendingVerification)
+        ))
+    }
+
+    /// Lets a held `user` post, `by` an administrator or by its own
+    /// confirmed email: `false`, and nothing changed, for any other
+    /// standing.
+    pub fn confirm(&self, user: UserId, by: Option<UserId>) -> Result<bool, StoreError> {
+        let auth = self.auth()?;
+        let account = account_of(user);
+        if !matches!(
+            auth.standing(account).map_err(nex)?,
+            Some(nex_db::Standing::PendingVerification)
+        ) {
+            return Ok(false);
+        }
+        auth.set_standing(account, nex_db::Standing::Active, by.map(account_of))
+            .map_err(nex)?;
+        Ok(true)
+    }
+
+    /// Whether `user` is still an account here: `false` once removed.
+    pub fn exists(&self, user: UserId) -> Result<bool, StoreError> {
+        Ok(self
+            .auth()?
+            .standing(account_of(user))
+            .map_err(nex)?
+            .is_some())
+    }
+
     /// Whether `user` may sign in now: active, or not yet verified (not
     /// locked out, disabled, banned, or gone).
     pub fn may_sign_in(&self, user: UserId) -> Result<bool, StoreError> {
