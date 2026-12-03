@@ -352,13 +352,16 @@ fn main() -> ExitCode {
     }
 
     // PHASE 4: the door opens last.
-    if let Err(error) = boot.start(
-        Gateway::new(wiring.core)
-            .web("web", wiring.site)
-            .stages(wiring.stages)
-            .lane_rates(wiring.api_budget.into_iter().collect())
-            .revoker(wiring.revoker),
-    ) {
+    let gateway = Gateway::new(wiring.core)
+        .web("web", wiring.site)
+        .stages(wiring.stages)
+        .lane_rates(wiring.api_budget.into_iter().collect())
+        .revoker(wiring.revoker);
+    let gateway = wiring
+        .large_bodies
+        .iter()
+        .fold(gateway, |g, (path, max)| g.large_body(path, *max));
+    if let Err(error) = boot.start(gateway) {
         return failed(boot.foundation(), &error);
     }
 

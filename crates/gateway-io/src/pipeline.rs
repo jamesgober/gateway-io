@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use bouncer_io::{Bouncer, TicketTag};
 use serve_net::{
-    Admit, Admitted, Envelope, Finished, HeadAction, HttpHead, HttpReply, HttpRequest, HttpService,
-    Outcome, ProfileTable, Shed, WorkerId,
+    Admit, Admitted, BodyPolicy, Envelope, Finished, HeadAction, HttpHead, HttpReply, HttpRequest,
+    HttpService, Outcome, ProfileTable, Shed, WorkerId,
 };
 use wasp_core::{
     Core, Exit, Lane, PassportPool, ProfileId, Refusal, RequestId, Routed, ServiceTag, Trip,
@@ -95,6 +95,10 @@ pub struct Pipeline {
     access: Option<Arc<AccessLog>>,
     /// The lanes with a budget per caller, by core lane.
     budgeted: [bool; 6],
+    /// `gateway.max_body` and the paths that take more, when there are
+    /// any: the engine buffers up to the largest, and every other request
+    /// is held to `gateway.max_body` at its head.
+    bodies: Option<(u64, Vec<crate::settings::LargeBody>)>,
     /// The pool that answers `WorkClass::Cpu` routes off the worker.
     cpu: Option<Arc<crate::offload::CpuPool>>,
     /// The open WebSockets; `None` turns upgrades off.
@@ -219,6 +223,7 @@ impl Pipeline {
             stages,
             access: None,
             budgeted: [false; 6],
+            bodies: None,
             cpu: None,
             ws: None,
             tls: None,
@@ -369,6 +374,28 @@ impl Pipeline {
             self.budgeted[usize::from(r.lane.0.min(5))] = true;
         }
         self
+    }
+
+    /// Holds every request to `max_body` except those to the `large` paths,
+    /// which take up to their own limit.
+    #[must_use]
+    pub fn with_bodies(mut self, max_body: u64, large: &[crate::settings::LargeBody]) -> Pipeline {
+        self.bodies = (!large.is_empty()).then(|| (max_body, large.to_vec()));
+        self
+    }
+
+    /// How much of this request's body is buffered.
+    fn body_action(&self, path: &str) -> HeadAction {
+        match &self.bodies {
+            None => HeadAction::Proceed,
+            Some((max_body, large)) => {
+                let max = large
+                    .iter()
+                    .find(|l| path.ends_with(l.path.as_str()))
+                    .map_or(*max_body, |l| l.max);
+                HeadAction::ProceedWith(BodyPolicy::Buffer { max })
+            }
+        }
     }
 
     /// The request's caller, bound to its ticket, charged to its lane's
@@ -783,7 +810,7 @@ impl HttpService for Pipeline {
                 if head.is_upgrade() {
                     return self.upgrade(head, env, tag);
                 }
-                HeadAction::Proceed
+                self.body_action(head.path())
             }
             None => HeadAction::refuse(503),
         }

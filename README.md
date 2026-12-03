@@ -691,7 +691,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `gateway.shed_check` | `250ms` | how often the load is read (10 ms to 60 s) |
 | `gateway.drain` | `10s` | the longest a drain may take |
 | `gateway.head_timeout` | `10s` | the head deadline |
-| `gateway.max_body` | 1 MiB | the largest buffered body (at most 64 MiB) |
+| `gateway.max_body` | 1 MiB | the largest buffered body (at most 64 MiB). The upload paths take what their own limits need, whatever this is: `/account/picture` a little over 1 MiB, `/chat/files` a little over twice `chat.files.max_kb` |
 | `gateway.keep_alive_requests` | 1000 | requests per connection |
 | `gateway.driver` | `reactor` | net-io's driver; `blocking` (one thread per connection: `workers` connections, plus a few threads that answer the ones over the cap) halves server time on a Windows development machine |
 | `gateway.access_log` | false | one `access` line per request in the log: method, path (never the query), status, how it ended, bytes, server time, client; written off the worker, and dropped (and counted) rather than waited for when the log falls behind |

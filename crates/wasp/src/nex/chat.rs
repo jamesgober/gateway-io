@@ -22,6 +22,9 @@ const ROOM_KIND: &str = "chat_room";
 const MENTION_KIND: &str = "chat_mention";
 const FILE_KIND: &str = "chat_file";
 const BLOB_KIND: &str = "chat_blob";
+/// A file's bytes go in parts of this many: one part, base64, stays under
+/// the content engine's 1 MiB field.
+const PART: usize = 512 * 1024;
 const FILES_USED_KIND: &str = "chat_files_used";
 
 /// The messenger's store for one realm.
@@ -625,13 +628,19 @@ impl ChatStore for NexChat {
 
     fn put_file(&self, file: &ChatFile, bytes: &[u8]) -> Result<(), StoreError> {
         let id = hex(file.id);
-        // The bytes first: a record never points at nothing.
-        let blob = nex_db::Entity::new(BLOB_KIND)
-            .site(self.files.as_ref())
-            .path(format!("/{id}"))
-            .author(account_id(file.owner))
-            .field("data", super::pictures::encode(bytes));
-        self.content().put(blob).map_err(nex)?;
+        // The bytes first, in parts: a record never points at nothing, and a
+        // part that fails takes the ones before it away.
+        for (n, part) in bytes.chunks(PART).enumerate() {
+            let blob = nex_db::Entity::new(BLOB_KIND)
+                .site(self.files.as_ref())
+                .path(format!("/{id}/{n}"))
+                .author(account_id(file.owner))
+                .field("data", super::pictures::encode(part));
+            if let Err(e) = self.content().put(blob) {
+                let _ = self.delete_parts(&id);
+                return Err(nex(e));
+            }
+        }
         self.put(
             FILE_KIND,
             &format!("/f/{id}"),
@@ -670,32 +679,26 @@ impl ChatStore for NexChat {
     }
 
     fn file_bytes(&self, id: u128) -> Result<Option<Vec<u8>>, StoreError> {
-        let content = self.content();
-        let Some(route) = content
-            .resolve(&self.files, &format!("/{}", hex(id)))
-            .map_err(nex)?
-        else {
-            return Ok(None);
-        };
-        let Some(e) = content.get(route.entity()).map_err(nex)? else {
-            return Ok(None);
-        };
-        Ok(e.field("data")
-            .and_then(nex_db::Value::as_text)
-            .and_then(super::pictures::decode))
+        let id = hex(id);
+        // A file from before parts is one blob at `/<id>`.
+        if let Some(whole) = self.blob(&format!("/{id}"))? {
+            return Ok(Some(whole));
+        }
+        let mut bytes = Vec::new();
+        for n in 0.. {
+            match self.blob(&format!("/{id}/{n}"))? {
+                Some(part) => bytes.extend_from_slice(&part),
+                None if n == 0 => return Ok(None),
+                None => break,
+            }
+        }
+        Ok(Some(bytes))
     }
 
     fn delete_file(&self, id: u128) -> Result<(), StoreError> {
         let id = hex(id);
         self.remove(&format!("/f/{id}"))?;
-        let content = self.content();
-        if let Some(route) = content
-            .resolve(&self.files, &format!("/{id}"))
-            .map_err(nex)?
-        {
-            content.delete(route.entity()).map_err(nex)?;
-        }
-        Ok(())
+        self.delete_parts(&id)
     }
 
     fn files_used(&self, owner: u128) -> Result<u64, StoreError> {
@@ -711,6 +714,47 @@ impl ChatStore for NexChat {
             Some(owner),
             &[("bytes", bytes.to_string())],
         )
+    }
+}
+
+impl NexChat {
+    /// The bytes of the blob at `path` in the files site.
+    fn blob(&self, path: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let content = self.content();
+        let Some(route) = content.resolve(&self.files, path).map_err(nex)? else {
+            return Ok(None);
+        };
+        let Some(e) = content.get(route.entity()).map_err(nex)? else {
+            return Ok(None);
+        };
+        Ok(e.field("data")
+            .and_then(nex_db::Value::as_text)
+            .and_then(super::pictures::decode))
+    }
+
+    /// Deletes the blob at `path` in the files site; `false` when there was
+    /// none.
+    fn delete_blob(&self, path: &str) -> Result<bool, StoreError> {
+        let content = self.content();
+        match content.resolve(&self.files, path).map_err(nex)? {
+            Some(route) => {
+                content.delete(route.entity()).map_err(nex)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Deletes file `id`'s bytes: the parts in order until one is missing,
+    /// and the one blob of a file from before parts.
+    fn delete_parts(&self, id: &str) -> Result<(), StoreError> {
+        self.delete_blob(&format!("/{id}"))?;
+        for n in 0.. {
+            if !self.delete_blob(&format!("/{id}/{n}"))? {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -760,6 +804,52 @@ mod tests {
         chat.delete_file(0xabc).expect("delete");
         assert_eq!(chat.file(0xabc).expect("read"), None);
         assert_eq!(chat.file_bytes(0xabc).expect("read"), None);
+    }
+
+    #[test]
+    fn a_big_file_is_kept_in_parts_and_deleted_whole() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        // Over the content engine's 1 MiB field many times, and not a whole
+        // number of parts.
+        let bytes: Vec<u8> = (0..(3 * PART + 1234))
+            .map(|i| (i * 31 % 251) as u8)
+            .collect();
+        let file = ChatFile {
+            id: 0xb16,
+            owner: 5,
+            conversation: ConvId([9; 16]),
+            name: "big.png".to_owned(),
+            media: "image/png".to_owned(),
+            size: bytes.len() as u64,
+            at_ms: 1,
+        };
+        chat.put_file(&file, &bytes).expect("put");
+        assert_eq!(chat.file_bytes(0xb16).expect("read"), Some(bytes));
+        chat.delete_file(0xb16).expect("delete");
+        assert_eq!(chat.file_bytes(0xb16).expect("read"), None);
+        for n in 0..5 {
+            assert_eq!(
+                chat.blob(&format!("/{}/{n}", hex(0xb16))).expect("read"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_from_before_parts_is_still_read_and_deleted() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        let id = hex(0xd1d);
+        let blob = nex_db::Entity::new(BLOB_KIND)
+            .site(chat.files.as_ref())
+            .path(format!("/{id}"))
+            .author(account_id(5))
+            .field("data", super::super::pictures::encode(b"old"));
+        chat.content().put(blob).expect("put");
+        assert_eq!(chat.file_bytes(0xd1d).expect("read"), Some(b"old".to_vec()));
+        chat.delete_file(0xd1d).expect("delete");
+        assert_eq!(chat.file_bytes(0xd1d).expect("read"), None);
     }
 
     #[test]

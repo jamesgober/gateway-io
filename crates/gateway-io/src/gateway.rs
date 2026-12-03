@@ -152,9 +152,18 @@ impl Door {
         // serve-net runs `workers` threads for connections plus a headroom of
         // threads that answer the connections over the cap; every one of
         // them needs a shelf, so both numbers are set here, not derived.
+        // The engine takes the largest body any path may carry; the
+        // pipeline holds every other request to `max_body` at its head.
+        if settings.buffer_max() > crate::settings::MAX_BODY_CEILING {
+            return Err(OpenError(format!(
+                "a large body path takes more than {} bytes (64 MiB)",
+                crate::settings::MAX_BODY_CEILING
+            )));
+        }
         let mut limits = Limits::new()
             .head_timeout(settings.head_timeout)
-            .max_body(settings.max_body);
+            .max_body(settings.buffer_max())
+            .engine_limits(serve_net::http_net::Limits::new().with_max_body(settings.buffer_max()));
         let (threads, per_worker) = match settings.driver {
             Driver::Reactor => (settings.workers, settings.passports),
             Driver::Blocking => {
@@ -264,6 +273,7 @@ impl Door {
                     redirect_profile,
                 }))
                 .with_lane_rates(&settings.lane_rates)
+                .with_bodies(settings.max_body, &settings.large_bodies)
                 .with_ws(Some(ws.clone()))
                 .with_cpu(match settings.driver {
                     // One thread per connection already: nothing to gain.
@@ -573,6 +583,21 @@ fn unix_listener(
     )))
 }
 
+/// Where a [`Gateway`] listens once it opened: with `gateway.listen` at
+/// port 0 the system picks a free port, and this says which. Taken with
+/// [`Gateway::bound`] before the gateway is handed to the kernel.
+#[derive(Clone, Debug, Default)]
+pub struct BoundAddress(Arc<std::sync::OnceLock<SocketAddr>>);
+
+impl BoundAddress {
+    /// The first listener's address, once the gateway opened on TCP;
+    /// `None` before, or on a Unix socket.
+    #[must_use]
+    pub fn get(&self) -> Option<SocketAddr> {
+        self.0.get().copied()
+    }
+}
+
 /// The gateway as a kernel subsystem, at [`Position::LAST`]: it opens after
 /// everything else started and is stopped before anything else.
 pub struct Gateway {
@@ -588,9 +613,13 @@ pub struct Gateway {
     access: Option<(Arc<AccessLog>, bool)>,
     /// Lane budgets per caller the application sets (wasp's API budget).
     lane_rates: Vec<crate::settings::LaneRate>,
+    /// Paths that take a bigger body than `gateway.max_body`.
+    large_bodies: Vec<crate::settings::LargeBody>,
     /// Attached to the door when it opens: the application's account
     /// events end open WebSockets through it.
     revoker: Option<crate::ws::Revoker>,
+    /// Set when the door opens.
+    bound: BoundAddress,
 }
 
 impl Gateway {
@@ -606,8 +635,16 @@ impl Gateway {
             stages: None,
             access: None,
             lane_rates: Vec::new(),
+            large_bodies: Vec::new(),
             revoker: None,
+            bound: BoundAddress::default(),
         }
+    }
+
+    /// A handle that says where this gateway listens once it opened.
+    #[must_use]
+    pub fn bound(&self) -> BoundAddress {
+        self.bound.clone()
     }
 
     /// The application's revoker, attached when the door opens.
@@ -622,6 +659,18 @@ impl Gateway {
     #[must_use]
     pub fn lane_rates(mut self, rates: Vec<crate::settings::LaneRate>) -> Gateway {
         self.lane_rates = rates;
+        self
+    }
+
+    /// Lets requests to `path` (or a path ending in it) carry a body up to
+    /// `max` bytes, more than `gateway.max_body` allows; every other request
+    /// keeps that limit. Takes effect when the gateway opens.
+    #[must_use]
+    pub fn large_body(mut self, path: &str, max: u64) -> Gateway {
+        self.large_bodies.push(crate::settings::LargeBody {
+            path: path.to_owned(),
+            max,
+        });
         self
     }
 
@@ -658,6 +707,7 @@ impl Subsystem for Gateway {
     fn start(&mut self, link: &Link) -> Result<(), Failure> {
         let settings = Settings {
             lane_rates: self.lane_rates.clone(),
+            large_bodies: self.large_bodies.clone(),
             ..Settings::from_config(&link.foundation().config())?
         };
         let web = self
@@ -689,6 +739,9 @@ impl Subsystem for Gateway {
         )?;
         if let Some(r) = &self.revoker {
             r.attach_to(&open);
+        }
+        if let Some(a) = open.local_addr() {
+            let _ = self.bound.0.set(a);
         }
         let addr = open
             .local_addr()
@@ -895,6 +948,7 @@ impl Subsystem for Gateway {
                     cpu_threads: running.cpu_threads,
                     ingress: running.ingress,
                     lane_rates: running.lane_rates,
+                    large_bodies: running.large_bodies,
                     ws: running.ws,
                     ban: applied_ban,
                     exempt: if exempt_applied {

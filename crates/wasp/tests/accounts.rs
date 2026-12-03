@@ -84,6 +84,15 @@ fn open_with_auth(conf: &Config) -> (Door, SocketAddr, NexAuth) {
         // These tests are about accounts, not the door's budgets: bursts of
         // sign-ins from one address are expected here.
         exempt: vec![std::net::IpAddr::from([127, 0, 0, 1])],
+        // The upload paths, as `wasp` gives them to its gateway.
+        large_bodies: wiring
+            .large_bodies
+            .iter()
+            .map(|(path, max)| gateway_io::LargeBody {
+                path: (*path).to_owned(),
+                max: *max,
+            })
+            .collect(),
         ..Settings::default()
     };
     // `WASP_TEST_TRACE=<file>`: every finished request, as the server saw
@@ -763,10 +772,6 @@ fn a_reload_swaps_the_settings_and_refuses_a_floor() {
     use wasp_core::suite::{Member, System};
 
     let data = temp_dir("reload");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("port")
-        .port();
     let file = data.0.join("wasp.conf");
     let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
     let write = |extra: &str| {
@@ -779,7 +784,7 @@ stderr = false
 file = false
 
 [gateway]
-listen = \"127.0.0.1:{port}\"
+listen = \"127.0.0.1:0\"
 workers = 2
 passports = 8
 
@@ -821,10 +826,12 @@ path = \"{}\"
         .expect("core");
     boot.start(wiring.auth_policy.expect("auth policy"))
         .expect("auth policy");
-    boot.start(Gateway::new(wiring.core).web("web", wiring.site))
-        .expect("gateway");
+    // Port 0: the system picks a free one, and the gateway says which.
+    let gateway = Gateway::new(wiring.core).web("web", wiring.site);
+    let bound = gateway.bound();
+    boot.start(gateway).expect("gateway");
     let system = boot.ready().expect("ready");
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+    let addr: SocketAddr = bound.get().expect("the gateway says where it listens");
     let session = sign_in(addr, MEMBER, PASSWORD);
     let change = |session: &str, new: &str| {
         post(
@@ -1570,6 +1577,12 @@ fn a_picture_is_uploaded_checked_by_its_bytes_and_served_to_members_only() {
     }
     let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
     big.resize(wasp::nex::PICTURE_MAX + 1, b'x');
+    let r = upload(addr, &ann, &csrf(), &big);
+    assert_eq!(r.status, 422, "{r:?}");
+    assert!(r.body.contains("too big"), "{}", r.body);
+    // One well over the gateway's usual body limit is told so too, not
+    // cut off with a bare 413.
+    big.resize(2 * wasp::nex::PICTURE_MAX, b'x');
     let r = upload(addr, &ann, &csrf(), &big);
     assert_eq!(r.status, 422, "{r:?}");
     assert!(r.body.contains("too big"), "{}", r.body);
