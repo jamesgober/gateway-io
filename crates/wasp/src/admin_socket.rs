@@ -642,7 +642,10 @@ mod tests {
         let ask = |r: &str| answer(&realms, &json::parse(r).expect("json"));
         assert_eq!(
             ask(&held_request(None)),
-            (true, "1 account waiting in realm users\nbob@example.com".to_owned())
+            (
+                true,
+                "1 account waiting in realm users\nbob@example.com".to_owned()
+            )
         );
         let (ok, said) = ask(&approve_request("ann@example.com", None));
         assert!(!ok && said.contains("not waiting"), "{said}");
