@@ -23,6 +23,7 @@ export SITE_SOURCE=127.0.0.3
 ADMIN=admin@rehearsal.test
 SITE="https://$HOST"
 PASSWORD="$(head -c 24 /dev/urandom | base64 | tr -d '/+=')"
+MID_PASSWORD="$(head -c 24 /dev/urandom | base64 | tr -d '/+=')"
 NEW_PASSWORD="$(head -c 24 /dev/urandom | base64 | tr -d '/+=')"
 JAR="$ACCOUNT/jar.json"
 PID=
@@ -173,19 +174,30 @@ start_app
 expect 200 site "$SITE" get /account --jar "$JAR"
 echo "ok: the session from before the restart is still signed in"
 
-step "6b. A lost password: refused while the site runs, set while it is stopped"
-code=0
-printf '%s\n' "$NEW_PASSWORD" | (cd "$APP" && timeout 60 ./wasp password "$ADMIN") || code=$?
-[ "$code" != 0 ] || fail "wasp password worked while the site was running"
-echo "ok: refused while running (exit $code)"
+step "6b. A lost password: set while the site runs, and while it is stopped"
+# While it runs, through the admin socket: the site keeps serving, the
+# account's sessions are signed out, and an audit line says who did it.
+printf '%s\n' "$MID_PASSWORD" | (cd "$APP" && timeout 60 ./wasp password "$ADMIN") \
+    || fail "wasp password failed while the site was running"
+kill -0 "$PID" 2>/dev/null || fail "the site stopped when the password was set"
+expect 200 site "$SITE" get /health
+expect 303 site "$SITE" get /account --jar "$JAR"
+echo "ok: set while running; the site still serves and the old session is signed out"
+sleep 1
+grep -q 'password_reset_by_operator' "$LOG" || fail "no audit line for the password set while running"
+echo "ok: the audit line password_reset_by_operator"
+if signed_in "$PASSWORD" "$ACCOUNT/old.json" 2>/dev/null; then fail "the old password still signs in"; fi
+signed_in "$MID_PASSWORD" "$JAR" || fail "the password set while running does not sign in"
+echo "ok: the old password is refused, the new one signs in"
+# While it is stopped, straight on the database.
 stop_app
 printf '%s\n' "$NEW_PASSWORD" | (cd "$APP" && ./wasp password "$ADMIN") || fail "wasp password failed with the site stopped"
 start_app
 expect 303 site "$SITE" get /account --jar "$JAR"
-echo "ok: the old session is signed out"
-if signed_in "$PASSWORD" "$ACCOUNT/old.json" 2>/dev/null; then fail "the old password still signs in"; fi
-signed_in "$NEW_PASSWORD" "$JAR" || fail "the new password does not sign in"
-echo "ok: the old password is refused, the new one signs in"
+echo "ok: the session is signed out"
+if signed_in "$MID_PASSWORD" "$ACCOUNT/old.json" 2>/dev/null; then fail "the previous password still signs in"; fi
+signed_in "$NEW_PASSWORD" "$JAR" || fail "the password set while stopped does not sign in"
+echo "ok: set while stopped; the previous password is refused, the new one signs in"
 
 step "5b. The shim as Passenger runs it: a Unix socket, the client in !~Passenger-Client-Address, a stop by standard input"
 stop_app
