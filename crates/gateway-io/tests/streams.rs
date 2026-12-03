@@ -108,6 +108,21 @@ fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// The body as sent: whole after a `Content-Length` (which must be its
+/// length), or chunked.
+fn body(head: &str, raw: &[u8]) -> Option<Vec<u8>> {
+    let length = head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<usize>().ok())
+            .flatten()
+    });
+    match length {
+        Some(n) => (raw.len() == n).then(|| raw.to_vec()),
+        None => dechunk(raw),
+    }
+}
+
 fn download(addr: SocketAddr) -> (String, Vec<u8>) {
     let mut s = TcpStream::connect(addr).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(20)))
@@ -136,9 +151,14 @@ fn a_reply_in_parts_is_authenticated_once() {
     let (head, raw) = download(s.addr);
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert_eq!(
-        dechunk(&raw).as_deref(),
+        body(&head, &raw).as_deref(),
         Some(&s.file[..]),
         "the file arrives whole"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&format!("content-length: {}", s.file.len())),
+        "a file of known length says it: {head}"
     );
     assert_eq!(s.calls.load(Ordering::SeqCst), 1, "one authentication");
     assert_eq!(
@@ -160,7 +180,7 @@ fn a_gate_that_would_refuse_later_never_writes_into_the_file() {
     let (head, raw) = download(s.addr);
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert!(!raw.windows(14).any(|w| w == b"403 Forbidden\n"));
-    assert_eq!(dechunk(&raw).as_deref(), Some(&s.file[..]));
+    assert_eq!(body(&head, &raw).as_deref(), Some(&s.file[..]));
     assert_eq!(s.calls.load(Ordering::SeqCst), 1);
 }
 
@@ -188,7 +208,7 @@ fn a_client_that_leaves_mid_file_gives_its_passport_back() {
     // The worker still serves.
     let (head, raw) = download(s.addr);
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    assert_eq!(dechunk(&raw).as_deref(), Some(&s.file[..]));
+    assert_eq!(body(&head, &raw).as_deref(), Some(&s.file[..]));
 }
 
 #[test]
