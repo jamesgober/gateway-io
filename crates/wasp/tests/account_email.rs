@@ -170,6 +170,37 @@ fn the_boot_account_follows_its_setting_and_is_never_made_twice() {
 }
 
 #[test]
+fn a_held_account_signs_in_and_waits_until_it_is_confirmed() {
+    let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+    let Registered::Made(user) = auth
+        .register("new@example.com", "New", PASSWORD)
+        .expect("register")
+    else {
+        panic!("sign-up refused");
+    };
+    assert!(!auth.is_held(user).expect("held"));
+    auth.hold_new(user).expect("hold");
+    assert!(auth.is_held(user).expect("held"));
+    assert!(
+        auth.may_sign_in(user).expect("may"),
+        "it signs in and reads"
+    );
+    assert!(signs_in(&auth, "new@example.com"));
+    assert!(auth.confirm(user, None).expect("confirm"));
+    assert!(!auth.is_held(user).expect("held"));
+    assert!(!auth.confirm(user, None).expect("again"), "once");
+    // A disabled account is not confirmed into an active one.
+    auth.hold_new(user).expect("hold");
+    let admin = auth
+        .ensure_account("boss@example.com", PASSWORD, &[MEMBER_ROLE])
+        .expect("admin")
+        .expect("made");
+    auth.disable(user, admin).expect("disable");
+    assert!(!auth.confirm(user, Some(admin)).expect("confirm"));
+    assert!(!auth.is_held(user).expect("held"));
+}
+
+#[test]
 fn an_email_another_account_has_is_refused_even_at_the_same_moment() {
     let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
     let mut users = Vec::new();

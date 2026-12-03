@@ -683,6 +683,11 @@ pub trait Directory: Send + Sync + 'static {
     fn name_of(&self, _account: u128) -> Option<String> {
         None
     }
+    /// Whether `account` may post: not held after sign-up, waiting for its
+    /// email or an administrator.
+    fn may_post(&self, _account: u128) -> bool {
+        true
+    }
     /// `account`'s profile card: its name and the fields with a value that
     /// `viewer` may see there, as (name, label, type, value). `None` when
     /// the directory does not know it.
@@ -711,6 +716,11 @@ impl Directory for crate::nex::NexAuth {
 
     fn name_of(&self, account: u128) -> Option<String> {
         self.display_name(wasp_core::UserId(account)).ok().flatten()
+    }
+
+    fn may_post(&self, account: u128) -> bool {
+        self.is_held(wasp_core::UserId(account))
+            .is_ok_and(|held| !held)
     }
 
     fn profile_of(&self, account: u128, viewer: u128) -> Option<(String, Vec<[String; 4]>)> {
@@ -869,6 +879,8 @@ pub struct Chat {
     away: Mutex<std::collections::HashSet<u128>>,
     /// When each room last had an `@room` or `@here`.
     everyone_at: Mutex<HashMap<ConvId, u64>>,
+    /// Accounts seen to be confirmed: once confirmed, always.
+    posting: Mutex<std::collections::HashSet<u128>>,
 }
 
 impl std::fmt::Debug for Chat {
@@ -995,8 +1007,25 @@ impl Chat {
             typing: Mutex::new(HashMap::new()),
             away: Mutex::new(std::collections::HashSet::new()),
             everyone_at: Mutex::new(HashMap::new()),
+            posting: Mutex::new(std::collections::HashSet::new()),
             settings,
         })
+    }
+
+    /// Whether `account` may post (see [`Directory::may_post`]).
+    pub(crate) fn may_post(&self, account: u128) -> bool {
+        if lock(&self.posting).contains(&account) {
+            return true;
+        }
+        let ok = self.directory.may_post(account);
+        if ok {
+            let mut known = lock(&self.posting);
+            if known.len() >= POSTING_KNOWN {
+                known.clear();
+            }
+            known.insert(account);
+        }
+        ok
     }
 
     /// The settings.
@@ -1344,6 +1373,30 @@ fn bad_conversation() -> String {
     error("chat.bad_conversation", "`conversation` is an id.", None)
 }
 
+/// What an account held after sign-up may not do until it is confirmed:
+/// everything that writes something others see.
+const POSTING: &[&str] = &[
+    "open",
+    "send",
+    "edit",
+    "react",
+    "create",
+    "invite",
+    "create_room",
+    "room_invite",
+    "pin",
+];
+
+/// Confirmed accounts remembered; past it the list starts again.
+const POSTING_KNOWN: usize = 100_000;
+
+/// The words for an account that may not post yet.
+pub(crate) const UNCONFIRMED: &str = "Your account waits to be confirmed. You can read now, and post once it is: your account page says how.";
+
+fn unconfirmed() -> String {
+    error("chat.unconfirmed", UNCONFIRMED, None)
+}
+
 impl ChatConn {
     /// What one frame from the client asks: the answers for this
     /// connection (pushes to others go out on the way).
@@ -1353,7 +1406,11 @@ impl ChatConn {
             Err(_) => return error("chat.bad_frame", "A frame is one JSON object.", None),
         };
         let nonce = v.get("nonce").and_then(Value::as_str).map(str::to_owned);
-        let answer = match v.get("op").and_then(Value::as_str) {
+        let op = v.get("op").and_then(Value::as_str);
+        let answer = match op {
+            Some(o) if POSTING.contains(&o) && !self.chat.may_post(self.account) => {
+                Err(unconfirmed())
+            }
             Some("conversations") => self.conversations(&v),
             Some("open") => self.open(&v),
             Some("history") => self.history(&v),
@@ -1535,9 +1592,15 @@ impl ChatConn {
                     .map(|a| hex(*a))
                     .collect();
                 blocked.sort();
-                o.null("after")
+                let o = o
+                    .null("after")
                     .strs("blocked", blocked.iter().map(String::as_str))
-                    .raw("admin", if self.rank >= 2 { "true" } else { "false" })
+                    .raw("admin", if self.rank >= 2 { "true" } else { "false" });
+                if chat.may_post(self.account) {
+                    o
+                } else {
+                    o.str("unconfirmed", UNCONFIRMED)
+                }
             }
         };
         let o = o.raw("items", &list(items));
@@ -3157,6 +3220,79 @@ mod tests {
             lock(&self.banned).push(account);
             true
         }
+    }
+
+    /// A directory that holds account 2 until `confirmed`.
+    #[derive(Default)]
+    struct Holding {
+        confirmed: std::sync::atomic::AtomicBool,
+    }
+    impl Directory for Holding {
+        fn reachable(&self, _account: u128) -> bool {
+            true
+        }
+        fn may_post(&self, account: u128) -> bool {
+            account != 2 || self.confirmed.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn a_held_account_reads_and_posts_only_once_confirmed() {
+        let directory = Arc::new(Holding::default());
+        let chat = Chat::new(
+            Arc::new(MemoryChat::new()),
+            directory.clone(),
+            "users",
+            ChatSettings::default(),
+        );
+        let ann = member(&chat, 1);
+        let new = member(&chat, 2);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        assert_eq!(
+            op(&ann.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"welcome"}}]}}"#
+            ))),
+            "sent"
+        );
+        let first = new.handle(r#"{"op":"conversations"}"#);
+        assert!(first.contains(r#""unconfirmed":""#), "{first}");
+        assert_eq!(
+            texts(&new.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#))),
+            ["welcome"]
+        );
+        let sent = new.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"hi"}}],"nonce":"m1"}}"#
+        ));
+        assert_eq!(
+            (
+                code(&sent),
+                field(&sent, "nonce").and_then(|v| v.as_str().map(str::to_owned))
+            ),
+            ("chat.unconfirmed".to_owned(), Some("m1".to_owned()))
+        );
+        for frame in [
+            r#"{"op":"open","with":"00000000000000000000000000000001"}"#.to_owned(),
+            r#"{"op":"create_room","name":"Mine","access":"unlisted"}"#.to_owned(),
+            format!(r#"{{"op":"react","conversation":"{id}","number":1,"emoji":"👍","on":true}}"#),
+        ] {
+            assert_eq!(code(&new.handle(&frame)), "chat.unconfirmed", "{frame}");
+        }
+        assert_eq!(
+            chat.upload(2, crate::site_nex::MEMBER, &id, "a.txt", b"hi")
+                .map(|_| ()),
+            Err(files::Refused::Unconfirmed)
+        );
+        directory.confirmed.store(true, Ordering::Relaxed);
+        assert_eq!(
+            op(&new.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"hi"}}]}}"#
+            ))),
+            "sent"
+        );
+        assert!(
+            !new.handle(r#"{"op":"conversations"}"#)
+                .contains("unconfirmed")
+        );
     }
 
     #[test]

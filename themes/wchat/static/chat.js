@@ -2193,6 +2193,12 @@
         }
         if (Array.isArray(f.blocked)) blocked = new Set(f.blocked);
         if (typeof f.admin === 'boolean') siteAdmin = f.admin;
+        // Waiting to be confirmed after sign-up: reads, and is told why it
+        // can't post.
+        if (Array.isArray(f.blocked)) {
+          $('unconfirmed-text').textContent = f.unconfirmed || '';
+          $('unconfirmed').hidden = !f.unconfirmed;
+        }
         // A new connection starts back; still away, say so again.
         if (Array.isArray(f.blocked) && awaySaid) send({ op: 'away', on: true });
         for (const c of f.items || []) {

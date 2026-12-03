@@ -111,6 +111,7 @@ fn user_of(cx: &NexCx<'_>) -> web_net::Result<UserId> {
 pub(crate) fn account_page(
     pages: &Pages,
     auth: &NexAuth,
+    verify: crate::site::Verify,
     cx: &mut NexCx<'_>,
     shown: Option<(String, Vec<String>)>,
     error: &str,
@@ -183,6 +184,18 @@ pub(crate) fn account_page(
         picture_action: cx.url("/account/picture")?,
         picture_remove: cx.url("/account/picture/remove")?,
         picture_max_kb: (PICTURE_MAX / 1024) as u64,
+        // Held after sign-up: how it gets to post. A site that turned
+        // email off since leaves it to an administrator.
+        confirm: if auth.is_held(user).map_err(store)? {
+            match verify {
+                crate::site::Verify::Email => "email",
+                _ => "admin",
+            }
+            .to_owned()
+        } else {
+            String::new()
+        },
+        confirm_send: cx.url("/account/confirm/send")?,
     };
     let mut page = pages.page("Account", None, "", Some(form));
     page.profile = Some(Arc::new(profile));
@@ -199,7 +212,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         if let Some((n, _)) = form.fields.iter().find(|(n, _)| fields.get(n).is_none()) {
             cx.status(422);
             let why = format!("There is no field `{n}`.");
-            return account_page(&s.pages, &s.auth, cx, None, &why, "");
+            return account_page(&s.pages, &s.auth, s.signup.verify, cx, None, &why, "");
         }
         let values: Vec<String> = fields
             .all()
@@ -227,6 +240,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
                 account_page(
                     &s.pages,
                     &s.auth,
+                    s.signup.verify,
                     cx,
                     Some((form.name.trim().to_owned(), values)),
                     &why,
@@ -272,7 +286,7 @@ fn picture_routes(acc: &Accounts) -> Vec<NexRoute> {
         }
         let refuse = |cx: &mut NexCx<'_>, why: &str| {
             cx.status(422);
-            account_page(&s.pages, &s.auth, cx, None, why, "")
+            account_page(&s.pages, &s.auth, s.signup.verify, cx, None, why, "")
         };
         let too_big = format!(
             "That picture is too big: the largest is {} KB.",

@@ -651,6 +651,12 @@ pub struct ProfileView {
     pub picture_remove: String,
     /// The largest picture, in KB.
     pub picture_max_kb: u64,
+    /// The account waits to be confirmed after sign-up: `email` (a link is
+    /// mailed) or `admin` (an administrator approves it); empty when it may
+    /// post.
+    pub confirm: String,
+    /// Where a new confirm link is asked for.
+    pub confirm_send: String,
 }
 
 luminess::view!(ProfileView as "profile" {
@@ -665,6 +671,8 @@ luminess::view!(ProfileView as "profile" {
     picture_action: text,
     picture_remove: text,
     picture_max_kb: int,
+    confirm: text,
+    confirm_send: text,
 });
 
 /// What a page's `<head>` says to search engines and when it is shared

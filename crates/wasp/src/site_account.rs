@@ -492,6 +492,13 @@ pub(crate) struct Accounts {
     pub(crate) api: bool,
     /// Anyone may make an account at `/register`.
     pub(crate) register: bool,
+    /// How sign-up is held back.
+    pub(crate) signup: crate::site::SignupRules,
+    /// When the last "too many sign-ups" audit line was written, in
+    /// seconds: at most one a minute.
+    pub(crate) busy_logged: Arc<std::sync::atomic::AtomicU64>,
+    /// The whole site's sign-ups (`register_per_hour`).
+    pub(crate) pace: Arc<crate::site_nex::Pace>,
     /// Sign-ups per client address and per email (`/register`).
     pub(crate) signups: Arc<Attempts>,
     /// Password reset requests per client address and per email
@@ -1551,17 +1558,21 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                     "account_disabled"
                 }
                 "enable" => {
-                    if !s.auth.enable(target, user).map_err(store)? {
+                    // A new account waiting to be confirmed is approved.
+                    if s.auth.confirm(target, Some(user)).map_err(store)? {
+                        "account_approved"
+                    } else if s.auth.enable(target, user).map_err(store)? {
+                        "account_enabled"
+                    } else {
                         cx.status(422);
                         return list(
                             &s,
                             cx,
                             user,
-                            "Only a disabled or locked account can be enabled here.",
+                            "Only a disabled, locked or waiting account can be enabled here.",
                             "",
                         );
                     }
-                    "account_enabled"
                 }
                 _ => {
                     if !form.confirm {
@@ -1771,6 +1782,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     all.extend(crate::site_register::routes(acc));
     all.extend(crate::site_forgot::routes(acc));
     all.extend(crate::site_email::routes(acc));
+    all.extend(crate::site_confirm::routes(acc));
     all.extend(crate::site_profile::routes(acc));
     all.extend(own_routes(acc));
     all.extend(admin_routes(acc));

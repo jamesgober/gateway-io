@@ -4,6 +4,18 @@
 <p class="actions"><a class="button" href="{{ page.site.home }}chat">Back to the chatroom</a></p>
 <p><a href="{{ page.site.account }}/security">Password, email and sessions</a></p>
 {% if page.profile %}
+{% if page.profile.confirm == "email" %}
+<section class="confirm" aria-labelledby="confirm-title">
+<h2 id="confirm-title">Confirm your email</h2>
+<p>A link went to your email when you made the account. Open it while signed in to confirm the address. Until then you can read, but not post.</p>
+<form method="post" action="{{ page.profile.confirm_send }}"><input type="hidden" name="csrf_token" value="{{ page.profile.csrf }}"><button type="submit">Send the link again</button></form>
+</section>
+{% elif page.profile.confirm == "admin" %}
+<section class="confirm" aria-labelledby="confirm-title">
+<h2 id="confirm-title">Waiting for approval</h2>
+<p>An administrator approves new accounts here. Until then you can read, but not post.</p>
+</section>
+{% endif %}
 <section>
 <h2>Profile</h2>
 {% if page.profile.error %}<p class="error" role="alert">{{ page.profile.error }}</p>{% endif %}

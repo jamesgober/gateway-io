@@ -104,7 +104,7 @@ fn link_email(acc: &Accounts, user: UserId, text: &str) -> Result<Option<String>
 
 /// This site's origin and name from the request's host, when it is one to
 /// put in a link.
-fn origin(cx: &NexCx<'_>) -> Option<(String, String)> {
+pub(crate) fn origin(cx: &NexCx<'_>) -> Option<(String, String)> {
     let host = String::from_utf8_lossy(cx.header("host").unwrap_or_default()).into_owned();
     if host.is_empty()
         || host
@@ -124,7 +124,7 @@ fn origin(cx: &NexCx<'_>) -> Option<(String, String)> {
 
 /// A plain-text mail, or `None` when an address or the site's name would
 /// break a header.
-fn mail_text(mail: &Mail, to: &str, subject: &str, body: &str) -> Option<String> {
+pub(crate) fn mail_text(mail: &Mail, to: &str, subject: &str, body: &str) -> Option<String> {
     if to.chars().any(char::is_control) || subject.chars().any(char::is_control) {
         return None;
     }
@@ -135,13 +135,11 @@ fn mail_text(mail: &Mail, to: &str, subject: &str, body: &str) -> Option<String>
 }
 
 /// Sends `text` after the answer.
-fn send_later(mail: &Mail, text: String, to: &str) {
+pub(crate) fn send_later(mail: &Mail, text: String, to: &str) {
     let (mail, who) = (mail.clone(), to.to_owned());
     std::thread::spawn(move || {
         if let Err(why) = crate::site_forgot::send(&mail, &text) {
-            crate::events::warn(format!(
-                "a mail about an email change to {who} was not sent: {why}"
-            ));
+            crate::events::warn(format!("a mail to {who} was not sent: {why}"));
         }
     });
 }

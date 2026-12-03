@@ -4,8 +4,11 @@
 //!
 //! What keeps it from being abused:
 //!
-//! - five sign-ups an hour from one client address, and three a day for one
-//!   email;
+//! - five sign-ups an hour from one client address (`register_per_address`;
+//!   an IPv6 address counts by its /64, which one machine usually holds
+//!   whole), three a day for one email, and 60 an hour for the whole site
+//!   (`register_per_hour`), spread out once a burst of that many is spent;
+//!   past any of them the answer says so in words, with `Retry-After`;
 //! - a bot check that never leaves this server: a field hidden from people
 //!   that a form-filling bot fills in, and a sealed ticket that says when
 //!   the form was shown (sent back in under three seconds is a bot, after
@@ -17,7 +20,9 @@
 //! - an audit line for every account made and every refusal past the
 //!   typos.
 //!
-//! A new account then signs in like any other.
+//! A new account then signs in like any other. With `register_verify` it is
+//! held until its email is confirmed or an administrator approves it: it
+//! reads, and may not post (see `site_confirm`).
 
 use std::time::{Duration, Instant};
 
@@ -25,7 +30,7 @@ use web_net::form_net::{self, Secret};
 use web_net::{get, post};
 
 use crate::nex::{NAME_MAX, PRE_COOKIE, Registered};
-use crate::site::query_value;
+use crate::site::{Verify, query_value};
 use crate::site_account::{Accounts, now_secs, open, seal};
 use crate::site_nex::{NexCx, NexRoute, hash_slot};
 use crate::theme::Form;
@@ -36,8 +41,8 @@ const TICKET_AAD: &[u8] = b"wasp sign-up ticket v1";
 const TICKET_MIN: u64 = 3;
 /// A form older than this has expired.
 const TICKET_MAX: u64 = 2 * 3600;
-/// Sign-ups from one client address per hour.
-const PER_ADDRESS: u32 = 5;
+/// The window for sign-ups from one client address.
+const HOUR: Duration = Duration::from_secs(3600);
 /// Sign-ups for one email per day.
 const PER_EMAIL: u32 = 3;
 /// The longest email, in bytes.
@@ -90,6 +95,20 @@ pub(crate) fn email_ok(email: &str) -> bool {
         && !domain.ends_with('.')
         && !domain.contains('@')
         && !email.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// The key a client address is counted by: an IPv4 address itself (an
+/// IPv4 address mapped into IPv6 too), an IPv6 address by its /64.
+pub(crate) fn address_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V4(_) => ip,
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                u128::from(v6) & !u128::from(u64::MAX),
+            )),
+        },
+    }
 }
 
 /// The per-email counter's key: the email's hash, as an address (the
@@ -183,21 +202,25 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         let email = form.email.trim().to_lowercase();
         // Every outcome that must not say whether the email is taken ends
         // here: the sign-in page, with the same notice.
+        let verify = s.signup.verify;
         let done = |cx: &mut NexCx<'_>| {
+            let confirm = match verify {
+                Verify::None => String::new(),
+                v => format!("&confirm={}", v.as_str()),
+            };
             let to = format!(
-                "/sign-in?registered=1&next={}",
+                "/sign-in?registered=1{confirm}&next={}",
                 query_value(&cx.url(&s.welcome)?)
             );
             cx.redirect(303, &to)
         };
         let now = Instant::now();
-        if let Some(c) = client
-            && !s
-                .signups
-                .admit(c, now, PER_ADDRESS, Duration::from_secs(3600))
+        if let Some(c) = client.map(address_key)
+            && !s.signups.admit(c, now, s.signup.per_address, HOUR)
         {
+            let wait = s.signups.wait(c, now, HOUR).as_secs().max(1);
             cx.status(429);
-            cx.set_header("retry-after", "3600");
+            cx.set_header("retry-after", wait.to_string());
             crate::events::audit(s.auth.realm(), &from, "register_refused_address", &email);
             return page(
                 &s,
@@ -240,6 +263,38 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             cx.status(422);
             return page(&s, cx, "That email address does not look right.", &name, &email);
         }
+        // The whole site's pace: a wave of sign-ups from many addresses
+        // waits its turn.
+        if let Err(wait) = s.pace.take(now, s.signup.per_hour) {
+            let secs = wait.as_secs().max(1);
+            cx.status(503);
+            cx.set_header("retry-after", secs.to_string());
+            let at = now_secs();
+            let last = s.busy_logged.load(std::sync::atomic::Ordering::Relaxed);
+            if at.saturating_sub(last) >= 60
+                && s.busy_logged
+                    .compare_exchange(
+                        last,
+                        at,
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                crate::events::audit(s.auth.realm(), &from, "register_refused_busy", &email);
+            }
+            let minutes = secs.div_ceil(60);
+            return page(
+                &s,
+                cx,
+                &format!(
+                    "Many accounts are being made right now. Please try again in {minutes} minute{}.",
+                    if minutes == 1 { "" } else { "s" }
+                ),
+                &name,
+                &email,
+            );
+        }
         if !s
             .signups
             .admit(email_key(&email), now, PER_EMAIL, Duration::from_secs(86_400))
@@ -265,7 +320,24 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             .register(&email, &name, form.password.expose())
             .map_err(|_| web_net::Error::unavailable("auth.unavailable"))?
         {
-            Registered::Made(_) => crate::events::audit(s.auth.realm(), &email, "registered", &email),
+            Registered::Made(user) => {
+                crate::events::audit(s.auth.realm(), &email, "registered", &email);
+                if verify != Verify::None {
+                    // Never left able to post: an account that can't be
+                    // held goes again.
+                    if s.auth.hold_new(user).is_err() {
+                        let _ = s.auth.remove(user);
+                        return Err(web_net::Error::unavailable("auth.unavailable"));
+                    }
+                    if verify == Verify::Email
+                        && !crate::site_confirm::send_link(&s, cx, user, &email)?
+                    {
+                        crate::events::warn(format!(
+                            "no confirm link could be made for {email}: the request's host can't go in a link"
+                        ));
+                    }
+                }
+            }
             Registered::Taken => crate::events::audit(s.auth.realm(), &from, "register_taken", &email),
             Registered::Weak(why) => {
                 cx.status(422);
@@ -301,6 +373,35 @@ mod tests {
         assert!(!email_ok("@example.com"));
         assert!(!email_ok("ann@@example.com"));
         assert!(!email_ok("ann@.example.com"));
+    }
+
+    #[test]
+    fn an_ipv6_client_counts_by_its_64_and_a_mapped_ipv4_as_itself() {
+        let a: std::net::IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: std::net::IpAddr = "2001:db8:1:2:ffff:1:2:3".parse().unwrap();
+        let c: std::net::IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(address_key(a), address_key(b));
+        assert_ne!(address_key(a), address_key(c));
+        let v4: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+        let mapped: std::net::IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        assert_eq!(address_key(mapped), v4);
+        assert_eq!(address_key(v4), v4);
+    }
+
+    #[test]
+    fn the_sites_pace_lets_a_burst_through_then_one_at_a_time() {
+        let pace = crate::site_nex::Pace::default();
+        let t = Instant::now();
+        for _ in 0..3 {
+            assert!(pace.take(t, 3).is_ok());
+        }
+        let wait = pace.take(t, 3).expect_err("spent");
+        assert!(
+            wait <= Duration::from_secs(1200) && wait >= Duration::from_secs(1190),
+            "{wait:?}"
+        );
+        assert!(pace.take(t + Duration::from_secs(1201), 3).is_ok());
+        assert!(pace.take(t + Duration::from_secs(1202), 3).is_err());
     }
 
     #[test]

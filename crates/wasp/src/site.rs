@@ -83,10 +83,60 @@ pub struct SiteSettings {
     pub chat: Option<String>,
     /// Anyone may make an account at `/register` (`[host.<name>] register`).
     pub register: bool,
+    /// How sign-up is held back (`[host.<name>] register_*`).
+    pub signup: SignupRules,
     /// The public room the site keeps (`[host.<name>.chat] lobby`).
     pub lobby: Option<String>,
     /// How the site sends mail (`[mail]`): password reset links.
     pub mail: Option<Mail>,
+}
+
+/// How a new account from `/register` waits before it may post
+/// (`[host.<name>] register_verify`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Verify {
+    /// It may post at once.
+    #[default]
+    None,
+    /// It waits until it follows a link mailed to its address.
+    Email,
+    /// It waits until an administrator approves it.
+    Admin,
+}
+
+impl Verify {
+    /// Its name in the configuration and on the pages.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verify::None => "none",
+            Verify::Email => "email",
+            Verify::Admin => "admin",
+        }
+    }
+}
+
+/// What holds open sign-up back (`[host.<name>] register_verify`,
+/// `register_per_address`, `register_per_hour`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignupRules {
+    /// How a new account waits before it may post.
+    pub verify: Verify,
+    /// Sign-ups from one client address an hour; an IPv6 address counts
+    /// by its /64.
+    pub per_address: u32,
+    /// Sign-ups for the whole site an hour: past it, everyone waits.
+    pub per_hour: u32,
+}
+
+impl Default for SignupRules {
+    fn default() -> SignupRules {
+        SignupRules {
+            verify: Verify::None,
+            per_address: 5,
+            per_hour: 60,
+        }
+    }
 }
 
 /// Mail out (`[mail]`): handed to the server's own `sendmail`, which
@@ -133,6 +183,7 @@ impl Default for SiteSettings {
             ws_echo: None,
             chat: None,
             register: false,
+            signup: SignupRules::default(),
             lobby: None,
             mail: None,
         }
@@ -224,6 +275,7 @@ impl SiteSettings {
             ws_echo: ws_echo(config)?,
             chat: None,
             register: false,
+            signup: SignupRules::default(),
             lobby: None,
             mail: mail(config)?,
         })

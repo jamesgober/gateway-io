@@ -218,6 +218,8 @@ pub enum Refused {
     SlowDown(u64),
     /// The store failed.
     Unavailable,
+    /// The account waits to be confirmed after sign-up.
+    Unconfirmed,
 }
 
 impl Refused {
@@ -232,6 +234,7 @@ impl Refused {
             Refused::Conversation => "chat.not_a_member",
             Refused::SlowDown(_) => "chat.slow_down",
             Refused::Unavailable => "chat.unavailable",
+            Refused::Unconfirmed => "chat.unconfirmed",
         }
     }
 
@@ -245,6 +248,7 @@ impl Refused {
             Refused::Quota => 507,
             Refused::SlowDown(_) => 429,
             Refused::Unavailable => 503,
+            Refused::Unconfirmed => 403,
         }
     }
 
@@ -271,6 +275,7 @@ impl Refused {
             Refused::Conversation => "There is no such conversation of yours.".to_owned(),
             Refused::SlowDown(_) => "Too many at once. Try again in a moment.".to_owned(),
             Refused::Unavailable => "Chat is not available right now.".to_owned(),
+            Refused::Unconfirmed => super::UNCONFIRMED.to_owned(),
         }
     }
 }
@@ -319,6 +324,9 @@ impl Chat {
         let s = &self.settings.files;
         if !s.on() {
             return Err(Refused::Off);
+        }
+        if !self.may_post(account) {
+            return Err(Refused::Unconfirmed);
         }
         if bytes.is_empty() || bytes.len() as u64 > s.max_bytes {
             return Err(Refused::Size);

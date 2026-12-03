@@ -28,6 +28,8 @@ pub mod json;
 #[cfg(feature = "store-nex")]
 pub mod nex;
 #[cfg(feature = "store-nex")]
+mod site_confirm;
+#[cfg(feature = "store-nex")]
 mod site_email;
 #[cfg(feature = "store-nex")]
 mod site_forgot;
@@ -1198,6 +1200,7 @@ fn wire_with(
                 s.api = apis.get(i).cloned().unwrap_or_default();
                 s.chat = chat_paths.get(i).cloned().flatten();
                 s.register = x.register;
+                s.signup = x.signup;
                 s.lobby.clone_from(&x.lobby);
                 (
                     s,

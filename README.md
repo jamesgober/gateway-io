@@ -248,6 +248,9 @@ fields = ["path", "referrer"]
 | `api` | `[api]` | the profile's own API, `[host.<name>.api]` with `enabled` and `prefix`; the budget is the process's |
 | `chat` | `[chat]` | the profile's own messenger switch, `[host.<name>.chat]` with `enabled`, `path` and `lobby` (a public room the site keeps, by name, for everyone to meet in); the limits are the process's |
 | `register` | false | anyone may make an account at `/register`, for a realm of its own only. See [Sign-up](#sign-up) |
+| `register_verify` | `email` with `[mail]`, else `none` | how a new account waits before it may post: `email` (it follows a link mailed to it), `admin` (an administrator approves it) or `none`. See [Sign-up](#sign-up) |
+| `register_per_address` | 5 | sign-ups an hour from one client address; an IPv6 address counts by its /64 |
+| `register_per_hour` | 60 | sign-ups an hour for the whole site, a burst of that many, then evenly |
 | `admin` | none | the boot account of a realm of its own. Its password comes from the realm's own variable, `WASP_ADMIN_PASSWORD_<REALM>` (`WASP_ADMIN_PASSWORD_BLOG` for `blog`), needed until it exists. It never takes `WASP_ADMIN_PASSWORD`, so one leaked password never opens another realm |
 | `seeds` | none | a folder of `pages/` and `posts/` (as `wasp import` reads them) put in the profile's content site at the start, each file once. `wasp app` sets it for an app that brings content |
 
@@ -390,7 +393,9 @@ show = []
 
 A profile with a realm of its own and `register = true` has `/register`: a name others see, an email to sign in with, and a password under the realm's rules. The new account is a member and signs in like any other. To keep it from being abused:
 
-- Five sign-ups an hour from one address, and three a day for one email.
+- Five sign-ups an hour from one address (`register_per_address`; an IPv6 address counts by its /64, which one machine usually holds whole), and three a day for one email. Past it, the form says so with `429` and `Retry-After` set to when the hour runs out.
+- 60 sign-ups an hour for the whole site (`register_per_hour`), so a wave from many addresses can't make thousands of accounts. A burst of that many goes through at once, and after it one at a time, evenly over the hour. Past it, the form says how many minutes to wait, with `503` and `Retry-After`, and the audit log gets one `register_refused_busy` line a minute at most.
+- A new account waits before it may post (`register_verify`). It signs in and reads chat like anyone, but it can't send, react, edit, open a private conversation, make a room or group, invite, pin or send a file, and the chat page says why, with a link to the account page. With `email`, the default on a server with `[mail]`, sign-up mails it a link. The link works for two days, only signed in to the same account (so a mail scanner, or someone who signed up with another person's address, confirms nothing), and only while the account still has that email. The account page shows **Confirm your email** and **Send the link again**, three an hour at most. With `admin`, the account page says an administrator approves new accounts, and `/admin/accounts` has **Approve** beside each waiting one (its standing reads `pending`). Either way an administrator can approve one there. `none` lets a new account post at once. Every step is an `audit` line (`email_confirmed`, `confirm_link_sent`, `account_approved`).
 - A bot check that never leaves the server: a field people don't see, which form-filling bots fill in, and a sealed ticket saying when the form was shown. A form sent back in under three seconds is a bot's, and one older than two hours has expired.
 - The same answer whether or not the email has an account, so the form never tells anyone who is here. The password is hashed either way, so the answer takes as long.
 - The realm's boot account can't be signed up for, and names like `admin` or `support` are refused.
