@@ -37,13 +37,13 @@ fn main() -> ExitCode {
 
     // The site and every command that opens its data run as the account
     // that owns it, never as root: a file root makes there is one the site
-    // can't open again. install, upgrade and rollback start as root and run
+    // can't open again. install, upgrade, rollback and uninstall start as root and run
     // wasp as the account; check opens nothing.
     #[cfg(unix)]
     if !allow_root
         && !matches!(
             args.first().map(String::as_str),
-            Some("install" | "upgrade" | "rollback" | "check")
+            Some("install" | "upgrade" | "rollback" | "uninstall" | "check")
         )
         && wasp_core::suite::sys::process::is_elevated().unwrap_or(false)
     {
@@ -76,8 +76,9 @@ fn main() -> ExitCode {
         };
     }
 
-    // `wasp install`, `wasp upgrade <bundle>`, `wasp rollback`: putting the
-    // site on a host and keeping it current (see `wasp::install`).
+    // `wasp install`, `wasp upgrade <bundle>`, `wasp rollback`, `wasp
+    // uninstall`: putting the site on a host, keeping it current, and taking
+    // it off again (see `wasp::install`).
     #[cfg(all(unix, feature = "store-nex"))]
     {
         let done = |r: Result<String, String>| match r {
@@ -94,6 +95,7 @@ fn main() -> ExitCode {
             Some("install") => return done(wasp::install::install(&args[1..])),
             Some("upgrade") => return done(wasp::install::upgrade(&args[1..])),
             Some("rollback") => return done(wasp::install::rollback(&args[1..])),
+            Some("uninstall") => return done(wasp::install::uninstall(&args[1..])),
             _ => {}
         }
     }
@@ -129,7 +131,7 @@ fn main() -> ExitCode {
             commands.extend(["password", "account", "restore"]);
         }
         if cfg!(all(unix, feature = "store-nex")) {
-            commands.extend(["install", "upgrade", "rollback"]);
+            commands.extend(["install", "upgrade", "rollback", "uninstall"]);
         }
         if !commands.contains(&first.as_str()) {
             eprintln!(
@@ -389,6 +391,11 @@ fn owner_of_this_install() -> String {
     else {
         return "the account that owns the site's folder".to_owned();
     };
+    if uid == 0 {
+        // A systemd install: root owns the binary; the service runs as the
+        // unit's `User=`, wasp unless it was changed.
+        return "wasp".to_owned();
+    }
     std::fs::read_to_string("/etc/passwd")
         .ok()
         .and_then(|text| {
