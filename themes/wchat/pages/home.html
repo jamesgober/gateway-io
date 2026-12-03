@@ -1,7 +1,10 @@
 {% extends "base" %}
 {% block content %}
-<h1>{{ page.site.name }}</h1>
+{% if page.entry %}<h1>{{ page.entry.title }}</h1>
+<div class="lead">{{ page.entry.body }}</div>
+{% else %}<h1>{{ page.site.name }}</h1>
 <p class="lead">One room, everyone in it, live.</p>
+{% endif %}
 <p class="actions">
 <a class="button" href="{{ page.site.home }}chat">Open the chatroom</a>
 <a class="button quiet" href="{{ page.site.home }}register">Create an account</a>

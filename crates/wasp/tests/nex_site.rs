@@ -496,6 +496,47 @@ fn declared_fields_are_edited_kept_and_shown() {
 }
 
 #[test]
+fn the_page_with_the_slug_home_is_the_home_page() {
+    let data = temp_dir("home");
+    let conf = config(&data.0);
+    let (door, addr) = open(&conf);
+    let before = get(addr, "/", &[]);
+    assert_eq!(before.status, 200, "{before:?}");
+    assert!(before.body.contains("<h1>Home</h1>"), "{}", before.body);
+    let ed = sign_in_as(addr, EDITOR);
+    let list = get(addr, "/admin", &[&ed]).body;
+    assert!(list.contains("/admin/new/page?slug=home"), "{list}");
+    let blank = get(addr, "/admin/new/page?slug=home", &[&ed]);
+    assert!(blank.body.contains("value=\"home\""), "{}", blank.body);
+    let csrf = blank.csrf();
+    let saved = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &entry_body("page", "home", "", "Welcome", "Hello <there>.", &csrf),
+    );
+    assert_eq!(saved.status, 303, "{saved:?}");
+    assert_eq!(saved.field("location"), Some("/"));
+    // Shown at the root at once (the guests' copy is dropped on a save).
+    let home = get(addr, "/", &[]);
+    assert!(home.body.contains("<h1>Welcome</h1>"), "{}", home.body);
+    assert!(
+        home.body.contains("<p>Hello &lt;there&gt;.</p>"),
+        "{}",
+        home.body
+    );
+    let moved = get(addr, "/home", &[]);
+    assert_eq!(moved.status, 301, "{moved:?}");
+    assert_eq!(moved.field("location"), Some("/"));
+    let list = get(addr, "/admin", &[&ed]).body;
+    assert!(list.contains("/admin/edit/home"), "{list}");
+    let form = get(addr, "/admin/edit/home", &[&ed]).body;
+    assert!(form.contains("Hello &lt;there&gt;."), "{form}");
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
 fn the_editor_sets_the_search_and_sharing_fields() {
     let data = temp_dir("meta");
     let conf = config(&data.0);

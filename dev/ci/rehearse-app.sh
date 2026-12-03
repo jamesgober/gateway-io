@@ -74,12 +74,16 @@ K="$T/maker"; mkdir -p "$K"
 check "key file 600" '[ "$(stat -c %a "$K/signing.key")" = 600 ]'
 "$BUNDLE/wasp" app key "$K/signing.key" >/dev/null 2>&1; want 78 $?
 "$BUNDLE/wasp" app key "$K/other.key" >/dev/null; want 0 $?
-"$REPO/deploy/app-bundle.sh" "$BUNDLE/wasp" wchat "$K/signing.key" "$T/out" >/dev/null; want 0 $?
+# Built from a copy at version 1.0.0, whatever the app's own version is,
+# so the upgrades below go up from it.
+S0="$T/src0"; mkdir -p "$S0/apps"; cp -R "$REPO/apps/wchat" "$S0/apps/wchat"; cp -R "$REPO/themes" "$REPO/deploy" "$S0/"
+sed -i 's/^version .*/version 1.0.0/' "$S0/apps/wchat/app"
+( cd "$S0" && deploy/app-bundle.sh "$BUNDLE/wasp" wchat "$K/signing.key" "$T/out" >/dev/null ); want 0 $?
 B1="$T/out/wchat-1.0.0.wasp"
 PUB="$(tar -xOf "$B1" signature | awk '{ print $2 }')"
 check "bundle made, a plain tar" 'tar -tf "$B1" | grep -q "^themes/wchat/" && tar -tf "$B1" | grep -qx manifest'
 # The same app signed by a key the site doesn't trust.
-"$REPO/deploy/app-bundle.sh" "$BUNDLE/wasp" wchat "$K/other.key" "$T/out-other" >/dev/null; want 0 $?
+( cd "$S0" && deploy/app-bundle.sh "$BUNDLE/wasp" wchat "$K/other.key" "$T/out-other" >/dev/null ); want 0 $?
 # A changed copy: one byte of the theme.
 mkdir -p "$T/evil" && ( cd "$T/evil" && tar -xf "$B1" )
 f="$(cd "$T/evil" && ls themes/wchat/pages/*.html | head -1)"; printf '<script>x</script>' >> "$T/evil/$f"

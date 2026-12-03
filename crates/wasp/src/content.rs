@@ -150,6 +150,11 @@ pub struct FieldDecl {
 /// this prefix, so it never meets a built-in field.
 pub const FIELD_PREFIX: &str = "f_";
 
+/// The slug of the page that is the home page's own text: its title and
+/// body are shown at the site's root, above the posts, and its address is
+/// the root.
+pub const HOME: &str = "home";
+
 /// The most fields declared for one kind.
 pub const MAX_FIELDS: usize = 32;
 
@@ -1244,6 +1249,7 @@ impl Manifest {
             body.push_str("</p>");
         }
         let url = match draft.kind {
+            Kind::Page if draft.slug == HOME => format!("{}/", self.base),
             Kind::Page => format!("{}/{}", self.base, draft.slug),
             Kind::Post => format!("{}/posts/{}", self.base, draft.slug),
         };

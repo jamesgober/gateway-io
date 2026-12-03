@@ -256,6 +256,16 @@ fn editor(cx: &mut NexCx<'_>, pages: &Pages) -> Result<Editor, web_net::Error> {
         new_page: cx.url("/admin/new/page")?,
         csrf: cx.csrf_token()?,
         admin: cx.identity().identity.perms().contains(ADMIN),
+        // The home page's text: its editor, or a new page with its slug.
+        home: if pages.content.snapshot().contains(crate::content::HOME) {
+            cx.url(&format!("/admin/edit/{}", crate::content::HOME))?
+        } else {
+            format!(
+                "{}?slug={}",
+                cx.url("/admin/new/page")?,
+                crate::content::HOME
+            )
+        },
         chat: pages.chat,
         ..Editor::default()
     })
@@ -327,6 +337,7 @@ fn store_failed(e: &StoreError) -> web_net::Error {
 fn path_of(kind: Kind, slug: &str) -> String {
     match kind {
         Kind::Post => format!("/posts/{slug}"),
+        Kind::Page if slug == crate::content::HOME => "/".to_owned(),
         Kind::Page => format!("/{slug}"),
     }
 }
@@ -355,10 +366,22 @@ fn editor_routes(pages: &Pages) -> [NexRoute; 5] {
         } else {
             Kind::Page
         };
+        // `?slug=home` starts the home page's text, its slug filled in.
+        let home = of == Kind::Page && cx.query("slug")?.as_deref() == Some(crate::content::HOME);
         let view = with_fields(
             Editor {
                 kind,
                 date,
+                slug: if home {
+                    crate::content::HOME.to_owned()
+                } else {
+                    String::new()
+                },
+                title: if home {
+                    "Home".to_owned()
+                } else {
+                    String::new()
+                },
                 ..editor(cx, &p)?
             },
             &p,

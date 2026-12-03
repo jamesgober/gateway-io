@@ -1896,10 +1896,49 @@
     say(why, 'bad');
     setTimeout(() => { if (room) say('Live', 'ok'); }, 5000);
   }
+  // A photo is made smaller before it goes: at most 2048 pixels on its
+  // long side. A JPEG (or a phone's HEIC, where the browser can read it) is
+  // always written again as a JPEG, which leaves out what the camera kept
+  // in it, such as where it was taken. A PNG or WebP is only written again
+  // when it is larger than that, and stays the same kind. The browser
+  // decodes it; a GIF (which may move) and anything it can't read go as
+  // they are.
+  const LONG_SIDE = 2048;
+  async function fitted(f) {
+    const photo = /^image\/(jpeg|heic|heif)$/.test(f.type);
+    if (!(photo || /^image\/(png|webp)$/.test(f.type)) || !window.createImageBitmap) return f;
+    let bmp;
+    try {
+      bmp = await createImageBitmap(f, { imageOrientation: 'from-image' });
+    } catch (_) {
+      return f;
+    }
+    const k = Math.min(1, LONG_SIDE / Math.max(bmp.width, bmp.height));
+    if (k === 1 && !photo) {
+      bmp.close();
+      return f;
+    }
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(bmp.width * k));
+    c.height = Math.max(1, Math.round(bmp.height * k));
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    bmp.close();
+    const type = photo ? 'image/jpeg' : f.type;
+    const blob = await new Promise((done) => c.toBlob(done, type, 0.85));
+    // Not written (or not as asked), or no smaller for a PNG or WebP.
+    if (!blob || blob.type !== type) return f;
+    if (!photo && blob.size >= f.size) return f;
+    return asFile(blob, f.name, photo ? 'jpg' : f.type.slice(6));
+  }
+  function asFile(blob, name, ext) {
+    const base = (name || 'picture').replace(/\.[^.]*$/, '') || 'picture';
+    return new File([blob], base + '.' + ext, { type: blob.type });
+  }
   async function upload(f) {
     const conv = view;
     if (!conv || !room) return;
     say('Sending ' + f.name + '…', 'wait');
+    f = await fitted(f).catch(() => f);
     const form = new FormData();
     form.append('conversation', conv);
     form.append('file', f, f.name || 'file');
