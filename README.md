@@ -547,6 +547,8 @@ Each account may hold `ws.per_account` connections (then 429) and send `ws.rate`
 
 With nex-db accounts, members can send each other direct messages, talk in groups, and meet in rooms. It is off until `[chat] enabled = true`. Then the site has a WebSocket route at `/ws/chat` and a page at `/chat` that uses it (the default theme has one; a theme without `pages/chat.html` gets the route only).
 
+The chat page puts what's waiting for you in the tab's title, like `(3) The chatroom`: private messages and mentions of you, not every line in a room. It plays a short chime when one arrives while you're looking elsewhere, which you can turn off, and with **Desktop** turned on (the browser asks first) it shows a notification for each while the tab is in the background. Both choices stay in the browser.
+
 ```toml
 [chat]
 enabled = true
