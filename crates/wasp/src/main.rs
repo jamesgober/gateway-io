@@ -30,9 +30,34 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     let parent = std::os::unix::process::parent_id();
 
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--allow-root`, anywhere: the one way to run the site as root.
+    let allow_root = args.iter().any(|a| a == "--allow-root");
+    args.retain(|a| a != "--allow-root");
+
+    // The site and every command that opens its data run as the account
+    // that owns it, never as root: a file root makes there is one the site
+    // can't open again. install, upgrade and rollback start as root and run
+    // wasp as the account; check opens nothing.
+    #[cfg(unix)]
+    if !allow_root
+        && !matches!(
+            args.first().map(String::as_str),
+            Some("install" | "upgrade" | "rollback" | "check")
+        )
+        && wasp_core::suite::sys::process::is_elevated().unwrap_or(false)
+    {
+        let owner = owner_of_this_install();
+        eprintln!(
+            "wasp: not starting as root. Run it as {owner} (for example `runuser -u {owner} -- ./wasp ...`), or pass --allow-root if you mean it."
+        );
+        return ExitCode::from(REFUSED);
+    }
+    #[cfg(not(unix))]
+    let _ = allow_root;
+
     // `wasp restore <backup folder> <data folder>` needs no site: it runs
     // before anything boots, and exits.
-    let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("restore") {
         let (Some(from), Some(into)) = (args.get(1), args.get(2)) else {
@@ -350,6 +375,29 @@ fn close_database(nex: wasp::nex::NexDb) {
             "wasp: the database did not close: {held} handle(s) still held after the stop; the next start replays its log"
         ),
     }
+}
+
+/// The account that owns the folder this binary is in, by name when
+/// `/etc/passwd` has it: who the site should run as.
+#[cfg(unix)]
+fn owner_of_this_install() -> String {
+    use std::os::unix::fs::MetadataExt;
+    let Some(uid) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| std::fs::metadata(exe.parent()?).ok())
+        .map(|m| m.uid())
+    else {
+        return "the account that owns the site's folder".to_owned();
+    };
+    std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|l| {
+                let f: Vec<&str> = l.split(':').collect();
+                (f.len() > 2 && f[2] == uid.to_string()).then(|| f[0].to_owned())
+            })
+        })
+        .unwrap_or_else(|| format!("the account with uid {uid}"))
 }
 
 /// The exit code when the configuration names something that cannot be

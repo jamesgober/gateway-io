@@ -120,7 +120,7 @@ To put a new build in, with the bundle and its `.sha256` beside it:
 ./wasp upgrade wasp-<commit>-x86_64-linux-musl.tar.gz --dir ~/wasp
 ```
 
-It checks the checksum, has the new binary read `wasp.conf` first (`wasp check`), keeps the running files in `previous/`, puts the new ones in, restarts the application (Passenger, or `--service <unit>` for systemd) and waits for every site's `/ready`. A site that does not answer puts the previous files back by itself. `./wasp rollback` does that by hand; run it again to go forward. `wasp check` alone reads the configuration as a start would and opens nothing. A word wasp has no command for is refused, never taken as a start: an older binary asked to `rollback` says so instead of booting where it was run.
+It checks the checksum, has the new binary read `wasp.conf` first (`wasp check`), keeps the running files in `previous/`, puts the new ones in, restarts the application (Passenger, or `--service <unit>` for systemd) and waits for every site's `/ready`. A site that does not answer puts the previous files back by itself. `./wasp rollback` does that by hand; run it again to go forward. `wasp check` alone reads the configuration as a start would and opens nothing. On Unix, wasp doesn't start the site, or any command that opens its data, as root: it names the account that owns its folder and stops, unless you pass `--allow-root`. `install`, `upgrade` and `rollback` start as root and run wasp as that account. A word wasp has no command for is refused, never taken as a start: an older binary asked to `rollback` says so instead of booting where it was run.
 
 ### Upgrading an install
 

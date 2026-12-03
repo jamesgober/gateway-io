@@ -768,7 +768,9 @@ mod unix {
 
         /// Writes a root-owned include (644), keeping the old one.
         fn include(&self, path: &Path, text: &str, dry: bool) -> Result<Outcome, String> {
-            if fs::read_to_string(path).is_ok_and(|t| t == text) {
+            // The same directives in place (written by hand, say, with other
+            // comments) is done: nothing is rewritten and nothing restarts.
+            if fs::read_to_string(path).is_ok_and(|t| directives(&t) == directives(text)) {
                 return Ok(Outcome::Already(format!("{} is in place", path.display())));
             }
             if dry {
@@ -781,6 +783,25 @@ mod unix {
             write_file(path, text, 0o644)?;
             Ok(Outcome::Done(format!("wrote {}", path.display())))
         }
+    }
+
+    /// A configuration file's lines without comments, blank lines or
+    /// indentation.
+    pub(super) fn directives(text: &str) -> Vec<&str> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect()
+    }
+
+    /// Whether the access list of `path` lets `user` through (`x`).
+    fn acl_lets_through(path: &Path, user: &str) -> bool {
+        run("getfacl", &["-p", "--omit-header", &path.to_string_lossy()]).is_ok_and(|out| {
+            out.lines().any(|l| {
+                l.strip_prefix(&format!("user:{user}:"))
+                    .is_some_and(|perms| perms.contains('x'))
+            })
+        })
     }
 
     /// The account's uid, gid and home, from `/etc/passwd`.
@@ -1444,6 +1465,19 @@ mod unix {
                 done.push(format!("made {}", ws.display()));
             }
         }
+        // nginx's user passes through the application folder (never reads
+        // it) to reach the socket, so the folder can stay closed to others.
+        if !acl_lets_through(&p.dir, "nobody") {
+            if dry {
+                done.push(format!(
+                    "let nginx's user through {} (access list, x only)",
+                    p.dir.display()
+                ));
+            } else {
+                run("setfacl", &["-m", "u:nobody:x", &p.dir.to_string_lossy()])?;
+                done.push(format!("let nginx's user through {}", p.dir.display()));
+            }
+        }
         for d in &p.domains {
             let path = PathBuf::from(format!(
                 "{NGINX_USERS}/{}/{}/wasp-ws.conf",
@@ -1567,12 +1601,19 @@ mod unix {
 
     fn step_permissions(p: &mut Plan, dry: bool) -> Result<Outcome, String> {
         let want = [
-            (p.dir.clone(), 0o700),
             (p.dir.join("wasp.conf"), 0o600),
             (p.dir.join("data"), 0o700),
             (p.dir.join("run"), 0o700),
         ];
         let mut fix = Vec::new();
+        // The folder: closed to others. Its group bits stay as they are:
+        // with an access list they are the list's mask, which lets nginx's
+        // user through to the WebSocket socket.
+        if let Ok(m) = fs::metadata(&p.dir)
+            && m.mode() & 0o007 != 0
+        {
+            fix.push((p.dir.clone(), m.mode() & 0o770 | 0o700));
+        }
         for (path, mode) in want {
             if let Ok(m) = fs::metadata(&path)
                 && m.mode() & 0o777 != mode
@@ -1648,7 +1689,9 @@ mod unix {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::unix::{config_from_example, nginx_include, passenger_include, userdata_value};
+    use super::unix::{
+        config_from_example, directives, nginx_include, passenger_include, userdata_value,
+    };
 
     #[test]
     fn the_example_config_gets_the_domains_and_the_admin() {
@@ -1680,6 +1723,12 @@ mod tests {
             Some("/home/x/p")
         );
         assert!(passenger_include("acct", None).contains("PassengerMinInstances 1"));
+        assert_eq!(
+            directives(
+                "# by hand\n<IfModule mod_passenger.c>\n    PassengerMinInstances 1\n</IfModule>\n"
+            ),
+            directives(&passenger_include("acct", None))
+        );
         assert!(
             passenger_include("acct", Some("wasp"))
                 .contains("PassengerAppGroupName \"acct - wasp\"")
