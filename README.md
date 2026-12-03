@@ -344,6 +344,8 @@ An account with the `admin` role has `/admin/accounts`. It lists every account w
 - **Changes an account's** name, level or email. A new email is refused when another account has it, and that check holds when two changes race.
 - **Disables, enables or removes** one. Disabling ends its sessions; a ban stays. Removing asks you to confirm.
 
+On a site with chat, an administrator also has `/admin/reports`, what people reported (see [Reports](#reports)).
+
 The levels are `member`, `editor` (edits the content) and `admin` (manages the accounts too). A level change keeps any other roles the account has, ends its chat connections, and takes effect for its sessions at their next check. Neither your own account nor the boot account can be changed there.
 
 Every one of these writes an audit line: who, what, and which account. The record is `audit.log` in the folder that holds the database (beside `nex.path`, where `gate.key` is; the data folder when `nex.path` isn't set), one JSON line each (`{"at":..,"by":..,"action":..,"account":..}`, `at` in seconds since 1970), owner-only, kept whatever the log's level and never dropped when the site is busy. The log gets a copy as an `audit` info line. `wasp password`, `wasp account email`, `wasp account add` and `wasp account remove` add theirs there too, from the admin socket while the site runs (`by` is `admin socket`) or straight from the command when it is stopped (`command line`). `wasp install`, `upgrade`, `rollback` and `uninstall` add `wasp_installed`, `wasp_upgraded`, `wasp_upgrade_rolled_back`, `wasp_rolled_back` and `wasp_uninstalled` lines (`by` is `installer`).
@@ -650,6 +652,7 @@ Every frame is one JSON object with an `op`. Account and conversation ids are 32
 | `{"op":"search","q":"..","conversation":..}` | `{"op":"found","q":..,"items":[{"conversation":..,"kind":..,"name":..,"message":..}],"complete":true}`, newest first, at most 50 |
 | `{"op":"mute","conversation":..,"on":true}` | `{"op":"muted","conversation":..,"on":true}` |
 | `{"op":"block","account":..,"on":true}` | `{"op":"blocked","account":..,"on":true}` |
+| `{"op":"report","account":..,"reason":".."}` or `{"op":"report","conversation":..,"number":n,"reason":".."}` | `{"op":"reported","account":..}`: sent to the site's admins (see [Reports](#reports)) |
 | `{"op":"names","accounts":[..]}` | `{"op":"names","items":[{"account":..,"name":..}]}`: the names accounts show others (the one they signed up with, else the part of the email before `@`), up to 100 at a time; an account it does not know is left out |
 | `{"op":"profile","account":".."}` | `{"op":"profile","account":..,"name":..,"fields":[{"name":..,"label":..,"type":..,"value":..}]}`: a member's card, with only the [profile fields](#profiles) that have a value and that others may see (your own card has them all); `chat.no_account` for anyone others can't write to |
 
@@ -720,6 +723,14 @@ The target of a mute, kick or ban hears `muted`, `kicked` or `banned` with its e
 A room holds up to `chat.rooms.max_present` people at once, and a private room's list holds up to the same. One connection is in at most 10 rooms at once, and one account in at most 20. An account owns at most `chat.rooms.max_per_account` rooms, and the site holds at most `chat.rooms.max` public ones. A message costs the sender one delivery from `chat.fanout` for each connection that hears it, and the whole realm shares `chat.rooms.fanout` deliveries a second, so no number of senders can flood the process. Entering a room is a send too, paid by whoever enters: a send and a delivery for each connection told. Entered and exited notices also have a realm budget of their own (`chat.rooms.presence`), so people coming and going never slow anyone's messages, and they are dropped, never queued, when it is spent. `who` costs a send. Over any of these, the answer is `chat.slow_down`. Lowering `keep` deletes what is past it at once, and turning a room ephemeral deletes what it kept. Rooms live on the process their people connect to for now; one room across several nodes is still to come.
 
 Messages are kept in nex-db, in a content site of their own for each realm, so they survive a restart. A message is written once: its number is taken only if it is free, so nothing is ever written over, even after a crash in the middle of a send. One process sends at a time per conversation for now; several nodes sharing one store is still to come.
+
+### Reports
+
+Anyone can report an account from its profile card, or a message of someone else's that they can read, with a reason of up to 500 characters (or none). A reported message is kept with its report as it read then, cut at 500 characters, so editing or deleting it afterwards changes nothing. The same report twice is one report. At most 10 of one account's reports wait at once (`chat.reports_waiting`), and at most 1,000 in all (`chat.reports_full`): past either, a report is refused in words, never queued. Every report is an audit line, `chat.report`.
+
+An admin sees them at `/admin/reports`, the newest first: who reported whom, where, the message and the reason. **Dismiss** closes a report with nothing done (`chat.report_dismissed`). **Ban** bans the account from the whole site, as `ban_account` does, and closes every report on it (`chat.report_ban`); it asks you to confirm, and an admin is never banned from there. A report on an account that was removed since goes the next time the page is shown.
+
+The first page of `conversations` also carries `blocked`, the accounts you blocked, and `admin`, whether you are one of the site's admins, so a page knows which buttons to show. On the chat page a name opens the card, with **Block** and **Report** for anyone, **Mute 10 minutes**, **Put out 10 minutes** and **Ban from the room** in a room you keep, and **Ban from the site** for an admin; every message of someone else's has **Report**.
 
 ## Configuration
 

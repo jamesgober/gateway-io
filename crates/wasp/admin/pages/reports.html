@@ -1,0 +1,24 @@
+{% extends "base" %}
+{% block content %}
+<article>
+<h1>{{ page.title }}</h1>
+{% if page.security.error %}<p class="error" role="alert">{{ page.security.error }}</p>{% endif %}
+{% if page.security.notice %}<p class="notice" role="status">{{ page.security.notice }}</p>{% endif %}
+<p class="muted">What people reported from the chat, the newest first. Dismiss a report when nothing needs doing. A ban signs the account out, keeps it out of the whole site, and closes every report on it.</p>
+<table class="entries">
+<thead><tr><th>When</th><th>Reported by</th><th>Account</th><th>Where</th><th>What</th><th></th></tr></thead>
+<tbody>
+{%- for r in page.security.reports %}
+<tr><td>{{ r.when }}</td><td>{{ r.by }}</td><td>{{ r.account }}</td><td>{% if r.place %}{{ r.place }}{% else %}their profile{% endif %}</td>
+<td>{% if r.excerpt %}<blockquote>{{ r.excerpt }}</blockquote>{% endif %}{% if r.reason %}<p>{{ r.reason }}</p>{% endif %}</td>
+<td><form class="inline" method="post" action="{{ page.security.dismiss }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}"><input type="hidden" name="report" value="{{ r.id }}"><button type="submit">Dismiss</button></form>
+{%- if not r.admin %}
+<form class="inline" method="post" action="{{ page.security.ban }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}"><input type="hidden" name="report" value="{{ r.id }}"><label class="check"><input type="checkbox" name="confirm" value="on" required> sure</label> <button class="danger" type="submit">Ban</button></form>
+{%- endif %}</td></tr>
+{%- else %}
+<tr><td colspan="6">Nothing reported.</td></tr>
+{%- endfor %}
+</tbody>
+</table>
+</article>
+{% endblock %}

@@ -61,6 +61,7 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("codes", include_str!("../admin/pages/codes.html")),
     ("code", include_str!("../admin/pages/code.html")),
     ("accounts", include_str!("../admin/pages/accounts.html")),
+    ("reports", include_str!("../admin/pages/reports.html")),
     ("reset", include_str!("../admin/pages/reset.html")),
 ];
 
@@ -175,6 +176,8 @@ pub struct Editor {
     pub fields: Arc<Vec<Arc<FieldInput>>>,
     /// Whether the visitor manages the accounts (a link to them).
     pub admin: bool,
+    /// Whether the site has a messenger (a link to its reports).
+    pub chat: bool,
 }
 
 /// One declared custom field in the editor (`page.editor.fields`).
@@ -244,6 +247,7 @@ luminess::view!(Editor as "editor" {
     meta: object(crate::content::Meta),
     fields: list(object(FieldInput)),
     admin: bool,
+    chat: bool,
 });
 
 luminess::view!(crate::content::Meta as "meta" {
@@ -396,7 +400,49 @@ pub struct Security {
     pub expiries: Arc<Vec<Arc<Choice>>>,
     /// The most keys an account holds.
     pub max_keys: i64,
+    /// Whether the site has a messenger (its admin pages: reports).
+    pub chat: bool,
+    /// What people reported, waiting for an admin (administrator only).
+    pub reports: Arc<Vec<Arc<ReportView>>>,
+    /// The dismiss button's address (administrator only).
+    pub dismiss: String,
+    /// The ban button's address (administrator only).
+    pub ban: String,
 }
+
+/// One report on the administrator's reports page
+/// (`page.security.reports`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReportView {
+    /// Its id (32 hex digits), for the forms.
+    pub id: String,
+    /// When it was made, in words (UTC).
+    pub when: String,
+    /// Who reported: name and email.
+    pub by: String,
+    /// Whom: name and email.
+    pub account: String,
+    /// Where the message was: a room, a group, a private message; empty
+    /// for an account reported from its profile.
+    pub place: String,
+    /// The message's text when it was reported, or empty.
+    pub excerpt: String,
+    /// What the reporter said, or empty.
+    pub reason: String,
+    /// Whether the account is an admin (never banned from here).
+    pub admin: bool,
+}
+
+luminess::view!(ReportView as "report" {
+    id: text,
+    when: text,
+    by: text,
+    account: text,
+    place: text,
+    excerpt: text,
+    reason: text,
+    admin: bool,
+});
 
 /// One API key on the account page (`page.security.keys`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -510,6 +556,10 @@ luminess::view!(Security as "security" {
     scopes: list(object(ScopeView)),
     expiries: list(object(Choice)),
     max_keys: int,
+    chat: bool,
+    reports: list(object(ReportView)),
+    dismiss: text,
+    ban: text,
 });
 
 /// The profile form on the account page (`page.profile`): the name the

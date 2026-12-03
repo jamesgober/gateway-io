@@ -405,6 +405,9 @@
     if (!li.inPanel && threadsHere()) button('Reply', () => openThread(Number(li.dataset.thread || li.dataset.number)));
     // A message with a file is deleted, never edited: an edit would drop it.
     if (mine && !(li.body || []).some((s) => s.file)) button('Edit', () => startEdit(li));
+    if (!mine) button('Report', () => openReport(
+      { conversation: view, number: Number(li.dataset.number) },
+      'Report this message from ' + nameOf(li.dataset.author) + ' to the site’s admins.'));
     if (mine || mayDelete(li)) button('Delete', () => {
       if (!window.confirm(mine ? 'Delete your message?' : 'Remove this message for everyone?')) return;
       counter += 1;
@@ -631,6 +634,7 @@
     cardTalk.hidden = a === me;
     cardEdit.hidden = a !== me;
     cardInvite();
+    cardModeration();
     if (!card.open) card.showModal();
     send({ op: 'profile', account: a });
   }
@@ -671,6 +675,100 @@
     card.close();
     if (a && a !== me) talkTo(a);
   });
+  // Keeping the chat civil: anyone blocks or reports anyone; whoever keeps
+  // the room you are in mutes, puts out or bans; a site admin bans from the
+  // whole site. The server decides; these only ask.
+  let blocked = new Set();
+  let siteAdmin = false;
+  const cardMod = $('profile-mod');
+  const cardOwn = $('profile-own');
+  const cardBlock = $('profile-block');
+  const cardSiteBan = $('profile-site-ban');
+  const cardNote = $('profile-note');
+  const roomBan = $('profile-ban');
+  function cardModeration() {
+    const a = cardFor;
+    const other = !!a && a !== me;
+    const r = rooms.get(view);
+    cardOwn.hidden = !other;
+    cardBlock.textContent = blocked.has(a) ? 'Unblock' : 'Block';
+    cardMod.hidden = !other || !r || !r.moderates;
+    if (r) roomBan.textContent = 'Ban from #' + r.name;
+    cardSiteBan.hidden = !other || !siteAdmin;
+    cardNote.hidden = true;
+  }
+  function cardSays(t) {
+    if (card.open) { cardNote.textContent = t; cardNote.hidden = false; return; }
+    say(t, 'wait');
+    setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
+  }
+  // Moderation asks carry a nonce, so a refusal comes back to the card.
+  const moderate = (f) => {
+    counter += 1;
+    f.nonce = 'm' + counter;
+    if (!send(f)) cardSays('Not connected. Try again in a moment.');
+  };
+  cardBlock.addEventListener('click', () => {
+    if (cardFor) moderate({ op: 'block', account: cardFor, on: !blocked.has(cardFor) });
+  });
+  const hold = (op, minutes) => {
+    if (!cardFor || !rooms.get(view)) return;
+    const f = { op, room: view, account: cardFor };
+    if (minutes) f.minutes = minutes;
+    moderate(f);
+  };
+  $('profile-mute').addEventListener('click', () => hold('room_mute', 10));
+  $('profile-kick').addEventListener('click', () => hold('room_kick', 10));
+  roomBan.addEventListener('click', () => {
+    if (window.confirm('Ban ' + nameOf(cardFor) + ' from this room?')) hold('room_ban', 0);
+  });
+  cardSiteBan.addEventListener('click', () => {
+    if (!cardFor || !window.confirm('Ban ' + nameOf(cardFor) + ' from the whole site? They are signed out and cannot come back.')) return;
+    const f = { op: 'ban_account', account: cardFor };
+    if (rooms.get(view)) f.room = view;
+    moderate(f);
+  });
+  $('profile-report').addEventListener('click', () => {
+    const a = cardFor;
+    if (!a) return;
+    card.close();
+    openReport({ account: a }, 'Report ' + nameOf(a) + ' to the site’s admins.');
+  });
+
+  // A report goes to the site's admins, with what you say about it.
+  const reportBox = $('report');
+  const reportForm = $('report-form');
+  const reportReason = $('report-reason');
+  const reportError = $('report-error');
+  const reportSend = $('report-send');
+  let reportFor = null;
+  let reportNonce = '';
+  function openReport(target, what) {
+    reportFor = target;
+    $('report-what').textContent = what;
+    reportReason.value = '';
+    reportError.hidden = true;
+    reportSend.disabled = false;
+    if (!reportBox.open) reportBox.showModal();
+    reportReason.focus();
+  }
+  reportForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!reportFor) return;
+    counter += 1;
+    reportNonce = 'r' + counter;
+    const f = Object.assign({ op: 'report', reason: reportReason.value.trim(), nonce: reportNonce }, reportFor);
+    reportError.hidden = true;
+    reportSend.disabled = true;
+    if (!send(f)) {
+      reportSend.disabled = false;
+      reportError.textContent = 'Not connected. Try again in a moment.';
+      reportError.hidden = false;
+    }
+  });
+  $('report-close').addEventListener('click', () => reportBox.close());
+  reportBox.addEventListener('click', (e) => { if (e.target === reportBox) reportBox.close(); });
+
   // A picture the page may not load (another site's, under the site's
   // content policy) is left out rather than shown broken.
   cardPic.addEventListener('error', () => { cardPic.hidden = true; });
@@ -1325,6 +1423,11 @@
     const t = text.value.replace(/\s+$/, '').replace(/(^|[\s(]):([a-z0-9_+-]{1,30}):(?=$|[\s.,!?)])/gi,
       (all, pre, code) => (CODES.has(code.toLowerCase()) ? pre + CODES.get(code.toLowerCase()) : all));
     if (!t.trim() || !view) return;
+    if ([...pending.values()].filter((p) => !p.li.classList.contains('failed')).length >= 20) {
+      say('Wait for your messages to go out first', 'wait');
+      setTimeout(() => { if (room) say('Live', 'ok'); }, 3000);
+      return;
+    }
     counter += 1;
     post(t, 'n' + Date.now().toString(36) + counter);
     drafted.clear();
@@ -1851,6 +1954,8 @@
           me = f.me;
           want([me]);
         }
+        if (Array.isArray(f.blocked)) blocked = new Set(f.blocked);
+        if (typeof f.admin === 'boolean') siteAdmin = f.admin;
         for (const c of f.items || []) {
           if (c.kind !== 'direct' || !Array.isArray(c.members)) continue;
           const other = c.members.find((x) => x !== me) || me;
@@ -2110,6 +2215,16 @@
         rename();
         break;
       case 'error':
+        if (f.nonce && f.nonce === reportNonce) {
+          reportSend.disabled = false;
+          reportError.textContent = f.message || 'The report was not sent.';
+          reportError.hidden = false;
+          break;
+        }
+        if (f.nonce && /^m\d+$/.test(f.nonce)) {
+          cardSays(f.message || 'That was not allowed.');
+          break;
+        }
         if (f.code === 'chat.no_thread' || f.code === 'chat.bad_thread' || f.code === 'chat.thread_full') {
           if (threadView && !threadView.loaded) closeThread();
           if (f.nonce && pending.has(f.nonce)) { failed(f.nonce, f.message || 'Not sent.'); break; }
@@ -2160,7 +2275,8 @@
         if (f.nonce && pending.has(f.nonce)) {
           if (f.code === 'chat.slow_down' && f.retry_ms) {
             const n = f.nonce;
-            setTimeout(() => push(n), Math.min(f.retry_ms, 10000));
+            say('You are sending faster than you may. Wait a moment…', 'wait');
+            setTimeout(() => { push(n); if (room) say('Live', 'ok'); }, Math.min(f.retry_ms, 10000));
           } else {
             failed(f.nonce, f.message || 'Not sent.');
           }
@@ -2172,11 +2288,34 @@
         }
         loadingOlder = false;
         break;
+      case 'blocked':
+        if (f.on) blocked.add(f.account); else blocked.delete(f.account);
+        if (card.open && cardFor === f.account) {
+          cardBlock.textContent = f.on ? 'Unblock' : 'Block';
+          cardSays(f.on ? 'Blocked. You no longer see what they write, and they cannot message you.' : 'Unblocked.');
+        }
+        break;
+      case 'reported':
+        if (reportBox.open) reportBox.close();
+        say('Sent to the admins. Thank you.', 'ok');
+        setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
+        break;
+      case 'muted':
+        if (!f.room) break; // a conversation's notifications, not a room hold
+        if (f.account) { cardSays('Muted in the room for 10 minutes.'); break; }
+        say('A moderator muted you in this room for now', 'wait');
+        setTimeout(() => { if (room) say('Live', 'ok'); }, 6000);
+        break;
       case 'room_closed':
       case 'room_left':
       case 'kicked':
       case 'banned':
-        if (f.account && f.account !== me) break; // a moderator's answer, not news for me
+        if (f.account && f.account !== me) {
+          // A moderator's answer, not news for me.
+          if (f.op === 'kicked') cardSays('Put out of the room for 10 minutes.');
+          if (f.op === 'banned') cardSays('Banned from the room.');
+          break;
+        }
         if (f.room && f.room !== room) {
           gone(f.room, f.op === 'room_closed' ? 'That room was closed' : 'You are out of that room');
           break;
@@ -2184,6 +2323,7 @@
         say('You are out of the chatroom', 'bad');
         break;
       case 'account_banned':
+        if (f.account && f.account !== me) { cardSays('Banned from the site.'); break; }
         say('You are out of the chatroom', 'bad');
         break;
       default:

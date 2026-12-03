@@ -256,6 +256,7 @@ fn editor(cx: &mut NexCx<'_>, pages: &Pages) -> Result<Editor, web_net::Error> {
         new_page: cx.url("/admin/new/page")?,
         csrf: cx.csrf_token()?,
         admin: cx.identity().identity.perms().contains(ADMIN),
+        chat: pages.chat,
         ..Editor::default()
     })
 }
@@ -693,6 +694,7 @@ pub fn build(
         } else {
             "/account".to_owned()
         },
+        chat: chat.clone(),
     };
     let a = auth;
     let sign_out: NexRoute = post("/sign-out", move |cx: &mut NexCx<'_>| {
@@ -727,6 +729,9 @@ pub fn build(
         .route(sign_in)
         .route(sign_out);
     for route in crate::site_account::routes(&accounts) {
+        builder = builder.route(route);
+    }
+    for route in crate::site_admin::routes(&accounts) {
         builder = builder.route(route);
     }
     if settings.api.enabled {

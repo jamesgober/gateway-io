@@ -77,6 +77,30 @@
 <button type="button" id="profile-invite" class="quiet" hidden>Invite</button>
 <a id="profile-edit" class="button" href="{{ page.site.account }}" hidden>Edit your profile</a>
 </p>
+<p id="profile-mod" class="actions" hidden>
+<button type="button" id="profile-mute" class="quiet">Mute 10 minutes</button>
+<button type="button" id="profile-kick" class="quiet">Put out 10 minutes</button>
+<button type="button" id="profile-ban" class="danger">Ban from the room</button>
+</p>
+<p id="profile-own" class="actions" hidden>
+<button type="button" id="profile-block" class="quiet">Block</button>
+<button type="button" id="profile-report" class="quiet">Report</button>
+<button type="button" id="profile-site-ban" class="danger" hidden>Ban from the site</button>
+</p>
+<p id="profile-note" class="hint" role="status" hidden></p>
+</dialog>
+<dialog id="report" class="profile" aria-labelledby="report-title">
+<div class="profile-top">
+<h2 id="report-title">Report</h2>
+<button type="button" id="report-close" class="quiet" aria-label="Close">Close</button>
+</div>
+<form id="report-form" autocomplete="off">
+<p id="report-what" class="hint"></p>
+<label for="report-reason">What is wrong? You can leave this empty.</label>
+<textarea id="report-reason" rows="3" maxlength="500"></textarea>
+<p id="report-error" class="error" role="alert" hidden></p>
+<p class="actions"><button type="submit" id="report-send">Send to the admins</button></p>
+</form>
 </dialog>
 <dialog id="invite-panel" class="profile" aria-labelledby="invite-title">
 <div class="profile-top">

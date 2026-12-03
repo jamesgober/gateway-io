@@ -60,7 +60,7 @@ const MFA_BUILT: bool = cfg!(feature = "mfa");
 pub(crate) const SIGNED_IN: Rule = Rule::needs(6, SESSION);
 
 /// The accounts page's rule.
-const ADMINING: Rule = Rule::needs(7, PermSet(ADMIN.0 | SESSION.0));
+pub(crate) const ADMINING: Rule = Rule::needs(7, PermSet(ADMIN.0 | SESSION.0));
 
 const STEP_AAD: &[u8] = b"wasp sign-in step v1";
 const DEVICE_AAD: &[u8] = b"wasp device v1";
@@ -428,7 +428,7 @@ fn from(cx: &NexCx<'_>) -> SignInFrom {
 }
 
 /// `t` as `2026-11-20 14:05 UTC`.
-fn when(t: SystemTime) -> String {
+pub(crate) fn when(t: SystemTime) -> String {
     let secs = t
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -459,7 +459,7 @@ pub(crate) fn me(cx: &NexCx<'_>) -> Result<UserId, web_net::Error> {
 }
 
 /// Never cached, and under the admin pages' content security policy.
-fn guard(cx: &mut NexCx<'_>) {
+pub(crate) fn guard(cx: &mut NexCx<'_>) {
     cx.set_header("cache-control", "no-store");
     cx.set_header("content-security-policy", ADMIN_CSP);
 }
@@ -504,11 +504,17 @@ pub(crate) struct Accounts {
     /// Where a new account goes after signing in: the messenger, when the
     /// site has it, else the account page.
     pub(crate) welcome: String,
+    /// The realm's messenger, when the site has one (its reports page).
+    pub(crate) chat: Option<Arc<crate::chat::Chat>>,
 }
 
 impl Accounts {
     /// The account security view, with every address filled in.
-    fn view(&self, cx: &mut NexCx<'_>, user: UserId) -> Result<Security, web_net::Error> {
+    pub(crate) fn view(
+        &self,
+        cx: &mut NexCx<'_>,
+        user: UserId,
+    ) -> Result<Security, web_net::Error> {
         let a = &self.auth;
         let rules = a.rules(user).map_err(store)?;
         let perms = cx.identity().identity.perms();
@@ -527,6 +533,7 @@ impl Accounts {
             min_length: i64::try_from(rules.min_length).unwrap_or(i64::MAX),
             editor: perms.contains(EDITOR),
             admin: perms.contains(ADMIN),
+            chat: self.chat.is_some(),
             sessions: Arc::new(
                 a.sessions_of(
                     user,

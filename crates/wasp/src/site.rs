@@ -238,6 +238,10 @@ pub(crate) struct Pages {
     /// canonical address or a sharing image absolute.
     origin: String,
     pub(crate) content: Arc<Content>,
+    /// Whether the site has a messenger, so its admin pages link to the
+    /// reports.
+    #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+    pub(crate) chat: bool,
 }
 
 impl Pages {
@@ -259,6 +263,7 @@ impl Pages {
                 .map(|h| format!("https://{h}"))
                 .unwrap_or_default(),
             content: Arc::new(content),
+            chat: cfg!(feature = "store-nex") && settings.chat.is_some(),
         }
     }
 
