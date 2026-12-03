@@ -366,6 +366,9 @@
     card.close();
     if (a && a !== me) talkTo(a);
   });
+  // A picture the page may not load (another site's, under the site's
+  // content policy) is left out rather than shown broken.
+  cardPic.addEventListener('error', () => { cardPic.hidden = true; });
   $('profile-close').addEventListener('click', () => card.close());
   card.addEventListener('click', (e) => { if (e.target === card) card.close(); });
   function nameClicked(e) {

@@ -284,7 +284,7 @@ These pages come from the admin theme, so a site theme can't change them, and th
 - `visible`: who sees it. `everyone`, `members` (the default), or `me`, which keeps it on your own account page.
 - `show`: where others see it. `["chat"]` (the default) is the card that opens from a name in the messenger; `[]` shows it nowhere else.
 
-`avatar = true` adds a picture: the address of an image, `https://` or a path on the site. The form says under each field who sees it, a bad value is refused with what was typed kept, and every save is an `audit` line. In the messenger, a name in the online list or on a message opens that person's card, with what they share and a button to message them.
+`avatar = true` adds a picture: the address of an image, `https://` or a path on the site. The site's default content policy loads images from the site only, so a picture from another site shows only where the policy allows it; one that can't load is left off the card. The form says under each field who sees it, a bad value is refused with what was typed kept, and every save is an `audit` line. In the messenger, a name in the online list or on a message opens that person's card, with what they share and a button to message them.
 
 ```toml
 [host.chat.account]
