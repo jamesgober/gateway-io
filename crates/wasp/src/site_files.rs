@@ -16,8 +16,9 @@ use web_net::{get, post};
 
 use crate::api::Obj;
 use crate::chat::Chat;
-use crate::chat::files::{FileKind, Refused, sniff};
+use crate::chat::files::Refused;
 use crate::site_nex::{MEMBER_PAGE, NexCx, NexRoute};
+use web_net::Body;
 
 form_net::form! {
     struct Upload { conversation: String, file: form_net::FileData }
@@ -131,18 +132,17 @@ pub(crate) fn routes(chat: &Arc<Chat>) -> Vec<NexRoute> {
         let found = c
             .download(user, perms, id)
             .map_err(|_| web_net::Error::internal("chat files: the store failed"))?;
-        let Some((file, bytes)) = found else {
+        let Some(found) = found else {
             return Err(none());
         };
         // Never sniffed, never run: a picture is shown, anything else only
         // downloaded.
         cx.set_header("x-content-type-options", "nosniff");
         cx.set_header("content-security-policy", "default-src 'none'; sandbox");
-        let image = sniff(&bytes).is_some_and(|(k, _)| k == FileKind::Image);
-        if image {
+        if found.image {
             cx.set_header("content-disposition", "inline");
         } else {
-            cx.set_header("content-disposition", attachment(&file.name));
+            cx.set_header("content-disposition", attachment(&found.file.name));
         }
         // A file never changes; who may see it can, so only the reader's
         // own browser keeps it, and not for long.
@@ -150,7 +150,14 @@ pub(crate) fn routes(chat: &Arc<Chat>) -> Vec<NexRoute> {
         if cx.not_modified(&format!("f{id:x}")) {
             return Ok(());
         }
-        cx.bytes(200, &file.media, &bytes)
+        // Sent as the client takes it, through one small buffer, never
+        // whole in memory.
+        let size = found.file.size;
+        cx.stream(
+            200,
+            &found.file.media,
+            Body::from_reader(found.body, Some(size)),
+        )
     })
     .allow(MEMBER_PAGE)
     .name("chat-file");

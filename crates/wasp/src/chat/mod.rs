@@ -4517,7 +4517,13 @@ mod tests {
         assert_eq!(old.blob, None);
         chat.use_blobs(blobs.clone());
         // Read once: it moves, and reads the same after.
-        let (_, bytes) = chat.download(2, m, old.id).expect("store").expect("there");
+        let read = |d: files::Download| {
+            let mut out = Vec::new();
+            let mut body = d.body;
+            std::io::Read::read_to_end(&mut body, &mut out).expect("read");
+            out
+        };
+        let bytes = read(chat.download(2, m, old.id).expect("store").expect("there"));
         assert_eq!(bytes, b"kept the old way");
         let moved = chat.store.file(old.id).expect("store").expect("record");
         let old_blob = moved.blob.expect("moved to the blob store");
@@ -4526,7 +4532,7 @@ mod tests {
             Some(Vec::new())
         );
         assert_eq!(chat.store.blob_refs(&old_blob).expect("refs"), 1);
-        let (_, again) = chat.download(2, m, old.id).expect("store").expect("there");
+        let again = read(chat.download(2, m, old.id).expect("store").expect("there"));
         assert_eq!(again, b"kept the old way");
 
         // The same bytes twice: one blob, counted twice.

@@ -2,9 +2,10 @@
 //! memory, how many requests it answers a minute, and why it last started.
 //!
 //! The reason comes from what is already on disk: a small record in the
-//! data folder (`last-run`), written when the process starts and again when
-//! it stops cleanly, and the installer's journal (`install.log` beside the
-//! binary), which names an upgrade or a rollback.
+//! database's folder (`last-run`, beside the audit file), written when the
+//! process starts and again when it stops cleanly, and the installer's
+//! journal (`install.log` beside the binary), which names an upgrade or a
+//! rollback.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -269,6 +270,9 @@ fn reason(before: Option<&str>, journal: Option<&str>, now: u64) -> String {
 /// Writes `text` to `path` through a file beside it, so a stop half way
 /// never leaves half a record.
 fn write(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)

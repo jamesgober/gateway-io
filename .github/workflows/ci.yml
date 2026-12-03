@@ -75,8 +75,13 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
-      - name: Build (nex-db with two-step sign-in, no C toolchain)
-        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa
+      - name: Build (nex-db with two-step sign-in and app bundles, no C toolchain)
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa,apps
+      - name: No C crypto in it
+        run: |
+          out=$(cargo tree --locked --target x86_64-unknown-linux-musl -e normal,build -p wasp --no-default-features --features store-nex,mfa,apps -i aws-lc-sys 2>&1 || true)
+          echo "$out"
+          if echo "$out" | grep -q "^aws-lc-sys"; then exit 1; fi
       - name: Statically linked
         run: |
           BIN=target/x86_64-unknown-linux-musl/release/wasp
@@ -128,13 +133,12 @@ jobs:
   app-rehearsal:
     name: wasp app rehearsal (wchat as a bundle)
     runs-on: ubuntu-latest
+    needs: musl
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build with app bundles (glibc; their signatures need a C compiler for now)
-        run: cargo build --release --locked -p wasp --no-default-features --features store-nex,mfa,apps
-      - name: Bundle
-        run: deploy/bundle.sh target/release/wasp "$(git rev-parse --short=7 HEAD)" dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasp-bundle-x86_64-linux-musl
+          path: dist
       - name: Sign, install, upgrade and remove wchat on a made-up server
         run: sudo bash dev/ci/rehearse-app.sh dist
