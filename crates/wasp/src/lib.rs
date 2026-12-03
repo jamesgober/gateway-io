@@ -35,6 +35,7 @@ mod site_email;
 mod site_forgot;
 #[cfg(feature = "store-nex")]
 mod site_register;
+pub mod status;
 // Read by the nex-db site; other builds only refuse its tables.
 #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
 pub mod policy;

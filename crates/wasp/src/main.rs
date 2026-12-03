@@ -377,6 +377,9 @@ fn main() -> ExitCode {
             notice = notice.as_str()
         );
     }
+    // Why this run started (for /admin/status), from what the last one
+    // left in the data folder.
+    wasp::status::began(&data);
     // Kept to close the database after the stop, once everything else let
     // go of it.
     #[cfg(feature = "store-nex")]
@@ -427,6 +430,7 @@ fn main() -> ExitCode {
         .large_bodies
         .iter()
         .fold(gateway, |g, (path, max)| g.large_body(path, *max));
+    wasp::status::watch(gateway.server_time());
     if let Err(error) = boot.start(gateway) {
         return failed(boot.foundation(), &error);
     }
@@ -443,6 +447,7 @@ fn main() -> ExitCode {
     // Parked until a stop signal; then the shutdown order runs in reverse of
     // the start order: gateway, core, members, kernel.
     let code = system.run();
+    wasp::status::stopped();
     #[cfg(feature = "store-nex")]
     if let Some(nex) = nex {
         close_database(nex);

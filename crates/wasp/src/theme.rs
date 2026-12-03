@@ -64,6 +64,7 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("reports", include_str!("../admin/pages/reports.html")),
     ("audit", include_str!("../admin/pages/audit.html")),
     ("files", include_str!("../admin/pages/files.html")),
+    ("status", include_str!("../admin/pages/status.html")),
     ("reset", include_str!("../admin/pages/reset.html")),
 ];
 
@@ -436,6 +437,22 @@ pub struct Security {
     pub file_max: String,
     /// The most bytes of files one account keeps, in words.
     pub file_quota: String,
+    /// The status page has numbers.
+    pub status_on: bool,
+    /// People with the chat open on this site now, in words, or empty
+    /// without chat.
+    pub status_online: String,
+    /// Requests answered in the last minute (the whole process), in words.
+    pub status_requests: String,
+    /// Requests answered since the process started, and how long they
+    /// took, in words.
+    pub status_served: String,
+    /// The process's memory now and at most, in words.
+    pub status_memory: String,
+    /// How long the process has run, and since when.
+    pub status_uptime: String,
+    /// Why it last started.
+    pub status_restart: String,
 }
 
 /// One audit line on the audit log page (`page.security.audit`).
@@ -623,6 +640,13 @@ luminess::view!(Security as "security" {
     file_waiting: int,
     file_max: text,
     file_quota: text,
+    status_on: bool,
+    status_online: text,
+    status_requests: text,
+    status_served: text,
+    status_memory: text,
+    status_uptime: text,
+    status_restart: text,
 });
 
 /// The profile form on the account page (`page.profile`): the name the

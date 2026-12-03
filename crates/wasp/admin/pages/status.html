@@ -1,0 +1,21 @@
+{% extends "base" %}
+{% block content %}
+<article>
+<h1>{{ page.title }}</h1>
+{% if page.security.status_on %}
+<p class="muted">This page reloads itself every ten seconds. Requests, memory and uptime are the whole process, which may serve more than one site.</p>
+<table class="entries">
+<tbody>
+{% if page.security.status_online %}<tr><th>Online on this site</th><td>{{ page.security.status_online }}</td></tr>{% endif %}
+<tr><th>Requests</th><td>{{ page.security.status_requests }}</td></tr>
+<tr><th>Answered</th><td>{{ page.security.status_served }}</td></tr>
+<tr><th>Memory</th><td>{{ page.security.status_memory }}</td></tr>
+<tr><th>Up</th><td>{{ page.security.status_uptime }}</td></tr>
+<tr><th>Last start</th><td>{{ page.security.status_restart }}</td></tr>
+</tbody>
+</table>
+{% else %}
+<p>This process keeps no status.</p>
+{% endif %}
+</article>
+{% endblock %}

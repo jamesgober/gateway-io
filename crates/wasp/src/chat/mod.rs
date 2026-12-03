@@ -1078,6 +1078,14 @@ impl Chat {
         }
     }
 
+    /// How many accounts have a connection open now, and how many
+    /// connections they have.
+    #[must_use]
+    pub fn online_now(&self) -> (usize, usize) {
+        let live = lock(&self.live);
+        (live.len(), live.values().map(Vec::len).sum())
+    }
+
     /// Of `accounts`, the ones with a connection open now.
     fn online(&self, accounts: impl IntoIterator<Item = u128>) -> Vec<u128> {
         let live = lock(&self.live);
