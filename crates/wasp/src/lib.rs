@@ -1324,7 +1324,7 @@ fn wire_with(
                 db.clone(),
                 master_secret_path(config, secret_dir)?,
             )
-            .with_audit(secret_dir.map(std::path::Path::to_path_buf)),
+            .with_audit(secret_dir.map(|d| audit::folder(config, d))),
         ),
         (Some(_), None) => {
             return Err(

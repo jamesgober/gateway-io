@@ -1,8 +1,11 @@
-//! The audit file: one JSON line per account action, in the data folder,
-//! kept whatever the log's level (G-103).
+//! The audit file: one JSON line per account action, kept whatever the
+//! log's level (G-103), in the folder that holds the database (beside
+//! `nex.path`, like `gate.key`), else the data folder: it goes where the
+//! site's data goes, and every process of one site (the site, `wasp
+//! password` run by hand) writes the same file.
 //!
 //! ```text
-//!  <data>/
+//!  <folder>/
 //!  ├─ audit.log                    the lines being written now
 //!  └─ audit-<seconds>.log          earlier ones, set aside at audit_log.max_size
 //!  <backup.path>/audit/            a copy of each, made with every backup
@@ -18,8 +21,21 @@ use std::path::{Path, PathBuf};
 
 use wasp_core::suite::config::Config;
 
-/// The file being written, in the data folder.
+/// The file being written, in the audit [`folder`].
 pub const FILE: &str = "audit.log";
+
+/// The folder the audit file is kept in: the one that holds the database
+/// (`nex.path`'s parent, as `gate.key`), else `data`.
+#[must_use]
+pub fn folder(config: &Config, data: &Path) -> PathBuf {
+    match config.get::<PathBuf>("nex.path") {
+        Ok(Some(db)) => match db.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        },
+        _ => data.to_path_buf(),
+    }
+}
 
 /// The folder in a backup that holds the audit files.
 pub const BACKUP_FOLDER: &str = "audit";
@@ -274,6 +290,40 @@ fn private(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_audit_file_goes_where_the_database_is() {
+        let c = |t: &str| Config::from_text(t).expect("config");
+        let data = Path::new("/home/me/.local/share/wasp");
+        assert_eq!(
+            super::folder(
+                &c("[nex]
+path = \"data/nex\"
+"),
+                data
+            ),
+            PathBuf::from("data")
+        );
+        assert_eq!(
+            super::folder(
+                &c("[nex]
+path = \"/var/lib/wasp/nex\"
+"),
+                data
+            ),
+            PathBuf::from("/var/lib/wasp")
+        );
+        assert_eq!(
+            super::folder(
+                &c("[nex]
+path = \"nex\"
+"),
+                data
+            ),
+            PathBuf::from(".")
+        );
+        assert_eq!(super::folder(&c(""), data), data.to_path_buf());
+    }
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("wasp-audit-{name}-{}", std::process::id()));
