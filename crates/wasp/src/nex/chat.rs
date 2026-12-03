@@ -453,6 +453,7 @@ impl ChatStore for NexChat {
             .map(|(_, e)| Usage {
                 started: Self::number(&e, "started"),
                 messages: Self::number(&e, "messages"),
+                seen_ms: Self::number(&e, "seen"),
             })
             .unwrap_or_default())
     }
@@ -465,6 +466,7 @@ impl ChatStore for NexChat {
             &[
                 ("started", usage.started.to_string()),
                 ("messages", usage.messages.to_string()),
+                ("seen", usage.seen_ms.to_string()),
             ],
         )
     }
@@ -1254,6 +1256,7 @@ mod tests {
                 crate::chat::Usage {
                     started: 1,
                     messages: n,
+                    seen_ms: 0,
                 },
             )
             .expect("usage");

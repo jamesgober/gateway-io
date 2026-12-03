@@ -1296,6 +1296,49 @@ fn an_admin_sees_an_accounts_room_messages_but_never_its_private_ones() {
 }
 
 #[test]
+fn seen_says_who_is_online_and_when_the_others_were_last_here() {
+    let data = temp_dir("seen");
+    let (door, addr, _auth) = open_auth(&data.0, CHAT_ON);
+    let (ann_s, bob_s) = (sign_in(addr, ANN), sign_in(addr, BOB));
+    let (mut ann, _) = member(addr, &ann_s);
+    let (bob, bob_id) = member(addr, &bob_s);
+    let ask =
+        format!(r#"{{"op":"seen","accounts":["{bob_id}","00000000000000000000000000000abc"]}}"#);
+    let now = ann.ask(&ask);
+    assert_eq!(s(&now, "op"), "seen", "{now:?}");
+    let text = format!("{now:?}");
+    assert!(text.contains(&bob_id) && text.contains("online"), "{text}");
+    assert!(
+        !text.contains("abc\""),
+        "an unknown account is left out: {text}"
+    );
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis();
+    drop(bob);
+    // The close reaches the server shortly after.
+    let mut seen = String::new();
+    for _ in 0..50 {
+        seen = format!("{:?}", ann.ask(&ask));
+        if seen.contains("\"at\"") || seen.contains("at:") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!seen.contains("online"), "{seen}");
+    let at = seen
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|d| d.parse::<u128>().ok())
+        .find(|n| *n >= before)
+        .unwrap_or_else(|| panic!("a time at or after the close: {seen}"));
+    assert!(at >= before, "{seen}");
+    let bad = ann.ask(r#"{"op":"seen","accounts":"no"}"#);
+    assert!(format!("{bad:?}").contains("chat.bad_seen"), "{bad:?}");
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
 fn the_audit_page_shows_this_sites_lines_only_and_filters_them() {
     let data = temp_dir("auditpage");
     let (door, addr, auth) = open_auth(&data.0, CHAT_ON);
