@@ -1083,6 +1083,52 @@ fn typing_and_away_reach_the_others_and_never_across_a_block() {
 }
 
 #[test]
+fn pins_and_calls_to_everyone_reach_the_room() {
+    let data = temp_dir("pins");
+    let (door, addr) = open(&data.0);
+    let (ed_s, ann_s, bob_s) = (sign_in(addr, ED), sign_in(addr, ANN), sign_in(addr, BOB));
+    let (mut ed, _) = member(addr, &ed_s);
+    let (mut ann, _) = member(addr, &ann_s);
+    let (mut bob, _) = member(addr, &bob_s);
+    let id = s(
+        &ed.ask(r#"{"op":"create_room","name":"Lobby","about":"House rules"}"#),
+        "id",
+    );
+    for c in [&mut ed, &mut ann, &mut bob] {
+        let room = c.ask(&format!(r#"{{"op":"enter","room":"{id}"}}"#));
+        assert_eq!(s(&room, "about"), "House rules", "{room:?}");
+    }
+    let say =
+        |t: &str| format!(r#"{{"op":"send","conversation":"{id}","body":[{{"text":"{t}"}}]}}"#);
+    // Whoever keeps the room calls everyone in it, never themselves.
+    let number = n(&ed.ask(&say("@here read the rules")), "number");
+    for c in [&mut ann, &mut bob] {
+        let called = c.next_op("mentioned");
+        assert_eq!(
+            (s(&called, "conversation"), s(&called, "everyone")),
+            (id.clone(), "here".to_owned())
+        );
+    }
+    let pin = format!(r#"{{"op":"pin","room":"{id}","number":{number}}}"#);
+    ed.send(&pin);
+    assert_eq!(n(&ed.next_op("pinned"), "number"), number);
+    for c in [&mut ann, &mut bob] {
+        assert_eq!(n(&c.next_op("pinned"), "number"), number);
+    }
+    let pins = bob.ask(&format!(r#"{{"op":"pins","room":"{id}"}}"#));
+    assert!(format!("{pins:?}").contains("read the rules"), "{pins:?}");
+    // From a member, `@room` is only words, and a member can't pin.
+    assert_eq!(s(&ann.ask(&say("@room hello")), "op"), "sent");
+    assert_eq!(s(&ann.ask(&pin), "code"), "chat.not_allowed");
+    let frames = bob.frames_until_answer(r#"{"op":"invites"}"#, "invites");
+    assert!(
+        !frames.iter().any(|f| s(f, "op") == "mentioned"),
+        "{frames:?}"
+    );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
 fn a_report_reaches_the_admin_page_and_a_ban_there_ends_it() {
     let data = temp_dir("reports");
     let (door, addr, auth) = open_auth(&data.0, CHAT_ON);

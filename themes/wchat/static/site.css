@@ -250,6 +250,19 @@ form.edit button { padding: 0.2rem 0.8rem; font-size: 0.85rem; }
 .msg.flash { background: color-mix(in srgb, var(--accent) 16%, transparent); transition: background 0.6s; }
 .dir-head { display: flex; align-items: center; justify-content: space-between; }
 .dir-head h2 { margin: 0; font-size: 1.1rem; }
+.dir-buttons { display: flex; gap: 0.4rem; }
+/* The room's topic and the way to what it is about and what is pinned. */
+.room-info {
+  display: flex; align-items: center; gap: 0.6rem; padding: 0.3rem max(1rem, env(safe-area-inset-left));
+  border-bottom: 1px solid var(--line); font-size: 0.85rem; color: var(--muted); min-height: 2rem;
+}
+.room-info[hidden] { display: none; }
+.room-topic { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.room-open { margin-left: auto; padding: 0.1rem 0.6rem; font-size: 0.8rem; background: transparent; color: var(--accent); border: 1px solid var(--line); }
+.room-about { white-space: pre-wrap; overflow-wrap: anywhere; }
+.room-edit { margin: 0.75rem 0; }
+.pins { padding: 0; }
+.pins .acts { display: flex; }
 .dir-close { background: transparent; color: var(--text); border: 1px solid var(--line); font-size: 0.85rem; }
 .dir-search { display: flex; gap: 0.5rem; margin: 0.75rem 0; }
 .dir-search input { flex: 1; min-width: 0; }

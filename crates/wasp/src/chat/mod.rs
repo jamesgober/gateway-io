@@ -15,6 +15,7 @@
 //! | `{"op":"block","account":..,"on":true}` | `{"op":"blocked","account":..,"on":true}` |
 //! | `{"op":"report",..}` | `{"op":"reported","account":..}` (see [`reports`]) |
 //! | `{"op":"typing",..}`, `{"op":"away",..}` | nothing (see [`presence`]) |
+//! | `{"op":"pin",..}`, `{"op":"pins",..}` | see [`pins`] |
 //!
 //! The first page of conversations also says who the caller blocked
 //! (`blocked`) and whether the caller is one of the site's admins
@@ -31,6 +32,7 @@ mod edit;
 pub mod files;
 pub mod group;
 mod mentions;
+pub mod pins;
 pub mod presence;
 mod reactions;
 pub mod reports;
@@ -865,6 +867,8 @@ pub struct Chat {
     typing: Mutex<HashMap<(u128, ConvId), u64>>,
     /// Who said they are away, until they are back or gone.
     away: Mutex<std::collections::HashSet<u128>>,
+    /// When each room last had an `@room` or `@here`.
+    everyone_at: Mutex<HashMap<ConvId, u64>>,
 }
 
 impl std::fmt::Debug for Chat {
@@ -990,6 +994,7 @@ impl Chat {
             reporting: Mutex::new(()),
             typing: Mutex::new(HashMap::new()),
             away: Mutex::new(std::collections::HashSet::new()),
+            everyone_at: Mutex::new(HashMap::new()),
             settings,
         })
     }
@@ -4063,6 +4068,153 @@ mod tests {
             2
         ));
         assert!(chat.mentions_summary(2).is_none(), "blocked");
+    }
+
+    #[test]
+    fn whoever_keeps_a_room_pins_and_everyone_reads_the_pins() {
+        let chat = chat(ChatSettings {
+            burst: 100,
+            ..room_settings()
+        });
+        let ed = editor(&chat, 1);
+        let bob = member(&chat, 2);
+        let carol = member(&chat, 3);
+        let id = id_of(
+            &ed.handle(r#"{"op":"create_room","name":"Pins","about":"What we \"pin\" here"}"#),
+        );
+        let enter = format!(r#"{{"op":"enter","room":"{id}"}}"#);
+        for c in [&ed, &bob, &carol] {
+            assert_eq!(op(&c.handle(&enter)), "room");
+        }
+        let say = |c: &ChatConn, t: &str| {
+            c.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"{t}"}}]}}"#
+            ))
+        };
+        for t in ["one", "two", "three"] {
+            assert_eq!(op(&say(&ed, t)), "sent");
+        }
+        assert_eq!(op(&say(&bob, "four")), "sent");
+        let pin = |c: &ChatConn, n: u64, on: bool| {
+            c.handle(&format!(
+                r#"{{"op":"pin","room":"{id}","number":{n},"on":{on}}}"#
+            ))
+        };
+        assert_eq!(code(&pin(&bob, 1, true)), "chat.not_allowed", "a member");
+        let pinned = pin(&ed, 1, true);
+        assert_eq!(op(&pinned), "pinned", "{pinned}");
+        assert_eq!(op(&pin(&ed, 4, true)), "pinned");
+        assert_eq!(op(&pin(&ed, 4, true)), "pinned", "twice is once");
+        assert_eq!(code(&pin(&ed, 99, true)), "chat.no_message");
+        // Anyone in the room reads them, the latest pinned first, and the
+        // room says which they are and what it is about.
+        let pins = format!(r#"{{"op":"pins","room":"{id}"}}"#);
+        let read = bob.handle(&pins);
+        assert_eq!(items(&read), 2, "{read}");
+        assert!(read.find("four") < read.find("one"), "{read}");
+        let room = bob.handle(&enter);
+        assert!(
+            room.contains(r#""pins":[1,4]"#) && room.contains(r#""about":"What we \"pin\" here""#),
+            "{room}"
+        );
+        // Someone who blocked the author doesn't see the message.
+        carol.handle(r#"{"op":"block","account":"00000000000000000000000000000002","on":true}"#);
+        assert_eq!(items(&carol.handle(&pins)), 1);
+        // A deleted message is left out and can't be pinned.
+        assert_eq!(op(&ed.handle(&delete_frame(&id, 1))), "removed");
+        assert_eq!(items(&bob.handle(&pins)), 1);
+        assert_eq!(code(&pin(&ed, 1, true)), "chat.no_message");
+        assert_eq!(op(&pin(&ed, 4, false)), "pinned");
+        assert_eq!(items(&bob.handle(&pins)), 0);
+        // At most 25 at once.
+        for n in 0..26 {
+            assert_eq!(op(&say(&ed, &format!("m{n}"))), "sent");
+        }
+        for n in 5..30 {
+            assert_eq!(op(&pin(&ed, n, true)), "pinned", "{n}");
+        }
+        assert_eq!(code(&pin(&ed, 30, true)), "chat.full");
+        // A room that keeps nothing has nothing to pin.
+        let passing =
+            id_of(&ed.handle(r#"{"op":"create_room","name":"Passing","persistent":false}"#));
+        assert_eq!(
+            code(&ed.handle(&format!(r#"{{"op":"pin","room":"{passing}","number":1}}"#))),
+            "chat.not_kept"
+        );
+    }
+
+    #[test]
+    fn a_rooms_description_is_set_by_whoever_keeps_it() {
+        let chat = chat(room_settings());
+        let ann = member(&chat, 1);
+        let bob = member(&chat, 2);
+        let id = id_of(&ann.handle(r#"{"op":"create_room","name":"Mine","access":"unlisted"}"#));
+        let set = |c: &ChatConn, about: &str| {
+            c.handle(&format!(
+                r#"{{"op":"room_settings","room":"{id}","about":"{about}"}}"#
+            ))
+        };
+        assert!(!code(&set(&bob, "not mine")).is_empty(), "a member");
+        let done = set(&ann, "Rules: be kind.");
+        assert!(code(&done).is_empty(), "{done}");
+        let room = bob.handle(&format!(r#"{{"op":"enter","room":"{id}"}}"#));
+        assert!(room.contains(r#""about":"Rules: be kind.""#), "{room}");
+        assert!(!code(&set(&ann, &"x".repeat(1001))).is_empty(), "too long");
+    }
+
+    #[test]
+    fn at_room_and_at_here_call_on_everyone_only_from_whoever_keeps_the_room() {
+        let chat = chat(room_settings());
+        let ed = editor(&chat, 1);
+        let bob = member(&chat, 2);
+        let _carol = member(&chat, 3);
+        let dan = member(&chat, 4);
+        let id = id_of(&ed.handle(r#"{"op":"create_room","name":"Team","access":"private"}"#));
+        for n in 2..=4u128 {
+            let invited = ed.handle(&format!(
+                r#"{{"op":"room_invite","room":"{id}","account":"{n:032x}"}}"#
+            ));
+            assert_eq!(op(&invited), "room_invite", "{invited}");
+        }
+        let enter = format!(r#"{{"op":"enter","room":"{id}"}}"#);
+        for c in [&ed, &bob, &dan] {
+            assert_eq!(op(&c.handle(&enter)), "room");
+        }
+        // Carol stays away; Dan blocked the keeper.
+        dan.handle(r#"{"op":"block","account":"00000000000000000000000000000001","on":true}"#);
+        let say = |c: &ChatConn, t: &str| {
+            let sent = c.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"{t}"}}]}}"#
+            ));
+            assert_eq!(op(&sent), "sent", "{sent}");
+        };
+        let count = |n: u128| {
+            chat.mentions_summary(n)
+                .and_then(|s| {
+                    field(&s, "items")?
+                        .as_arr()?
+                        .first()?
+                        .get("count")?
+                        .as_int()
+                })
+                .unwrap_or(0)
+        };
+        // From someone who doesn't keep the room, it's only words.
+        say(&bob, "@room look");
+        assert_eq!((count(1), count(3), count(4)), (0, 0, 0));
+        // Not a word of its own: nobody is called.
+        say(&ed, "mail x@here.test or ask @roomy");
+        assert_eq!(count(2), 0);
+        // `@here` calls whoever is in the room, never across a block.
+        say(&ed, "@HERE: standup");
+        assert_eq!((count(2), count(3), count(4)), (1, 0, 0));
+        // At most once a minute a room.
+        say(&ed, "@room again");
+        assert_eq!((count(2), count(3)), (1, 0), "too soon");
+        lock(&chat.everyone_at).clear();
+        // `@room` also calls the list, whoever is away.
+        say(&ed, "@room, release day");
+        assert_eq!((count(1), count(2), count(3), count(4)), (0, 2, 1, 0));
     }
 
     #[test]
