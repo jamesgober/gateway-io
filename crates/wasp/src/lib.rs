@@ -20,8 +20,6 @@ pub mod cli;
 pub mod content;
 #[cfg(all(unix, feature = "store-nex"))]
 pub mod cpanel;
-#[cfg(all(unix, feature = "store-nex"))]
-pub mod whm;
 pub mod events;
 pub mod hosts;
 pub mod import;
@@ -42,6 +40,8 @@ mod site_forgot;
 #[cfg(feature = "store-nex")]
 mod site_register;
 pub mod status;
+#[cfg(all(unix, feature = "store-nex"))]
+pub mod whm;
 // Read by the nex-db site; other builds only refuse its tables.
 #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
 pub mod policy;

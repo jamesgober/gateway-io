@@ -228,9 +228,7 @@ pub fn accounts(owners: &str, domains: &str) -> Vec<Account> {
 /// Whether cPanel's file for an account says it is suspended.
 #[must_use]
 pub fn suspended(user_file: &str) -> bool {
-    user_file
-        .lines()
-        .any(|l| l.trim() == "SUSPENDED=1")
+    user_file.lines().any(|l| l.trim() == "SUSPENDED=1")
 }
 
 /// What one account's probe came back with.
@@ -319,10 +317,7 @@ fn run_probe(user: &str, home: &Path) -> Probed {
         let _ = child.kill();
         let _ = child.wait();
         let _ = reader.join();
-        return Probed::Failed(format!(
-            "gave no answer within {} s",
-            PROBE_WAIT.as_secs()
-        ));
+        return Probed::Failed(format!("gave no answer within {} s", PROBE_WAIT.as_secs()));
     };
     let out = reader.join().unwrap_or_default();
     if !status.success() {
@@ -416,11 +411,7 @@ fn install_row(a: &Account, i: &Value) -> (u8, String) {
     }
     let mut bad = 2u8;
     let mut sites = String::new();
-    for s in i
-        .get("sites")
-        .and_then(Value::as_arr)
-        .unwrap_or_default()
-    {
+    for s in i.get("sites").and_then(Value::as_arr).unwrap_or_default() {
         let name = esc(s.get("name").and_then(Value::as_str).unwrap_or_default());
         let code = s.get("ready").and_then(Value::as_int).unwrap_or(0);
         if code != 200 {
@@ -597,7 +588,10 @@ mod tests {
             )
             .raw("running", if running { "true" } else { "false" });
         if running {
-            o = o.str("version", "0.1.0").num("uptime_s", 90).num("memory", 64 << 20);
+            o = o
+                .str("version", "0.1.0")
+                .num("uptime_s", 90)
+                .num("memory", 64 << 20);
         }
         let text = o
             .raw(
@@ -629,7 +623,9 @@ mod tests {
         let domains = "ann.test: ann\nshop.test: ann\nbob.test: bob\n";
         let got = accounts(owners, domains);
         assert_eq!(
-            got.iter().map(|a| (a.user.as_str(), a.owner.as_str(), a.domain.as_str())).collect::<Vec<_>>(),
+            got.iter()
+                .map(|a| (a.user.as_str(), a.owner.as_str(), a.domain.as_str()))
+                .collect::<Vec<_>>(),
             [("ann", "res1", "ann.test"), ("bob", "root", "bob.test")]
         );
         assert!(suspended("SUSPENDED=1\nPLAN=x\n"));
@@ -674,7 +670,10 @@ mod tests {
         let accounts = vec![acct("ann"), acct("bob"), acct("cat"), acct("dan")];
         let mut evil = install("/home/cat/<script>x</script>", true, 200);
         if let Value::Obj(m) = &mut evil {
-            m.push(("last_start".to_owned(), Value::Str("\"><img src=x>".to_owned())));
+            m.push((
+                "last_start".to_owned(),
+                Value::Str("\"><img src=x>".to_owned()),
+            ));
         }
         let probed = vec![
             Probed::Installs(1, vec![install("/home/ann/wasp", true, 200)]),
@@ -684,13 +683,21 @@ mod tests {
         ];
         let page = render(&accounts, &probed, 0, Duration::from_millis(12));
         assert!(
-            page.contains("4 installs on 3 accounts</strong>: 3 running, 1 with a site not answering"),
+            page.contains(
+                "4 installs on 3 accounts</strong>: 3 running, 1 with a site not answering"
+            ),
             "{page}"
         );
         let at = |s: &str| page.find(s).unwrap_or_else(|| panic!("{s} in {page}"));
         assert!(at("/home/bob/wasp") < at("/home/cat/two"), "stopped first");
-        assert!(at("/home/cat/two") < at("/home/ann/wasp"), "then a site failing");
-        assert!(at("/home/ann/wasp") < at("gave no answer"), "failed checks last");
+        assert!(
+            at("/home/cat/two") < at("/home/ann/wasp"),
+            "then a site failing"
+        );
+        assert!(
+            at("/home/ann/wasp") < at("gave no answer"),
+            "failed checks last"
+        );
         assert!(!page.contains("<script>x"), "{page}");
         assert!(!page.contains("<img src=x>"), "{page}");
         assert!(page.contains("&lt;script&gt;x"));
