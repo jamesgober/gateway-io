@@ -16,6 +16,32 @@ fn an_unknown_command_is_refused_and_nothing_starts() {
 }
 
 #[test]
+fn a_reader_that_goes_away_never_makes_a_command_fail() {
+    use std::process::Stdio;
+    let dir = std::env::temp_dir().join(format!("wasp-cli-pipe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let conf = dir.join("wasp.conf");
+    std::fs::write(&conf, "[site]\nhosts = [\"a.test\"]\n").expect("write");
+    for _ in 0..3 {
+        // `wasp check | head -0`: the reading end is closed before the
+        // command writes its line.
+        let mut child = Command::new(env!("CARGO_BIN_EXE_wasp"))
+            .arg("check")
+            .env("WASP_CONFIG", &conf)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run wasp");
+        drop(child.stdout.take());
+        let out = child.wait_with_output().expect("wait");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!said.contains("panicked"), "{said}");
+        assert_eq!(out.status.code(), Some(0), "{said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn check_reads_the_configuration_and_names_a_typo() {
     let dir = std::env::temp_dir().join(format!("wasp-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");

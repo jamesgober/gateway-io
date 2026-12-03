@@ -15,6 +15,8 @@ pub mod auth;
 pub mod backup;
 #[cfg(feature = "store-nex")]
 pub mod chat;
+#[doc(hidden)]
+pub mod cli;
 pub mod content;
 pub mod events;
 pub mod hosts;

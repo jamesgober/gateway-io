@@ -45,18 +45,18 @@ use std::io::{BufRead, Write};
 ///
 /// When standard input can't be read.
 pub fn read_hidden(prompt: &str) -> Result<String, String> {
-    eprint!("{prompt}");
+    crate::err!("{prompt}");
     let _ = std::io::stderr().flush();
     let hidden = stty("-echo");
     if !hidden {
-        eprint!("(this terminal shows it) ");
+        crate::err!("(this terminal shows it) ");
         let _ = std::io::stderr().flush();
     }
     let mut line = String::new();
     let read = std::io::stdin().lock().read_line(&mut line);
     if hidden {
         stty("echo");
-        eprintln!();
+        crate::errln!();
     }
     read.map_err(|e| format!("reading it: {e}"))?;
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
@@ -505,7 +505,7 @@ pub(crate) mod unix {
             Ok(()) => {
                 let _ = own(&file, meta.uid(), meta.gid());
             }
-            Err(why) => eprintln!("the audit line was not kept: {why}"),
+            Err(why) => crate::errln!("the audit line was not kept: {why}"),
         }
     }
 
@@ -640,7 +640,7 @@ pub(crate) mod unix {
                 last_lines(&String::from_utf8_lossy(&checked.stdout), 1)
             ));
         }
-        println!("checked   the bundle matches its checksum");
+        crate::outln!("checked   the bundle matches its checksum");
 
         // 2. Unpacked beside the application, never over it.
         let unpack = dir.join(".upgrade");
@@ -680,7 +680,7 @@ pub(crate) mod unix {
                 last_lines(&String::from_utf8_lossy(&checked.stderr), 2)
             ));
         }
-        println!("checked   the new wasp reads wasp.conf");
+        crate::outln!("checked   the new wasp reads wasp.conf");
 
         // 4. The running files, kept.
         let keep = dir.join("previous.wasp-new");
@@ -698,7 +698,7 @@ pub(crate) mod unix {
         fs::rename(&keep, dir.join("previous")).map_err(|e| e.to_string())?;
         chmod(&dir.join("previous"), 0o700)?;
         own_tree(&dir.join("previous"), owner.uid(), owner.gid())?;
-        println!("kept      the running files in previous/");
+        crate::outln!("kept      the running files in previous/");
 
         // 5. The new ones in.
         for item in &items {
@@ -710,7 +710,7 @@ pub(crate) mod unix {
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         journal.line(&format!("{label} put in, previous files in previous/"));
-        println!("put in    {label}");
+        crate::outln!("put in    {label}");
 
         // 6. Restarted and checked; back to the previous files if a site
         // does not answer.
@@ -739,7 +739,7 @@ pub(crate) mod unix {
             }
             Err(why) => {
                 journal.line(&format!("{label} failed: {why}; rolling back"));
-                eprintln!("failed    {why}; putting the previous files back");
+                crate::errln!("failed    {why}; putting the previous files back");
                 let back = swap_previous(&dir, owner.uid(), owner.gid())
                     .and_then(|()| restart(&dir, service.as_deref()))
                     .map(|_| check_sites(&names, listen.as_deref(), Duration::from_secs(90)));
@@ -1263,7 +1263,7 @@ pub(crate) mod unix {
         if !std::io::stdin().is_terminal() {
             return Err("not a terminal: pass --yes to go ahead without asking".to_owned());
         }
-        eprint!("Go ahead? [y/N] ");
+        crate::err!("Go ahead? [y/N] ");
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
         Ok(matches!(line.trim(), "y" | "Y" | "yes"))
@@ -1348,7 +1348,7 @@ pub(crate) mod unix {
                         .to_owned(),
                 );
             }
-            println!(
+            crate::outln!(
                 "found     cPanel {}",
                 cpanel.as_deref().unwrap_or("").trim()
             );
@@ -1373,7 +1373,7 @@ pub(crate) mod unix {
                     "--listen `{listen}`: an address and a port, such as 127.0.0.1:8080"
                 ));
             }
-            println!("found     systemd, no cPanel");
+            crate::outln!("found     systemd, no cPanel");
             plan_systemd(listen, domains, admin, bundle)
         } else {
             return Err(
@@ -1387,12 +1387,12 @@ pub(crate) mod unix {
         let mut todo = 0;
         for (step, outcome) in steps(&mut plan, true) {
             match outcome {
-                Ok(Outcome::Already(m)) => println!("already   {step}: {m}"),
+                Ok(Outcome::Already(m)) => crate::outln!("already   {step}: {m}"),
                 Ok(Outcome::Will(m)) => {
                     todo += 1;
-                    println!("will      {step}: {m}");
+                    crate::outln!("will      {step}: {m}");
                 }
-                Ok(Outcome::Done(m)) => println!("done      {step}: {m}"),
+                Ok(Outcome::Done(m)) => crate::outln!("done      {step}: {m}"),
                 Err(e) => return Err(format!("{step}: {e}")),
             }
         }
@@ -1412,9 +1412,9 @@ pub(crate) mod unix {
         };
         for (step, outcome) in steps(&mut plan, false) {
             match outcome {
-                Ok(Outcome::Already(m)) => println!("already   {step}: {m}"),
+                Ok(Outcome::Already(m)) => crate::outln!("already   {step}: {m}"),
                 Ok(Outcome::Done(m) | Outcome::Will(m)) => {
-                    println!("done      {step}: {m}");
+                    crate::outln!("done      {step}: {m}");
                     journal.line(&format!("{step}: {m}"));
                 }
                 Err(e) => {
@@ -1498,20 +1498,20 @@ pub(crate) mod unix {
         }
         let node = newest_node();
         let nginx = sys(EA_NGINX).is_file() && sys(NGINX_USERS).is_dir();
-        println!("found     account {account}, home {}", home.display());
-        println!(
+        crate::outln!("found     account {account}, home {}", home.display());
+        crate::outln!(
             "found     Node: {}",
             node.as_ref().map_or_else(
                 || format!("none from {NODE_MIN} on (install ea-nodejs22 in WHM)"),
                 |p| p.display().to_string()
             )
         );
-        println!(
+        crate::outln!(
             "found     nginx in front: {}",
             if nginx { "yes (ea-nginx)" } else { "no" }
         );
         for d in &found {
-            println!(
+            crate::outln!(
                 "found     {}: document root {}, Force HTTPS {}, {}",
                 d.name,
                 d.docroot
@@ -1553,7 +1553,7 @@ pub(crate) mod unix {
     /// `/var/lib/wasp`.
     fn plan_systemd(listen: String, domains: Vec<String>, admin: String, bundle: PathBuf) -> Plan {
         let user = passwd("wasp");
-        println!(
+        crate::outln!(
             "found     user wasp: {}",
             if user.is_some() { "yes" } else { "not yet" }
         );
@@ -2477,11 +2477,11 @@ pub(crate) mod unix {
         }
         for (folder, line) in &todo {
             if let Some(said) = undo_plan(folder, line) {
-                println!("will      {said}");
+                crate::outln!("will      {said}");
             }
         }
         for k in &kept {
-            println!("keep      {k}");
+            crate::outln!("keep      {k}");
         }
         if dry {
             return Ok(format!(
@@ -2498,9 +2498,9 @@ pub(crate) mod unix {
         for (folder, line) in &todo {
             let said = undo_plan(folder, line).unwrap_or_default();
             match undo(folder, line, &mut touched) {
-                Ok(()) => println!("done      {said}"),
+                Ok(()) => crate::outln!("done      {said}"),
                 Err(e) => {
-                    println!("failed    {said}: {e}");
+                    crate::outln!("failed    {said}: {e}");
                     failed.push(format!("{said}: {e}"));
                 }
             }
@@ -2509,21 +2509,21 @@ pub(crate) mod unix {
             if let Err(e) = run("systemctl", &["daemon-reload"]) {
                 failed.push(e);
             } else {
-                println!("done      systemd reloaded");
+                crate::outln!("done      systemd reloaded");
             }
         }
         if touched.apache {
             if let Err(e) = apache_rebuild() {
                 failed.push(e);
             } else {
-                println!("done      Apache rebuilt and restarted");
+                crate::outln!("done      Apache rebuilt and restarted");
             }
         }
         for account in &touched.nginx {
             if let Err(e) = nginx_reload(account) {
                 failed.push(e);
             } else {
-                println!("done      nginx reloaded");
+                crate::outln!("done      nginx reloaded");
             }
         }
         if !failed.is_empty() {
