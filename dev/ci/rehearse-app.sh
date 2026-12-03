@@ -163,6 +163,7 @@ lobby = "The chatroom"
 avatar = true
 X
 "$S/systemctl" restart
+for _ in $(seq 40); do [ "$(code chat.a.test /ready)" = 200 ] && break; sleep 0.5; done
 check "the hand-written profile serves" '[ "$(code chat.a.test /ready)" = 200 ] && [ "$(code chat.a.test /register)" = 404 ]'
 before="$(sha256sum "$CONF")"
 "${app[@]}" adopt "$B1" --check | tail -4; want 0 "${PIPESTATUS[0]}"
