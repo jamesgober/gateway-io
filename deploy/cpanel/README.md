@@ -34,6 +34,14 @@ whmapi1 update_featurelist featurelist='Mail Only' wasp=0
 whmapi1 add_override_features_for_user user=software features='{"wasp":1}'
 ```
 
+For every account on the server instead, at any time (as the first install too):
+
+```sh
+./install.sh --all
+```
+
+It switches `wasp` on in every feature list (all but `disabled`) and drops the per-account switches, so every account, new ones too, has the icon. To keep it from one package after that, untick WASP for its feature list in WHM's Feature Manager. `./install.sh --help` says all of this.
+
 Run it again with a newer package to update the page. The feature lists are left as they are then, and any account named gets the feature switched on. To give another account the icon later, run `./install.sh <account>` or use the same `add_override_features_for_user` call.
 
 `./uninstall.sh` removes those per-account overrides, then takes the icon and the page away. The accounts' WASP installs are not touched either way.
