@@ -534,7 +534,11 @@ fn chat_route(path: String, chat: Arc<chat::Chat>) -> ws::WsRoute {
     }
 }
 
-fn site_lanes(base: &str, apis: &[api::ApiSettings]) -> Vec<wasp_core::LaneRule> {
+fn site_lanes(
+    base: &str,
+    apis: &[api::ApiSettings],
+    chat: &[Option<String>],
+) -> Vec<wasp_core::LaneRule> {
     use wasp_core::{Lane, LaneRule};
     let at = |path: &str| format!("{base}{path}");
     let mut lanes = vec![
@@ -546,6 +550,16 @@ fn site_lanes(base: &str, apis: &[api::ApiSettings]) -> Vec<wasp_core::LaneRule>
         LaneRule::exact(&at("/sign-in/setup"), Lane::AUTH),
         LaneRule::exact(&at("/sign-out"), Lane::AUTH).method("POST"),
     ];
+    // The chat socket: a signed-in member's writes. A shed of browsing
+    // under load would close every open chat socket at its next message
+    // (1013) and send every member to reconnect at once; on the write
+    // lane they stay. Each account's message budget still bounds them.
+    for path in chat.iter().flatten() {
+        let rule = LaneRule::exact(path, Lane::WRITE);
+        if !lanes.contains(&rule) {
+            lanes.push(rule);
+        }
+    }
     // The API: programs, refused before people's page views under load, and
     // each caller charged its own budget.
     for a in apis.iter().filter(|a| a.enabled) {
@@ -1152,7 +1166,7 @@ fn wire_with(
             }
         })
         .profile("site", &service, |p| {
-            p.lanes = site_lanes(&settings.base, &apis);
+            p.lanes = site_lanes(&settings.base, &apis, &chat_paths);
         })
         .load()
         .map_err(|e| e.0)?;
