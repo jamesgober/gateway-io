@@ -62,7 +62,7 @@ pub fn connect(foundation: &Foundation) {
     let f = foundation.clone();
     #[cfg(feature = "store-nex")]
     let audit = AuditOut {
-        data: foundation.paths().data().to_path_buf(),
+        data: crate::audit::folder(&foundation.config(), foundation.paths().data()),
         settings: crate::audit::AuditSettings::from_config(&foundation.config())
             .unwrap_or_default(),
         backup: crate::backup::BackupSettings::from_config(&foundation.config())
