@@ -20,12 +20,23 @@ As root, on the cPanel server:
 ```sh
 tar -xzf wasp-cpanel-<version>.tar.gz
 cd wasp-cpanel-<version>
-./install.sh
+./install.sh software
 ```
 
-`install.sh` copies the binary to `/usr/local/cpanel/base/frontend/jupiter/wasp/index.live.cgi` and registers the icon and the `wasp` feature with cPanel's `install_plugin`. Run it again with a newer package to update the page. A new feature is on in every feature list, so every account sees the icon; turn it off in WHM's Feature Manager for the packages that shouldn't.
+Name the accounts that should get the icon (here `software`). `install.sh` copies the binary to `/usr/local/cpanel/base/frontend/jupiter/wasp/index.live.cgi` and registers the icon and the `wasp` feature with cPanel's `install_plugin`.
 
-`./uninstall.sh` takes the icon and the page away again. The accounts' WASP installs are not touched either way.
+cPanel switches a new feature on in every feature list, which would put the icon in every account on the server. So the first install switches `wasp` off in every feature list (`update_featurelist`, all lists but `disabled`) and then on for each account named, for that account alone (`add_override_features_for_user`). New accounts don't get it either. In practice, for `./install.sh software` on a server with the `default` and `Mail Only` lists, it runs:
+
+```sh
+/usr/local/cpanel/scripts/install_plugin wasp-plugin.tar.gz --theme jupiter
+whmapi1 update_featurelist featurelist=default wasp=0
+whmapi1 update_featurelist featurelist='Mail Only' wasp=0
+whmapi1 add_override_features_for_user user=software features='{"wasp":1}'
+```
+
+Run it again with a newer package to update the page. The feature lists are left as they are then, and any account named gets the feature switched on. To give another account the icon later, run `./install.sh <account>` or use the same `add_override_features_for_user` call.
+
+`./uninstall.sh` removes those per-account overrides, then takes the icon and the page away. The accounts' WASP installs are not touched either way.
 
 ## Build
 
