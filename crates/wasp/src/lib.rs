@@ -69,6 +69,30 @@ pub mod ws;
 
 use std::sync::Arc;
 
+/// The commit this binary was built from (`GIT_COMMIT` at build time, 7 to
+/// 40 hex digits), or empty when the build named none.
+pub const COMMIT: &str = env!("WASP_COMMIT");
+
+/// What `wasp --version` prints: `wasp <version> (<commit>)`, or
+/// `(no commit named)`.
+#[must_use]
+pub fn version_line() -> String {
+    let commit = if COMMIT.is_empty() {
+        "no commit named"
+    } else {
+        COMMIT
+    };
+    format!("wasp {} ({commit})", env!("CARGO_PKG_VERSION"))
+}
+
+/// Whether two commit names are the same commit: one starts with the
+/// other, and neither is empty.
+#[must_use]
+pub fn same_commit(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    !a.is_empty() && !b.is_empty() && (a.starts_with(&b) || b.starts_with(&a))
+}
+
 #[cfg(feature = "gatekeeper")]
 use gateway_io::gatekeeper::GatekeeperAuth;
 #[cfg(feature = "gatekeeper")]

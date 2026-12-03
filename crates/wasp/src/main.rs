@@ -42,6 +42,12 @@ fn main() -> ExitCode {
     let allow_root = args.iter().any(|a| a == "--allow-root");
     args.retain(|a| a != "--allow-root");
 
+    // `wasp --version`: the version and the commit it was built from.
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        wasp::outln!("{}", wasp::version_line());
+        return ExitCode::SUCCESS;
+    }
+
     // The site and every command that opens its data run as the account
     // that owns it, never as root: a file root makes there is one the site
     // can't open again. install, upgrade, rollback and uninstall start as root and run
