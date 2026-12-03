@@ -326,6 +326,7 @@ form.edit button { padding: 0.2rem 0.8rem; font-size: 0.85rem; }
 /* The layout switch, under who is online. */
 .layout { display: flex; align-items: center; gap: 0.35rem; margin-top: 1.5rem; font-size: 0.85rem; }
 .layout-label { color: var(--muted); margin-right: 0.2rem; }
+.layout + .layout { margin-top: 0.6rem; }
 .layout button {
   padding: 0.25em 0.7em; font-size: 0.85rem; font-weight: 600;
   background: transparent; color: var(--text); border: 1px solid var(--line);

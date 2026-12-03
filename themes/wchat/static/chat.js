@@ -626,6 +626,98 @@
     li.appendChild(b);
     return li;
   }
+  // Alerts: what's waiting for you in the tab's title, a short sound, and
+  // (if you turn them on) desktop notifications while the tab is in the
+  // background. Only for what's addressed to you: private messages, and
+  // messages that mention you. The choices stay in this browser.
+  const TITLE = document.title;
+  const soundButton = $('sound');
+  const notifyButton = $('notify');
+  const canNotify = 'Notification' in window;
+  const pref = (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : v === '1'; } catch (_) { return d; } };
+  const keep = (k, on) => { try { localStorage.setItem(k, on ? '1' : '0'); } catch (_) { /* private mode */ } };
+  let soundOn = pref('chat.sound', true);
+  let notifyOn = canNotify && pref('chat.notify', false) && Notification.permission === 'granted';
+  let mentions = 0; // mentions of me in rooms not on screen
+  let hiddenNew = 0; // for me, in the conversation on screen, while the tab was hidden
+  function drawAlerts() {
+    soundButton.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
+    notifyButton.hidden = !canNotify;
+    notifyButton.setAttribute('aria-pressed', notifyOn ? 'true' : 'false');
+  }
+  soundButton.addEventListener('click', () => {
+    soundOn = !soundOn;
+    keep('chat.sound', soundOn);
+    drawAlerts();
+    if (soundOn) chime();
+  });
+  notifyButton.addEventListener('click', async () => {
+    if (notifyOn) { notifyOn = false; keep('chat.notify', false); drawAlerts(); return; }
+    let p = Notification.permission;
+    if (p === 'default') { try { p = await Notification.requestPermission(); } catch (_) { /* old browsers */ } }
+    notifyOn = p === 'granted';
+    keep('chat.notify', notifyOn);
+    drawAlerts();
+    if (!notifyOn) {
+      say('Notifications are blocked for this site in your browser', 'wait');
+      setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
+    }
+  });
+  // A two-note chime, made here: no sound file. A browser plays sound
+  // only after the page has been clicked or typed in once.
+  let audio = null;
+  const unlock = () => {
+    if (audio) return;
+    try { audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (_) { audio = null; }
+  };
+  document.addEventListener('pointerdown', unlock, { once: true });
+  document.addEventListener('keydown', unlock, { once: true });
+  let lastChime = 0;
+  function chime() {
+    if (!audio) return;
+    try {
+      if (audio.state === 'suspended') audio.resume();
+      const t = audio.currentTime;
+      const o = audio.createOscillator();
+      const g = audio.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(880, t);
+      o.frequency.setValueAtTime(660, t + 0.09);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.12, t + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.28);
+      o.connect(g).connect(audio.destination);
+      o.start(t);
+      o.stop(t + 0.3);
+    } catch (_) { /* no sound, then */ }
+  }
+  // A message addressed to me arrived: `why` is 'dm' or 'mention'.
+  function alertFor(m, why) {
+    if (m.author === me) return;
+    const away = document.hidden || m.conversation !== view;
+    const now = Date.now();
+    if (soundOn && away && now - lastChime > 1500) { lastChime = now; chime(); }
+    if (notifyOn && document.hidden && Notification.permission === 'granted') {
+      const said = (m.body || []).map((s) => s.text).join('');
+      try {
+        const n = new Notification(why === 'mention' ? nameOf(m.author) + ' mentioned you' : nameOf(m.author), {
+          body: said.length > 140 ? said.slice(0, 139) + '…' : said,
+          tag: 'chat-' + m.conversation,
+        });
+        n.addEventListener('click', () => { window.focus(); if (m.conversation !== view) show(m.conversation); n.close(); });
+      } catch (_) { /* some browsers notify only from a service worker */ }
+    }
+  }
+  function drawTitle() {
+    let sum = mentions + hiddenNew;
+    for (const d of dms.values()) sum += d.unread;
+    document.title = sum > 0 ? '(' + (sum > 99 ? '99+' : sum) + ') ' + TITLE : TITLE;
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && hiddenNew) { hiddenNew = 0; drawTitle(); }
+  });
+  drawAlerts();
+
   function drawConvs() {
     convs.textContent = '';
     roomList.textContent = '';
@@ -644,6 +736,7 @@
     total.hidden = sum === 0;
     total.textContent = sum > 99 ? '99+' : String(sum);
     total.title = sum === 1 ? '1 unread message' : sum + ' unread messages';
+    drawTitle();
   }
   // The heading, the start line and the box's hint say where you are.
   function heading() {
@@ -1325,9 +1418,15 @@
           } else if (!m.group) {
             const d = known(m.conversation, dms.has(m.conversation) ? undefined : m.author, undefined, m.at, m.number);
             d.unread += 1;
+            alertFor(m, 'dm');
           }
           drawConvs();
           break;
+        }
+        if (document.hidden && m.author !== me && dms.has(m.conversation) && !shown.has(m.number)) {
+          hiddenNew += 1;
+          drawTitle();
+          alertFor(m, 'dm');
         }
         if (dms.has(m.conversation)) known(m.conversation, undefined, undefined, m.at, m.number);
         if (shown.has(m.number)) break;
