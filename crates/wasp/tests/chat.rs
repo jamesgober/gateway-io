@@ -339,7 +339,7 @@ impl Client {
             match f.get("op").and_then(Value::as_str) {
                 Some(
                     "message" | "read" | "member" | "invited" | "removed" | "entered" | "exited"
-                    | "room_invited",
+                    | "room_invited" | "typing" | "away",
                 ) if !frame.contains("\"op\":\"read\"") => {}
                 _ => return f,
             }
@@ -1019,6 +1019,64 @@ fn in_a_room_a_block_keeps_the_blocked_out_of_sight() {
             .iter()
             .any(|f| s(f, "op") == "message"
                 || (s(f, "op") == "entered" && s(f, "account") == ann_id)),
+        "{frames:?}"
+    );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn typing_and_away_reach_the_others_and_never_across_a_block() {
+    let data = temp_dir("typing");
+    let (door, addr) = open(&data.0);
+    let (ed_s, ann_s, bob_s, eve_s) = (
+        sign_in(addr, ED),
+        sign_in(addr, ANN),
+        sign_in(addr, BOB),
+        sign_in(addr, EVE),
+    );
+    let (mut ed, _) = member(addr, &ed_s);
+    let (mut ann, ann_id) = member(addr, &ann_s);
+    let (mut bob, bob_id) = member(addr, &bob_s);
+    let (mut eve, _) = member(addr, &eve_s);
+    // A private conversation: Bob hears Ann typing, once in three seconds.
+    let dm = s(
+        &ann.ask(&format!(r#"{{"op":"open","with":"{bob_id}"}}"#)),
+        "id",
+    );
+    let typing = |id: &str| format!(r#"{{"op":"typing","conversation":"{id}"}}"#);
+    ann.send(&typing(&dm));
+    let heard = bob.next_op("typing");
+    assert_eq!(
+        (s(&heard, "conversation"), s(&heard, "account")),
+        (dm.clone(), ann_id.clone())
+    );
+    ann.send(&typing(&dm));
+    let frames = bob.frames_until_answer(r#"{"op":"invites"}"#, "invites");
+    assert!(!frames.iter().any(|f| s(f, "op") == "typing"), "{frames:?}");
+    // A room: Eve hears it, Bob, who blocked Ann, never does.
+    let id = s(&ed.ask(r#"{"op":"create_room","name":"Lobby"}"#), "id");
+    bob.ask(&format!(
+        r#"{{"op":"block","account":"{ann_id}","on":true}}"#
+    ));
+    for c in [&mut ann, &mut bob, &mut eve] {
+        c.ask(&format!(r#"{{"op":"enter","room":"{id}"}}"#));
+    }
+    ann.send(&typing(&id));
+    ann.send(r#"{"op":"away","on":true}"#);
+    let heard = eve.next_op("typing");
+    assert_eq!(
+        (s(&heard, "conversation"), s(&heard, "account")),
+        (id.clone(), ann_id.clone())
+    );
+    let away = eve.next_op("away");
+    assert_eq!(s(&away, "account"), ann_id);
+    let who = eve.ask(&format!(r#"{{"op":"who","room":"{id}"}}"#));
+    assert!(format!("{who:?}").contains(&ann_id), "{who:?}");
+    let frames = bob.frames_until_answer(r#"{"op":"invites"}"#, "invites");
+    assert!(
+        !frames
+            .iter()
+            .any(|f| s(f, "op") == "typing" || s(f, "op") == "away"),
         "{frames:?}"
     );
     let _ = door.close(Duration::from_secs(2));

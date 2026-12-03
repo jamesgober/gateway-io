@@ -7,6 +7,7 @@
 <title>The chatroom | {{ page.site.name }}</title>
 <link rel="stylesheet" href="{{ page.site.css }}">
 <link rel="icon" type="image/svg+xml" href="{{ page.site.icon }}">
+<script src="{{ page.site.home }}theme/theme.js"></script>
 </head>
 <body class="room">
 <div class="app" id="chat" data-socket="{{ page.chat }}" data-files="{{ page.chat_files }}" data-csrf="{{ page.chat_csrf }}" data-lobby="The chatroom" data-layout="classic">
@@ -137,14 +138,22 @@
 </div>
 <div class="layout" role="group" aria-label="Alerts">
 <span class="layout-label">Alerts</span>
-<button type="button" id="sound" aria-pressed="true" title="A sound for private messages and mentions">Sound</button>
+<button type="button" id="sound" aria-pressed="false" title="A sound for private messages and mentions">Sound</button>
+<button type="button" id="title-count" aria-pressed="false" title="How many private messages and mentions wait, in the tab's title">Title</button>
 <button type="button" id="notify" aria-pressed="false" title="Notifications for private messages and mentions while this tab is in the background" hidden>Desktop</button>
+</div>
+<div class="layout" role="group" aria-label="Look">
+<span class="layout-label">Look</span>
+<button type="button" data-look="auto" aria-pressed="true" title="Light or dark, as your device is set">Auto</button>
+<button type="button" data-look="light" aria-pressed="false">Light</button>
+<button type="button" data-look="dark" aria-pressed="false">Dark</button>
 </div>
 <p class="drawer-links"><a href="{{ page.site.account }}">Your account</a></p>
 </aside>
 <div id="scrim" class="scrim" hidden></div>
 </div>
 <form id="composer" class="composer" autocomplete="off">
+<p id="typing" class="typing" aria-live="polite" hidden></p>
 <div class="tools" role="toolbar" aria-label="Formatting">
 <button type="button" data-wrap="**" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
 <button type="button" data-wrap="_" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>

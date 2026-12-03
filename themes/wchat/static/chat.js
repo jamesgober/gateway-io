@@ -511,6 +511,20 @@
   let saved = null;
   try { saved = localStorage.getItem(KEY); } catch (_) { /* private mode */ }
   layout(saved, false);
+  // The look: light, dark, or as the device is set (Auto). theme.js sets
+  // it before the page draws; this keeps the buttons and the choice.
+  const looks = [...document.querySelectorAll('[data-look]')];
+  function look(which, keepIt) {
+    if (which !== 'light' && which !== 'dark') which = 'auto';
+    if (which === 'auto') document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.setAttribute('data-theme', which);
+    looks.forEach((b) => b.setAttribute('aria-pressed', b.dataset.look === which ? 'true' : 'false'));
+    if (keepIt) { try { localStorage.setItem('chat.theme', which); } catch (_) { /* private mode */ } }
+  }
+  looks.forEach((b) => b.addEventListener('click', () => look(b.dataset.look, true)));
+  let savedLook = null;
+  try { savedLook = localStorage.getItem('chat.theme'); } catch (_) { /* private mode */ }
+  look(savedLook, false);
   // In classic the time shows on hover, or on a tap on a phone.
   list.addEventListener('click', (e) => {
     if (e.target.closest('a, button, form')) return;
@@ -582,7 +596,8 @@
     for (const a of sorted) {
       const li = document.createElement('li');
       const dot = document.createElement('span');
-      dot.className = 'dot';
+      const isAway = awayPeople.has(a);
+      dot.className = isAway ? 'dot away' : 'dot';
       const n = document.createElement('span');
       n.className = 'label';
       n.dataset.account = a;
@@ -591,13 +606,84 @@
       n.textContent = nameOf(a) + (a === me ? ' (you)' : '');
       const b = document.createElement('button');
       b.type = 'button';
-      b.title = a === me ? 'Your profile' : 'Profile of ' + nameOf(a);
+      b.title = (a === me ? 'Your profile' : 'Profile of ' + nameOf(a)) + (isAway ? ' (away)' : '');
       b.append(dot, n);
       b.addEventListener('click', () => openCard(a));
       li.appendChild(b);
       online.appendChild(li);
     }
     counts.forEach((c) => { c.textContent = String(present.size); });
+  }
+
+  // Away: five minutes with no key, click or touch here, or with the tab
+  // hidden that long, and the others in your rooms see you as away until
+  // you are back. The server forgets it when you close the page.
+  const AWAY_MS = 5 * 60 * 1000;
+  const awayPeople = new Set();
+  let lastActive = Date.now();
+  let awaySaid = false;
+  function setAway(on) {
+    if (awaySaid === on) return;
+    awaySaid = on;
+    send({ op: 'away', on });
+    if (me) { if (on) awayPeople.add(me); else awayPeople.delete(me); }
+    drawPeople();
+  }
+  function active() {
+    lastActive = Date.now();
+    if (awaySaid) setAway(false);
+  }
+  for (const ev of ['pointerdown', 'keydown', 'wheel', 'touchstart']) {
+    document.addEventListener(ev, active, { passive: true });
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) active(); });
+  setInterval(() => {
+    if (!awaySaid && Date.now() - lastActive > AWAY_MS) setAway(true);
+  }, 30000);
+
+  // Typing: while you write, the others in the conversation see that you
+  // are, said at most every few seconds; a line above the box shows who is
+  // typing in the one on screen, gone after six quiet seconds or with
+  // their message.
+  const typingLine = $('typing');
+  const typers = new Map(); // conversation -> Map(account -> until)
+  let typingSaid = 0;
+  let typingFor = null;
+  let typingTimer = null;
+  text.addEventListener('input', () => {
+    if (!view || !text.value.trim()) return;
+    const now = Date.now();
+    if (typingFor === view && now - typingSaid < 3500) return;
+    typingSaid = now;
+    typingFor = view;
+    send({ op: 'typing', conversation: view });
+  });
+  function drawTyping() {
+    clearTimeout(typingTimer);
+    typingTimer = null;
+    const now = Date.now();
+    const here = typers.get(view);
+    const who = [];
+    let next = Infinity;
+    if (here) {
+      for (const [a, until] of here) {
+        if (until <= now || blocked.has(a)) { here.delete(a); continue; }
+        who.push(nameOf(a));
+        next = Math.min(next, until);
+      }
+    }
+    if (!who.length) { typingLine.hidden = true; typingLine.textContent = ''; return; }
+    typingLine.textContent = who.length === 1 ? who[0] + ' is typing…'
+      : who.length === 2 ? who[0] + ' and ' + who[1] + ' are typing…'
+        : 'Several people are typing…';
+    typingLine.hidden = false;
+    typingTimer = setTimeout(drawTyping, next - now + 50);
+  }
+  function typed(conv, account, on) {
+    if (!conv || !account || account === me) return;
+    if (!typers.has(conv)) typers.set(conv, new Map());
+    if (on) { typers.get(conv).set(account, Date.now() + 6000); want([account]); } else typers.get(conv).delete(account);
+    if (conv === view) drawTyping();
   }
 
   // A name opens that person's profile card: what they chose to show
@@ -844,7 +930,9 @@
   const canNotify = 'Notification' in window;
   const pref = (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : v === '1'; } catch (_) { return d; } };
   const keep = (k, on) => { try { localStorage.setItem(k, on ? '1' : '0'); } catch (_) { /* private mode */ } };
-  let soundOn = pref('chat.sound', true);
+  const titleButton = $('title-count');
+  let soundOn = pref('chat.sound', false);
+  let titleOn = pref('chat.title', false);
   let notifyOn = canNotify && pref('chat.notify', false) && Notification.permission === 'granted';
   // Rooms where someone mentioned me and I haven't looked since:
   // id -> { name, count, last }. Kept by the server for rooms that keep
@@ -853,6 +941,7 @@
   let hiddenNew = 0; // for me, in the conversation on screen, while the tab was hidden
   function drawAlerts() {
     soundButton.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
+    titleButton.setAttribute('aria-pressed', titleOn ? 'true' : 'false');
     notifyButton.hidden = !canNotify;
     notifyButton.setAttribute('aria-pressed', notifyOn ? 'true' : 'false');
   }
@@ -861,6 +950,12 @@
     keep('chat.sound', soundOn);
     drawAlerts();
     if (soundOn) chime();
+  });
+  titleButton.addEventListener('click', () => {
+    titleOn = !titleOn;
+    keep('chat.title', titleOn);
+    drawAlerts();
+    drawTitle();
   });
   notifyButton.addEventListener('click', async () => {
     if (notifyOn) { notifyOn = false; keep('chat.notify', false); drawAlerts(); return; }
@@ -923,7 +1018,7 @@
     let sum = hiddenNew;
     for (const x of atMe.values()) sum += x.count;
     for (const d of dms.values()) sum += d.unread;
-    document.title = sum > 0 ? '(' + (sum > 99 ? '99+' : sum) + ') ' + baseTitle : baseTitle;
+    document.title = titleOn && sum > 0 ? '(' + (sum > 99 ? '99+' : sum) + ') ' + baseTitle : baseTitle;
   }
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && hiddenNew) { hiddenNew = 0; drawTitle(); }
@@ -1002,6 +1097,7 @@
     if (d) d.unread = 0;
     heading();
     drawConvs();
+    drawTyping();
     send({ op: 'history', conversation: id, limit: PAGE });
     for (const [nonce, p] of pending) if (p.conv === id && !p.sent && !p.li.classList.contains('failed')) push(nonce);
     if (!touch) text.focus();
@@ -1956,6 +2052,8 @@
         }
         if (Array.isArray(f.blocked)) blocked = new Set(f.blocked);
         if (typeof f.admin === 'boolean') siteAdmin = f.admin;
+        // A new connection starts back; still away, say so again.
+        if (Array.isArray(f.blocked) && awaySaid) send({ op: 'away', on: true });
         for (const c of f.items || []) {
           if (c.kind !== 'direct' || !Array.isArray(c.members)) continue;
           const other = c.members.find((x) => x !== me) || me;
@@ -2051,6 +2149,7 @@
       case 'message': {
         const m = f.message;
         if (!m) break;
+        typed(m.conversation, m.author, false);
         if (m.thread) threadMessage(m, f.replies);
         if (m.conversation !== view) {
           // A reply elsewhere counts in its thread, for whoever follows it.
@@ -2169,10 +2268,20 @@
         }
         drawConvs();
         break;
+      case 'typing':
+        typed(f.conversation, f.account, true);
+        break;
+      case 'away':
+        if (!f.account) break;
+        if (f.on) awayPeople.add(f.account); else awayPeople.delete(f.account);
+        drawPeople();
+        break;
       case 'who': {
         if (!rooms.has(f.room)) break;
         const set = new Set(f.items || []);
         presence.set(f.room, set);
+        for (const a of set) if (a !== me) awayPeople.delete(a);
+        for (const a of f.away || []) if (a !== me) awayPeople.add(a);
         want([...set]);
         drawPeople();
         if (invitePanel.open) drawList();

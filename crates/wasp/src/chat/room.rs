@@ -585,7 +585,7 @@ impl super::Chat {
     }
 
     /// Takes `n` notice deliveries from the realm's presence budget.
-    fn presence_take(&self, n: u64) -> bool {
+    pub(super) fn presence_take(&self, n: u64) -> bool {
         Self::take_realm(&self.realm_presence, self.settings.rooms.presence, n)
     }
 
@@ -1163,10 +1163,18 @@ impl ChatConn {
             .map(|a| hex(*a))
             .collect();
         let next = from + page.len();
+        let away: Vec<String> = people
+            .iter()
+            .skip(from)
+            .take(WHO_PAGE)
+            .filter(|a| self.chat.is_away(**a))
+            .map(|a| hex(*a))
+            .collect();
         let o = Obj::new()
             .str("op", "who")
             .str("room", &id.to_string())
-            .strs("items", page.iter().map(String::as_str));
+            .strs("items", page.iter().map(String::as_str))
+            .strs("away", away.iter().map(String::as_str));
         Ok(if next < people.len() {
             o.num("more", next as u64).end()
         } else {
