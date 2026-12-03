@@ -1,7 +1,7 @@
 //! The process finds `wasp.conf` in its working directory, and says so when
 //! it finds no file at all; a refused boot logs the exit code it returns.
 
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -21,12 +21,16 @@ fn folder(tag: &str) -> Folder {
     Folder(dir)
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port()
+/// The address the gateway bound, from its `gateway open` line in `log`
+/// (the configuration asks for port 0, so the system picks a free one).
+fn bound(log: &Path) -> Option<SocketAddr> {
+    let text = std::fs::read_to_string(log).ok()?;
+    text.lines()
+        .filter(|l| l.contains("gateway open"))
+        .find_map(|l| {
+            let rest = &l[l.find("\"listen\":\"")? + 10..];
+            rest[..rest.find('"')?].parse().ok()
+        })
 }
 
 /// Makes `path` this account's own on Windows, where a configuration file
@@ -82,12 +86,11 @@ fn wasp_conf_in_the_working_directory_is_read() {
         return;
     }
     let dir = folder("cwd");
-    let port = free_port();
     let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
     std::fs::write(
         dir.0.join("wasp.conf"),
         format!(
-            "[log]\nfile = false\n\n[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[gateway]\nlisten = \"127.0.0.1:{port}\"\nworkers = 1\n",
+            "[log]\nfile = false\n\n[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[gateway]\nlisten = \"127.0.0.1:0\"\nworkers = 1\n",
             slash(&theme)
         ),
     )
@@ -99,11 +102,12 @@ fn wasp_conf_in_the_working_directory_is_read() {
         .stderr(std::fs::File::create(&err).expect("stderr file"))
         .spawn()
         .expect("spawn");
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let t = Instant::now();
     let mut listening = false;
     while t.elapsed() < Duration::from_secs(30) {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+        if let Some(addr) = bound(&err)
+            && TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+        {
             listening = true;
             break;
         }
@@ -117,7 +121,7 @@ fn wasp_conf_in_the_working_directory_is_read() {
     let said = std::fs::read_to_string(&err).unwrap_or_default();
     assert!(
         listening,
-        "the port wasp.conf names is listening
+        "the address wasp.conf names is listening
 {said}"
     );
 }
@@ -126,11 +130,8 @@ fn wasp_conf_in_the_working_directory_is_read() {
 fn no_configuration_file_is_a_warning_and_a_refusal_logs_its_code() {
     let dir = folder("none");
     // Behind an application server with no file: no site.hosts, so the
-    // boot is refused with 78.
-    let out = wasp(&dir.0)
-        .env("PORT", free_port().to_string())
-        .output()
-        .expect("run");
+    // boot is refused with 78, before anything listens (so any port does).
+    let out = wasp(&dir.0).env("PORT", "8080").output().expect("run");
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     if let Ok(files) = std::fs::read_dir(dir.0.join("dirs").join("LOGS")) {

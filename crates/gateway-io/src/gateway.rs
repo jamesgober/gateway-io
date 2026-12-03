@@ -583,6 +583,21 @@ fn unix_listener(
     )))
 }
 
+/// Where a [`Gateway`] listens once it opened: with `gateway.listen` at
+/// port 0 the system picks a free port, and this says which. Taken with
+/// [`Gateway::bound`] before the gateway is handed to the kernel.
+#[derive(Clone, Debug, Default)]
+pub struct BoundAddress(Arc<std::sync::OnceLock<SocketAddr>>);
+
+impl BoundAddress {
+    /// The first listener's address, once the gateway opened on TCP;
+    /// `None` before, or on a Unix socket.
+    #[must_use]
+    pub fn get(&self) -> Option<SocketAddr> {
+        self.0.get().copied()
+    }
+}
+
 /// The gateway as a kernel subsystem, at [`Position::LAST`]: it opens after
 /// everything else started and is stopped before anything else.
 pub struct Gateway {
@@ -603,6 +618,8 @@ pub struct Gateway {
     /// Attached to the door when it opens: the application's account
     /// events end open WebSockets through it.
     revoker: Option<crate::ws::Revoker>,
+    /// Set when the door opens.
+    bound: BoundAddress,
 }
 
 impl Gateway {
@@ -620,7 +637,14 @@ impl Gateway {
             lane_rates: Vec::new(),
             large_bodies: Vec::new(),
             revoker: None,
+            bound: BoundAddress::default(),
         }
+    }
+
+    /// A handle that says where this gateway listens once it opened.
+    #[must_use]
+    pub fn bound(&self) -> BoundAddress {
+        self.bound.clone()
     }
 
     /// The application's revoker, attached when the door opens.
@@ -715,6 +739,9 @@ impl Subsystem for Gateway {
         )?;
         if let Some(r) = &self.revoker {
             r.attach_to(&open);
+        }
+        if let Some(a) = open.local_addr() {
+            let _ = self.bound.0.set(a);
         }
         let addr = open
             .local_addr()

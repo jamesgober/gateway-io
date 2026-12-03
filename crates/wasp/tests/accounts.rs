@@ -772,10 +772,6 @@ fn a_reload_swaps_the_settings_and_refuses_a_floor() {
     use wasp_core::suite::{Member, System};
 
     let data = temp_dir("reload");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("port")
-        .port();
     let file = data.0.join("wasp.conf");
     let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
     let write = |extra: &str| {
@@ -788,7 +784,7 @@ stderr = false
 file = false
 
 [gateway]
-listen = \"127.0.0.1:{port}\"
+listen = \"127.0.0.1:0\"
 workers = 2
 passports = 8
 
@@ -830,10 +826,12 @@ path = \"{}\"
         .expect("core");
     boot.start(wiring.auth_policy.expect("auth policy"))
         .expect("auth policy");
-    boot.start(Gateway::new(wiring.core).web("web", wiring.site))
-        .expect("gateway");
+    // Port 0: the system picks a free one, and the gateway says which.
+    let gateway = Gateway::new(wiring.core).web("web", wiring.site);
+    let bound = gateway.bound();
+    boot.start(gateway).expect("gateway");
     let system = boot.ready().expect("ready");
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+    let addr: SocketAddr = bound.get().expect("the gateway says where it listens");
     let session = sign_in(addr, MEMBER, PASSWORD);
     let change = |session: &str, new: &str| {
         post(
