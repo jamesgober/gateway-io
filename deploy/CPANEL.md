@@ -110,3 +110,48 @@ To see one line per request for a while, set `access_log = true` under `[gateway
   3. Start it again.
 - **Back up:** add `[backup] path = "/home/<account>/wasp-backups"` (outside `data/` and outside `public_html`) to `wasp.conf`, and wasp backs itself up while it runs: at start, every hour (`every`), and at a clean stop. Copy that folder off the server on a schedule. To restore, stop the application, run `./wasp restore /home/<account>/wasp-backups /home/<account>/wasp-data-restored`, then set `nex.path = "/home/<account>/wasp-data-restored/nex"` in `wasp.conf` and start the application. [BACKUP.md](BACKUP.md) has the whole procedure and what a restore can't bring back. Never copy `data/nex` while wasp runs: a copy made mid-write is not a backup.
 - **A full disk:** when the account's quota fills, the database stops taking writes: sign-in and saves answer 503, and `/ready` answers 503. Free some space, then restart the application.
+
+## 9. The messenger when nginx is in front
+
+Many cPanel servers run nginx in front of Apache (EasyApache's `ea-nginx`). Its proxy settings talk to Apache over HTTP/1.0 and drop the `Upgrade` header, so a WebSocket can't open through it: pages and sign-in work, but the chat page never connects. Skip this step if the messenger is off, or if the server has no nginx (`rpm -q ea-nginx` says it is not installed).
+
+It needs root (WHM's **Terminal**, or SSH as root), and changes only the one domain. Put this in `/etc/nginx/conf.d/users/<account>/<domain>/wasp-ws.conf`, with your cPanel account name and the site's domain in the path, mode `644`, owned by root:
+
+```nginx
+# wasp: WebSocket upgrades for the messenger (/ws/chat).
+# cPanel's cpanel-proxy.conf talks HTTP/1.0 to Apache and hides Upgrade,
+# so a WebSocket cannot open through it. This location proxies the same
+# way, with HTTP/1.1 and the upgrade headers. See deploy/CPANEL.md in the
+# wasp repository.
+location /ws/ {
+    proxy_pass $CPANEL_APACHE_PROXY_PASS;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header Proxy "";
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Port $server_port;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_ssl_server_name on;
+    proxy_ssl_name $host;
+    proxy_ssl_session_reuse off;
+    proxy_connect_timeout 300s;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    # The client address for Apache's mod_remoteip, as cPanel sends it.
+    include conf.d/includes-optional/cpanel-proxy-xt.conf;
+}
+```
+
+Then check the configuration, rebuild the account's nginx files, and reload nginx (a reload, not a restart):
+
+```bash
+nginx -t
+/usr/local/cpanel/scripts/ea-nginx config <account> --no-reload
+nginx -t && /usr/local/cpanel/scripts/ea-nginx reload
+```
+
+cPanel keeps files in that folder when it rebuilds the nginx configuration, so this survives updates. On a fresh server, do it again. If `chat.path` is not under `/ws/`, change the `location` to match.
