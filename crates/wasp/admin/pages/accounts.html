@@ -4,23 +4,47 @@
 <h1>{{ page.title }}</h1>
 {% if page.security.error %}<p class="error" role="alert">{{ page.security.error }}</p>{% endif %}
 {% if page.security.notice %}<p class="notice" role="status">{{ page.security.notice }}</p>{% endif %}
+<form class="inline" method="get" action="">
+<label>Show <select name="level">
+<option value=""{% if not page.security.filter %} selected{% endif %}>every level</option>
+{%- for l in page.security.levels %}<option value="{{ l.value }}"{% if l.selected %} selected{% endif %}>{{ l.value }}</option>{% endfor -%}
+</select></label> <button type="submit">Show</button>
+</form>
 <table class="entries">
-<thead><tr><th>Email</th><th>Roles</th><th>Standing</th><th>Two-step</th><th></th></tr></thead>
+<thead><tr><th>Email</th><th>Name</th><th>Level</th><th>Standing</th><th>Two-step</th><th></th></tr></thead>
 <tbody>
 {%- for a in page.security.accounts %}
-<tr><td>{{ a.identifier }}</td><td>{{ a.roles }}</td><td>{{ a.standing }}</td><td>{% if a.totp %}on{% else %}off{% endif %}</td>
+<tr><td>{{ a.identifier }}</td><td>{{ a.name }}</td><td>{{ a.level }}</td><td>{{ a.standing }}</td><td>{% if a.totp %}on{% else %}off{% endif %}</td>
 <td>{% if a.managed %}
 {%- if a.standing == "active" or a.standing == "pending" %}
 <form class="inline" method="post" action="{{ page.security.disable }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}"><input type="hidden" name="account" value="{{ a.id }}"><button type="submit">Disable</button></form>
 {%- elif a.standing == "disabled" or a.standing == "locked" %}
 <form class="inline" method="post" action="{{ page.security.enable }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}"><input type="hidden" name="account" value="{{ a.id }}"><button type="submit">Enable</button></form>
 {%- endif %}
-<form class="inline" method="post" action="{{ page.security.remove }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}"><input type="hidden" name="account" value="{{ a.id }}"><label class="check"><input type="checkbox" name="confirm" value="on" required> sure</label> <button class="danger" type="submit">Remove</button></form>
+<details><summary>Change</summary>
+<form method="post" action="{{ page.security.edit }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}"><input type="hidden" name="account" value="{{ a.id }}">
+<label>Name <input name="name" value="{{ a.name }}" maxlength="32"></label>
+<label>Level <select name="level">{% for l in a.levels %}<option value="{{ l.value }}"{% if l.selected %} selected{% endif %}>{{ l.value }}</option>{% endfor %}</select></label>
+<button type="submit">Save</button></form>
+<form method="post" action="{{ page.security.email }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}"><input type="hidden" name="account" value="{{ a.id }}">
+<label>Email <input type="email" name="email" value="{{ a.identifier }}" required></label>
+<button type="submit">Change the email</button></form>
+<form method="post" action="{{ page.security.remove }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}"><input type="hidden" name="account" value="{{ a.id }}"><label class="check"><input type="checkbox" name="confirm" value="on" required> sure</label> <button class="danger" type="submit">Remove</button></form>
+</details>
 {%- endif %}</td></tr>
 {%- else %}
-<tr><td colspan="5">No accounts.</td></tr>
+<tr><td colspan="6">No accounts.</td></tr>
 {%- endfor %}
 </tbody>
 </table>
+<h2>Add an account</h2>
+<form method="post" action="{{ page.security.add }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}">
+<label>Email <input type="email" name="email" required></label>
+<label>Name <input name="name" maxlength="32"></label>
+<label>Level <select name="level">{% for l in page.security.levels %}<option value="{{ l.value }}"{% if l.value == "member" %} selected{% endif %}>{{ l.value }}</option>{% endfor %}</select></label>
+<label>Password <input type="password" name="password" autocomplete="new-password"{% if not page.security.mail %} required{% endif %}></label>
+{% if page.security.mail %}<p class="muted">Leave the password empty to send the account a link to choose its own, which works for three days.</p>{% endif %}
+<button type="submit">Add the account</button>
+</form>
 </article>
 {% endblock %}

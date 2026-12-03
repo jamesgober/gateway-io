@@ -70,7 +70,7 @@ form_net::form! {
 
 /// The name, when it is one: 2 to [`NAME_MAX`] characters, no control
 /// characters, not one of the [`RESERVED`].
-fn name_ok(name: &str) -> bool {
+pub(crate) fn name_ok(name: &str) -> bool {
     let n = name.chars().count();
     (2..=NAME_MAX).contains(&n)
         && !name.chars().any(char::is_control)

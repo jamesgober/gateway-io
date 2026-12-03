@@ -265,9 +265,15 @@ pub struct AccountView {
     pub standing: String,
     /// Whether two-step sign-in is on.
     pub totp: bool,
-    /// Whether it may be disabled or removed from here (not the viewer's own
-    /// account, not the boot account).
+    /// Whether it may be changed, disabled or removed from here (not the
+    /// viewer's own account, not the boot account).
     pub managed: bool,
+    /// The name it shows others, or empty.
+    pub name: String,
+    /// Its level: `member`, `editor`, `admin`, or empty.
+    pub level: String,
+    /// The levels, its own selected, for its edit form.
+    pub levels: Arc<Vec<Arc<Choice>>>,
 }
 
 luminess::view!(AccountView as "account" {
@@ -277,6 +283,9 @@ luminess::view!(AccountView as "account" {
     standing: text,
     totp: bool,
     managed: bool,
+    name: text,
+    level: text,
+    levels: list(object(Choice)),
 });
 
 /// The account and sign-in security pages (`page.security`): the password
@@ -339,6 +348,27 @@ pub struct Security {
     pub enable: String,
     /// The remove button's address (administrator only).
     pub remove: String,
+    /// The add-an-account form's address (administrator only).
+    pub add: String,
+    /// The edit-an-account form's address (administrator only).
+    pub edit: String,
+    /// The change-an-email form's address (administrator only).
+    pub email: String,
+    /// The level the list shows, or empty for every account.
+    pub filter: String,
+    /// The levels, the shown one selected (administrator only).
+    pub levels: Arc<Vec<Arc<Choice>>>,
+    /// The site has mail: a new account may get a set-password link, and
+    /// an account may change its own email.
+    pub mail: bool,
+    /// The change-my-email form's address (with mail).
+    pub email_change: String,
+    /// The confirm-my-new-email form's address (with mail).
+    pub email_confirm: String,
+    /// The new email a followed link asks to confirm, or empty.
+    pub pending: String,
+    /// That link's token, for the confirm button.
+    pub token: String,
     /// The account's sessions, newest first.
     pub sessions: Arc<Vec<Arc<SessionView>>>,
     /// The revoke-one button's address.
@@ -454,6 +484,16 @@ luminess::view!(Security as "security" {
     disable: text,
     enable: text,
     remove: text,
+    add: text,
+    edit: text,
+    email: text,
+    filter: text,
+    levels: list(object(Choice)),
+    mail: bool,
+    email_change: text,
+    email_confirm: text,
+    pending: text,
+    token: text,
     sessions: list(object(SessionView)),
     revoke: text,
     revoke_others: text,

@@ -34,7 +34,9 @@ use crate::policy::{MfaMode, Policy, PolicyCell, Rules};
 mod accounts;
 pub mod chat;
 mod keys;
-pub use accounts::{AccountRow, CodeCheck, EmailChange, SessionRow, SignInFrom};
+pub use accounts::{
+    AccountRow, Added, CodeCheck, EmailChange, LEVELS, SessionRow, SignInFrom, level_of,
+};
 pub use keys::{
     DEFAULT_EXPIRY, EXPIRIES, KeyRow, MAX_KEYS, MAX_LABEL, NewKey, SCOPES, SESSION, Scope, Scopes,
 };

@@ -14,7 +14,8 @@ use nex_db::Patch;
 use wasp_core::UserId;
 
 use super::{
-    DEFAULT_REALM, MAX_ENTRIES, NexAuth, StoreError, StoreErrorKind, account_of, hex_of, nex,
+    ADMIN_ROLE, DEFAULT_REALM, EDITOR_ROLE, MAX_ENTRIES, MEMBER_ROLE, NexAuth, StoreError,
+    StoreErrorKind, account_of, hex_of, nex, user_of,
 };
 use crate::policy::Rules;
 use wasp_core::SessionId;
@@ -85,6 +86,45 @@ pub struct AccountRow {
     pub standing: &'static str,
     /// Whether two-step sign-in is on.
     pub totp: bool,
+    /// The name it shows others (empty when it has none of its own).
+    pub name: String,
+    /// Its level: `member`, `editor`, `admin`, or `""` with none of them.
+    pub level: &'static str,
+}
+
+/// The levels an administrator gives an account, lowest first. A level is
+/// the site's roles and nothing else: each holds the roles of the ones
+/// below it, and any other role an account has is left alone.
+pub const LEVELS: [&str; 3] = [MEMBER_ROLE, EDITOR_ROLE, ADMIN_ROLE];
+
+/// The roles of `level`, when it is one.
+fn level_roles(level: &str) -> Option<&'static [&'static str]> {
+    let at = LEVELS.iter().position(|l| *l == level)?;
+    Some(&LEVELS[..=at])
+}
+
+/// The level of an account holding `roles`: the highest it has.
+#[must_use]
+pub fn level_of(roles: &[String]) -> &'static str {
+    LEVELS
+        .iter()
+        .rev()
+        .find(|l| roles.iter().any(|r| r == **l))
+        .copied()
+        .unwrap_or("")
+}
+
+/// What [`NexAuth::add_account`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Added {
+    /// The new account.
+    Made(UserId),
+    /// Another account has the email: nothing made.
+    Taken,
+    /// The password breaks the level's rules: why.
+    Weak(String),
+    /// Not an email address, or not a level.
+    Invalid,
 }
 
 /// Where a sign-in came from: kept with its session for the account page.
@@ -623,9 +663,11 @@ impl NexAuth {
             rows.push(AccountRow {
                 user,
                 identifier,
+                level: level_of(&roles),
                 roles,
                 standing,
                 totp: self.totp_on(user)?,
+                name: self.field(user, "name")?.unwrap_or_default(),
             });
         }
         rows.sort_by(|a, b| a.identifier.cmp(&b.identifier));
@@ -755,6 +797,87 @@ impl NexAuth {
             Err(nex_db::Error::AlreadyExists { what: "identifier" }) => Ok(EmailChange::Taken),
             Err(e) => Err(nex(e)),
         }
+    }
+
+    /// Makes an account for `email` at `level`, showing `name`, for an
+    /// administrator. Without a password the account gets a random one
+    /// nobody knows, for a set-password link to replace.
+    pub fn add_account(
+        &self,
+        email: &str,
+        name: &str,
+        level: &str,
+        password: Option<&str>,
+    ) -> Result<Added, StoreError> {
+        let email = email.trim().to_lowercase();
+        let Some(roles) = level_roles(level) else {
+            return Ok(Added::Invalid);
+        };
+        if !crate::site_register::email_ok(&email) {
+            return Ok(Added::Invalid);
+        }
+        let random;
+        let password = match password {
+            Some(p) => {
+                if let Some(why) = self.policy().rules_for(roles.iter().copied()).refuse(p) {
+                    return Ok(Added::Weak(why));
+                }
+                p
+            }
+            None => {
+                let key = crypt_io::generate_key()
+                    .map_err(|e| StoreError::other(format!("random password: {e}")))?;
+                random = crypt_io::Zeroizing::new(
+                    key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                );
+                random.as_str()
+            }
+        };
+        if self.known(&email)?.is_some() {
+            return Ok(Added::Taken);
+        }
+        let ids = self.role_ids(roles)?;
+        let auth = self.auth()?;
+        let hashed = auth.hash_password(password).map_err(nex)?;
+        match auth.create_account(&email, &hashed) {
+            Ok(account) => {
+                auth.assign_roles(account, &ids).map_err(nex)?;
+                let name = name.trim();
+                self.record_named(&email, account, (!name.is_empty()).then_some(name))?;
+                Ok(Added::Made(user_of(account)))
+            }
+            Err(nex_db::Error::AlreadyExists { .. }) => Ok(Added::Taken),
+            Err(e) => Err(nex(e)),
+        }
+    }
+
+    /// Gives `user` the level `level`: that level's roles of the three, any
+    /// other role it holds kept. Its open WebSockets end at once; its
+    /// sessions take the new level at their next recheck. `false`, and
+    /// nothing changed, when `level` is not one.
+    pub fn set_level(&self, user: UserId, level: &str) -> Result<bool, StoreError> {
+        let Some(want) = level_roles(level) else {
+            return Ok(false);
+        };
+        let every = self.role_ids(&LEVELS)?;
+        let want = self.role_ids(want)?;
+        let auth = self.auth()?;
+        let account = account_of(user);
+        let mut all: Vec<_> = auth
+            .roles(account)
+            .map_err(nex)?
+            .into_iter()
+            .filter(|id| !every.contains(id))
+            .collect();
+        all.extend(want);
+        auth.assign_roles(account, &all).map_err(nex)?;
+        self.revoker.account_sockets(user.0);
+        Ok(true)
+    }
+
+    /// Sets the name `user` shows others.
+    pub fn set_name(&self, user: UserId, name: &str) -> Result<(), StoreError> {
+        self.set_field(user, "name", name.trim())
     }
 
     /// The realm's boot account, found by the mark a boot leaves on it (not

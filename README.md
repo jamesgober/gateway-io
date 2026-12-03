@@ -259,12 +259,19 @@ The editor shows the fields of the entry's kind. A theme reads them in `page.ent
 With nex-db, every signed-in account has `/account/security`:
 
 - **Password.** Change it with the current one. Every other session ends, and the account's API keys are revoked.
+- **Email.** With `[mail]` set, change the email you sign in with. It takes your password and mails a link to the new address; nothing changes until you open the link signed in to the same account and press the button. The link works once, for an hour, and dies with a password change. The answer is the same whether or not another account has the address, and the change itself is refused if another account has it by then. The old address gets a note that it changed. Three requests an hour per account.
 - **Sessions.** Every session of the account, with the device and address it signed in from, when it signed in and when it was last used. Sign out any one of them, or all but this one.
 - **Sign out everywhere.** Ends every session of the account, this one too, forgets its remembered devices, and revokes its API keys.
 - **API keys.** With the API on, make a key for a program, with a label, its scopes and an expiry, and revoke it. See [API](#api).
 - **Two-step sign-in.** Turn it on with an authenticator app and your password. You get the key to type in and its setup link, then a code to confirm, then recovery codes shown once. With it on, signing in asks for a code, or a recovery code, on a second page. "Don't ask on this device" skips the code for `auth.mfa.remember_device`. A password change, turning two-step off, signing out everywhere and "Forget remembered devices" undo that.
 
-An account with the `admin` role has `/admin/accounts`. It lists every account with its roles and standing, and disables or removes one, or enables one that is disabled or locked out (a ban stays). Disabling ends its sessions. Neither your own account nor the boot account can be changed there.
+An account with the `admin` role has `/admin/accounts`. It lists every account with its email, name, level and standing, and can show one level at a time. From there an administrator:
+
+- **Adds an account** with an email, a name, a level and a password. With `[mail]` set, leave the password empty and the account gets a link to choose its own, which works once, for three days.
+- **Changes an account's** name, level or email. A new email is refused when another account has it, and that check holds when two changes race.
+- **Disables, enables or removes** one. Disabling ends its sessions; a ban stays. Removing asks you to confirm.
+
+The levels are `member`, `editor` (edits the content) and `admin` (manages the accounts too). A level change keeps any other roles the account has, ends its chat connections, and takes effect for its sessions at their next check. Neither your own account nor the boot account can be changed there.
 
 Every one of these writes an `audit` line to the log: who, what, and which account.
 

@@ -18,6 +18,28 @@
 </form>
 </section>
 
+{% if page.security.mail %}
+<section>
+<h2>Email</h2>
+{% if page.security.pending %}
+<form class="stack" method="post" action="{{ page.security.email_confirm }}">
+<input type="hidden" name="csrf_token" value="{{ page.security.csrf }}">
+<input type="hidden" name="token" value="{{ page.security.token }}">
+<p>Use <strong>{{ page.security.pending }}</strong> to sign in from now on? Your current email gets a note that it changed.</p>
+<button type="submit">Change my email</button>
+</form>
+{% else %}
+<form class="stack" method="post" action="{{ page.security.email_change }}">
+<input type="hidden" name="csrf_token" value="{{ page.security.csrf }}">
+<label>New email <input type="email" name="email" autocomplete="email" required></label>
+<label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+<p class="muted">A link goes to the new address. Your email stays as it is until you follow it.</p>
+<button type="submit">Send the link</button>
+</form>
+{% endif %}
+</section>
+{% endif %}
+
 <section>
 <h2>Two-step sign-in</h2>
 {% if page.security.totp %}

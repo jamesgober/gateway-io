@@ -20,6 +20,8 @@ pub mod json;
 #[cfg(feature = "store-nex")]
 pub mod nex;
 #[cfg(feature = "store-nex")]
+mod site_email;
+#[cfg(feature = "store-nex")]
 mod site_forgot;
 #[cfg(feature = "store-nex")]
 mod site_register;

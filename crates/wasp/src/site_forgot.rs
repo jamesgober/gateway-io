@@ -13,6 +13,9 @@
 //!   "secrets changed" time past it, and every older link dies with it.
 //! - Setting the password ends every session and open socket of the
 //!   account, like `wasp password`.
+//! - An administrator who makes an account without a password sends it the
+//!   same kind of link, working for three days: `/reset` is there whenever
+//!   the site has mail, with or without open sign-up.
 //! - The realm's boot account is never reset from here.
 //! - Every request and every reset is an audit line.
 
@@ -33,6 +36,8 @@ use crate::theme::Form;
 const LINK_AAD: &[u8] = b"wasp password reset link v1";
 /// How long a link works, in milliseconds.
 const LINK_MS: u64 = 3_600_000;
+/// How long the link for a new account works, in milliseconds.
+const INVITE_MS: u64 = 3 * 24 * 3_600_000;
 /// Requests from one client address per hour.
 const PER_ADDRESS: u32 = 5;
 /// Requests for one email per hour.
@@ -61,57 +66,132 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// A link's token for `user`, made at `at` (Unix milliseconds).
-fn token(acc: &Accounts, user: UserId, at: u64) -> Option<String> {
-    let mut plain = [0u8; 24];
+/// A link's token for `user`, made at `at` (Unix milliseconds), working for
+/// `life` milliseconds.
+fn token(acc: &Accounts, user: UserId, at: u64, life: u64) -> Option<String> {
+    let mut plain = [0u8; 32];
     plain[..16].copy_from_slice(&user.0.to_be_bytes());
-    plain[16..].copy_from_slice(&at.to_be_bytes());
+    plain[16..24].copy_from_slice(&at.to_be_bytes());
+    plain[24..].copy_from_slice(&life.to_be_bytes());
     seal(acc.keys.ticket_key(), LINK_AAD, &plain)
 }
 
-/// The account and the time in a token, when it is one.
-fn read_token(acc: &Accounts, text: &str) -> Option<(UserId, u64)> {
+/// The account, the time and the life in a token, when it is one. A token
+/// made before links had a life of their own works for an hour.
+fn read_token(acc: &Accounts, text: &str) -> Option<(UserId, u64, u64)> {
     let plain = open(acc.keys.ticket_key(), LINK_AAD, text.trim())?;
-    if plain.len() != 24 {
+    if plain.len() != 24 && plain.len() != 32 {
         return None;
     }
     let user = u128::from_be_bytes(<[u8; 16]>::try_from(&plain[..16]).ok()?);
-    let at = u64::from_be_bytes(<[u8; 8]>::try_from(&plain[16..]).ok()?);
-    Some((UserId(user), at))
+    let at = u64::from_be_bytes(<[u8; 8]>::try_from(&plain[16..24]).ok()?);
+    let life = match plain.get(24..32) {
+        Some(b) => u64::from_be_bytes(<[u8; 8]>::try_from(b).ok()?).min(INVITE_MS),
+        None => LINK_MS,
+    };
+    Some((UserId(user), at, life))
 }
 
-/// Whether a link made at `at` still works at `now`, for an account whose
-/// secrets last changed at `changed`.
-fn link_works(at: u64, now: u64, changed: u64) -> bool {
-    at > changed && at <= now.saturating_add(60_000) && now.saturating_sub(at) <= LINK_MS
+/// Whether a link made at `at` for `life` still works at `now`, for an
+/// account whose secrets last changed at `changed`.
+fn link_works(at: u64, life: u64, now: u64, changed: u64) -> bool {
+    at > changed && at <= now.saturating_add(60_000) && now.saturating_sub(at) <= life
 }
 
 /// The account a link is for, when the link still works.
 fn link_user(acc: &Accounts, text: &str) -> Result<Option<UserId>, web_net::Error> {
-    let Some((user, at)) = read_token(acc, text) else {
+    let Some((user, at, life)) = read_token(acc, text) else {
         return Ok(None);
     };
     let unavailable = |_| web_net::Error::unavailable("auth.unavailable");
     let changed = acc.auth.secrets_changed_ms(user).map_err(unavailable)?;
-    if !link_works(at, now_ms(), changed) || !acc.auth.may_sign_in(user).map_err(unavailable)? {
+    if !link_works(at, life, now_ms(), changed)
+        || !acc.auth.may_sign_in(user).map_err(unavailable)?
+    {
         return Ok(None);
     }
     Ok(Some(user))
 }
 
 /// The mail with the link: plain text, handed to `sendmail -t -i`.
-fn message(mail: &Mail, to: &str, site: &str, link: &str) -> Option<String> {
+/// `invite`: the link is for an account an administrator made.
+fn message(mail: &Mail, to: &str, site: &str, link: &str, invite: bool) -> Option<String> {
     if to.chars().any(char::is_control) || site.chars().any(char::is_control) {
         return None;
     }
+    let (subject, body) = if invite {
+        (
+            format!("Your account on {site}"),
+            format!(
+                "An account was made for you on {site}, with this email.\n\nTo choose your password, open this link. It works once, for three days:\n\n{link}\n\nIf you didn't expect this, ignore this mail."
+            ),
+        )
+    } else {
+        (
+            format!("Set a new password for {site}"),
+            format!(
+                "Someone asked to set a new password for your account on {site}.\n\nTo set one, open this link. It works once, for an hour:\n\n{link}\n\nIf it wasn't you, ignore this mail: your password stays as it is."
+            ),
+        )
+    };
     Some(format!(
-        "From: {from}\nTo: {to}\nSubject: Set a new password for {site}\nMIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\nAuto-Submitted: auto-generated\n\nSomeone asked to set a new password for your account on {site}.\n\nTo set one, open this link. It works once, for an hour:\n\n{link}\n\nIf it wasn't you, ignore this mail: your password stays as it is.\n",
+        "From: {from}\nTo: {to}\nSubject: {subject}\nMIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\nAuto-Submitted: auto-generated\n\n{body}\n",
         from = mail.from,
     ))
 }
 
+/// Mails `email` a link that sets `user`'s password, after the answer:
+/// `false` when the site has no mail or the request's host is not one to
+/// put in a link. `invite`: for an account an administrator made (three
+/// days, and its own words); else a forgotten password (an hour).
+pub(crate) fn mail_link(
+    acc: &Accounts,
+    cx: &mut NexCx<'_>,
+    user: UserId,
+    email: &str,
+    invite: bool,
+) -> Result<bool, web_net::Error> {
+    let Some(mail) = acc.mail.clone() else {
+        return Ok(false);
+    };
+    // The host the router already matched to this site.
+    let host = String::from_utf8_lossy(cx.header("host").unwrap_or_default()).into_owned();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '/')
+    {
+        return Ok(false);
+    }
+    let name = crate::hosts::normalize(&host);
+    let scheme = if name == "localhost" || name.ends_with(".localhost") {
+        "http"
+    } else {
+        "https"
+    };
+    let life = if invite { INVITE_MS } else { LINK_MS };
+    let tok =
+        token(acc, user, now_ms(), life).ok_or_else(|| web_net::Error::internal("forgot.seal"))?;
+    let link = format!(
+        "{scheme}://{host}{}?t={}",
+        cx.url("/reset")?,
+        query_value(&tok)
+    );
+    let Some(text) = message(&mail, email, &name, &link, invite) else {
+        return Ok(false);
+    };
+    let who = email.to_owned();
+    // After the answer: how long sendmail takes tells nobody anything.
+    std::thread::spawn(move || {
+        if let Err(why) = send(&mail, &text) {
+            crate::events::warn(format!("a set-password mail to {who} was not sent: {why}"));
+        }
+    });
+    Ok(true)
+}
+
 /// Hands `text` to the server's `sendmail`; the reason when it fails.
-fn send(mail: &Mail, text: &str) -> Result<(), String> {
+pub(crate) fn send(mail: &Mail, text: &str) -> Result<(), String> {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
     let mut child = Command::new(&mail.sendmail)
@@ -194,12 +274,10 @@ const RESET: &str = "Set a new password";
 const SENT: &str = "If that email has an account here, a link to set a new password is on its way. It works once, for an hour. If nothing comes, look in your spam folder.";
 const DEAD: &str = "This link has expired or was already used. Ask for a new one.";
 
-/// The reset routes, when the site has sign-up and mail.
+/// The set-password routes when the site has mail, and the forgot-password
+/// ones when it has open sign-up too.
 pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
-    let Some(mail) = acc.mail.clone() else {
-        return Vec::new();
-    };
-    if !acc.register {
+    if acc.mail.is_none() {
         return Vec::new();
     }
     let s = acc.clone();
@@ -283,42 +361,9 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             crate::events::audit(&from, "password_reset_refused_boot", &email);
             return sent(cx);
         }
-        // The host the router already matched to this site.
-        let host = String::from_utf8_lossy(cx.header("host").unwrap_or_default()).into_owned();
-        if host.is_empty()
-            || host
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || c == '/')
-        {
-            return sent(cx);
+        if mail_link(&s, cx, user, &email, false)? {
+            crate::events::audit(&from, "password_reset_sent", &email);
         }
-        let name = crate::hosts::normalize(&host);
-        let scheme = if name == "localhost" || name.ends_with(".localhost") {
-            "http"
-        } else {
-            "https"
-        };
-        let tok =
-            token(&s, user, now_ms()).ok_or_else(|| web_net::Error::internal("forgot.seal"))?;
-        let link = format!(
-            "{scheme}://{host}{}?t={}",
-            cx.url("/reset")?,
-            query_value(&tok)
-        );
-        let Some(text) = message(&mail, &email, &name, &link) else {
-            return sent(cx);
-        };
-        let m = mail.clone();
-        let who = email.clone();
-        // After the answer: how long sendmail takes tells nobody anything.
-        std::thread::spawn(move || {
-            if let Err(why) = send(&m, &text) {
-                crate::events::warn(format!(
-                    "a password reset mail to {who} was not sent: {why}"
-                ));
-            }
-        });
-        crate::events::audit(&from, "password_reset_sent", &email);
         sent(cx)
     })
     .public()
@@ -393,7 +438,11 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     // Argon2id: answered on the gateway's CPU pool, off the worker.
     .work(serve_net::WorkClass::Cpu);
 
-    vec![ask, request, form_page, set]
+    if acc.register {
+        vec![ask, request, form_page, set]
+    } else {
+        vec![form_page, set]
+    }
 }
 
 #[cfg(test)]
@@ -401,16 +450,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_link_works_for_an_hour_and_until_the_password_changes() {
+    fn a_link_works_for_its_life_and_until_the_password_changes() {
         let at = 1_000_000;
-        assert!(link_works(at, at, 0));
-        assert!(link_works(at, at + LINK_MS, 0));
-        assert!(!link_works(at, at + LINK_MS + 1, 0));
+        assert!(link_works(at, LINK_MS, at, 0));
+        assert!(link_works(at, LINK_MS, at + LINK_MS, 0));
+        assert!(!link_works(at, LINK_MS, at + LINK_MS + 1, 0));
+        assert!(link_works(at, INVITE_MS, at + LINK_MS + 1, 0));
+        assert!(!link_works(at, INVITE_MS, at + INVITE_MS + 1, 0));
         // Used: the reset moved the account's time past the link.
-        assert!(!link_works(at, at + 5, at + 2));
-        assert!(!link_works(at, at, at));
+        assert!(!link_works(at, LINK_MS, at + 5, at + 2));
+        assert!(!link_works(at, LINK_MS, at, at));
         // From the future (a clock far off): refused.
-        assert!(!link_works(at + 120_000, at, 0));
+        assert!(!link_works(at + 120_000, LINK_MS, at, 0));
     }
 
     #[test]
@@ -424,7 +475,8 @@ mod tests {
                 &mail,
                 "ann@example.com\nBcc: x@example.com",
                 "example.com",
-                "https://x"
+                "https://x",
+                false
             )
             .is_none()
         );
@@ -433,9 +485,13 @@ mod tests {
             "ann@example.com",
             "example.com",
             "https://example.com/reset?t=ab",
+            false,
         )
         .unwrap();
         assert!(text.starts_with("From: wchat <no-reply@example.com>\nTo: ann@example.com\n"));
         assert!(text.contains("\n\nhttps://example.com/reset?t=ab\n\n"));
+        let invite = message(&mail, "ann@example.com", "example.com", "https://x", true).unwrap();
+        assert!(invite.contains("Subject: Your account on example.com\n"));
+        assert!(invite.contains("three days"));
     }
 }
