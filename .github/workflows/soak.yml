@@ -27,7 +27,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build the bundle (as CI does)
         run: |
-          cargo build --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa
+          GIT_COMMIT="$(git rev-parse --short=7 HEAD)" cargo build --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa
           deploy/bundle.sh target/x86_64-unknown-linux-musl/release/wasp "$(git rev-parse --short=7 HEAD)" dist
       - name: Build the soak driver
         run: cargo build --release --locked -p wasp --no-default-features --features store-nex --example soak
