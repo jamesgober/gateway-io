@@ -1,9 +1,11 @@
 //! The messenger's store on nex-db (G-83): one content site per realm
 //! (`wasp-chat`, or `wasp-chat-<realm>`), an entity per conversation, per
-//! message, per read marker, per mute, per block and per account's usage, and
-//! an index entry per member authored by its account.
+//! read marker, per mute, per block and per account's usage, an index entry
+//! per member authored by its account, and the messages in buckets of
+//! [`BUCKET`] per entity (G-134).
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::{NexDb, StoreError, nex};
 use crate::blob::BlobId;
@@ -12,7 +14,34 @@ use crate::chat::{ConvId, Group, Message, Room};
 
 const CONV_KIND: &str = "chat_conv";
 const MEMBER_KIND: &str = "chat_member";
+/// One message per entity (`/c/<id>/m/<number>`), before G-134; read only
+/// to move them into buckets.
 const MESSAGE_KIND: &str = "chat_msg";
+/// Messages `BUCKET * k` to `BUCKET * k + BUCKET - 1` of a conversation,
+/// one field each (`m<number>`), at `/c/<id>/k/<k>`.
+const BUCKET_KIND: &str = "chat_msgs";
+/// Messages per bucket. nex-db holds about 800 bytes of memory per entity
+/// for its route and listing rows whatever the entity holds, so a bucket
+/// cuts that per message by this much; each send rewrites its bucket, so
+/// more costs more per send. Measured in G-134; at most 256 (nex-db's
+/// fields per entity).
+pub const BUCKET: u64 = 64;
+/// The most bytes of records one bucket holds, so a send never rewrites
+/// more than this whatever `chat.max_length` allows. A message that would
+/// take its bucket past it is kept in an entity of its own
+/// (`/c/<id>/b/<number>`, its record in the field `r`), and its bucket
+/// keeps [`BIG`] in its place.
+const BUCKET_BYTES: usize = 256 << 10;
+const BIG_KIND: &str = "chat_msg_big";
+/// What a bucket keeps for a message kept in an entity of its own.
+const BIG: &str = "b";
+/// While messages move into buckets, a commit carries at most about this
+/// many bytes of messages too big for their bucket (nex-db takes 16 MiB).
+const MOVE_BYTES: usize = 8 << 20;
+/// The most bytes of buckets kept parsed in memory for reads.
+const CACHE_BYTES: usize = 4 << 20;
+/// Conversations are written one at a time per stripe.
+const STRIPES: usize = 64;
 const READ_KIND: &str = "chat_read";
 const MUTE_KIND: &str = "chat_mute";
 const BLOCK_KIND: &str = "chat_block";
@@ -47,6 +76,124 @@ pub struct NexChat {
     /// Where files' bytes are kept (`<site>-files`), so reading the
     /// messenger's records never reads a file.
     files: Arc<str>,
+    /// A bucket is read, changed and written again under its
+    /// conversation's stripe, so two sends never lose one another.
+    stripes: Arc<[Mutex<()>]>,
+    /// Buckets read lately.
+    cache: Arc<Mutex<Cache>>,
+}
+
+/// One bucket's messages, each as its stored record.
+#[derive(Debug, Default)]
+struct Bucket {
+    rid: Option<nex_db::EntityId>,
+    records: BTreeMap<u64, String>,
+}
+
+impl Bucket {
+    fn bytes(&self) -> usize {
+        self.records.values().map(|r| r.len() + 48).sum::<usize>() + 64
+    }
+}
+
+/// Buckets read lately, at most [`CACHE_BYTES`] of them. A writer puts what
+/// it wrote; a reader puts what it read only when no write came meanwhile.
+#[derive(Debug, Default)]
+struct Cache {
+    map: HashMap<(ConvId, u64), (Arc<Bucket>, u64)>,
+    bytes: usize,
+    tick: u64,
+    writes: u64,
+}
+
+impl Cache {
+    fn get(&mut self, key: &(ConvId, u64)) -> Option<Arc<Bucket>> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.map.get_mut(key).map(|(b, t)| {
+            *t = tick;
+            b.clone()
+        })
+    }
+
+    fn put(&mut self, key: (ConvId, u64), bucket: Arc<Bucket>) {
+        self.forget(&key);
+        let size = bucket.bytes();
+        if size > CACHE_BYTES / 4 {
+            return;
+        }
+        while self.bytes + size > CACHE_BYTES {
+            let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            self.forget(&oldest);
+        }
+        self.tick += 1;
+        self.bytes += size;
+        self.map.insert(key, (bucket, self.tick));
+    }
+
+    fn forget(&mut self, key: &(ConvId, u64)) {
+        if let Some((b, _)) = self.map.remove(key) {
+            self.bytes -= b.bytes();
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A message as its bucket keeps it: a format mark, then tab-separated
+/// author, time, edit time, who deleted it, reactions, thread, replies,
+/// last reply, and the body's JSON last (JSON has no raw tab).
+fn record(m: &Message) -> String {
+    format!(
+        "1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        hex(m.author),
+        m.at_ms,
+        m.edited_ms,
+        m.deleted_by.map(hex).unwrap_or_default(),
+        crate::chat::reactions_text(&m.reactions),
+        m.thread.map(|t| t.to_string()).unwrap_or_default(),
+        m.replies,
+        m.reply_ms,
+        crate::chat::spans_json(&m.body),
+    )
+}
+
+fn from_record(conversation: ConvId, number: u64, text: &str) -> Option<Message> {
+    let mut p = text.splitn(10, '\t');
+    if p.next()? != "1" {
+        return None;
+    }
+    let author = u128::from_str_radix(p.next()?, 16).ok()?;
+    let at_ms = p.next()?.parse().ok()?;
+    let edited_ms = p.next()?.parse().ok()?;
+    let deleted_by = u128::from_str_radix(p.next()?, 16).ok();
+    let reactions = crate::chat::reactions_from_text(p.next()?);
+    let thread = p.next()?.parse().ok();
+    let replies = p.next()?.parse().ok()?;
+    let reply_ms = p.next()?.parse().ok()?;
+    let body = crate::chat::spans_from_json(p.next()?).unwrap_or_default();
+    Some(Message {
+        conversation,
+        number,
+        author,
+        at_ms,
+        body,
+        edited_ms,
+        deleted_by,
+        reactions,
+        thread,
+        replies,
+        reply_ms,
+    })
 }
 
 fn hex(account: u128) -> String {
@@ -56,6 +203,10 @@ fn hex(account: u128) -> String {
 fn account_id(account: u128) -> nex_db::AccountId {
     nex_db::AccountId::from_bytes(account.to_be_bytes())
 }
+
+/// A message on its way into its bucket: its number, the entity it was
+/// kept in, and its record.
+type Moving = (u64, nex_db::EntityId, String);
 
 impl NexChat {
     /// The store for `realm` (`users`, nex-db's default, or a realm of its
@@ -71,6 +222,246 @@ impl NexChat {
             db,
             files: Arc::from(format!("{site}-files")),
             site: Arc::from(site),
+            stripes: (0..STRIPES).map(|_| Mutex::new(())).collect(),
+            cache: Arc::default(),
+        }
+    }
+
+    fn stripe(&self, id: &ConvId) -> MutexGuard<'_, ()> {
+        let at =
+            id.0.iter()
+                .fold(0usize, |h, b| h.wrapping_mul(31) ^ usize::from(*b));
+        lock(&self.stripes[at % STRIPES])
+    }
+
+    fn bucket_path(id: &ConvId, k: u64) -> String {
+        format!("/c/{id}/k/{k:016}")
+    }
+
+    /// Bucket `k` of `id` from the database; an empty one when there is
+    /// none.
+    fn read_bucket(&self, id: &ConvId, k: u64) -> Result<Bucket, StoreError> {
+        let Some((rid, e)) = self.entry(&Self::bucket_path(id, k))? else {
+            return Ok(Bucket::default());
+        };
+        let records = e
+            .fields()
+            .filter_map(|(name, v)| {
+                let n = name.strip_prefix('m')?.parse().ok()?;
+                Some((n, v.as_text()?.to_owned()))
+            })
+            .collect();
+        Ok(Bucket {
+            rid: Some(rid),
+            records,
+        })
+    }
+
+    /// Bucket `k` of `id`, from the cache when it is there.
+    fn bucket(&self, id: &ConvId, k: u64) -> Result<Arc<Bucket>, StoreError> {
+        let writes = {
+            let mut c = lock(&self.cache);
+            if let Some(b) = c.get(&(*id, k)) {
+                return Ok(b);
+            }
+            c.writes
+        };
+        let b = Arc::new(self.read_bucket(id, k)?);
+        let mut c = lock(&self.cache);
+        if c.writes == writes && b.rid.is_some() {
+            c.put((*id, k), b.clone());
+        }
+        Ok(b)
+    }
+
+    fn big_path(id: &ConvId, number: u64) -> String {
+        format!("/c/{id}/b/{number}")
+    }
+
+    /// Puts record `r` in `records` as message `number`; when that would
+    /// take the bucket past [`BUCKET_BYTES`], puts [`BIG`] there instead
+    /// and returns the entity of its own to write with the bucket.
+    fn place(
+        &self,
+        id: &ConvId,
+        records: &mut BTreeMap<u64, String>,
+        number: u64,
+        r: String,
+    ) -> Option<nex_db::Entity> {
+        let used: usize = records
+            .iter()
+            .filter(|(n, _)| **n != number)
+            .map(|(_, r)| r.len())
+            .sum();
+        if used + r.len() <= BUCKET_BYTES {
+            records.insert(number, r);
+            return None;
+        }
+        records.insert(number, BIG.to_owned());
+        Some(
+            nex_db::Entity::new(BIG_KIND)
+                .site(self.site.as_ref())
+                .path(Self::big_path(id, number))
+                .field("r", r.as_str()),
+        )
+    }
+
+    /// The entity of message `number`'s own, when it has one.
+    fn big_entity(&self, id: &ConvId, number: u64) -> Result<Option<nex_db::EntityId>, StoreError> {
+        Ok(self.entry(&Self::big_path(id, number))?.map(|(rid, _)| rid))
+    }
+
+    /// Writes bucket `k` of `id` as `records` in one commit: the old
+    /// bucket (and the entities in `also`) deleted, the new one put (none
+    /// when it is empty) with the messages of their own in `big`. Returns
+    /// the new bucket's id. The caller holds the conversation's stripe.
+    fn write_bucket(
+        &self,
+        id: &ConvId,
+        k: u64,
+        old: Option<nex_db::EntityId>,
+        records: BTreeMap<u64, String>,
+        also: &[nex_db::EntityId],
+        big: Vec<nex_db::Entity>,
+    ) -> Result<Option<nex_db::EntityId>, StoreError> {
+        let path = Self::bucket_path(id, k);
+        let entity = (!records.is_empty()).then(|| {
+            records.iter().fold(
+                nex_db::Entity::new(BUCKET_KIND)
+                    .site(self.site.as_ref())
+                    .path(path.as_str()),
+                |e, (n, r)| e.field(format!("m{n}"), r.as_str()),
+            )
+        });
+        let rid = self
+            .db
+            .db()
+            .commit(|tx| {
+                let mut c = tx.content();
+                if let Some(r) = old {
+                    c.delete(r)?;
+                }
+                for r in also {
+                    c.delete(*r)?;
+                }
+                for e in &big {
+                    c.put(e.clone())?;
+                }
+                entity.clone().map(|e| c.put(e)).transpose()
+            })
+            .map_err(nex)?;
+        let mut c = lock(&self.cache);
+        c.writes += 1;
+        if rid.is_some() {
+            c.put((*id, k), Arc::new(Bucket { rid, records }));
+        } else {
+            c.forget(&(*id, k));
+        }
+        Ok(rid)
+    }
+
+    /// Whether messages are still kept one per entity, as before G-134.
+    pub fn has_unbucketed_messages(&self) -> Result<bool, StoreError> {
+        let page = self
+            .content()
+            .list(
+                &nex_db::Listing::latest(MESSAGE_KIND)
+                    .site(self.site.as_ref())
+                    .limit(1),
+            )
+            .map_err(nex)?;
+        Ok(!page.items().is_empty())
+    }
+
+    /// Moves every message kept one per entity into its bucket, each
+    /// bucket in one commit with the entities it takes in deleted, so a
+    /// stop halfway loses nothing and the next run goes on. Numbers, and so
+    /// every link to a message, stay as they were. Returns how many moved.
+    pub fn bucket_messages(&self) -> Result<u64, StoreError> {
+        let mut moved = 0u64;
+        loop {
+            let page = self
+                .content()
+                .list(
+                    &nex_db::Listing::latest(MESSAGE_KIND)
+                        .site(self.site.as_ref())
+                        .limit(512),
+                )
+                .map_err(nex)?;
+            if page.items().is_empty() {
+                return Ok(moved);
+            }
+            let mut groups: BTreeMap<(ConvId, u64), Vec<Moving>> = BTreeMap::new();
+            let mut strays = Vec::new();
+            for item in page.items() {
+                let place = item.route().and_then(|(_, p)| {
+                    let (conv, number) = p.strip_prefix("/c/")?.split_once("/m/")?;
+                    Some((conv.parse::<ConvId>().ok()?, number.parse::<u64>().ok()?))
+                });
+                let Some((conv, number)) = place else {
+                    strays.push(item.id());
+                    continue;
+                };
+                let m = Self::old_message(conv, number, item);
+                groups.entry((conv, number / BUCKET)).or_default().push((
+                    number,
+                    item.id(),
+                    record(&m),
+                ));
+            }
+            for ((conv, k), items) in groups {
+                let _held = self.stripe(&conv);
+                let b = self.read_bucket(&conv, k)?;
+                let (mut at, mut records) = (b.rid, b.records);
+                let (mut rids, mut big, mut big_bytes) = (Vec::new(), Vec::new(), 0);
+                let last = items.len() - 1;
+                for (i, (number, rid, r)) in items.into_iter().enumerate() {
+                    // One already in its bucket stays as it is there.
+                    if !records.contains_key(&number) {
+                        let len = r.len();
+                        if let Some(e) = self.place(&conv, &mut records, number, r) {
+                            big.push(e);
+                            big_bytes += len;
+                        }
+                    }
+                    rids.push(rid);
+                    moved += 1;
+                    // Each commit takes its old entities with it, so a stop
+                    // between two loses nothing.
+                    if i == last || big_bytes >= MOVE_BYTES {
+                        let big = std::mem::take(&mut big);
+                        at = self.write_bucket(&conv, k, at, records.clone(), &rids, big)?;
+                        rids.clear();
+                        big_bytes = 0;
+                    }
+                }
+            }
+            if !strays.is_empty() {
+                self.db
+                    .db()
+                    .commit(|tx| {
+                        let mut c = tx.content();
+                        strays.iter().try_for_each(|r| c.delete(*r))
+                    })
+                    .map_err(nex)?;
+            }
+        }
+    }
+
+    /// A message as it was kept one per entity, before G-134.
+    fn old_message(conversation: ConvId, number: u64, e: &nex_db::Entry) -> Message {
+        Message {
+            conversation,
+            number,
+            author: u128::from_str_radix(&Self::text(e, "author"), 16).unwrap_or(0),
+            at_ms: Self::number(e, "at"),
+            body: crate::chat::spans_from_json(&Self::text(e, "body")).unwrap_or_default(),
+            edited_ms: Self::number(e, "edited"),
+            deleted_by: u128::from_str_radix(&Self::text(e, "deleted"), 16).ok(),
+            reactions: crate::chat::reactions_from_text(&Self::text(e, "reactions")),
+            thread: Self::text(e, "thread").parse().ok(),
+            replies: Self::number(e, "replies"),
+            reply_ms: Self::number(e, "reply_at"),
         }
     }
 
@@ -188,33 +579,6 @@ impl NexChat {
         ))
     }
 
-    /// A message's fields; `edited` and `deleted` only when there is
-    /// something to say, so older records read the same.
-    fn message_fields(m: &Message) -> Vec<(&'static str, String)> {
-        let mut fields = vec![
-            ("author", hex(m.author)),
-            ("at", m.at_ms.to_string()),
-            ("body", crate::chat::spans_json(&m.body)),
-        ];
-        if m.edited_ms > 0 {
-            fields.push(("edited", m.edited_ms.to_string()));
-        }
-        if let Some(by) = m.deleted_by {
-            fields.push(("deleted", hex(by)));
-        }
-        if !m.reactions.is_empty() {
-            fields.push(("reactions", crate::chat::reactions_text(&m.reactions)));
-        }
-        if let Some(parent) = m.thread {
-            fields.push(("thread", parent.to_string()));
-        }
-        if m.replies > 0 {
-            fields.push(("replies", m.replies.to_string()));
-            fields.push(("reply_at", m.reply_ms.to_string()));
-        }
-        fields
-    }
-
     fn remove(&self, path: &str) -> Result<(), StoreError> {
         if let Some((rid, _)) = self.entry(path)? {
             self.content().delete(rid).map_err(nex)?;
@@ -313,27 +677,39 @@ impl ChatStore for NexChat {
     }
 
     fn append(&self, m: &Message) -> Result<bool, StoreError> {
-        self.put(
-            MESSAGE_KIND,
-            &format!("/c/{}/m/{:020}", m.conversation, m.number),
-            Some(m.author),
-            &Self::message_fields(m),
-        )
+        let (id, k) = (m.conversation, m.number / BUCKET);
+        let _held = self.stripe(&id);
+        // The cache is right for a bucket while its stripe is held: every
+        // write to it holds the stripe and puts what it wrote.
+        let b = self.bucket(&id, k)?;
+        if b.records.contains_key(&m.number) {
+            return Ok(false);
+        }
+        let mut records = b.records.clone();
+        let big = self.place(&id, &mut records, m.number, record(m));
+        self.write_bucket(&id, k, b.rid, records, &[], big.into_iter().collect())?;
+        Ok(true)
     }
 
     fn replace(&self, m: &Message) -> Result<bool, StoreError> {
-        let path = format!("/c/{}/m/{:020}", m.conversation, m.number);
-        if self.entry(&path)?.is_none() {
-            return Ok(false);
-        }
+        let (id, k) = (m.conversation, m.number / BUCKET);
+        let _held = self.stripe(&id);
+        let b = self.bucket(&id, k)?;
+        let was_big = match b.records.get(&m.number) {
+            None => return Ok(false),
+            Some(r) => r == BIG,
+        };
         // No revision is kept: an edited or deleted message's old text is
-        // gone from the database.
-        self.upsert(
-            MESSAGE_KIND,
-            &path,
-            Some(m.author),
-            &Self::message_fields(m),
-        )?;
+        // gone from the database. One kept on its own may come back into
+        // its bucket, or one in its bucket go out on its own.
+        let also: Vec<_> = if was_big {
+            self.big_entity(&id, m.number)?.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let mut records = b.records.clone();
+        let big = self.place(&id, &mut records, m.number, record(m));
+        self.write_bucket(&id, k, b.rid, records, &also, big.into_iter().collect())?;
         Ok(true)
     }
 
@@ -358,23 +734,14 @@ impl ChatStore for NexChat {
     }
 
     fn message(&self, id: &ConvId, number: u64) -> Result<Option<Message>, StoreError> {
-        let Some((_, e)) = self.entry(&format!("/c/{id}/m/{number:020}"))? else {
-            return Ok(None);
-        };
-        let body = crate::chat::spans_from_json(&Self::text(&e, "body")).unwrap_or_default();
-        Ok(Some(Message {
-            conversation: *id,
-            number,
-            author: u128::from_str_radix(&Self::text(&e, "author"), 16).unwrap_or(0),
-            at_ms: Self::number(&e, "at"),
-            body,
-            edited_ms: Self::number(&e, "edited"),
-            deleted_by: u128::from_str_radix(&Self::text(&e, "deleted"), 16).ok(),
-            reactions: crate::chat::reactions_from_text(&Self::text(&e, "reactions")),
-            thread: Self::text(&e, "thread").parse().ok(),
-            replies: Self::number(&e, "replies"),
-            reply_ms: Self::number(&e, "reply_at"),
-        }))
+        let b = self.bucket(id, number / BUCKET)?;
+        match b.records.get(&number) {
+            None => Ok(None),
+            Some(r) if r == BIG => Ok(self
+                .entry(&Self::big_path(id, number))?
+                .and_then(|(_, e)| from_record(*id, number, &Self::text(&e, "r")))),
+            Some(r) => Ok(from_record(*id, number, r)),
+        }
     }
 
     fn read_marker(&self, id: &ConvId, account: u128) -> Result<u64, StoreError> {
@@ -762,8 +1129,31 @@ impl ChatStore for NexChat {
     }
 
     fn delete_messages(&self, id: &ConvId, from: u64, to: u64) -> Result<(), StoreError> {
+        if from > to {
+            return Ok(());
+        }
+        {
+            let _held = self.stripe(id);
+            for k in from / BUCKET..=to / BUCKET {
+                let b = self.read_bucket(id, k)?;
+                if b.rid.is_none() {
+                    continue;
+                }
+                let mut also = Vec::new();
+                for (n, r) in b.records.range(from..=to) {
+                    if r == BIG {
+                        also.extend(self.big_entity(id, *n)?);
+                    }
+                }
+                let mut records = b.records;
+                let before = records.len();
+                records.retain(|n, _| *n < from || *n > to);
+                if records.len() != before {
+                    self.write_bucket(id, k, b.rid, records, &also, Vec::new())?;
+                }
+            }
+        }
         for n in from..=to {
-            self.remove(&format!("/c/{id}/m/{n:020}"))?;
             // A thread goes with its parent.
             self.remove(&format!("/c/{id}/t/{n:020}"))?;
         }
@@ -1227,6 +1617,259 @@ mod tests {
         assert_eq!(chat.file_bytes(0xd1d).expect("read"), Some(b"old".to_vec()));
         chat.delete_file(0xd1d).expect("delete");
         assert_eq!(chat.file_bytes(0xd1d).expect("read"), None);
+    }
+
+    fn msg(id: ConvId, number: u64, text: &str) -> Message {
+        Message {
+            conversation: id,
+            number,
+            author: 0xa11,
+            at_ms: 1000 + number,
+            body: vec![crate::chat::Span {
+                text: text.to_owned(),
+                ..crate::chat::Span::default()
+            }],
+            edited_ms: 0,
+            deleted_by: None,
+            reactions: Vec::new(),
+            thread: None,
+            replies: 0,
+            reply_ms: 0,
+        }
+    }
+
+    /// How many entities of `kind` the chat's site holds.
+    fn count(chat: &NexChat, kind: &str) -> usize {
+        let content = chat.content();
+        let mut page = content
+            .list(
+                &nex_db::Listing::latest(kind)
+                    .site(chat.site.as_ref())
+                    .limit(1000),
+            )
+            .expect("list");
+        let mut n = page.items().len();
+        while let Some(c) = page.next() {
+            page = content.next_page(c).expect("page");
+            n += page.items().len();
+        }
+        n
+    }
+
+    #[test]
+    fn messages_live_in_buckets_and_read_back_as_written() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        let id = ConvId([5; 16]);
+        let total = BUCKET * 3 + 5;
+        let text = |n: u64| format!("line {n}\nand a \"quote\" \\ too");
+        for n in 1..=total {
+            assert!(chat.append(&msg(id, n, &text(n))).expect("append"));
+        }
+        assert!(
+            !chat.append(&msg(id, 7, "again")).expect("append"),
+            "a number is taken once"
+        );
+        assert_eq!(
+            count(&chat, BUCKET_KIND),
+            4,
+            "{total} messages in four buckets"
+        );
+        for n in 1..=total {
+            assert_eq!(
+                chat.message(&id, n).expect("read"),
+                Some(msg(id, n, &text(n)))
+            );
+        }
+        assert_eq!(chat.message(&id, total + 1).expect("read"), None);
+        assert_eq!(chat.message(&ConvId([6; 16]), 1).expect("read"), None);
+
+        // Edits, reactions, threads and deletion are kept with the rest.
+        let mut m = msg(id, 70, "edited");
+        m.edited_ms = 9;
+        m.deleted_by = Some(0xb0b);
+        m.reactions = vec![(2, vec![1, 2])];
+        m.thread = Some(3);
+        m.replies = 4;
+        m.reply_ms = 5;
+        m.body.push(crate::chat::Span {
+            text: " and more".to_owned(),
+            ..crate::chat::Span::default()
+        });
+        assert!(chat.replace(&m).expect("replace"));
+        assert_eq!(chat.message(&id, 70).expect("read"), Some(m));
+        assert!(
+            !chat.replace(&msg(id, total + 9, "none")).expect("replace"),
+            "nothing to replace"
+        );
+
+        // A range across a bucket's edge goes, and nothing else.
+        chat.delete_messages(&id, BUCKET - 2, BUCKET + 1)
+            .expect("delete");
+        for n in 1..=total {
+            let gone = (BUCKET - 2..=BUCKET + 1).contains(&n);
+            assert_eq!(
+                chat.message(&id, n).expect("read").is_none(),
+                gone,
+                "message {n}"
+            );
+        }
+        // A bucket left empty goes too.
+        chat.delete_messages(&id, BUCKET * 3, total)
+            .expect("delete");
+        assert_eq!(count(&chat, BUCKET_KIND), 3);
+    }
+
+    #[test]
+    fn messages_too_big_for_their_bucket_are_kept_on_their_own() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        let id = ConvId([4; 16]);
+        let big = |n: u64| format!("{n} {}", "x".repeat(100_000));
+        for n in 1..=5 {
+            assert!(chat.append(&msg(id, n, &big(n))).expect("append"));
+        }
+        // Two fit in a bucket's 256 KiB; the rest are kept on their own.
+        assert_eq!(count(&chat, BUCKET_KIND), 1);
+        assert_eq!(count(&chat, BIG_KIND), 3);
+        assert!(
+            !chat.append(&msg(id, 4, "again")).expect("append"),
+            "a number kept on its own is taken"
+        );
+        for n in 1..=5 {
+            assert_eq!(
+                chat.message(&id, n).expect("read"),
+                Some(msg(id, n, &big(n)))
+            );
+        }
+        // An edit that makes one small brings it back into its bucket;
+        // one that stays big stays on its own.
+        assert!(chat.replace(&msg(id, 4, "small")).expect("replace"));
+        assert_eq!(count(&chat, BIG_KIND), 2);
+        assert_eq!(
+            chat.message(&id, 4).expect("read"),
+            Some(msg(id, 4, "small"))
+        );
+        assert!(chat.replace(&msg(id, 5, &big(50))).expect("replace"));
+        assert_eq!(count(&chat, BIG_KIND), 2);
+        assert_eq!(
+            chat.message(&id, 5).expect("read"),
+            Some(msg(id, 5, &big(50)))
+        );
+        // One in its bucket that grows goes out on its own.
+        assert!(chat.replace(&msg(id, 4, &big(40))).expect("replace"));
+        assert_eq!(count(&chat, BIG_KIND), 3);
+        assert_eq!(
+            chat.message(&id, 4).expect("read"),
+            Some(msg(id, 4, &big(40)))
+        );
+        // Deleting them takes those kept on their own too.
+        chat.delete_messages(&id, 1, 5).expect("delete");
+        assert_eq!(count(&chat, BIG_KIND), 0);
+        assert_eq!(count(&chat, BUCKET_KIND), 0);
+    }
+
+    #[test]
+    fn two_writers_in_one_conversation_lose_nothing() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = std::sync::Arc::new(NexChat::new(db, super::super::DEFAULT_REALM));
+        let id = ConvId([8; 16]);
+        let writers: Vec<_> = (0..4u64)
+            .map(|w| {
+                let chat = chat.clone();
+                std::thread::spawn(move || {
+                    for i in 0..100u64 {
+                        let n = i * 4 + w + 1;
+                        assert!(chat.append(&msg(id, n, "x")).expect("append"));
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().expect("writer");
+        }
+        for n in 1..=400 {
+            assert!(chat.message(&id, n).expect("read").is_some(), "message {n}");
+        }
+    }
+
+    #[test]
+    fn messages_kept_one_per_entity_move_into_buckets_as_they_were() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        let (a, b) = (ConvId([1; 16]), ConvId([2; 16]));
+        // As messages were kept before buckets.
+        let old = |m: &Message| {
+            let mut fields = vec![
+                ("author", hex(m.author)),
+                ("at", m.at_ms.to_string()),
+                ("body", crate::chat::spans_json(&m.body)),
+            ];
+            if m.edited_ms > 0 {
+                fields.push(("edited", m.edited_ms.to_string()));
+            }
+            if let Some(by) = m.deleted_by {
+                fields.push(("deleted", hex(by)));
+            }
+            if !m.reactions.is_empty() {
+                fields.push(("reactions", crate::chat::reactions_text(&m.reactions)));
+            }
+            if let Some(t) = m.thread {
+                fields.push(("thread", t.to_string()));
+            }
+            if m.replies > 0 {
+                fields.push(("replies", m.replies.to_string()));
+                fields.push(("reply_at", m.reply_ms.to_string()));
+            }
+            assert!(
+                chat.put(
+                    MESSAGE_KIND,
+                    &format!("/c/{}/m/{:020}", m.conversation, m.number),
+                    Some(m.author),
+                    &fields,
+                )
+                .expect("put")
+            );
+        };
+        let mut kept = Vec::new();
+        for n in 1..=150 {
+            let mut m = msg(a, n, &format!("a{n}"));
+            if n % 7 == 0 {
+                m.edited_ms = 3;
+                m.reactions = vec![(0, vec![9])];
+            }
+            if n == 20 {
+                m.deleted_by = Some(0xa11);
+                m.body.clear();
+            }
+            if (10..=12).contains(&n) {
+                m.body[0].text = format!("{n} {}", "y".repeat(150_000));
+            }
+            old(&m);
+            kept.push(m);
+        }
+        for n in 1..=3 {
+            let m = msg(b, n, "b");
+            old(&m);
+            kept.push(m);
+        }
+        assert!(chat.has_unbucketed_messages().expect("check"));
+        assert_eq!(chat.bucket_messages().expect("move"), 153);
+        assert!(!chat.has_unbucketed_messages().expect("check"));
+        assert_eq!(count(&chat, MESSAGE_KIND), 0);
+        assert_eq!(count(&chat, BUCKET_KIND), 4, "a: 0, 1, 2; b: 0");
+        assert_eq!(count(&chat, BIG_KIND), 2, "one of the three big ones fits");
+        for m in &kept {
+            assert_eq!(
+                chat.message(&m.conversation, m.number)
+                    .expect("read")
+                    .as_ref(),
+                Some(m)
+            );
+        }
+        // New messages go on after them, and a second run has nothing to do.
+        assert!(chat.append(&msg(a, 151, "after")).expect("append"));
+        assert_eq!(chat.bucket_messages().expect("move"), 0);
     }
 
     #[test]

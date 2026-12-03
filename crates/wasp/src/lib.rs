@@ -193,6 +193,50 @@ fn master_secret_path(
         .or_else(|| secret_dir.map(|d| d.join("gate.key"))))
 }
 
+/// Moves a realm's messages still kept one per entity into buckets
+/// (G-134), once: first a backup of the whole database, beside it in
+/// `before-message-buckets` (kept from a run that stopped halfway, never
+/// written over), then the move, which a stop halfway leaves safe to run
+/// again.
+#[cfg(feature = "store-nex")]
+fn bucket_messages(
+    store: &nex::chat::NexChat,
+    db: &nex::NexDb,
+    config: &Config,
+    secret_dir: Option<&std::path::Path>,
+    notices: &mut Vec<String>,
+) -> Result<(), String> {
+    if !store.has_unbucketed_messages().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let folder: Option<std::path::PathBuf> = config.get("nex.path").map_err(|e| e.to_string())?;
+    let mut saved = None;
+    if let Some(folder) = folder.or_else(|| secret_dir.map(|d| d.join("nex"))) {
+        let to = folder
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("before-message-buckets");
+        if !to.join("nex").exists() {
+            backup::make(db, &to, master_secret_path(config, secret_dir)?.as_deref())
+                .map_err(|e| format!("chat: the backup before moving messages: {e}"))?;
+        }
+        saved = Some(to);
+    }
+    let started = std::time::Instant::now();
+    let moved = store
+        .bucket_messages()
+        .map_err(|e| format!("chat: moving messages into buckets: {e}"))?;
+    notices.push(format!(
+        "chat: {moved} messages moved into buckets in {} ms{}",
+        started.elapsed().as_millis(),
+        saved.map_or(String::new(), |to| format!(
+            "; the database as it was is backed up in {}",
+            to.display()
+        ))
+    ));
+    Ok(())
+}
+
 /// The nex-db database (`[nex] path`, default `<data_dir>/nex`), opened once
 /// and shared by everything kept in it.
 #[cfg(feature = "store-nex")]
@@ -1327,10 +1371,14 @@ fn wire_with(
                 let realm_auth = realm.clone().unwrap_or_else(|| a.clone());
                 let realm_name = realm_auth.realm().to_owned();
                 if s.chat.is_some() && !chats.contains_key(&realm_name) {
+                    let store = realm_auth.chat_store();
+                    if let Some(db) = &shared.nex {
+                        bucket_messages(&store, db, config, secret_dir, &mut notices)?;
+                    }
                     chats.insert(
                         realm_name.clone(),
                         chat::Chat::new(
-                            Arc::new(realm_auth.chat_store()),
+                            Arc::new(store),
                             Arc::new(realm_auth.clone()),
                             &realm_name,
                             chat_settings.clone(),
