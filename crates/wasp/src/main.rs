@@ -380,7 +380,11 @@ fn main() -> ExitCode {
     }
     // Why this run started (for /admin/status), from what the last one
     // left beside the database (where the audit file is).
-    wasp::status::began(&wasp::audit::folder(&boot.foundation().config(), &data));
+    #[cfg(feature = "store-nex")]
+    let kept = wasp::audit::folder(&boot.foundation().config(), &data);
+    #[cfg(not(feature = "store-nex"))]
+    let kept = data.clone();
+    wasp::status::began(&kept);
     // Kept to close the database after the stop, once everything else let
     // go of it.
     #[cfg(feature = "store-nex")]
