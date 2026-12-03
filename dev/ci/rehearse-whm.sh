@@ -147,6 +147,7 @@ start=$(date +%s%N)
 rc=$?
 took=$(( ($(date +%s%N) - start) / 1000000 ))
 echo "took ${took} ms"
+sed 's/<\/tr>/\n/g; s/<br>/ | /g; s/<script>.*<\/script>//; s/<[^>]*>/ /g; s/&middot;/-/g; s/  */ /g' "$T/page.html" | grep -v '^\s*$'
 check "list exits 0" '[ $rc = 0 ]'
 check "a hung install costs its probe's 5 s, no more" '[ $took -lt 9000 ]'
 check "the secret is nowhere in the page" '! grep -q "$WORD" "$T/page.html"'

@@ -46,6 +46,23 @@ Run it again with a newer package to update the page. The feature lists are left
 
 `./uninstall.sh` removes those per-account overrides, then takes the icon and the page away. The accounts' WASP installs are not touched either way.
 
+## The WHM page
+
+**WHM > Plugins > WASP** lists every WASP install on the server in one table, for root: the account and its owner, each site and whether it answers `/ready`, whether the install runs and its version, uptime and memory, and its app bundles. Installs that need a look come first. The page has no buttons and no forms; it changes nothing.
+
+```sh
+./install.sh --whm
+```
+
+It copies the binary to `/usr/local/libexec/wasp-whm` and `wasp.cgi` to WHM's `cgi/wasp/` folder, puts the icon in place and registers the page with `register_appconfig`. What was there before is copied to `/root/wasp-whm-backups/` first. It touches no account and no feature list, and `./install.sh <account>` never adds the WHM page by itself. `./uninstall.sh --whm` takes it away again.
+
+How it reads the accounts:
+
+- `wasp.cgi` answers root alone (WHM's `hasroot`), and GET alone.
+- It runs `wasp-whm whm list`, which reads cPanel's own files for the accounts (`/etc/trueuserowners`, `/etc/trueuserdomains`, `/var/cpanel/users/`). Root never reads inside an account's home, where the account could link to any file.
+- For each account it runs `wasp-whm whm probe <home>` as that account (`runuser`), eight at a time. A probe that takes more than 5 seconds is killed with everything it started, and one that says more than 64 KB is cut off. A probe that answers for a different user than the account's is not believed.
+- What a probe says is parsed and escaped before it reaches the page.
+
 ## Build
 
 ```sh

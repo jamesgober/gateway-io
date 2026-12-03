@@ -431,6 +431,8 @@ fn install_row(a: &Account, i: &Value) -> (u8, String) {
             "<a href=\"https://{name}/\" target=\"_blank\" rel=\"noopener\">{name}</a> {} &middot; <a href=\"https://{name}/admin\" target=\"_blank\" rel=\"noopener\">admin</a><br>",
             if code == 200 {
                 "answers".to_owned()
+            } else if code == 0 {
+                "<strong>does not answer</strong>".to_owned()
             } else {
                 format!("<strong>does not answer ({code})</strong>")
             }
