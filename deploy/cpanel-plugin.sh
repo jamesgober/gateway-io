@@ -14,7 +14,7 @@ cp "$wasp" "$stage/$name/wasp"
 chmod 755 "$stage/$name/wasp"
 cp deploy/cpanel/install.sh deploy/cpanel/uninstall.sh deploy/cpanel/README.md "$stage/$name/"
 chmod 755 "$stage/$name/install.sh" "$stage/$name/uninstall.sh"
-tar -czf "$stage/$name/wasp-plugin.tar.gz" -C deploy/cpanel/plugin install.json wasp.svg
-tar -czf "$out/$name.tar.gz" -C "$stage" "$name"
+tar --owner=0 --group=0 --numeric-owner -czf "$stage/$name/wasp-plugin.tar.gz" -C deploy/cpanel/plugin install.json wasp.svg
+tar --owner=0 --group=0 --numeric-owner -czf "$out/$name.tar.gz" -C "$stage" "$name"
 (cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 echo "$out/$name.tar.gz"
