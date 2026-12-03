@@ -58,7 +58,10 @@ case "${1:-}" in
         # The binary lives outside WHM's docroot, where nothing serves it,
         # and every account may run it: the page reads each account by
         # running it as that account.
-        install -d -o root -g root -m 755 "$docroot/cgi/wasp" "$docroot/addon_plugins" "$R/usr/local/libexec"
+        # Folders that are there already keep their owner and mode.
+        for d in "$docroot/cgi/wasp" "$docroot/addon_plugins" "$R/usr/local/libexec"; do
+            [ -d "$d" ] || install -d -o root -g root -m 755 "$d"
+        done
         install -o root -g root -m 755 "$here/wasp" "$R/usr/local/libexec/wasp-whm.new"
         mv -f "$R/usr/local/libexec/wasp-whm.new" "$R/usr/local/libexec/wasp-whm"
         install -o root -g root -m 755 "$here/whm/wasp.cgi" "$docroot/cgi/wasp/wasp.cgi.new"

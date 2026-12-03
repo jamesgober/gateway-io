@@ -178,8 +178,10 @@ echo "unregister \$*" >> "$T/calls.log"
 rm -f "$R/var/cpanel/apps/\$1.conf"
 X
 chmod 755 "$R/usr/local/cpanel/bin/register_appconfig" "$R/usr/local/cpanel/bin/unregister_appconfig"
+mkdir -p "$R/usr/local/libexec" && chmod 711 "$R/usr/local/libexec"
 (cd "$PKG" && ./install.sh --whm)
 check "install.sh --whm exits 0" '[ $? = 0 ]'
+check "a folder that was there keeps its mode" '[ "$(stat -c %a "$R/usr/local/libexec")" = 711 ]'
 CGI="$R/usr/local/cpanel/whostmgr/docroot/cgi/wasp"
 BIN="$R/usr/local/libexec/wasp-whm"
 check "wasp-whm is root's, 755, outside the docroot" '[ "$(stat -c "%U %a" "$BIN")" = "root 755" ]'
