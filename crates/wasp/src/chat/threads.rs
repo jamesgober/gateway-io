@@ -422,7 +422,7 @@ impl Chat {
             if a == m.author
                 || !may_read(a)
                 || self.store.muted(id, a).unwrap_or(false)
-                || self.blocks_of(a).contains(&m.author)
+                || self.shuts_out(a, m.author)
             {
                 continue;
             }

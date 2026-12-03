@@ -498,6 +498,11 @@ select.alerts option { color: var(--text); background: var(--panel); }
 .invite-list li { display: flex; align-items: center; gap: 0.5rem; }
 .invite-list .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .invite-list button { padding: 0.25rem 0.6rem; font-size: 0.85rem; }
+.link-make { display: flex; flex-wrap: wrap; align-items: end; gap: 0.5rem; margin-bottom: 0.5rem; }
+.link-make label { display: grid; gap: 0.2rem; font-size: 0.85rem; }
+.link-new { display: flex; gap: 0.5rem; }
+.link-new input { flex: 1; min-width: 0; font-family: ui-monospace, monospace; font-size: 0.8rem; }
+.invite-list .link-about { white-space: normal; font-size: 0.85rem; }
 #invites li { flex-wrap: wrap; }
 #invites .label { flex-basis: 100%; }
 .profile h3 { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 1rem 0 0.4rem; }
@@ -513,6 +518,12 @@ select.alerts option { color: var(--text); background: var(--panel); }
 .text .shot img { display: block; max-width: 100%; max-height: 260px; border-radius: 8px; border: 1px solid var(--line); }
 .text a.file { display: inline-block; padding: 0.2em 0.6em; border: 1px solid var(--line); border-radius: 6px; text-decoration: none; overflow-wrap: anywhere; }
 
+/* Someone I muted: their message folded until asked. */
+.msg .unfold { padding: 0; background: none; border: 0; color: var(--muted); font: inherit; font-size: 0.85rem; font-style: italic; cursor: pointer; }
+.msg.hushed .reacts, .msg.hushed .replies-link { display: none; }
+@media (pointer: coarse) {
+  .msg .unfold, .link-make button, .link-make select, .link-new button, .link-new input { min-height: 44px; }
+}
 /* A picture, opened over the chat. */
 .viewer {
   width: 100vw; max-width: 100vw; height: var(--app-h, 100dvh); max-height: none; margin: 0;

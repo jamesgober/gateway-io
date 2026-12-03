@@ -13,13 +13,14 @@
 //! | `{"op":"read","conversation":..,"number":n}` | `{"op":"read",..}`, pushed to the other member when the marker moves |
 //! | `{"op":"mute","conversation":..,"on":true}` | `{"op":"muted","conversation":..,"on":true}` |
 //! | `{"op":"block","account":..,"on":true}` | `{"op":"blocked","account":..,"on":true}` |
+//! | `{"op":"hush","account":..,"on":true}` | `{"op":"hushed","account":..,"on":true}`: muted for the caller alone |
 //! | `{"op":"report",..}` | `{"op":"reported","account":..}` (see [`reports`]) |
 //! | `{"op":"typing",..}`, `{"op":"away",..}` | nothing (see [`presence`]) |
 //! | `{"op":"seen","accounts":[..]}` | `{"op":"seen","items":[{"account":..,"online":true}, {"account":..,"at":ms}]}` |
 //! | `{"op":"pin",..}`, `{"op":"pins",..}` | see [`pins`] |
 //!
 //! The first page of conversations also says who the caller blocked
-//! (`blocked`) and whether the caller is one of the site's admins
+//! (`blocked`) and muted (`hushed`), and whether the caller is one of the site's admins
 //! (`admin`), so a page can show the right buttons.
 //!
 //! Every open connection of each member gets `{"op":"message","message":..}`
@@ -32,6 +33,7 @@
 mod edit;
 pub mod files;
 pub mod group;
+mod links;
 mod mentions;
 pub mod pins;
 pub mod presence;
@@ -880,6 +882,8 @@ pub struct Chat {
     /// Who each account blocked, read from the store once and kept as
     /// blocks change here.
     blocks: Mutex<HashMap<u128, Arc<std::collections::HashSet<u128>>>>,
+    /// Who each account muted, kept the same way.
+    hushes: Mutex<HashMap<u128, Arc<std::collections::HashSet<u128>>>>,
     /// When each account's last filtered message went to the log.
     filter_logged: Mutex<HashMap<u128, u64>>,
     /// Reports are counted and changed one at a time, so the bounds hold.
@@ -1013,6 +1017,7 @@ impl Chat {
             realm_presence: Mutex::new(Bucket::full(settings.rooms.presence.saturating_mul(2))),
             site_words: settings.rooms.filter.iter().cloned().collect(),
             blocks: Mutex::new(HashMap::new()),
+            hushes: Mutex::new(HashMap::new()),
             filter_logged: Mutex::new(HashMap::new()),
             reporting: Mutex::new(()),
             typing: Mutex::new(HashMap::new()),
@@ -1118,17 +1123,30 @@ impl Chat {
 
     /// Who `account` blocked.
     fn blocks_of(&self, account: u128) -> Arc<std::collections::HashSet<u128>> {
-        if let Some(b) = lock(&self.blocks).get(&account) {
+        Self::cached(&self.blocks, account, || self.store.blocks_of(account))
+    }
+
+    /// Who `account` muted.
+    fn hushes_of(&self, account: u128) -> Arc<std::collections::HashSet<u128>> {
+        Self::cached(&self.hushes, account, || self.store.hushed_of(account))
+    }
+
+    /// Whether `account` hears nothing from `author`: blocked or muted.
+    fn shuts_out(&self, account: u128, author: u128) -> bool {
+        self.blocks_of(account).contains(&author) || self.hushes_of(account).contains(&author)
+    }
+
+    /// `account`'s set in `cache`, read with `read` the first time.
+    fn cached(
+        cache: &Mutex<HashMap<u128, Arc<std::collections::HashSet<u128>>>>,
+        account: u128,
+        read: impl FnOnce() -> Result<Vec<u128>, crate::content::StoreError>,
+    ) -> Arc<std::collections::HashSet<u128>> {
+        if let Some(b) = lock(cache).get(&account) {
             return Arc::clone(b);
         }
-        let read: std::collections::HashSet<u128> = self
-            .store
-            .blocks_of(account)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        let read = Arc::new(read);
-        let mut cache = lock(&self.blocks);
+        let read = Arc::new(read().unwrap_or_default().into_iter().collect());
+        let mut cache = lock(cache);
         if cache.len() >= BUDGETS {
             cache.clear();
         }
@@ -1403,6 +1421,7 @@ const POSTING: &[&str] = &[
     "invite",
     "create_room",
     "room_invite",
+    "room_link",
     "pin",
 ];
 
@@ -1444,6 +1463,7 @@ impl ChatConn {
             Some("read") => self.read(&v),
             Some("mute") => self.mute(&v),
             Some("block") => self.block(&v),
+            Some("hush") => self.hush(&v),
             Some("report") => self.report(&v),
             Some("typing") => self.typing(&v),
             Some("away") => self.away(&v),
@@ -1674,9 +1694,16 @@ impl ChatConn {
                     .map(|a| hex(*a))
                     .collect();
                 blocked.sort();
+                let mut hushed: Vec<String> = chat
+                    .hushes_of(self.account)
+                    .iter()
+                    .map(|a| hex(*a))
+                    .collect();
+                hushed.sort();
                 let o = o
                     .null("after")
                     .strs("blocked", blocked.iter().map(String::as_str))
+                    .strs("hushed", hushed.iter().map(String::as_str))
                     .raw("admin", if self.rank >= 2 { "true" } else { "false" });
                 if chat.may_post(self.account) {
                     o
@@ -2081,6 +2108,43 @@ impl ChatConn {
         lock(&self.chat.blocks).remove(&self.account);
         Ok(Obj::new()
             .str("op", "blocked")
+            .str("account", &hex(whom))
+            .raw("on", if on { "true" } else { "false" })
+            .end())
+    }
+
+    /// Mutes or unmutes someone for this account alone: their room
+    /// messages fold away on the page, and they raise no mention or alert.
+    /// Nothing tells them, and private messages still come.
+    fn hush(&self, v: &Value) -> Result<String, String> {
+        let (Some(whom), Some(on)) = (
+            account_of(v, "account"),
+            v.get("on").and_then(Value::as_bool),
+        ) else {
+            return Err(error(
+                "chat.bad_hush",
+                "`hush` needs an account and `on`.",
+                None,
+            ));
+        };
+        if whom == self.account {
+            return Err(error("chat.self", "You cannot mute yourself.", None));
+        }
+        let muted = self.chat.hushes_of(self.account);
+        if on && !muted.contains(&whom) && muted.len() >= 10_000 {
+            return Err(error(
+                "chat.hush_full",
+                "You have muted as many people as you can.",
+                None,
+            ));
+        }
+        self.chat
+            .store
+            .set_hushed(self.account, whom, on)
+            .map_err(|_| unavailable())?;
+        lock(&self.chat.hushes).remove(&self.account);
+        Ok(Obj::new()
+            .str("op", "hushed")
             .str("account", &hex(whom))
             .raw("on", if on { "true" } else { "false" })
             .end())
@@ -4343,6 +4407,156 @@ mod tests {
             2
         ));
         assert!(chat.mentions_summary(2).is_none(), "blocked");
+    }
+
+    #[test]
+    fn an_invite_link_lets_people_in_until_it_runs_out_or_is_taken_back() {
+        let chat = chat(room_settings());
+        let ann = member(&chat, 1);
+        let bob = member(&chat, 2);
+        let cat = member(&chat, 3);
+        let dan = member(&chat, 4);
+        let secret =
+            id_of(&ann.handle(r#"{"op":"create_room","name":"Secret","access":"private"}"#));
+        let make = |c: &ChatConn, extra: &str| {
+            c.handle(&format!(r#"{{"op":"room_link","room":"{secret}"{extra}}}"#))
+        };
+        let token = |made: &str| {
+            field(made, "token")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .expect("a token")
+        };
+        let join = |c: &ChatConn, t: &str| {
+            c.handle(&format!(
+                r#"{{"op":"join_link","room":"{secret}","token":"{t}"}}"#
+            ))
+        };
+        let enter = format!(r#"{{"op":"enter","room":"{secret}"}}"#);
+        assert_eq!(code(&make(&bob, "")), "chat.not_a_member", "not his");
+        assert_eq!(code(&make(&ann, r#","hours":0"#)), "chat.bad_link");
+        assert_eq!(code(&make(&ann, r#","hours":721"#)), "chat.bad_link");
+        assert_eq!(code(&make(&ann, r#","uses":1001"#)), "chat.bad_link");
+        // One use: Bob gets in, Cat does not.
+        let once = make(&ann, r#","hours":1,"uses":1"#);
+        assert_eq!(op(&once), "room_link", "{once}");
+        let once = token(&once);
+        assert_eq!(code(&bob.handle(&enter)), "chat.not_a_member");
+        let joined = join(&bob, &once);
+        assert_eq!(op(&joined), "link_joined", "{joined}");
+        assert!(joined.contains(r#""name":"Secret""#), "{joined}");
+        assert_eq!(op(&bob.handle(&enter)), "room");
+        assert_eq!(op(&join(&bob, &once)), "link_joined", "already in");
+        assert_eq!(code(&join(&cat, &once)), "chat.bad_link", "used up");
+        // The room keeps only the hash.
+        let kept = chat
+            .room(&secret.parse().expect("id"))
+            .expect("room")
+            .expect("kept");
+        assert!(kept.links.is_empty(), "a spent link goes");
+        // Any number of uses until taken back; a wrong token is refused.
+        let many = make(&ann, "");
+        let many_token = token(&many);
+        assert!(!kept.to_json().contains(&many_token));
+        let link_id = crate::json::parse(&many)
+            .ok()
+            .and_then(|v| v.get("link")?.get("id")?.as_str().map(str::to_owned))
+            .expect("link id");
+        assert_eq!(code(&join(&cat, &"0".repeat(32))), "chat.bad_link");
+        assert_eq!(code(&join(&cat, "short")), "chat.bad_link");
+        assert_eq!(op(&join(&cat, &many_token)), "link_joined");
+        let listed = ann.handle(&format!(r#"{{"op":"room_links","room":"{secret}"}}"#));
+        assert!(
+            listed.contains(&link_id) && listed.contains(r#""used":1"#),
+            "{listed}"
+        );
+        assert_eq!(
+            code(&cat.handle(&format!(r#"{{"op":"room_links","room":"{secret}"}}"#))),
+            "chat.not_allowed",
+            "only who keeps the room"
+        );
+        let back = ann.handle(&format!(
+            r#"{{"op":"room_unlink","room":"{secret}","link":"{link_id}"}}"#
+        ));
+        assert_eq!(op(&back), "room_unlink", "{back}");
+        assert_eq!(
+            code(&join(&dan, &many_token)),
+            "chat.bad_link",
+            "taken back"
+        );
+        // A banned person is refused even with a good link.
+        let fresh = token(&make(&ann, ""));
+        ann.handle(&format!(
+            r#"{{"op":"room_ban","room":"{secret}","account":"{:032x}"}}"#,
+            4
+        ));
+        assert_eq!(code(&join(&dan, &fresh)), "chat.banned");
+        // A room anyone may enter has no links.
+        let open = id_of(&ann.handle(r#"{"op":"create_room","name":"Open","access":"unlisted"}"#));
+        assert_eq!(
+            code(&ann.handle(&format!(r#"{{"op":"room_link","room":"{open}"}}"#))),
+            "chat.bad_room"
+        );
+        // At most twenty at once.
+        for _ in 1..links::LINKS_MAX {
+            assert_eq!(op(&make(&ann, "")), "room_link");
+        }
+        assert_eq!(code(&make(&ann, "")), "chat.full");
+    }
+
+    #[test]
+    fn a_muted_person_still_talks_but_their_mentions_stay_quiet() {
+        let chat = chat(room_settings());
+        let ed = editor(&chat, 1);
+        let bob = member(&chat, 2);
+        let lobby = id_of(&ed.handle(r#"{"op":"create_room","name":"Lobby"}"#));
+        for c in [&ed, &bob] {
+            c.handle(&format!(r#"{{"op":"enter","room":"{lobby}"}}"#));
+        }
+        let mute = |on: bool| {
+            bob.handle(&format!(
+                r#"{{"op":"hush","account":"{:032x}","on":{on}}}"#,
+                1
+            ))
+        };
+        let on = mute(true);
+        assert!(
+            on.contains(r#""op":"hushed""#) && on.contains(r#""on":true"#),
+            "{on}"
+        );
+        assert_eq!(op(&mute(true)), "hushed", "twice is once");
+        let first = bob.handle(r#"{"op":"conversations"}"#);
+        assert!(
+            first.contains(&format!(r#""hushed":["{:032x}"]"#, 1)),
+            "{first}"
+        );
+        let mention = format!(
+            r#"{{"op":"send","conversation":"{lobby}","body":[{{"text":"@Bob","marks":["mention"],"account":"{:032x}"}}]}}"#,
+            2
+        );
+        assert_eq!(op(&ed.handle(&mention)), "sent", "muting is not blocking");
+        assert!(chat.mentions_summary(2).is_none(), "muted, so not told");
+        // A DM still opens both ways: mute only quiets.
+        let dm = bob.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 1));
+        assert_eq!(op(&dm), "conversation", "{dm}");
+        assert_eq!(op(&mute(false)), "hushed");
+        assert_eq!(op(&ed.handle(&mention)), "sent");
+        assert!(chat.mentions_summary(2).is_some(), "unmuted, so told");
+        // Bad asks.
+        assert_eq!(
+            code(&bob.handle(&format!(
+                r#"{{"op":"hush","account":"{:032x}","on":true}}"#,
+                2
+            ))),
+            "chat.self"
+        );
+        assert_eq!(
+            code(&bob.handle(r#"{"op":"hush","account":"nope","on":true}"#)),
+            "chat.bad_hush"
+        );
+        assert_eq!(
+            code(&bob.handle(r#"{"op":"hush","account":"00000000000000000000000000000001"}"#)),
+            "chat.bad_hush"
+        );
     }
 
     #[test]
