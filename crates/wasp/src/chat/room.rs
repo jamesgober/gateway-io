@@ -160,7 +160,7 @@ impl Room {
         }
     }
 
-    fn muted(&self, account: u128, now: u64) -> Option<u64> {
+    pub(super) fn muted(&self, account: u128, now: u64) -> Option<u64> {
         self.mutes
             .iter()
             .find(|m| m.account == account && m.on(now))
@@ -444,7 +444,7 @@ fn not_allowed() -> String {
 }
 
 /// Whether `text` holds one of the words as a whole word, ignoring case.
-fn filtered(text: &str, site: &HashSet<String>, room: &[String]) -> bool {
+pub(super) fn filtered(text: &str, site: &HashSet<String>, room: &[String]) -> bool {
     if site.is_empty() && room.is_empty() {
         return false;
     }
@@ -544,7 +544,7 @@ impl super::Chat {
 
     /// The connections in room `id` other than `account`'s: what a push
     /// from it costs.
-    fn audience(&self, id: &ConvId, account: u128) -> u64 {
+    pub(super) fn audience(&self, id: &ConvId, account: u128) -> u64 {
         lock(&self.presence).get(id).map_or(0, |p| {
             p.iter()
                 .filter(|(a, _)| **a != account)
@@ -570,7 +570,7 @@ impl super::Chat {
     }
 
     /// Takes `n` message deliveries from the realm's room budget.
-    fn realm_take(&self, n: u64) -> bool {
+    pub(super) fn realm_take(&self, n: u64) -> bool {
         Self::take_realm(&self.realm_fanout, self.settings.rooms.fanout, n)
     }
 
@@ -583,7 +583,7 @@ impl super::Chat {
     /// to anyone who blocked `from`. A `notice` goes only while the realm's
     /// presence budget lasts, and is dropped, never queued, past it; a
     /// message was charged before. The connections reached.
-    fn push_room(
+    pub(super) fn push_room(
         &self,
         id: &ConvId,
         text: &str,
@@ -713,7 +713,7 @@ impl super::Chat {
 
     /// Whether a filtered message of `account` goes to the log: one a
     /// minute at most.
-    fn log_filtered(&self, account: u128, now: u64) -> bool {
+    pub(super) fn log_filtered(&self, account: u128, now: u64) -> bool {
         let mut logged = lock(&self.filter_logged);
         if logged.len() >= SLOW_NOTES {
             logged.retain(|_, at| now.saturating_sub(*at) < MINUTE_MS);
@@ -797,7 +797,7 @@ impl ChatConn {
 
     /// Whether this caller moderates `r`: its owner, one of its moderators,
     /// or a site admin in a room that is not private.
-    fn moderates(&self, r: &Room) -> bool {
+    pub(super) fn moderates(&self, r: &Room) -> bool {
         r.owner == self.account
             || r.moderators.contains(&self.account)
             || (self.rank >= 2 && r.access != RoomAccess::Private)
@@ -815,7 +815,7 @@ impl ChatConn {
     }
 
     /// Whether this connection is in room `id`.
-    fn present(&self, id: &ConvId) -> bool {
+    pub(super) fn present(&self, id: &ConvId) -> bool {
         lock(&self.chat.presence)
             .get(id)
             .and_then(|r| r.get(&self.account))
@@ -1235,6 +1235,8 @@ impl ChatConn {
             author: self.account,
             at_ms: now,
             body,
+            edited_ms: 0,
+            deleted_by: None,
         };
         if r.persistent {
             let _quota = lock(stripe(&chat.account_locks, self.account as u64));

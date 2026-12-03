@@ -555,6 +555,8 @@ max_conversations = 500  # conversations one account may start
 max_messages = 100000  # messages one account may keep sent; 0 for no cap
 rate = 5               # sends a second, per account
 fanout = 2000          # deliveries a second, per account
+edit_minutes = 15      # how long its author may edit a message; 0 for never
+delete_minutes = 0     # how long its author may delete one; 0 for any time
 
 [chat.group]
 max_members = 200
@@ -585,13 +587,17 @@ Every frame is one JSON object with an `op`. Account and conversation ids are 32
 | `{"op":"open","with":"<account>"}` | `{"op":"conversation","id":..,"members":[..]}`; two accounts have one conversation, so opening it again gives the same id. It shows in the other's list once it has a message |
 | `{"op":"history","conversation":..,"before":n,"limit":n}` | `{"op":"history","conversation":..,"messages":[..],"more":n}`, oldest first; `before` and `limit` are optional, and `more` is the `before` for the next page back, or `null` |
 | `{"op":"send","conversation":..,"body":[..],"nonce":".."}` | `{"op":"sent","nonce":..,"conversation":..,"number":n}` |
+| `{"op":"edit","conversation":..,"number":n,"body":[..],"nonce":".."}` | `{"op":"saved","conversation":..,"number":n,"nonce":..}` |
+| `{"op":"delete","conversation":..,"number":n}` | `{"op":"removed","conversation":..,"number":n}` |
 | `{"op":"read","conversation":..,"number":n}` | `{"op":"read","conversation":..,"member":..,"number":n}`, with the marker as it stands (it never goes back) |
 | `{"op":"mute","conversation":..,"on":true}` | `{"op":"muted","conversation":..,"on":true}` |
 | `{"op":"block","account":..,"on":true}` | `{"op":"blocked","account":..,"on":true}` |
 | `{"op":"names","accounts":[..]}` | `{"op":"names","items":[{"account":..,"name":..}]}`: the names accounts show others (the one they signed up with, else the part of the email before `@`), up to 100 at a time; an account it does not know is left out |
 | `{"op":"profile","account":".."}` | `{"op":"profile","account":..,"name":..,"fields":[{"name":..,"label":..,"type":..,"value":..}]}`: a member's card, with only the [profile fields](#profiles) that have a value and that others may see (your own card has them all); `chat.no_account` for anyone others can't write to |
 
-A message is `{"conversation","number","author","at","body"}`: messages are numbered from 1 in each conversation and `at` is milliseconds since 1970. Every open connection of each member gets `{"op":"message","message":..}` when one is sent. The other member gets `{"op":"read",..}` when your read marker moves, but not across a block. A member who muted a conversation gets no pushes from it, but its history is the same. A connection that stops reading its pushes misses them: it is closed with 1013 at once, with the close handshake, and catches up when it connects again.
+A message is `{"conversation","number","author","at","body"}`: messages are numbered from 1 in each conversation and `at` is milliseconds since 1970. An edited message also has `edited`, when it was last edited, and a deleted one has `deleted` (`"author"` or `"moderator"`) and an empty body: it keeps its number and its place, and its text is gone from the database. Every open connection of each member gets `{"op":"message","message":..}` when one is sent, `{"op":"edited","message":..}` when one is edited, and `{"op":"deleted","conversation":..,"number":n,"by":"author"}` (or `"moderator"`) when one is deleted.
+
+Only its author edits a message, within `chat.edit_minutes` of sending it, under the same rules as a send: the same marks and length, a room's mutes and words, and no edit across a block. Its author may delete it within `chat.delete_minutes` (any time by default). In a room its owner and moderators delete any message, and so does a site admin in a room that is not private; in a group, its owner and moderators. Every one of those deletes is an audit line, `chat.message_deleted`, with who did it, whose message it was, and where. An ephemeral room keeps nothing to change (`chat.not_kept`). Too late is `chat.too_late`, someone else's message `chat.not_yours`, and with `edit_minutes = 0` every edit is `chat.no_edits`. An edit or a delete costs a send from the budgets below. The other member gets `{"op":"read",..}` when your read marker moves, but not across a block. A member who muted a conversation gets no pushes from it, but its history is the same. A connection that stops reading its pushes misses them: it is closed with 1013 at once, with the close handshake, and catches up when it connects again.
 
 A body is a list of spans, never HTML: `{"text":"hello","marks":["bold"]}`, with `href` for a link. Members may use `bold`, `italic` and `link` (an `http(s)://` address or one on the site, never with a backslash). Editors and admins may also use `code`, `pre`, `quote` and `strike`. A body holds at most 64 spans and `chat.max_length` characters, and no control characters but newlines. The page puts every span on the screen as text.
 
@@ -727,6 +733,8 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `chat.rate` | 5 | sends a second for one account, across its connections; `0` for no budget |
 | `chat.burst` | four times `chat.rate` | the most sends at once after a quiet spell |
 | `chat.fanout` | 2000 | deliveries a second for one account (a message costs one per other member); `0` for no budget |
+| `chat.edit_minutes` | 15 | how long after sending its author may edit a message; `0` for never, at most 10080 (a week) |
+| `chat.delete_minutes` | 0 | how long after sending its author may delete a message; `0` for any time. Moderators delete any time |
 | `chat.group.max_members` | 200 | the most members and open invites a group may have (2 to 1,000) |
 | `chat.group.invite_days` | 14 | how long an invite lasts, in days |
 | `chat.role.<role>.groups` | true | whether the role may start groups |

@@ -180,9 +180,119 @@
     head.append(who, when);
     const body = document.createElement('div');
     body.className = 'text';
-    (m.body || []).forEach((s) => body.appendChild(span(s)));
     li.append(head, body);
+    fill(li, m);
     return li;
+  }
+
+  // A message's text, its edited mark, or what stands in its place once
+  // it's deleted. Kept on the element for an edit.
+  function fill(li, m) {
+    const body = li.querySelector('.text');
+    body.textContent = '';
+    li.body = m.body || [];
+    li.classList.toggle('gone', !!m.deleted);
+    if (m.deleted) {
+      body.textContent = m.deleted === 'moderator' ? 'Removed by a moderator' : 'Message deleted';
+      return;
+    }
+    li.body.forEach((s) => body.appendChild(span(s)));
+    if (m.edited) {
+      const mark = document.createElement('span');
+      mark.className = 'edited';
+      mark.textContent = ' (edited)';
+      mark.title = 'Edited ' + stamp(m.edited);
+      body.appendChild(mark);
+    }
+  }
+
+  // The spans back as they'd be typed, for the edit box.
+  function typed(body) {
+    return body.map((s) => {
+      const marks = s.marks || [];
+      if (marks.includes('link') && s.href) return s.href;
+      let t = s.text;
+      if (marks.includes('italic')) t = '_' + t + '_';
+      if (marks.includes('bold')) t = '**' + t + '**';
+      return t;
+    }).join('');
+  }
+
+  // Changing a message: its author edits or deletes it, a room's
+  // moderators delete any. The server says no when it's too late.
+  const mayDelete = (li) => li.dataset.author === me || !!(rooms.get(view) || {}).moderates;
+  function actions(li) {
+    let acts = li.querySelector('.acts');
+    if (acts) acts.remove();
+    if (!li.dataset.number || li.classList.contains('gone') || li.classList.contains('editing')) return;
+    const mine = li.dataset.author === me;
+    if (!mine && !mayDelete(li)) return;
+    acts = document.createElement('div');
+    acts.className = 'acts';
+    const button = (label, act) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      b.addEventListener('click', (e) => { e.stopPropagation(); act(); });
+      acts.appendChild(b);
+    };
+    if (mine) button('Edit', () => startEdit(li));
+    button('Delete', () => {
+      if (!window.confirm(mine ? 'Delete your message?' : 'Remove this message for everyone?')) return;
+      counter += 1;
+      send({ op: 'delete', conversation: view, number: Number(li.dataset.number), nonce: 'x' + counter });
+    });
+    li.appendChild(acts);
+  }
+  function startEdit(li) {
+    if (li.classList.contains('editing')) return;
+    li.classList.add('editing');
+    const acts = li.querySelector('.acts');
+    if (acts) acts.remove();
+    const body = li.querySelector('.text');
+    body.hidden = true;
+    const box = document.createElement('form');
+    box.className = 'edit';
+    const area = document.createElement('textarea');
+    area.rows = 2;
+    area.maxLength = 4000;
+    area.value = typed(li.body || []);
+    area.setAttribute('aria-label', 'Edit your message');
+    const save = document.createElement('button');
+    save.type = 'submit';
+    save.textContent = 'Save';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'quiet';
+    cancel.textContent = 'Cancel';
+    const done = () => { box.remove(); body.hidden = false; li.classList.remove('editing'); actions(li); };
+    cancel.addEventListener('click', done);
+    area.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); done(); }
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !touch) { e.preventDefault(); box.requestSubmit(); }
+    });
+    box.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const t = area.value.replace(/\s+$/, '');
+      if (!t.trim()) return;
+      if (t === typed(li.body || [])) { done(); return; }
+      counter += 1;
+      const nonce = 'e' + counter;
+      editing.set(nonce, done);
+      send({ op: 'edit', conversation: view, number: Number(li.dataset.number), body: spansOf(t), nonce });
+    });
+    box.append(area, save, cancel);
+    li.appendChild(box);
+    area.focus();
+    area.setSelectionRange(area.value.length, area.value.length);
+  }
+  const editing = new Map(); // nonce -> closes its edit box
+  function changed(m) {
+    if (m.conversation !== view) return;
+    const li = shown.get(m.number);
+    if (!li) return;
+    fill(li, m);
+    actions(li);
   }
 
   // A message follows the one before it under the same name when the same
@@ -225,7 +335,14 @@
   layout(saved, false);
   // In classic the time shows on hover, or on a tap on a phone.
   list.addEventListener('click', (e) => {
-    if (!root.classList.contains('classic') || e.target.closest('a, button')) return;
+    if (e.target.closest('a, button, form')) return;
+    const tapped = e.target.closest('.msg');
+    if (touch && tapped) {
+      const was = tapped.classList.contains('show-acts');
+      list.querySelectorAll('.show-acts').forEach((x) => x.classList.remove('show-acts'));
+      if (!was) tapped.classList.add('show-acts');
+    }
+    if (!root.classList.contains('classic')) return;
     if (window.getSelection && String(window.getSelection())) return;
     const li = e.target.closest('.msg');
     if (!li) return;
@@ -246,6 +363,7 @@
       if (m.conversation !== view || shown.has(m.number)) continue;
       const li = item(m);
       shown.set(m.number, li);
+      actions(li);
       const after = [...list.children].find((x) => !x.dataset.number || Number(x.dataset.number) > m.number);
       list.insertBefore(li, after || null);
       if (!first || Number(first.dataset.number) > m.number) first = li;
@@ -517,8 +635,11 @@
     r.entered = true;
     r.access = f.access || 'public';
     r.keeps = f.owner === me || (Array.isArray(f.moderators) && f.moderators.includes(me));
+    // The server shows a room's words only to whoever moderates it.
+    r.moderates = Array.isArray(f.words);
     r.list = Array.isArray(f.list) ? f.list : null;
     rooms.set(f.id, r);
+    if (f.id === view) shown.forEach((li) => actions(li));
     if (r.list) want(r.list);
     invites.delete(f.id);
     drawInvites();
@@ -787,6 +908,7 @@
     p.li.dataset.number = number;
     delete p.li.dataset.nonce;
     shown.set(number, p.li);
+    actions(p.li);
   }
 
   form.addEventListener('submit', (e) => {
@@ -1062,7 +1184,7 @@
           room = f.id;
           const old = new Map(rooms);
           rooms.clear();
-          rooms.set(room, { name: LOBBY, topic: f.topic || '', unread: (old.get(room) || {}).unread || 0, entered: true });
+          rooms.set(room, { name: LOBBY, topic: f.topic || '', unread: (old.get(room) || {}).unread || 0, entered: true, moderates: Array.isArray(f.words) });
           for (const [id, r] of old) if (id !== room) rooms.set(id, r);
           for (const id of savedRooms()) if (!rooms.has(id)) rooms.set(id, { name: 'room', topic: '', unread: 0, entered: false });
           for (const [id, r] of rooms) if (id !== room && !r.entered) send({ op: 'enter', room: id });
@@ -1146,6 +1268,26 @@
       case 'sent':
         confirmed(f.nonce, f.number);
         break;
+      case 'edited':
+        if (f.message) changed(f.message);
+        break;
+      case 'deleted': {
+        const li = f.conversation === view && shown.get(f.number);
+        if (li) {
+          const box = li.querySelector('form.edit');
+          if (box) { box.remove(); li.querySelector('.text').hidden = false; li.classList.remove('editing'); }
+          changed({ conversation: f.conversation, number: f.number, deleted: f.by || 'author' });
+        }
+        break;
+      }
+      case 'saved': {
+        const close = editing.get(f.nonce);
+        editing.delete(f.nonce);
+        if (close) close();
+        break;
+      }
+      case 'removed':
+        break;
       case 'who': {
         if (!rooms.has(f.room)) break;
         const set = new Set(f.items || []);
@@ -1192,6 +1334,13 @@
         rename();
         break;
       case 'error':
+        if (f.nonce && (editing.has(f.nonce) || /^x\d+$/.test(f.nonce))) {
+          // An edit or a delete the server turned down: the box stays open.
+          editing.delete(f.nonce);
+          say(f.message || 'That message can’t be changed', 'wait');
+          setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
+          break;
+        }
         if (invitePanel.open || (card.open && !cardInviteButton.hidden && f.code !== 'chat.no_account')) {
           if (invitePanel.open) {
             panelError.textContent = f.message || 'That did not work.';
