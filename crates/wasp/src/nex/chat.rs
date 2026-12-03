@@ -12,10 +12,6 @@ use crate::blob::BlobId;
 use crate::chat::store::{ChatFile, ChatStore, Conversation, Report, Thread, Usage};
 use crate::chat::{ConvId, Group, Message, Room};
 
-/// How often [`NexChat::entry`] reads a route with nothing behind it
-/// again: a few yields, then a few 1 ms waits, while a commit is applied.
-const ENTRY_TRIES: u32 = 24;
-
 const CONV_KIND: &str = "chat_conv";
 const MEMBER_KIND: &str = "chat_member";
 /// One message per entity (`/c/<id>/m/<number>`), before G-134; read only
@@ -473,30 +469,22 @@ impl NexChat {
         self.db.db().content()
     }
 
-    /// The published entry at `path`, when there is one.
-    ///
-    /// [`upsert`](Self::upsert) replaces a record with a new entity in one
-    /// commit, and while that commit is applied the route can still point
-    /// at the old entity, already gone. A route with nothing behind it is
-    /// read again, briefly, so a conversation in use never seems not to
-    /// exist; a path with no route answers at once.
+    /// The published entry at `path`, when there is one: the route and
+    /// its entity read at one snapshot, so a record that
+    /// [`upsert`](Self::upsert) replaces (a delete and a put in one commit)
+    /// is seen whole, as it was or as it is.
     fn entry(&self, path: &str) -> Result<Option<(nex_db::EntityId, nex_db::Entry)>, StoreError> {
-        let content = self.content();
-        for attempt in 0..ENTRY_TRIES {
-            let Some(route) = content.resolve(&self.site, path).map_err(nex)? else {
-                return Ok(None);
-            };
-            let rid = route.entity();
-            if let Some(e) = content.get(rid).map_err(nex)? {
-                return Ok(Some((rid, e)));
-            }
-            if attempt < 8 {
-                std::thread::yield_now();
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        }
-        Ok(None)
+        self.db
+            .db()
+            .read(|r| {
+                let content = r.content();
+                let Some(route) = content.resolve(&self.site, path)? else {
+                    return Ok(None);
+                };
+                let rid = route.entity();
+                Ok(content.get(rid)?.map(|e| (rid, e)))
+            })
+            .map_err(nex)
     }
 
     fn text(entry: &nex_db::Entry, name: &str) -> String {
