@@ -46,7 +46,7 @@ HTTPS served by wasp itself is the `tls` feature, in the default build. It uses 
 cargo run -p wasp
 ```
 
-It reads `wasp.conf` from the working directory (or the file named by `WASP_CONFIG`) and listens on `127.0.0.1:8080` by default. Run as root or administrator, it reads only the file `WASP_CONFIG` names: a working directory is easy for someone else to plant a file in. With no file found it starts on the defaults and says so in a warning. Ctrl+C (or SIGTERM) closes the door first, drains, then stops the core and the kernel.
+It reads `wasp.conf` from the working directory (or the file named by `WASP_CONFIG`) and listens on `127.0.0.1:8080` by default. Run as root or administrator, it reads only the file `WASP_CONFIG` names: a working directory is easy for someone else to plant a file in. With no file found it starts on the defaults and says so in a warning. Ctrl+C (or SIGTERM) closes the door first, drains, then stops the core and the kernel. Last, it closes the database, which writes a checkpoint so the next start has nothing to replay, and says `wasp: the database closed cleanly` on standard error. A process killed outright (SIGKILL, a crash) skips that step; the next start replays the database's log.
 
 To sign in, name a boot account and give its password in the environment (never in the configuration):
 

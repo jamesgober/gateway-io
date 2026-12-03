@@ -1,0 +1,14 @@
+{% extends "base" %}
+{% block content %}
+<article>
+<h1>{{ page.title }}</h1>
+{% if page.form.error %}<p class="error" role="alert">{{ page.form.error }}</p>{% endif %}
+{% if page.form.action %}<form class="stack" method="post" action="{{ page.form.action }}">
+<input type="hidden" name="csrf_token" value="{{ page.form.csrf }}">
+<input type="hidden" name="token" value="{{ page.form.ticket }}">
+<label>New password <input type="password" name="password" autocomplete="new-password" required></label>
+<button type="submit">Save the new password</button>
+</form>
+<p class="muted">Every place you're signed in will be signed out.</p>{% endif %}
+</article>
+{% endblock %}

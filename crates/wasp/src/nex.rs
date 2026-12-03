@@ -312,6 +312,28 @@ impl NexDb {
         Ok(db)
     }
 
+    /// Closes the database once this is its last handle, waiting at most
+    /// `wait` for the others to be let go: the close writes a checkpoint, so
+    /// the next start replays nothing and every realm's records are on
+    /// disk. `Err` with the number of handles still held when they were not
+    /// let go in time (the database then closes when the process ends,
+    /// without that checkpoint).
+    pub fn close(self, wait: Duration) -> Result<(), usize> {
+        let until = std::time::Instant::now() + wait;
+        loop {
+            // Only this handle: nothing else can clone it now.
+            let others = Arc::strong_count(&self.db) - 1;
+            if others == 0 {
+                drop(self);
+                return Ok(());
+            }
+            if std::time::Instant::now() >= until {
+                return Err(others);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// The database, for this adapter only: nothing outside it names nex-db.
     fn db(&self) -> &nex_db::Database {
         &self.db

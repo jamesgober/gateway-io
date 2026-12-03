@@ -61,7 +61,12 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("codes", include_str!("../admin/pages/codes.html")),
     ("code", include_str!("../admin/pages/code.html")),
     ("accounts", include_str!("../admin/pages/accounts.html")),
+    ("reset", include_str!("../admin/pages/reset.html")),
 ];
+
+/// Site pages the admin theme stands in for when a site theme has none:
+/// the set-password page, there whenever the site has mail.
+const ADMIN_FALLBACK: &[&str] = &["reset"];
 
 /// The built-in admin theme's error page (`errors/error.html`).
 const ADMIN_ERRORS: &[(&str, &str)] = &[("error", include_str!("../admin/errors/error.html"))];
@@ -1081,7 +1086,15 @@ impl web_net::Render for SiteRender {
                 .filter(|t| t.0 & ADMIN_TEMPLATE == 0)
                 .map(|t| web_net::TemplateId(t.0 | ADMIN_TEMPLATE)),
             None => web_net::Render::template(&self.site.pages, name)
-                .filter(|t| t.0 & ADMIN_TEMPLATE == 0),
+                .filter(|t| t.0 & ADMIN_TEMPLATE == 0)
+                .or_else(|| {
+                    ADMIN_FALLBACK
+                        .contains(&name)
+                        .then(|| web_net::Render::template(&self.admin.pages, name))
+                        .flatten()
+                        .filter(|t| t.0 & ADMIN_TEMPLATE == 0)
+                        .map(|t| web_net::TemplateId(t.0 | ADMIN_TEMPLATE))
+                }),
         }
     }
 

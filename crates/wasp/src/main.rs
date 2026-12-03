@@ -186,7 +186,8 @@ fn main() -> ExitCode {
     // PHASES 1 to 3: the core, its services and profiles, the site.
     wasp::events::connect(boot.foundation());
     let data = boot.foundation().paths().data().to_path_buf();
-    let wiring = match wasp::wire_in(&boot.foundation().config(), &data) {
+    #[cfg_attr(not(feature = "store-nex"), allow(unused_mut))]
+    let mut wiring = match wasp::wire_in(&boot.foundation().config(), &data) {
         Ok(wiring) => wiring,
         Err(reason) => {
             log::error!(
@@ -205,6 +206,10 @@ fn main() -> ExitCode {
             notice = notice.as_str()
         );
     }
+    // Kept to close the database after the stop, once everything else let
+    // go of it.
+    #[cfg(feature = "store-nex")]
+    let nex = wiring.nex.take();
     if let Err(error) = boot.start(CoreSubsystem::new(wiring.core.clone())) {
         return failed(boot.foundation(), &error);
     }
@@ -222,7 +227,7 @@ fn main() -> ExitCode {
         return failed(boot.foundation(), &error);
     }
 
-    watch_providers(boot.foundation(), wiring.core.clone());
+    watch_providers(boot.foundation(), &wiring.core);
 
     // Backups start before the door, so they stop after it: the last one
     // is made when nothing more is written.
@@ -263,7 +268,24 @@ fn main() -> ExitCode {
     };
     // Parked until a stop signal; then the shutdown order runs in reverse of
     // the start order: gateway, core, members, kernel.
-    system.run()
+    let code = system.run();
+    #[cfg(feature = "store-nex")]
+    if let Some(nex) = nex {
+        close_database(nex);
+    }
+    code
+}
+
+/// Closes the database after the stop: its checkpoint means the next start
+/// replays nothing. Said on standard error, since the log has stopped.
+#[cfg(feature = "store-nex")]
+fn close_database(nex: wasp::nex::NexDb) {
+    match nex.close(std::time::Duration::from_secs(5)) {
+        Ok(()) => eprintln!("wasp: the database closed cleanly"),
+        Err(held) => eprintln!(
+            "wasp: the database did not close: {held} handle(s) still held after the stop; the next start replays its log"
+        ),
+    }
 }
 
 /// The exit code when the configuration names something that cannot be
@@ -366,8 +388,11 @@ fn say_how_to_fix_a_folder(error: &wasp_core::suite::Error) {
 /// after a restart.
 fn watch_providers(
     foundation: &wasp_core::suite::Foundation,
-    core: std::sync::Arc<wasp_core::Core>,
+    core: &std::sync::Arc<wasp_core::Core>,
 ) {
+    // Weak: the core (and the database it holds) closes at the stop, and
+    // this thread ends with it.
+    let core = std::sync::Arc::downgrade(core);
     let f = foundation.clone();
     let _ = std::thread::Builder::new()
         .name("wasp-providers".into())
@@ -375,6 +400,9 @@ fn watch_providers(
             let mut down: Vec<String> = Vec::new();
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(5));
+                let Some(core) = core.upgrade() else {
+                    return;
+                };
                 for p in core.providers() {
                     let name = p.name().to_owned();
                     let was_down = down.contains(&name);
