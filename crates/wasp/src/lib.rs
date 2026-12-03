@@ -77,11 +77,9 @@ pub const COMMIT: &str = env!("WASP_COMMIT");
 /// `(no commit named)`.
 #[must_use]
 pub fn version_line() -> String {
-    let commit = if COMMIT.is_empty() {
-        "no commit named"
-    } else {
-        COMMIT
-    };
+    let commit = Some(COMMIT)
+        .filter(|c| !c.is_empty())
+        .unwrap_or("no commit named");
     format!("wasp {} ({commit})", env!("CARGO_PKG_VERSION"))
 }
 
