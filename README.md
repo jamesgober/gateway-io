@@ -280,7 +280,7 @@ To make an app, put its manifest head in `apps/<name>/app` (`name`, `version`, `
 deploy/app-bundle.sh ./wasp wchat maker.key dist
 ```
 
-Keep the key file to yourself: whoever holds it can make bundles every site that trusts it will install. App bundles are a cargo feature, `apps`. Their signatures come from AWS-LC for now, so the static musl build leaves them out.
+Keep the key file to yourself: whoever holds it can make bundles every site that trusts it will install. App bundles are a cargo feature, `apps`. Their signatures are pure Rust, so the static musl build has them: `--no-default-features --features store-nex,mfa,apps`.
 
 ## Edit content
 
