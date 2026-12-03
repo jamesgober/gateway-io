@@ -120,6 +120,7 @@ check "app folder private" '[ "$(stat -c %a "$APPDIR")" = 700 ] && [ "$(stat -c 
 check "wasp.conf 600 $ACCT" '[ "$(stat -c "%a %U" "$APPDIR/wasp.conf")" = "600 $ACCT" ]'
 check "admin account made" '[ -d "$APPDIR/data/nex" ] && [ "$(stat -c %U "$APPDIR/data/nex")" = $ACCT ]'
 check "wasp.conf has the hosts" 'grep -q "^hosts = \[\"a.test\", \"b.a.test\"\]" "$APPDIR/wasp.conf"'
+check "audit: installed, the account's, 600" 'grep -q "\"action\":\"wasp_installed\"" "$APPDIR/data/audit.log" && [ "$(stat -c "%U %a" "$APPDIR/data/audit.log")" = "$ACCT 600" ]'
 check "challenge file removed" '[ -z "$(ls "$R/docroot/.well-known/acme-challenge")" ]'
 echo "== cPanel: again"
 "${cp[@]}" install --account $ACCT --domain a.test --domain b.a.test --admin admin@a.test --dir wasp-inst-test --yes | grep -v "^already"; want 0 "${PIPESTATUS[0]}"
@@ -135,6 +136,7 @@ check "nginx include a.test gone" '[ ! -e "$R/etc/nginx/conf.d/users/$ACCT/a.tes
 check "hand-written include back" '[ "$(cat "$R/etc/nginx/conf.d/users/$ACCT/b.a.test/wasp-ws.conf")" = "$ORIG" ]'
 check "acl gone" '! grep -q "^$APPDIR " "$S/acl.txt"'
 check "data kept" '[ -d "$APPDIR/data/nex" ]'
+check "audit: uninstalled" 'grep -q "\"action\":\"wasp_uninstalled\"" "$APPDIR/data/audit.log"'
 check "marked undone" '[ -f "$M/uninstalled.txt" ]'
 check "apache rebuilt, nginx reloaded" '[ "$(grep -c "^restartsrv_httpd" "$S/calls.log")" -ge 2 ] && [ "$(grep -c "^ea-nginx reload" "$S/calls.log")" -ge 2 ]'
 echo "== cPanel: uninstall again"
@@ -187,6 +189,8 @@ check "unit written" 'grep -q "^ExecStart=/opt/wasp/wasp" "$R/etc/systemd/system
 check "serving" '[ "$(curl -s -o /dev/null -w "%{http_code}" -H "Host: a.test" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" http://127.0.0.1:$PORT/ready)" = 200 ]'
 check "admin socket open" '[ -S "$R/run/wasp/admin.sock" ]'
 check "password while running" 'echo "$PW-2nd" | runuser -u wasp -- env WASP_CONFIG="$R/etc/wasp/wasp.conf" WASP_DATA_DIR="$R/var/lib/wasp" "$R/opt/wasp/wasp" password admin@a.test >/dev/null 2>&1'
+check "audit kept at log level warn" 'sleep 1; grep -q "^level = \"warn\"" "$R/etc/wasp/wasp.conf" && grep -q "\"by\":\"admin socket\",\"action\":\"password_reset_by_operator\"" "$R/var/lib/wasp/audit.log"'
+check "audit file wasp's, 600" '[ "$(stat -c "%U %a" "$R/var/lib/wasp/audit.log")" = "wasp 600" ]'
 check "sign-in page" '[ "$(curl -s -o /dev/null -w "%{http_code}" -H "Host: a.test" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" http://127.0.0.1:$PORT/sign-in)" != 403 ]'
 echo "== systemd: again"
 "${sd[@]}" install --domain a.test --admin admin@a.test --listen 127.0.0.1:$PORT --yes; want 0 $?
@@ -194,6 +198,7 @@ echo "== systemd: upgrade (finds the service by itself)"
 cp "$TARBALL" "$TARBALL.sha256" "$T/"
 ( cd "$T" && WASP_INSTALL_ROOT="$R" PATH="$S:$PATH" "$R/opt/wasp/wasp" upgrade "$T/$(basename "$TARBALL")" --dir "$R/opt/wasp" ); want 0 $?
 check "previous kept, root's" '[ "$(stat -c %U "$R/opt/wasp/previous/wasp")" = root ]'
+check "audit: upgraded" 'grep -q "\"action\":\"wasp_upgraded\"" "$R/var/lib/wasp/audit.log"'
 check "serving after upgrade" '[ "$(curl -s -o /dev/null -w "%{http_code}" -H "Host: a.test" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" http://127.0.0.1:$PORT/ready)" = 200 ]'
 echo "== systemd: as root, the site refuses"
 ( cd "$R/opt/wasp" && WASP_CONFIG="$R/etc/wasp/wasp.conf" ./wasp 2>&1 | tail -1 )

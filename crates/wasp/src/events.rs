@@ -60,6 +60,8 @@ pub fn connect(foundation: &Foundation) {
         return;
     }
     let f = foundation.clone();
+    #[cfg(feature = "store-nex")]
+    let audit_file = foundation.paths().data().join(AUDIT_FILE);
     let _ = std::thread::Builder::new()
         .name("wasp-events".into())
         .spawn(move || {
@@ -123,6 +125,18 @@ pub fn connect(foundation: &Foundation) {
                         account,
                         detail,
                     } => {
+                        // Kept whatever the log's level: the audit file is
+                        // the record, the log line a copy for whoever reads
+                        // the log.
+                        if let Err(why) = append_audit(&audit_file, &by, action, &account, &detail)
+                        {
+                            log::warn!(
+                                f.log(),
+                                "audit line not kept",
+                                action = action,
+                                reason = why.as_str()
+                            );
+                        }
                         if detail.is_empty() {
                             log::info!(
                                 f.log(),
@@ -154,7 +168,54 @@ pub fn warn(message: String) {
     push(Line::Warn(message));
 }
 
-/// An account action, in the log as an `audit` line: who did it (an
+/// The audit file in the data folder: one JSON line per action, kept
+/// whatever the log's level.
+#[cfg(feature = "store-nex")]
+pub const AUDIT_FILE: &str = "audit.log";
+
+/// Adds one line to the audit file at `path` (made owner-only):
+/// `{"at":..,"by":..,"action":..,"account":..,"detail":..}`, `at` in
+/// seconds since 1970. For the commands that change a stopped site and
+/// for the installer; the running site writes its own through [`audit`].
+///
+/// # Errors
+///
+/// When the file can't be opened or written.
+#[cfg(feature = "store-nex")]
+pub fn append_audit(
+    path: &std::path::Path,
+    by: &str,
+    action: &str,
+    account: &str,
+    detail: &str,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut line = crate::api::Obj::new()
+        .num("at", at)
+        .str("by", by)
+        .str("action", action)
+        .str("account", account);
+    if !detail.is_empty() {
+        line = line.str("detail", detail);
+    }
+    let mut line = line.end();
+    line.push('\n');
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// An account action, in the audit file (see [`AUDIT_FILE`]) and in the
+/// log as an `audit` line: who did it (an
 /// email), what (`password_changed`, `signed_out_everywhere`,
 /// `two_step_on`, `two_step_off`, `recovery_codes_made`,
 /// `recovery_code_used`, `devices_forgotten`, `account_disabled`,
@@ -168,12 +229,16 @@ pub fn audit(by: &str, action: &'static str, account: &str) {
 /// [`audit`], with what it was done to (an API key's id and label).
 #[cfg(feature = "store-nex")]
 pub fn audit_with(by: &str, action: &'static str, account: &str, detail: &str) {
-    push(Line::Audit {
-        by: by.to_owned(),
-        action,
-        account: account.to_owned(),
-        detail: detail.to_owned(),
-    });
+    // Waits for room rather than dropping it: an audit line is a record,
+    // and they are few.
+    if let Some(tx) = QUEUE_TX.get() {
+        let _ = tx.send(Line::Audit {
+            by: by.to_owned(),
+            action,
+            account: account.to_owned(),
+            detail: detail.to_owned(),
+        });
+    }
 }
 
 /// web-net's events, for the site's builder.

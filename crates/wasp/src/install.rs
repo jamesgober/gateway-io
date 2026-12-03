@@ -478,6 +478,33 @@ mod unix {
         Config::from_text(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// The data folder of the install in `dir`: `data/` beside the binary
+    /// (cPanel), else `/var/lib/wasp` (systemd).
+    fn data_of(dir: &Path) -> PathBuf {
+        let beside = dir.join("data");
+        if beside.is_dir() {
+            beside
+        } else {
+            sys("/var/lib/wasp")
+        }
+    }
+
+    /// An audit line by the installer in the install's audit file (the one
+    /// the site writes its own to), owned like the data folder. A line that
+    /// can't be kept is said, never fatal.
+    fn audit(data: &Path, action: &str, detail: &str) {
+        let Ok(meta) = fs::metadata(data) else {
+            return;
+        };
+        let file = data.join(crate::events::AUDIT_FILE);
+        match crate::events::append_audit(&file, "installer", action, "", detail) {
+            Ok(()) => {
+                let _ = own(&file, meta.uid(), meta.gid());
+            }
+            Err(why) => eprintln!("the audit line was not kept: {why}"),
+        }
+    }
+
     /// The systemd unit an install in `dir` runs as, when it has no
     /// `wasp.conf` of its own and the unit is there.
     fn service_of(dir: &Path, given: Option<String>) -> Option<String> {
@@ -700,6 +727,7 @@ mod unix {
                     "{label} serving ({how}); checked {}",
                     names.join(", ")
                 ));
+                audit(&data_of(&dir), "wasp_upgraded", &label);
                 Ok(format!(
                     "upgraded to {label}: {} answer; `wasp rollback` goes back",
                     names.join(", ")
@@ -714,6 +742,7 @@ mod unix {
                 match back {
                     Ok(failing) if failing.is_empty() => {
                         journal.line("rolled back, serving");
+                        audit(&data_of(&dir), "wasp_upgrade_rolled_back", &label);
                         Err(format!("{why}. The previous files are back and serving."))
                     }
                     Ok(failing) => Err(format!(
@@ -811,6 +840,7 @@ mod unix {
         let failing = check_sites(&names, listen.as_deref(), Duration::from_secs(90));
         if failing.is_empty() {
             journal.line(&format!("serving ({how})"));
+            audit(&data_of(&dir), "wasp_rolled_back", "");
             Ok(format!(
                 "rolled back: {} answer; `wasp rollback` again goes forward",
                 names.join(", ")
@@ -910,6 +940,7 @@ mod unix {
                 let host = if self.systemd() { "systemd" } else { "cpanel" };
                 let _ = writeln!(text, "host {host}");
                 let _ = writeln!(text, "account {}", self.account);
+                let _ = writeln!(text, "data {}", self.data.display());
             }
             let _ = writeln!(text, "{line}");
             f.write_all(text.as_bytes())
@@ -1392,6 +1423,8 @@ mod unix {
                 }
             }
         }
+        let names: Vec<&str> = plan.domains.iter().map(|d| d.name.as_str()).collect();
+        audit(&plan.data, "wasp_installed", &names.join(", "));
         match &plan.host {
             Host::Cpanel => {
                 let _ = own(&journal.path, plan.uid, plan.gid);
@@ -2418,12 +2451,18 @@ mod unix {
         // undone first.
         let mut todo: Vec<(PathBuf, String)> = Vec::new();
         let mut kept: Vec<String> = Vec::new();
+        let mut data: Vec<PathBuf> = Vec::new();
         for folder in &folders {
             let text = fs::read_to_string(folder.join(MANIFEST)).map_err(|e| e.to_string())?;
             for line in text.lines().rev() {
                 match line.split_once(' ') {
                     Some(("folder", path)) => kept.push(format!("the folder {path}")),
                     Some(("user", name)) => kept.push(format!("the user {name}")),
+                    Some(("data", path)) => {
+                        if !data.iter().any(|d| d == Path::new(path)) {
+                            data.push(PathBuf::from(path));
+                        }
+                    }
                     _ => {
                         if undo_plan(folder, line).is_some() {
                             todo.push((folder.clone(), line.to_owned()));
@@ -2491,6 +2530,9 @@ mod unix {
         }
         for folder in &folders {
             let _ = fs::write(folder.join("uninstalled.txt"), format!("{}\n", now_utc()));
+        }
+        for d in &data {
+            audit(d, "wasp_uninstalled", "");
         }
         let mut done = format!("uninstalled: {} change(s) undone", todo.len());
         if !kept.is_empty() {

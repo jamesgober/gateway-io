@@ -309,7 +309,7 @@ An account with the `admin` role has `/admin/accounts`. It lists every account w
 
 The levels are `member`, `editor` (edits the content) and `admin` (manages the accounts too). A level change keeps any other roles the account has, ends its chat connections, and takes effect for its sessions at their next check. Neither your own account nor the boot account can be changed there.
 
-Every one of these writes an `audit` line to the log: who, what, and which account.
+Every one of these writes an audit line: who, what, and which account. The record is `audit.log` in the data folder, one JSON line each (`{"at":..,"by":..,"action":..,"account":..}`, `at` in seconds since 1970), owner-only, kept whatever the log's level and never dropped when the site is busy. The log gets a copy as an `audit` info line. `wasp password` and `wasp account email` add theirs there too, from the admin socket while the site runs (`by` is `admin socket`) or straight from the command when it is stopped (`command line`). `wasp install`, `upgrade`, `rollback` and `uninstall` add `wasp_installed`, `wasp_upgraded`, `wasp_upgrade_rolled_back`, `wasp_rolled_back` and `wasp_uninstalled` lines (`by` is `installer`).
 
 These pages come from the admin theme, so a site theme can't change them, and they are never cached.
 
