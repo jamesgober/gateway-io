@@ -814,6 +814,12 @@ pub struct Chat {
     conversation_locks: Box<[Mutex<()>]>,
     /// Quotas, by account. Taken before a conversation's lock, never after.
     account_locks: Box<[Mutex<()>]>,
+    /// Blob reference counts, by blob. Taken after an account's lock.
+    blob_locks: Box<[Mutex<()>]>,
+    /// Where files' bytes go (G-113); without one they stay in the store.
+    blobs: std::sync::OnceLock<Arc<dyn crate::blob::BlobStore>>,
+    /// When unreferenced blobs were last swept (ms since 1970).
+    last_sweep: AtomicU64,
     /// Group records read or written in this process.
     groups: Mutex<HashMap<ConvId, Arc<Group>>>,
     budgets: Mutex<HashMap<u128, Budget>>,
@@ -939,6 +945,9 @@ impl Chat {
             next: AtomicU64::new(1),
             conversation_locks: (0..64).map(|_| Mutex::new(())).collect(),
             account_locks: (0..64).map(|_| Mutex::new(())).collect(),
+            blob_locks: (0..64).map(|_| Mutex::new(())).collect(),
+            blobs: std::sync::OnceLock::new(),
+            last_sweep: AtomicU64::new(0),
             groups: Mutex::new(HashMap::new()),
             budgets: Mutex::new(HashMap::new()),
             presence: Mutex::new(HashMap::new()),
@@ -3883,6 +3892,91 @@ mod tests {
         assert_eq!(op(&gone), "removed", "{gone}");
         assert!(chat.download(1, m, f.id).expect("store").is_none());
         assert_eq!(chat.store.files_used(1).expect("store"), 2000);
+    }
+
+    #[test]
+    fn file_bytes_live_in_the_blob_store_counted_and_swept() {
+        use crate::blob::{BlobId, BlobStore, LocalBlobs};
+        use files::{FileKind, FileSettings};
+        let dir = std::env::temp_dir().join(format!("wasp-chat-blobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blobs: Arc<dyn BlobStore> = Arc::new(LocalBlobs::open(&dir).expect("blobs"));
+        let chat = chat(ChatSettings {
+            files: FileSettings {
+                max_bytes: 4096,
+                quota_bytes: 1 << 20,
+                types: vec![FileKind::Text],
+            },
+            ..ChatSettings::default()
+        });
+        let m = crate::site_nex::MEMBER;
+        let ann = member(&chat, 1);
+        let _bob = member(&chat, 2);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+
+        // A file from before the blob store, its bytes beside its record.
+        let old = chat
+            .upload(1, m, &id, "old.txt", b"kept the old way")
+            .expect("old");
+        assert_eq!(old.blob, None);
+        chat.use_blobs(blobs.clone());
+        // Read once: it moves, and reads the same after.
+        let (_, bytes) = chat.download(2, m, old.id).expect("store").expect("there");
+        assert_eq!(bytes, b"kept the old way");
+        let moved = chat.store.file(old.id).expect("store").expect("record");
+        let old_blob = moved.blob.expect("moved to the blob store");
+        assert_eq!(
+            chat.store.file_bytes(old.id).expect("store"),
+            Some(Vec::new())
+        );
+        assert_eq!(chat.store.blob_refs(&old_blob).expect("refs"), 1);
+        let (_, again) = chat.download(2, m, old.id).expect("store").expect("there");
+        assert_eq!(again, b"kept the old way");
+
+        // The same bytes twice: one blob, counted twice.
+        let one = chat.upload(1, m, &id, "a.txt", b"same bytes").expect("one");
+        let two = chat.upload(1, m, &id, "b.txt", b"same bytes").expect("two");
+        let blob = one.blob.expect("a blob");
+        assert_eq!(two.blob, Some(blob));
+        assert_eq!(blob, BlobId::of(b"same bytes"));
+        assert_eq!(chat.store.blob_refs(&blob).expect("refs"), 2);
+        assert_eq!(blobs.list().expect("list").len(), 2);
+
+        // Each message deleted gives one back; at none the blob waits for
+        // the sweep, which takes it only after the hour.
+        let send = |name: &str, f: u128| {
+            let sent = ann.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"{name}","marks":["file"],"file":"{f:032x}"}}]}}"#
+            ));
+            assert_eq!(op(&sent), "sent", "{sent}");
+            field(&sent, "number")
+                .and_then(|n| n.as_int())
+                .expect("number")
+        };
+        let n1 = send("a.txt", one.id);
+        let n2 = send("b.txt", two.id);
+        let delete = |n: i64| {
+            let gone = ann.handle(&format!(
+                r#"{{"op":"delete","conversation":"{id}","number":{n}}}"#
+            ));
+            assert_eq!(op(&gone), "removed", "{gone}");
+        };
+        delete(n1);
+        assert_eq!(chat.store.blob_refs(&blob).expect("refs"), 1);
+        assert!(chat.download(2, m, two.id).expect("store").is_some());
+        delete(n2);
+        assert_eq!(chat.store.blob_refs(&blob).expect("refs"), 0);
+        chat.last_sweep.store(0, Ordering::Relaxed);
+        chat.sweep_blobs();
+        assert!(blobs.exists(&blob).expect("exists"), "kept for the hour");
+        // An hour on (the mark set back), the sweep takes it.
+        chat.store.set_blob_refs(&blob, 0, 1).expect("refs");
+        chat.last_sweep.store(0, Ordering::Relaxed);
+        chat.sweep_blobs();
+        assert!(!blobs.exists(&blob).expect("exists"), "swept");
+        assert!(chat.store.unreferenced_blobs().expect("list").is_empty());
+        assert!(blobs.exists(&old_blob).expect("exists"), "still sent");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

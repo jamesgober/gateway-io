@@ -7,7 +7,8 @@
 //!  <backup.path>/
 //!  ├─ nex/        nex-db's backup: a base, then the log since, appended
 //!  ├─ gate.key    the master secret (owner-only), as it was at the backup
-//!  └─ audit/      the audit files: each set aside once, audit.log each time
+//!  ├─ audit/      the audit files: each set aside once, audit.log each time
+//!  └─ blobs/      each realm's files, by realm: only new ones are copied
 //! ```
 //!
 //! A backup is made when the site starts, every `backup.every` while it
@@ -189,11 +190,34 @@ pub fn restore(backup: &Path, data: &Path) -> Result<String, String> {
         "without a master secret (none was in the backup: open forms and remembered devices start again)"
     };
     let audit = crate::audit::restore(backup, data)?;
+    let blobs = restore_blobs(backup, data)?;
     Ok(format!(
-        "restored {} into {}, {secret}, with {audit} audit file(s)",
+        "restored {} into {}, {secret}, with {audit} audit file(s) and {blobs} file(s) sent in chat",
         backup.display(),
         into.display()
     ))
+}
+
+/// Each realm's blob store with its realm's name, for backups.
+pub type Blobs = Vec<(String, Arc<dyn crate::blob::BlobStore>)>;
+
+/// Puts each realm's blobs from `<backup>/blobs/<realm>` into
+/// `<data>/blobs/<realm>` (the default place); how many.
+fn restore_blobs(backup: &Path, data: &Path) -> Result<usize, String> {
+    let Ok(realms) = std::fs::read_dir(backup.join("blobs")) else {
+        return Ok(0);
+    };
+    let mut count = 0;
+    for realm in realms.flatten() {
+        if !realm.path().is_dir() {
+            continue;
+        }
+        let from = crate::blob::LocalBlobs::open(&realm.path()).map_err(|e| e.to_string())?;
+        let into = crate::blob::LocalBlobs::open(&data.join("blobs").join(realm.file_name()))
+            .map_err(|e| e.to_string())?;
+        count += crate::blob::mirror(&from, &into).map_err(|e| e.to_string())?;
+    }
+    Ok(count)
 }
 
 /// Makes `dir` owner-only on Unix (backups hold the site).
@@ -214,6 +238,7 @@ pub struct Backups {
     db: NexDb,
     secret: Option<PathBuf>,
     audit: Option<PathBuf>,
+    blobs: Blobs,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     link: Option<Link>,
@@ -236,6 +261,7 @@ impl Backups {
             db,
             secret,
             audit: None,
+            blobs: Vec::new(),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             link: None,
@@ -249,11 +275,19 @@ impl Backups {
         self
     }
 
+    /// The same, with each realm's blob store copied too (G-113).
+    #[must_use]
+    pub fn with_blobs(mut self, blobs: Blobs) -> Backups {
+        self.blobs = blobs;
+        self
+    }
+
     fn once(
         db: &NexDb,
         to: &Path,
         secret: Option<&Path>,
         audit: Option<&Path>,
+        blobs: &Blobs,
         link: Option<&Link>,
         when: &str,
     ) {
@@ -261,11 +295,33 @@ impl Backups {
         // The audit files even when the database's backup failed: they are
         // the record of what was done.
         let audit = audit.map(|data| crate::audit::back_up(data, to));
+        // Blobs after the database: every blob its backup names is there
+        // still (the sweep waits an hour), so it is copied too.
+        let blobs: Vec<(String, String)> = blobs
+            .iter()
+            .filter_map(|(realm, store)| {
+                let into = to.join("blobs").join(realm);
+                crate::blob::LocalBlobs::open(&into)
+                    .and_then(|local| crate::blob::mirror(store.as_ref(), &local))
+                    .err()
+                    .map(|e| (realm.clone(), e.to_string()))
+            })
+            .collect();
         let Some(link) = link else {
             return;
         };
         let log = link.foundation().log();
         let shown = to.display().to_string();
+        for (realm, reason) in &blobs {
+            log::warn!(
+                log,
+                "files not backed up",
+                when = when,
+                realm = realm.as_str(),
+                path = shown.as_str(),
+                reason = reason.as_str()
+            );
+        }
         if let Some(Err(reason)) = &audit {
             log::warn!(
                 log,
@@ -315,11 +371,12 @@ impl Subsystem for Backups {
 
     fn start(&mut self, link: &Link) -> Result<(), Failure> {
         self.link = Some(link.clone());
-        let (db, to, secret, audit, every, stop, link) = (
+        let (db, to, secret, audit, blobs, every, stop, link) = (
             self.db.clone(),
             self.settings.path.clone(),
             self.secret.clone(),
             self.audit.clone(),
+            self.blobs.clone(),
             self.settings.every,
             self.stop.clone(),
             link.clone(),
@@ -330,6 +387,7 @@ impl Subsystem for Backups {
             &to,
             secret.as_deref(),
             audit.as_deref(),
+            &blobs,
             Some(&link),
             "start",
         );
@@ -346,6 +404,7 @@ impl Subsystem for Backups {
                         &to,
                         secret.as_deref(),
                         audit.as_deref(),
+                        &blobs,
                         Some(&link),
                         "every",
                     );
@@ -367,6 +426,7 @@ impl Subsystem for Backups {
             &self.settings.path,
             self.secret.as_deref(),
             self.audit.as_deref(),
+            &self.blobs,
             self.link.as_ref(),
             "stop",
         );
@@ -377,6 +437,26 @@ impl Subsystem for Backups {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_sent_in_chat_come_back_with_a_restore() {
+        use crate::blob::{BlobStore, LocalBlobs};
+        let root = std::env::temp_dir().join(format!("wasp-restore-blobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let kept = LocalBlobs::open(&root.join("backup/blobs/wchat")).expect("backup");
+        let one = kept.put(&mut &b"a file"[..], 100).expect("put");
+        assert_eq!(
+            restore_blobs(&root.join("backup"), &root.join("data")),
+            Ok(1)
+        );
+        let back = LocalBlobs::open(&root.join("data/blobs/wchat")).expect("data");
+        assert!(back.exists(&one.id).expect("exists"));
+        assert_eq!(
+            restore_blobs(&root.join("nothing"), &root.join("data")),
+            Ok(0)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn settings_are_off_until_a_path_is_given() {

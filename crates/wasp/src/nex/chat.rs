@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use super::{NexDb, StoreError, nex};
+use crate::blob::BlobId;
 use crate::chat::store::{ChatFile, ChatStore, Conversation, Usage};
 use crate::chat::{ConvId, Group, Message, Room};
 
@@ -26,6 +27,10 @@ const BLOB_KIND: &str = "chat_blob";
 /// the content engine's 1 MiB field.
 const PART: usize = 512 * 1024;
 const FILES_USED_KIND: &str = "chat_files_used";
+/// How many files point at a blob (`/b/<blob>`).
+const BLOB_REFS_KIND: &str = "chat_blob_refs";
+/// A blob nothing points at, and since when (`/z/<blob>`).
+const UNREFERENCED_KIND: &str = "chat_blob_unreferenced";
 
 /// The messenger's store for one realm.
 #[derive(Clone, Debug)]
@@ -629,7 +634,8 @@ impl ChatStore for NexChat {
     fn put_file(&self, file: &ChatFile, bytes: &[u8]) -> Result<(), StoreError> {
         let id = hex(file.id);
         // The bytes first, in parts: a record never points at nothing, and a
-        // part that fails takes the ones before it away.
+        // part that fails takes the ones before it away. A file in the blob
+        // store has none here.
         for (n, part) in bytes.chunks(PART).enumerate() {
             let blob = nex_db::Entity::new(BLOB_KIND)
                 .site(self.files.as_ref())
@@ -652,9 +658,91 @@ impl ChatStore for NexChat {
                 ("type", file.media.clone()),
                 ("size", file.size.to_string()),
                 ("at", file.at_ms.to_string()),
+                ("blob", file.blob.map(|b| b.to_string()).unwrap_or_default()),
             ],
         )?;
         Ok(())
+    }
+
+    fn file_moved(&self, file: &ChatFile) -> Result<(), StoreError> {
+        let id = hex(file.id);
+        self.upsert(
+            FILE_KIND,
+            &format!("/f/{id}"),
+            Some(file.owner),
+            &[
+                ("owner", hex(file.owner)),
+                ("conversation", file.conversation.to_string()),
+                ("name", file.name.clone()),
+                ("type", file.media.clone()),
+                ("size", file.size.to_string()),
+                ("at", file.at_ms.to_string()),
+                ("blob", file.blob.map(|b| b.to_string()).unwrap_or_default()),
+            ],
+        )?;
+        self.delete_parts(&id)
+    }
+
+    fn blob_refs(&self, id: &BlobId) -> Result<u64, StoreError> {
+        Ok(self
+            .entry(&format!("/b/{id}"))?
+            .map_or(0, |(_, e)| Self::number(&e, "refs")))
+    }
+
+    fn set_blob_refs(&self, id: &BlobId, refs: u64, at_ms: u64) -> Result<(), StoreError> {
+        if refs == 0 {
+            self.remove(&format!("/b/{id}"))?;
+            self.upsert(
+                UNREFERENCED_KIND,
+                &format!("/z/{id}"),
+                None,
+                &[("at", at_ms.to_string())],
+            )
+        } else {
+            self.upsert(
+                BLOB_REFS_KIND,
+                &format!("/b/{id}"),
+                None,
+                &[("refs", refs.to_string())],
+            )?;
+            self.remove(&format!("/z/{id}"))
+        }
+    }
+
+    fn unreferenced_blobs(&self) -> Result<Vec<(BlobId, u64)>, StoreError> {
+        let content = self.content();
+        let page = content
+            .list(
+                &nex_db::Listing::latest(UNREFERENCED_KIND)
+                    .updated()
+                    .site(self.site.as_ref())
+                    .limit(1000),
+            )
+            .map_err(nex)?;
+        let mut out = Vec::new();
+        for item in page.items() {
+            let Some(path) = item
+                .route()
+                .filter(|(site, _)| *site == &*self.site)
+                .map(|(_, path)| path.to_owned())
+            else {
+                continue;
+            };
+            let Some(id) = path
+                .strip_prefix("/z/")
+                .and_then(|h| h.parse::<BlobId>().ok())
+            else {
+                continue;
+            };
+            if let Some((_, e)) = self.entry(&path)? {
+                out.push((id, Self::number(&e, "at")));
+            }
+        }
+        Ok(out)
+    }
+
+    fn forget_blob(&self, id: &BlobId) -> Result<(), StoreError> {
+        self.remove(&format!("/z/{id}"))
     }
 
     fn file(&self, id: u128) -> Result<Option<ChatFile>, StoreError> {
@@ -675,6 +763,7 @@ impl ChatStore for NexChat {
             media: Self::text(&e, "type"),
             size: Self::number(&e, "size"),
             at_ms: Self::number(&e, "at"),
+            blob: Self::text(&e, "blob").parse().ok(),
         }))
     }
 
@@ -795,6 +884,7 @@ mod tests {
             media: "text/plain; charset=utf-8".to_owned(),
             size: 3,
             at_ms: 1,
+            blob: None,
         };
         chat.put_file(&file, b"hey").expect("put");
         assert_eq!(chat.file(0xabc).expect("read"), Some(file));
@@ -804,6 +894,38 @@ mod tests {
         chat.delete_file(0xabc).expect("delete");
         assert_eq!(chat.file(0xabc).expect("read"), None);
         assert_eq!(chat.file_bytes(0xabc).expect("read"), None);
+    }
+
+    #[test]
+    fn blob_counts_are_kept_and_an_unreferenced_blob_is_listed() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        let id = BlobId::of(b"x");
+        assert_eq!(chat.blob_refs(&id).expect("refs"), 0);
+        chat.set_blob_refs(&id, 2, 5).expect("set");
+        assert_eq!(chat.blob_refs(&id).expect("refs"), 2);
+        assert!(chat.unreferenced_blobs().expect("list").is_empty());
+        chat.set_blob_refs(&id, 0, 7).expect("none");
+        assert_eq!(chat.blob_refs(&id).expect("refs"), 0);
+        assert_eq!(chat.unreferenced_blobs().expect("list"), vec![(id, 7)]);
+        chat.set_blob_refs(&id, 1, 8).expect("again");
+        assert!(chat.unreferenced_blobs().expect("list").is_empty());
+        chat.set_blob_refs(&id, 0, 9).expect("none");
+        chat.forget_blob(&id).expect("forget");
+        assert!(chat.unreferenced_blobs().expect("list").is_empty());
+        // A file record names its blob.
+        let file = ChatFile {
+            id: 0xf11e,
+            owner: 5,
+            conversation: ConvId([9; 16]),
+            name: "a.txt".to_owned(),
+            media: "text/plain; charset=utf-8".to_owned(),
+            size: 1,
+            at_ms: 1,
+            blob: Some(id),
+        };
+        chat.put_file(&file, &[]).expect("put");
+        assert_eq!(chat.file(0xf11e).expect("read"), Some(file));
     }
 
     #[test]
@@ -823,6 +945,7 @@ mod tests {
             media: "image/png".to_owned(),
             size: bytes.len() as u64,
             at_ms: 1,
+            blob: None,
         };
         chat.put_file(&file, &bytes).expect("put");
         assert_eq!(chat.file_bytes(0xb16).expect("read"), Some(bytes));
