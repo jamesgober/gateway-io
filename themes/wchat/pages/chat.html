@@ -9,7 +9,7 @@
 <link rel="icon" type="image/svg+xml" href="{{ page.site.icon }}">
 </head>
 <body class="room">
-<div class="app" id="chat" data-socket="{{ page.chat }}" data-lobby="The chatroom">
+<div class="app" id="chat" data-socket="{{ page.chat }}" data-lobby="The chatroom" data-layout="classic">
 <header class="bar">
 <a class="brand" href="{{ page.site.home }}">{{ page.site.name }}</a>
 <span class="room-name"># The chatroom</span>
@@ -29,6 +29,11 @@
 <aside id="people" class="people" aria-label="Who is online">
 <h2>Online <span id="online-count-2" class="count">0</span></h2>
 <ul id="online" class="online"></ul>
+<div class="layout" role="group" aria-label="Layout">
+<span class="layout-label">Layout</span>
+<button type="button" data-layout="classic" aria-pressed="false">Classic</button>
+<button type="button" data-layout="modern" aria-pressed="false">Modern</button>
+</div>
 <p class="drawer-links"><a href="{{ page.site.account }}">Your account</a></p>
 </aside>
 <div id="scrim" class="scrim" hidden></div>

@@ -20,6 +20,7 @@
   const toggle = $('people-toggle');
   const people = $('people');
   const scrim = $('scrim');
+  const switches = [...document.querySelectorAll('.layout [data-layout]')];
 
   const LOBBY = root.dataset.lobby;
   const SITE = '0'.repeat(32);
@@ -67,6 +68,16 @@
     drawPeople();
   }
 
+  // Every name has its own color, picked from the account, so it stays the
+  // same on every page and for everyone. Your own name has a set color.
+  const COLORS = 11;
+  function paint(el, a) {
+    if (a === me) { el.dataset.c = 'me'; return; }
+    let h = 2166136261;
+    for (let i = 0; i < a.length; i += 1) { h ^= a.charCodeAt(i); h = Math.imul(h, 16777619); }
+    el.dataset.c = String((h >>> 0) % COLORS);
+  }
+
   // Spans: what a message is made of.
   function span(s) {
     let node = document.createTextNode(s.text);
@@ -104,6 +115,7 @@
   }
 
   const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const stamp = (ms) => new Date(ms).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 
   function item(m) {
     const li = document.createElement('li');
@@ -117,9 +129,11 @@
     who.className = 'who';
     who.dataset.account = m.author;
     who.textContent = nameOf(m.author);
+    paint(who, m.author);
     const when = document.createElement('time');
     when.textContent = clock(m.at);
     when.dateTime = new Date(m.at).toISOString();
+    when.title = stamp(m.at);
     head.append(who, when);
     const body = document.createElement('div');
     body.className = 'text';
@@ -149,6 +163,33 @@
     if (log.scrollTop < 40 && more !== null && !loadingOlder && room) loadOlder();
   }, { passive: true });
   pill.addEventListener('click', () => { toBottom(true); seen(); });
+
+  // Two layouts. Classic: one line a message, the name, a colon, then the
+  // text, every message under its own name. Modern: messages grouped under a
+  // name with the time beside it. The choice stays in this browser.
+  const KEY = 'chat.layout';
+  function layout(which, keep) {
+    if (which !== 'classic' && which !== 'modern') which = root.dataset.layout === 'modern' ? 'modern' : 'classic';
+    const stick = atBottom();
+    root.classList.toggle('classic', which === 'classic');
+    switches.forEach((b) => b.setAttribute('aria-pressed', b.dataset.layout === which ? 'true' : 'false'));
+    if (keep) { try { localStorage.setItem(KEY, which); } catch (_) { /* private mode */ } }
+    if (stick) toBottom(false);
+  }
+  switches.forEach((b) => b.addEventListener('click', () => layout(b.dataset.layout, true)));
+  let saved = null;
+  try { saved = localStorage.getItem(KEY); } catch (_) { /* private mode */ }
+  layout(saved, false);
+  // In classic the time shows on hover, or on a tap on a phone.
+  list.addEventListener('click', (e) => {
+    if (!root.classList.contains('classic') || e.target.closest('a, button')) return;
+    if (window.getSelection && String(window.getSelection())) return;
+    const li = e.target.closest('.msg');
+    if (!li) return;
+    const open = li.classList.contains('show-time');
+    list.querySelectorAll('.show-time').forEach((x) => x.classList.remove('show-time'));
+    if (!open) li.classList.add('show-time');
+  });
 
   // Puts messages on the page in number order. `stick`: the reader was at
   // the bottom, so the page follows them down.
@@ -203,6 +244,7 @@
       const n = document.createElement('span');
       n.dataset.account = a;
       if (a === me) n.dataset.you = '1';
+      paint(n, a);
       n.textContent = nameOf(a) + (a === me ? ' (you)' : '');
       li.append(dot, n);
       online.appendChild(li);

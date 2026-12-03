@@ -12,6 +12,11 @@
   --ok: #1e9e5a;
   --bad: #c62828;
   --radius: 10px;
+  /* Name colors, each readable on the page in its own scheme. */
+  --me: #3d5afe;
+  --c0: #b71c1c; --c1: #ad1457; --c2: #6a1b9a; --c3: #37474f;
+  --c4: #00695c; --c5: #2e7d32; --c6: #8a5a00; --c7: #bf360c;
+  --c8: #4e342e; --c9: #00727c; --c10: #6b6300;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -26,6 +31,10 @@
     --mine: #232946;
     --ok: #4cc38a;
     --bad: #ff6b6b;
+    --me: #7b8cff;
+    --c0: #ff8a80; --c1: #f48fb1; --c2: #ce93d8; --c3: #b0bec5;
+    --c4: #80cbc4; --c5: #a5d6a7; --c6: #ffcc80; --c7: #ffab91;
+    --c8: #bcaaa4; --c9: #80deea; --c10: #e6ee9c;
   }
 }
 *, *::before, *::after { box-sizing: border-box; }
@@ -169,6 +178,45 @@ body.room { overflow: hidden; overscroll-behavior: none; }
 }
 .composer textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 .send { flex: none; min-height: 2.6rem; }
+
+/* Classic: one line a message, the name in bold and a colon, then the text.
+   Every message has its name; long lines wrap under the text. The time
+   shows on hover, or on a tap on a phone. */
+.classic .msg {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
+  column-gap: 0.4em; align-items: baseline;
+  padding: 0.1rem max(1rem, env(safe-area-inset-right)) 0.1rem max(1rem, env(safe-area-inset-left));
+}
+.classic .msg .head, .classic .msg.cont .head { display: contents; }
+.classic .who { grid-column: 1; grid-row: 1; max-width: min(12em, 38vw); overflow-wrap: anywhere; }
+.classic .who::after { content: ":"; color: var(--text); font-weight: 700; }
+.classic .text { grid-column: 2; grid-row: 1; }
+.classic .head time { display: none; grid-column: 3; grid-row: 1; white-space: nowrap; }
+.classic .msg.show-time time { display: block; }
+@media (hover: hover) { .classic .msg:hover time { display: block; } }
+.classic .retry { grid-column: 2; }
+.classic [data-c="me"] { color: var(--me); }
+.classic [data-c="0"] { color: var(--c0); }
+.classic [data-c="1"] { color: var(--c1); }
+.classic [data-c="2"] { color: var(--c2); }
+.classic [data-c="3"] { color: var(--c3); }
+.classic [data-c="4"] { color: var(--c4); }
+.classic [data-c="5"] { color: var(--c5); }
+.classic [data-c="6"] { color: var(--c6); }
+.classic [data-c="7"] { color: var(--c7); }
+.classic [data-c="8"] { color: var(--c8); }
+.classic [data-c="9"] { color: var(--c9); }
+.classic [data-c="10"] { color: var(--c10); }
+.classic .online [data-c] { font-weight: 600; }
+
+/* The layout switch, under who is online. */
+.layout { display: flex; align-items: center; gap: 0.35rem; margin-top: 1.5rem; font-size: 0.85rem; }
+.layout-label { color: var(--muted); margin-right: 0.2rem; }
+.layout button {
+  padding: 0.25em 0.7em; font-size: 0.85rem; font-weight: 600;
+  background: transparent; color: var(--text); border: 1px solid var(--line);
+}
+.layout button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
 
 /* A narrow screen: who is online is a drawer from the right. */
 @media (max-width: 760px) {
