@@ -122,7 +122,22 @@
     }
     return node;
   }
-  // What someone typed, as spans: web addresses become links.
+  // What someone typed, as spans: web addresses become links, **this** is
+  // bold and _this_ (or *this*) italic. Never HTML.
+  const MARKED = /\*\*(?=\S)([^*\n]*?\S)\*\*|(?<![\w*])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\w*])|(?<![\w])_(?=[^\s_])([^_\n]*?[^\s_])_(?!\w)/g;
+  function marked(t, marks, out) {
+    const re = new RegExp(MARKED.source, 'g');
+    let last = 0;
+    let m;
+    const plain = (s) => { if (s) out.push(marks.length ? { text: s, marks: [...marks] } : { text: s }); };
+    while ((m = re.exec(t))) {
+      plain(t.slice(last, m.index));
+      if (m[1] !== undefined) marked(m[1], marks.includes('bold') ? marks : [...marks, 'bold'], out);
+      else marked(m[2] !== undefined ? m[2] : m[3], marks.includes('italic') ? marks : [...marks, 'italic'], out);
+      last = m.index + m[0].length;
+    }
+    plain(t.slice(last));
+  }
   function spansOf(t) {
     const out = [];
     const re = /https?:\/\/[^\s<>"]+/g;
@@ -130,13 +145,14 @@
     let m;
     while ((m = re.exec(t))) {
       const u = m[0].replace(/[.,!?;:)\]]+$/, '');
-      if (m.index > last) out.push({ text: t.slice(last, m.index) });
+      marked(t.slice(last, m.index), [], out);
       out.push({ text: u, marks: ['link'], href: u });
       last = m.index + u.length;
       re.lastIndex = last;
     }
-    if (last < t.length) out.push({ text: t.slice(last) });
-    return out.length ? out : [{ text: t }];
+    marked(t.slice(last), [], out);
+    // A message holds at most 64 spans: past that it goes as it was typed.
+    return out.length && out.length <= 64 ? out : [{ text: t }];
   }
 
   const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
@@ -590,7 +606,9 @@
 
   form.addEventListener('submit', (e) => {
     e.preventDefault();
-    const t = text.value.replace(/\s+$/, '');
+    // Any :code: still in the text (pasted, say) becomes its emoji too.
+    const t = text.value.replace(/\s+$/, '').replace(/(^|[\s(]):([a-z0-9_+-]{1,30}):(?=$|[\s.,!?)])/gi,
+      (all, pre, code) => (CODES.has(code.toLowerCase()) ? pre + CODES.get(code.toLowerCase()) : all));
     if (!t.trim() || !view) return;
     counter += 1;
     post(t, 'n' + Date.now().toString(36) + counter);
@@ -601,6 +619,21 @@
   // Enter sends on a keyboard; Shift+Enter is a new line. On a phone Enter
   // is a new line and the Send button sends.
   text.addEventListener('keydown', (e) => {
+    if (!suggest.hidden && picks.length) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        pick = (pick + (e.key === 'ArrowDown' ? 1 : picks.length - 1)) % picks.length;
+        drawSuggest();
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); choose(picks[pick]); return; }
+      if (e.key === 'Escape') { e.preventDefault(); hideSuggest(); return; }
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'b' || e.key === 'i')) {
+      e.preventDefault();
+      wrap(e.key === 'b' ? '**' : '_');
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !touch) {
       e.preventDefault();
       form.requestSubmit();
@@ -614,6 +647,129 @@
     text.style.overflowY = text.scrollHeight > 160 ? 'auto' : 'hidden';
   }
   text.addEventListener('input', fit);
+
+  // Formatting: the buttons and Ctrl+B / Ctrl+I put marks around the
+  // selection (or a pair to type into).
+  function insert(s, from, to) {
+    const a = from === undefined ? text.selectionStart : from;
+    const b = to === undefined ? text.selectionEnd : to;
+    text.setRangeText(s, a, b, 'end');
+    text.dispatchEvent(new Event('input'));
+    text.focus();
+  }
+  function wrap(mark) {
+    const a = text.selectionStart;
+    const b = text.selectionEnd;
+    const sel = text.value.slice(a, b);
+    text.setRangeText(mark + sel + mark, a, b, 'select');
+    text.setSelectionRange(a + mark.length, a + mark.length + sel.length);
+    text.dispatchEvent(new Event('input'));
+    text.focus();
+  }
+  document.querySelectorAll('.tools [data-wrap]').forEach((b) => {
+    b.addEventListener('pointerdown', (e) => { e.preventDefault(); });
+    b.addEventListener('click', () => wrap(b.dataset.wrap));
+  });
+
+  // Emoji: plain Unicode, from a picker or a :shortcode: as you type.
+  const GROUPS = Array.isArray(window.WCHAT_EMOJI) ? window.WCHAT_EMOJI : [];
+  const CODES = new Map();
+  GROUPS.forEach(([, list]) => list.forEach(([code, e]) => { if (!CODES.has(code)) CODES.set(code, e); }));
+  const panel = $('emoji');
+  const panelToggle = $('emoji-toggle');
+  const suggest = $('suggest');
+  let picks = [];
+  let pick = 0;
+  let emojiGroup = 0;
+  function drawPanel() {
+    const tabs = $('emoji-tabs');
+    const grid = $('emoji-grid');
+    tabs.textContent = '';
+    grid.textContent = '';
+    GROUPS.forEach(([name], i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.role = 'tab';
+      b.textContent = name;
+      b.setAttribute('aria-selected', i === emojiGroup ? 'true' : 'false');
+      b.addEventListener('click', () => { emojiGroup = i; drawPanel(); });
+      tabs.appendChild(b);
+    });
+    const seen = new Set();
+    for (const [code, e] of (GROUPS[emojiGroup] || ['', []])[1]) {
+      if (seen.has(e)) continue;
+      seen.add(e);
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = e;
+      b.title = ':' + code + ':';
+      b.setAttribute('aria-label', code.replace(/_/g, ' '));
+      b.addEventListener('pointerdown', (ev) => { ev.preventDefault(); });
+      b.addEventListener('click', () => { insert(e); showPanel(false); });
+      grid.appendChild(b);
+    }
+  }
+  function showPanel(open) {
+    if (open && !GROUPS.length) return;
+    if (open) { hideSuggest(); drawPanel(); }
+    panel.hidden = !open;
+    panelToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+  panelToggle.addEventListener('pointerdown', (e) => { e.preventDefault(); });
+  panelToggle.addEventListener('click', () => showPanel(panel.hidden));
+  document.addEventListener('pointerdown', (e) => {
+    if (!panel.hidden && !panel.contains(e.target) && e.target !== panelToggle) showPanel(false);
+    if (!suggest.hidden && !suggest.contains(e.target) && e.target !== text) hideSuggest();
+  });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') showPanel(false); });
+  function hideSuggest() { suggest.hidden = true; picks = []; }
+  function drawSuggest() {
+    suggest.textContent = '';
+    picks.forEach(([code, e], i) => {
+      const li = document.createElement('li');
+      li.role = 'option';
+      li.setAttribute('aria-selected', i === pick ? 'true' : 'false');
+      const g = document.createElement('span');
+      g.className = 'glyph';
+      g.textContent = e;
+      li.append(g, document.createTextNode(':' + code + ':'));
+      li.addEventListener('pointerdown', (ev) => { ev.preventDefault(); choose(picks[i]); });
+      suggest.appendChild(li);
+    });
+    suggest.hidden = picks.length === 0;
+  }
+  // The :word being typed just before the caret.
+  function typing() {
+    const at = text.selectionStart;
+    if (at !== text.selectionEnd) return null;
+    const m = /(^|[\s(]):([a-z0-9_+-]{2,30})$/i.exec(text.value.slice(0, at));
+    return m ? { from: at - m[2].length - 1, to: at, word: m[2].toLowerCase() } : null;
+  }
+  function choose(p) {
+    const w = typing();
+    if (w && p) insert(p[1] + ' ', w.from, w.to);
+    hideSuggest();
+  }
+  text.addEventListener('input', () => {
+    // A whole :code: becomes its emoji as soon as it's closed.
+    const at = text.selectionStart;
+    const done = /(^|[\s(]):([a-z0-9_+-]{1,30}):$/i.exec(text.value.slice(0, at));
+    if (done && CODES.has(done[2].toLowerCase())) {
+      const from = at - done[2].length - 2;
+      text.setRangeText(CODES.get(done[2].toLowerCase()), from, at, 'end');
+      fit();
+      hideSuggest();
+      return;
+    }
+    const w = typing();
+    if (!w) { hideSuggest(); return; }
+    const all = [...CODES];
+    const starts = all.filter(([c]) => c.startsWith(w.word));
+    const has = all.filter(([c]) => !c.startsWith(w.word) && c.includes(w.word));
+    picks = starts.concat(has).slice(0, 6);
+    pick = 0;
+    drawSuggest();
+  });
 
   // The list of who is online folds into a drawer on a narrow screen.
   function drawer(open) {

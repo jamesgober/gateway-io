@@ -64,10 +64,22 @@
 <div id="scrim" class="scrim" hidden></div>
 </div>
 <form id="composer" class="composer" autocomplete="off">
+<div class="tools" role="toolbar" aria-label="Formatting">
+<button type="button" data-wrap="**" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
+<button type="button" data-wrap="_" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
+<button type="button" id="emoji-toggle" title="Emoji" aria-label="Emoji" aria-expanded="false" aria-controls="emoji">🙂</button>
+<span class="tools-hint">**bold** _italic_ :emoji:</span>
+</div>
+<div id="emoji" class="emoji-panel" role="dialog" aria-label="Emoji" hidden>
+<div id="emoji-tabs" class="emoji-tabs" role="tablist"></div>
+<div id="emoji-grid" class="emoji-grid"></div>
+</div>
+<ul id="suggest" class="suggest" role="listbox" aria-label="Emoji" hidden></ul>
 <textarea id="text" rows="1" maxlength="4000" placeholder="Message the chatroom" aria-label="Message" enterkeyhint="send"></textarea>
 <button type="submit" id="send" class="send">Send</button>
 </form>
 </div>
+<script src="{{ page.site.home }}theme/emoji.js" defer></script>
 <script src="{{ page.site.home }}theme/chat.js" defer></script>
 </body>
 </html>

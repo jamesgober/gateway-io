@@ -226,7 +226,7 @@ body.room { overflow: hidden; overscroll-behavior: none; }
 .dot { flex: none; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--ok); }
 .scrim { display: none; }
 .composer {
-  flex: none; display: flex; gap: 0.5rem; align-items: flex-end;
+  flex: none; display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: flex-end; position: relative;
   padding: 0.6rem max(0.75rem, env(safe-area-inset-right)) max(0.6rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-left));
   border-top: 1px solid var(--line); background: var(--panel);
 }
@@ -237,6 +237,39 @@ body.room { overflow: hidden; overscroll-behavior: none; }
 }
 .composer textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 .send { flex: none; min-height: 2.6rem; }
+
+/* Formatting and emoji, above the message box. */
+.tools { flex-basis: 100%; display: flex; align-items: center; gap: 0.25rem; margin-bottom: -0.15rem; }
+.tools button {
+  min-width: 2rem; padding: 0.15em 0.5em; font-size: 0.9rem; line-height: 1.4;
+  background: transparent; color: var(--text); border: 1px solid transparent; border-radius: 6px;
+}
+.tools button:hover, .tools button[aria-expanded="true"] { border-color: var(--line); background: var(--bg); }
+.tools-hint { margin-left: auto; font-size: 0.75rem; color: var(--muted); white-space: nowrap; }
+@media (max-width: 760px) { .tools-hint { display: none; } }
+.emoji-panel, .suggest {
+  position: absolute; left: max(0.75rem, env(safe-area-inset-left)); bottom: 100%; z-index: 4;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+}
+.emoji-panel { width: min(22rem, calc(100% - 1.5rem)); padding: 0.4rem; margin-bottom: 0.3rem; }
+.emoji-panel[hidden], .suggest[hidden] { display: none; }
+.emoji-tabs { display: flex; flex-wrap: wrap; gap: 0.2rem; margin-bottom: 0.3rem; }
+.emoji-tabs button {
+  padding: 0.15em 0.55em; font-size: 0.75rem; background: transparent; color: var(--muted);
+  border: 1px solid var(--line); border-radius: 999px;
+}
+.emoji-tabs button[aria-selected="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.emoji-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(2.1rem, 1fr)); max-height: 13rem; overflow-y: auto; }
+.emoji-grid button {
+  padding: 0.15rem 0; font-size: 1.35rem; line-height: 1.5; background: transparent;
+  border: 0; border-radius: 6px;
+}
+.emoji-grid button:hover, .emoji-grid button:focus-visible { background: var(--bg); }
+.suggest { list-style: none; margin: 0 0 0.3rem; padding: 0.25rem; min-width: 14rem; max-width: calc(100% - 1.5rem); }
+.suggest li { padding: 0.3rem 0.5rem; border-radius: 6px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.suggest li[aria-selected="true"] { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+.suggest .glyph { font-size: 1.2rem; margin-right: 0.5rem; }
 
 /* Classic: one line a message, the name in bold and a colon, then the text.
    Every message has its name; long lines wrap under the text. The time
