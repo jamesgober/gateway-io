@@ -17,6 +17,9 @@ ACCOUNT="$(mktemp -d)" # stands in for the account's home folder
 APP="$ACCOUNT/wasp"
 LOG="$ACCOUNT/app.log"
 HOST=rehearsal.test
+# Visitors connect from 127.0.0.3: 127.0.0.1 is the trusted front end, and a
+# request whose only hops are trusted ones has no client and is refused.
+export SITE_SOURCE=127.0.0.3
 ADMIN=admin@rehearsal.test
 SITE="https://$HOST"
 PASSWORD="$(head -c 24 /dev/urandom | base64 | tr -d '/+=')"
