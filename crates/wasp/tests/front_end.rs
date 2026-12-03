@@ -1,12 +1,15 @@
-//! Behind an application server (`PORT`), the process stops when its front
-//! end lets go: standard input closing, or the parent process dying. A new
-//! start on the same data folder comes up even while the old process is
-//! still draining.
+//! Behind a front end (the start shim's `WASP_SOCKET`, or an application
+//! server's `PORT`), the process stops when its front end lets go: standard
+//! input closing, or the parent process dying. A new start on the same data
+//! folder comes up even while the old process is still draining.
+//!
+//! Each process listens on its own Unix socket in the test's folder, so no
+//! two tests (or runs) can ever want the same address.
 
 #![cfg(all(unix, feature = "store-nex"))]
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -36,12 +39,9 @@ fn folder(tag: &str) -> Folder {
     Folder(dir)
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .expect("addr")
-        .port()
+/// Process `n`'s socket.
+fn socket(dir: &Folder, n: u8) -> PathBuf {
+    dir.0.join(format!("w{n}.sock"))
 }
 
 /// Keeps every folder the process makes (data, logs, ...) inside `dir`, so
@@ -53,19 +53,20 @@ fn own_folders(c: &mut Command, dir: &Folder) {
     }
 }
 
-/// Where a process's standard error goes.
-fn log_of(dir: &Folder, port: u16) -> PathBuf {
-    dir.0.join(format!("wasp-{port}.log"))
+/// Where process `n`'s standard error goes.
+fn log_of(dir: &Folder, n: u8) -> PathBuf {
+    dir.0.join(format!("wasp-{n}.log"))
 }
 
-fn wasp(dir: &Folder, port: u16) -> Command {
+fn wasp(dir: &Folder, n: u8) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_wasp"));
     c.current_dir(&dir.0)
-        .env("PORT", port.to_string())
+        .env("WASP_SOCKET", socket(dir, n))
+        .env_remove("PORT")
         .env("WASP_CONFIG", dir.0.join("wasp.conf"))
         .env_remove("WASP_ADMIN_PASSWORD")
         .stdout(Stdio::null())
-        .stderr(std::fs::File::create(log_of(dir, port)).expect("log file"));
+        .stderr(std::fs::File::create(log_of(dir, n)).expect("log file"));
     own_folders(&mut c, dir);
     c
 }
@@ -78,10 +79,10 @@ fn tail(log: &Path) -> String {
 }
 
 /// `/ready`'s status, through a front end that names the client.
-fn ready(port: u16) -> Option<u16> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
+fn ready(socket: &Path) -> Option<u16> {
+    let mut s = UnixStream::connect(socket).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    s.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
     s.write_all(
         b"GET /ready HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.10\r\nConnection: close\r\n\r\n",
     )
@@ -91,13 +92,13 @@ fn ready(port: u16) -> Option<u16> {
     std::str::from_utf8(buf.get(9..12)?).ok()?.parse().ok()
 }
 
-fn wait_ready(port: u16, child: &mut Child, log: &Path) {
+fn wait_ready(socket: &Path, child: &mut Child, log: &Path) {
     let until = Instant::now() + Duration::from_secs(30);
     while Instant::now() < until {
         if let Ok(Some(status)) = child.try_wait() {
             panic!("wasp exited before it was ready: {status}\n{}", tail(log));
         }
-        if ready(port) == Some(200) {
+        if ready(socket) == Some(200) {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -127,29 +128,21 @@ fn alive(pid: u32) -> bool {
 #[test]
 fn closing_standard_input_stops_it_cleanly_and_a_restart_overlapping_the_drain_comes_up() {
     let dir = folder("stdin");
-    let port = free_port();
-    let mut old = wasp(&dir, port)
-        .stdin(Stdio::piped())
-        .spawn()
-        .expect("spawn");
-    wait_ready(port, &mut old, &log_of(&dir, port));
+    let mut old = wasp(&dir, 1).stdin(Stdio::piped()).spawn().expect("spawn");
+    wait_ready(&socket(&dir, 1), &mut old, &log_of(&dir, 1));
 
     // The front end lets go; a new process starts at once on the same data
-    // folder (and a new port), while the old one is still stopping.
+    // folder (and a socket of its own), while the old one is still stopping.
     drop(old.stdin.take());
-    let port2 = free_port();
-    let mut new = wasp(&dir, port2)
-        .stdin(Stdio::piped())
-        .spawn()
-        .expect("spawn");
+    let mut new = wasp(&dir, 2).stdin(Stdio::piped()).spawn().expect("spawn");
 
     let status = wait_exit(&mut old, Duration::from_secs(20)).expect("the old process stops");
     assert!(
         status.success(),
         "a clean stop: {status}\n{}",
-        tail(&log_of(&dir, port))
+        tail(&log_of(&dir, 1))
     );
-    wait_ready(port2, &mut new, &log_of(&dir, port2));
+    wait_ready(&socket(&dir, 2), &mut new, &log_of(&dir, 2));
 
     drop(new.stdin.take());
     let status = wait_exit(&mut new, Duration::from_secs(20)).expect("the new process stops");
@@ -159,18 +152,19 @@ fn closing_standard_input_stops_it_cleanly_and_a_restart_overlapping_the_drain_c
 #[test]
 fn a_parent_that_dies_takes_it_down() {
     let dir = folder("parent");
-    let port = free_port();
     // A stand-in front end: a shell that starts wasp (standard input from
     // /dev/null, so only the parent watch can stop it), prints its pid, and
     // waits. Killing the shell hands wasp to another parent.
-    let log = log_of(&dir, port);
+    let log = log_of(&dir, 1);
+    let first = socket(&dir, 1);
     let mut sh = Command::new("sh");
     sh.arg("-c")
         .arg("\"$0\" < /dev/null 2> \"$1\" & echo $!; wait")
         .arg(env!("CARGO_BIN_EXE_wasp"))
         .arg(&log)
         .current_dir(&dir.0)
-        .env("PORT", port.to_string())
+        .env("WASP_SOCKET", &first)
+        .env_remove("PORT")
         .env("WASP_CONFIG", dir.0.join("wasp.conf"))
         .env_remove("WASP_ADMIN_PASSWORD")
         .stdout(Stdio::piped())
@@ -185,7 +179,7 @@ fn a_parent_that_dies_takes_it_down() {
     }
     let pid: u32 = line.trim().parse().expect("pid");
     let until = Instant::now() + Duration::from_secs(30);
-    while ready(port) != Some(200) {
+    while ready(&first) != Some(200) {
         assert!(Instant::now() < until, "wasp was not ready within 30s");
         assert!(
             alive(pid),
@@ -208,12 +202,8 @@ fn a_parent_that_dies_takes_it_down() {
         std::thread::sleep(Duration::from_millis(50));
     }
     // The lock went with it: a new start on the same data folder comes up.
-    let port2 = free_port();
-    let mut next = wasp(&dir, port2)
-        .stdin(Stdio::piped())
-        .spawn()
-        .expect("spawn");
-    wait_ready(port2, &mut next, &log_of(&dir, port2));
+    let mut next = wasp(&dir, 2).stdin(Stdio::piped()).spawn().expect("spawn");
+    wait_ready(&socket(&dir, 2), &mut next, &log_of(&dir, 2));
     drop(next.stdin.take());
     assert!(wait_exit(&mut next, Duration::from_secs(20)).is_some());
 }

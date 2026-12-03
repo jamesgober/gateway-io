@@ -5,7 +5,7 @@
 #![cfg(any(feature = "gatekeeper", feature = "store-nex"))]
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -363,18 +363,13 @@ fn a_theme_reloads_while_serving_and_a_broken_one_is_refused() {
 #[test]
 fn the_watcher_reloads_a_changed_theme_through_the_kernel() {
     let copy = ThemeCopy::new("watch");
-    let port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("port")
-        .port();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
     let conf_dir = std::env::temp_dir().join(format!("wasp-theme-conf-{}", std::process::id()));
     std::fs::create_dir_all(&conf_dir).expect("dir");
     let conf = conf_dir.join("wasp.conf");
     std::fs::write(
         &conf,
         format!(
-            "[log]\nlevel = \"warn\"\nstderr = false\nfile = false\n\n[gateway]\nlisten = \"127.0.0.1:{port}\"\nworkers = 2\npassports = 8\n\n[site]\ntheme = \"{}\"\ntheme_poll = \"50ms\"\n",
+            "[log]\nlevel = \"warn\"\nstderr = false\nfile = false\n\n[gateway]\nlisten = \"127.0.0.1:0\"\nworkers = 2\npassports = 8\n\n[site]\ntheme = \"{}\"\ntheme_poll = \"50ms\"\n",
             slash(&copy.0)
         ),
     )
@@ -392,9 +387,12 @@ fn the_watcher_reloads_a_changed_theme_through_the_kernel() {
     boot.start(CoreSubsystem::new(wiring.core.clone()))
         .expect("core");
     boot.start(wiring.theme).expect("theme watcher");
-    boot.start(Gateway::new(wiring.core).web("web", wiring.site))
-        .expect("gateway");
+    // Port 0: the system picks a free one, and the gateway says which.
+    let gateway = Gateway::new(wiring.core).web("web", wiring.site);
+    let bound = gateway.bound();
+    boot.start(gateway).expect("gateway");
     let system = boot.ready().expect("ready");
+    let addr: SocketAddr = bound.get().expect("the gateway says where it listens");
     assert!(get_path(addr, "/about").body.contains("<h1>About</h1>"));
 
     // Edit the theme on disk; the watcher notices and reloads.
