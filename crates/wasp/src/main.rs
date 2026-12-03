@@ -103,6 +103,41 @@ fn main() -> ExitCode {
         };
     }
 
+    // `wasp password <account> [realm]`: a new password for an account,
+    // read from WASP_NEW_PASSWORD or the first line of standard input, never
+    // from the command line (other accounts can read that).
+    #[cfg(feature = "store-nex")]
+    if args.first().map(String::as_str) == Some("password") {
+        let Some(account) = args.get(1) else {
+            eprintln!("usage: wasp password <account email> [realm], with the site stopped");
+            return ExitCode::from(64);
+        };
+        let password = match new_password() {
+            Ok(p) => p,
+            Err(why) => {
+                eprintln!("password not set: {why}");
+                return ExitCode::from(64);
+            }
+        };
+        let data = boot.foundation().paths().data().to_path_buf();
+        return match wasp::reset_password(
+            &boot.foundation().config(),
+            &data,
+            account,
+            args.get(2).map(String::as_str),
+            &password,
+        ) {
+            Ok(()) => {
+                println!("password set for {account}: every session it had is signed out");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("password not set: {why}");
+                ExitCode::from(REFUSED)
+            }
+        };
+    }
+
     // PHASES 1 to 3: the core, its services and profiles, the site.
     wasp::events::connect(boot.foundation());
     let data = boot.foundation().paths().data().to_path_buf();
@@ -197,6 +232,31 @@ fn failed(foundation: &wasp_core::suite::Foundation, error: &wasp_core::suite::E
 /// When the boot refused a folder others can reach, says which and the
 /// command that fixes it, ahead of the suite's report: an install made by
 /// an older build may have its folders at mode 0755.
+/// The new password for `wasp password`: `WASP_NEW_PASSWORD`, or else the
+/// first line of standard input (asked for when it is a terminal).
+#[cfg(feature = "store-nex")]
+fn new_password() -> Result<String, String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if let Ok(p) = std::env::var("WASP_NEW_PASSWORD") {
+        return Ok(p);
+    }
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprint!("New password (it shows as you type): ");
+        let _ = std::io::stderr().flush();
+    }
+    let mut line = String::new();
+    stdin
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("reading it: {e}"))?;
+    let p = line.trim_end_matches(['\r', '\n']);
+    if p.is_empty() {
+        return Err("no password given: set WASP_NEW_PASSWORD or type it".to_owned());
+    }
+    Ok(p.to_owned())
+}
+
 fn say_how_to_fix_a_folder(error: &wasp_core::suite::Error) {
     use wasp_core::suite::path::Error as PathError;
 

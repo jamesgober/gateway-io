@@ -395,3 +395,53 @@ fn a_kind_change_survives_a_restart() {
         .collect();
     assert_eq!(flips, ["post"], "one entry, the post");
 }
+
+#[test]
+fn a_lost_password_is_set_from_the_command_line() {
+    const WHO: &str = "lost@example.test";
+    let dir = temp_dir("password");
+    let path = dir.0.join("nex");
+    let conf = Config::from_text(&format!(
+        "[auth]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\nlock_wait = \"2s\"\n",
+        slash(&path)
+    ))
+    .expect("config");
+    let old_session = {
+        let auth = NexAuth::new(NexDb::open(&path).expect("db"));
+        auth.ensure_account(WHO, "the old password 1", &[wasp::nex::MEMBER_ROLE])
+            .expect("account");
+        auth.sign_in(WHO, "the old password 1")
+            .expect("sign in")
+            .expect("a session")
+    };
+    let reset =
+        |who: &str, password: &str| wasp::reset_password(&conf, &dir.0, who, None, password);
+
+    // The site still running holds the database: refused, nothing changed.
+    let held = NexDb::open(&path).expect("db");
+    assert!(reset(WHO, "a new password 22").is_err());
+    drop(held);
+
+    let e = reset("nobody@example.test", "a new password 22").expect_err("no account");
+    assert!(e.contains("no account"), "{e}");
+    assert!(reset(WHO, "short").is_err(), "the password rules apply");
+    reset(WHO, "a new password 22").expect("set");
+
+    let auth = NexAuth::new(NexDb::open(&path).expect("db"));
+    assert_eq!(
+        auth.sign_in(WHO, "the old password 1").expect("sign in"),
+        None
+    );
+    assert!(
+        auth.sign_in(WHO, "a new password 22")
+            .expect("sign in")
+            .is_some()
+    );
+    // The session from before is signed out.
+    let user = auth.known(WHO).expect("known").expect("the account");
+    let left = auth
+        .sessions_of(user, wasp_core::SessionId(0))
+        .expect("sessions");
+    assert_eq!(left.len(), 1, "only the session made after the reset");
+    assert!(!old_session.is_empty());
+}

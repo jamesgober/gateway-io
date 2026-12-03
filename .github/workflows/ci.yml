@@ -88,3 +88,21 @@ jobs:
         with:
           name: wasp-bundle-x86_64-linux-musl
           path: dist/
+
+  rehearsal:
+    name: cPanel checklist rehearsal
+    needs: musl
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasp-bundle-x86_64-linux-musl
+          path: dist
+      - name: Tools
+        run: |
+          command -v nginx >/dev/null || { sudo apt-get update && sudo apt-get install -y nginx; }
+          node --version
+          nginx -v
+      - name: Walk deploy/CPANEL.md
+        run: bash dev/ci/rehearse-cpanel.sh dist

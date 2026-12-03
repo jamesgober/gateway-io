@@ -63,6 +63,14 @@ Accounts and sessions are in memory: a restart signs everyone out, and the boot 
 
 With nex-db (below) accounts are kept: `WASP_ADMIN_PASSWORD` is needed only for the start that makes the boot account. Once it exists, a start without the variable boots as usual; a start that names an account not made yet refuses with that reason.
 
+A lost password, with nex-db: stop the site, then set a new one from the command line, in the folder wasp runs from.
+
+```bash
+./wasp password you@example.com
+```
+
+It asks for the new password (or reads `WASP_NEW_PASSWORD`, or the first line of its input), checks it against the sign-in settings, signs out every session the account had, forgets its remembered devices, revokes its API keys, and lifts a lockout. A realm's account takes the realm after it: `./wasp password you@example.com blog`. It refuses while the site runs, since the database is the running site's.
+
 The stores are cargo features of `wasp`: `gatekeeper` (on by default) and `store-nex` (off). A site on nex-db alone, with durable accounts and no C dependency:
 
 ```bash
@@ -91,7 +99,7 @@ A stop signal that was already ignored when wasp started stays ignored: SIGHUP u
 
 ### Start at boot
 
-On a server you run yourself, the service manager starts wasp at boot, restarts it after a crash, and stops it cleanly. `deploy/` has a file for each. On a cPanel host, Passenger starts it instead (see [deploy/CPANEL.md](deploy/CPANEL.md)).
+On a server you run yourself, the service manager starts wasp at boot, restarts it after a crash, and stops it cleanly. `deploy/` has a file for each. On a cPanel host, Passenger starts it instead (see [deploy/CPANEL.md](deploy/CPANEL.md)), through the start shim `deploy/passenger/app.js`. The shim tells wasp each request came over https; set `WASP_SCHEME=http` in the application's variables only on a site that serves plain http.
 
 **Linux (systemd).** [deploy/systemd/wasp.service](deploy/systemd/wasp.service) runs wasp as its own user, with the binary and theme in `/opt/wasp`, the configuration in `/etc/wasp/wasp.conf` and the data in `/var/lib/wasp`. Its standard error goes to the journal.
 
