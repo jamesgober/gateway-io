@@ -119,3 +119,17 @@ jobs:
           path: dist
       - name: Install, run again, upgrade, uninstall on made-up servers
         run: sudo bash dev/ci/rehearse-install.sh dist
+
+  app-rehearsal:
+    name: wasp app rehearsal (wchat as a bundle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build with app bundles (glibc; their signatures need a C compiler for now)
+        run: cargo build --release --locked -p wasp --no-default-features --features store-nex,mfa,apps
+      - name: Bundle
+        run: deploy/bundle.sh target/release/wasp "$(git rev-parse --short=7 HEAD)" dist
+      - name: Sign, install, upgrade and remove wchat on a made-up server
+        run: sudo bash dev/ci/rehearse-app.sh dist

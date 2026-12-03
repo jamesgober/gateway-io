@@ -5,6 +5,8 @@
 #[cfg(all(unix, feature = "store-nex"))]
 pub mod admin_socket;
 pub mod api;
+#[cfg(feature = "apps")]
+pub mod app;
 #[cfg(feature = "store-nex")]
 pub mod audit;
 #[cfg(feature = "gatekeeper")]
@@ -726,6 +728,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ("nex", &["lock_wait", "path"]),
     ("admin", &["custom_theme", "socket", "theme"]),
     ("api", &["burst", "enabled", "prefix", "rate"]),
+    ("apps", &["keys"]),
     ("audit_log", &["keep", "max_size"]),
     ("backup", &["every", "path"]),
     ("blobs", &["path"]),
@@ -1250,8 +1253,27 @@ fn wire_with(
                 .with_rules(error_rules.clone())
                 .with_own_errors(own_errors),
         );
-        let manifest = content::Manifest::open_with(store, &s.base, true, fields.clone())
+        #[allow(unused_mut)]
+        let mut manifest = content::Manifest::open_with(store, &s.base, true, fields.clone())
             .map_err(|e| e.to_string())?;
+        // An app's seed content, each file once (G-115).
+        if let Some(x) = profiles.as_ref().and_then(|p| p.profiles.get(i))
+            && let Some(seeds) = &x.seeds
+        {
+            let marker = data_dir.join("apps").join(format!("{}.seeded", x.name));
+            let report = import::seed(&mut manifest, seeds, &marker)
+                .map_err(|e| format!("host.{}.seeds: {e}", x.name))?;
+            if !report.saved.is_empty() {
+                notices.push(format!(
+                    "host.{}: seeded {}",
+                    x.name,
+                    report.saved.join(", ")
+                ));
+            }
+            for (file, why) in &report.refused {
+                notices.push(format!("host.{}: seed {file} refused: {why}", x.name));
+            }
+        }
         let purge = guest_pages.clone();
         let manifest = content::Content::new(manifest).on_change(move || purge.purge());
         let admin = theme::load_admin(&s.admin_theme).map_err(|e| e.0)?;

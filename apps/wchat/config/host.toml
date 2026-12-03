@@ -1,0 +1,26 @@
+# wchat's settings for its host profile. `wasp app install` adds the
+# names it answers on (--host), the theme and the admin (--admin).
+name = "wchat"
+realm = "wchat"
+register = true
+
+[chat]
+lobby = "The chatroom"
+
+[account]
+avatar = true
+
+[account.fields.location]
+type = "text"
+label = "Location"
+order = 1
+
+[account.fields.about]
+type = "textarea"
+label = "About me"
+order = 2
+
+[account.fields.website]
+type = "url"
+label = "Website"
+order = 3

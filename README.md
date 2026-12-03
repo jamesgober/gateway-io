@@ -249,8 +249,35 @@ fields = ["path", "referrer"]
 | `chat` | `[chat]` | the profile's own messenger switch, `[host.<name>.chat]` with `enabled`, `path` and `lobby` (a public room the site keeps, by name, for everyone to meet in); the limits are the process's |
 | `register` | false | anyone may make an account at `/register`, for a realm of its own only. See [Sign-up](#sign-up) |
 | `admin` | none | the boot account of a realm of its own. Its password comes from the realm's own variable, `WASP_ADMIN_PASSWORD_<REALM>` (`WASP_ADMIN_PASSWORD_BLOG` for `blog`), needed until it exists. It never takes `WASP_ADMIN_PASSWORD`, so one leaked password never opens another realm |
+| `seeds` | none | a folder of `pages/` and `posts/` (as `wasp import` reads them) put in the profile's content site at the start, each file once. `wasp app` sets it for an app that brings content |
 
 An exact name wins over a wildcard, and the longest wildcard wins. A host belongs to one profile only. A host no profile names gets `[host] default`, or 421 when there is none, and never another profile's pages. A profile's `[host.<name>.errors.*]` and `[host.<name>.log_rule.*]` replace the top-level tables for its hosts; without them it uses `[errors]` and `[log_rule]`. The guest cache keeps every host's pages apart. A realm of its own has its own accounts, sessions, keys and account directory: a session of one realm is no one on a profile of another, and an account of one cannot sign in on the other. Without any `[host.*]` the site is the one `[site]` describes, as before.
+
+## Apps
+
+A product built on wasp, such as the wchat chatroom, ships as one signed file, an app bundle (`wchat-1.0.0.wasp`), and goes on an install as a host profile:
+
+```bash
+./wasp app install wchat-1.0.0.wasp --host chat.example.com --admin you@example.com
+./wasp app upgrade wchat-1.1.0.wasp
+./wasp app list
+./wasp app remove wchat
+```
+
+A bundle holds a theme, the settings of its host profile, content to start with and migrations for later versions. It holds nothing that runs: no program, script or hook. So an app can only do what wasp's own settings allow, and only for its own profile. wasp opens a bundle only when it is signed by a key the site trusts (`apps.keys`, a list of public keys in hex), every file in it is in its signed manifest with a matching checksum, and every path is one a bundle may have. A changed or unsigned bundle is refused before anything is touched.
+
+`install` writes the profile into `wasp.conf` between two marker lines (`# >>> app wchat ...` and `# <<< app wchat`), with the names from `--host`, the theme from the bundle and the bundle's settings. It checks the new configuration as a start would, restarts the site and waits for every site to answer. If one doesn't, the configuration and files go back as they were. With `--admin`, the app's realm gets that admin account (the password is typed twice, hidden, or read from `WASP_NEW_PASSWORD`). A site that served one site from `[site]` gets a `[host.main]` with its own names first, so adding an app never takes them away.
+
+Change the app's settings in its block as you would any other. `upgrade` keeps every value you changed there, takes the new version's defaults for the rest, and applies the bundle's migrations (renamed or removed settings). The previous version stays in `apps/<name>.previous/`. `remove` takes the block out, restarts, and keeps the app's files in `apps/<name>.removed/`. Its accounts and content stay in the database. Each of these writes an audit line (`app_installed`, `app_upgraded`, `app_removed`).
+
+To make an app, put its manifest head in `apps/<name>/app` (`name`, `version`, `title`, `theme`, and `needs-wasp` when it needs a newer wasp), its settings in `config/host.toml` (`key = value` lines and `[section]` lines, each value on one line, as under `[host.<name>]`), its content in `seeds/pages/` and `seeds/posts/`, and migrations in `migrations/<version>.txt` (`rename chat.lobby chat.room`, `remove account.avatar`). Then sign it:
+
+```bash
+./wasp app key maker.key                      # once; prints the public key for apps.keys
+deploy/app-bundle.sh ./wasp wchat maker.key dist
+```
+
+Keep the key file to yourself: whoever holds it can make bundles every site that trusts it will install. App bundles are a cargo feature, `apps`. Their signatures come from AWS-LC for now, so the static musl build leaves them out.
 
 ## Edit content
 
@@ -737,6 +764,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `site.theme_poll` | `1s` | how often the theme folder is checked for changes (`0s` turns live reload off) |
 | `admin.theme` | `builtin` | the admin pages' theme: `builtin`, or a folder (`pages/`, `static/`) when `admin.custom_theme` allows it |
 | `admin.custom_theme` | false | whether `admin.theme` may name a folder; without it a folder refuses the boot |
+| `apps.keys` | none | (feature `apps`) the public keys, in hex, whose app bundles this site installs |
 | `admin.socket` | `run/admin.sock` | (Unix, nex-db) the socket `wasp password` and `wasp account` use on a running site; its folder must be mode 700. `""` turns it off |
 | `content.store` | `memory` | where content is kept: `memory` (lost at exit), `bison` (a bison-db file), or `nex` (a nex-db database, feature `store-nex`: one entity per entry, published at its route); the durable stores allow one process at a time (a second instance refuses to boot); an empty store is given the sample content |
 | `content.recovery` | `strict` | a bison-db file damaged before its end refuses to boot and is left as it was; after backing it up, start once with `salvage` to keep every record that still verifies (bison-db keeps a copy as `<path>.damaged`) |

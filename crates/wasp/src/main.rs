@@ -43,7 +43,7 @@ fn main() -> ExitCode {
     if !allow_root
         && !matches!(
             args.first().map(String::as_str),
-            Some("install" | "upgrade" | "rollback" | "uninstall" | "check")
+            Some("install" | "upgrade" | "rollback" | "uninstall" | "check" | "app")
         )
         && wasp_core::suite::sys::process::is_elevated().unwrap_or(false)
     {
@@ -96,6 +96,8 @@ fn main() -> ExitCode {
             Some("upgrade") => return done(wasp::install::upgrade(&args[1..])),
             Some("rollback") => return done(wasp::install::rollback(&args[1..])),
             Some("uninstall") => return done(wasp::install::uninstall(&args[1..])),
+            #[cfg(feature = "apps")]
+            Some("app") => return done(wasp::app::command(&args[1..])),
             _ => {}
         }
     }
@@ -132,6 +134,9 @@ fn main() -> ExitCode {
         }
         if cfg!(all(unix, feature = "store-nex")) {
             commands.extend(["install", "upgrade", "rollback", "uninstall"]);
+        }
+        if cfg!(all(unix, feature = "apps")) {
+            commands.push("app");
         }
         if !commands.contains(&first.as_str()) {
             eprintln!(
