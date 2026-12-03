@@ -2,6 +2,7 @@
 {% block content %}
 <article>
 <h1>{{ page.title }}</h1>
+{% if page.security.status_mail %}<p class="{% if page.security.status_mail_bad %}error{% else %}muted{% endif %}" role="status"><strong>Mail.</strong> {{ page.security.status_mail }}</p>{% endif %}
 {% if page.security.status_on %}
 <p class="muted">This page reloads itself every ten seconds. Requests, memory and uptime are the whole process, which may serve more than one site.</p>
 <table class="entries">

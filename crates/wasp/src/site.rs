@@ -147,6 +147,10 @@ pub struct Mail {
     pub sendmail: PathBuf,
     /// The From line (`mail.from`), like `wchat <no-reply@example.com>`.
     pub from: String,
+    /// The maildir bounces come back to (`mail.bounces`; by default
+    /// `~/mail` when it is one, as on cPanel; empty turns it off), read for
+    /// the admin status page.
+    pub bounces: Option<PathBuf>,
 }
 
 /// `[mail]`, when `mail.from` is set.
@@ -164,7 +168,18 @@ fn mail(config: &Config) -> Result<Option<Mail>, String> {
     let sendmail: PathBuf = config
         .get_or("mail.sendmail", PathBuf::from("/usr/sbin/sendmail"))
         .map_err(e)?;
-    Ok(Some(Mail { sendmail, from }))
+    let bounces = match config.get::<String>("mail.bounces").map_err(e)? {
+        Some(p) if p.trim().is_empty() => None,
+        Some(p) => Some(PathBuf::from(p.trim())),
+        None => std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("mail"))
+            .filter(|d| d.join("new").is_dir()),
+    };
+    Ok(Some(Mail {
+        sendmail,
+        from,
+        bounces,
+    }))
 }
 
 impl Default for SiteSettings {

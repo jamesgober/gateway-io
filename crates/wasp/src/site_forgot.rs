@@ -190,8 +190,26 @@ pub(crate) fn mail_link(
     Ok(true)
 }
 
-/// Hands `text` to the server's `sendmail`; the reason when it fails.
+/// Hands `text` to the server's `sendmail`, with a `Message-ID` of the
+/// site's own so a bounce is known; the reason when it fails. Either way
+/// the admin status page hears of it.
 pub(crate) fn send(mail: &Mail, text: &str) -> Result<(), String> {
+    let text = format!(
+        "Message-ID: {}\n{text}",
+        crate::mail_health::message_id(&mail.from)
+    );
+    let sent = hand_over(mail, &text);
+    match &sent {
+        Ok(()) => {
+            crate::mail_health::sent();
+            crate::mail_health::look_later(mail.from.clone(), mail.bounces.clone());
+        }
+        Err(why) => crate::mail_health::failed(why),
+    }
+    sent
+}
+
+fn hand_over(mail: &Mail, text: &str) -> Result<(), String> {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
     let mut child = Command::new(&mail.sendmail)
@@ -478,6 +496,7 @@ mod tests {
     fn the_mail_refuses_a_header_with_a_line_break() {
         let mail = Mail {
             sendmail: "/usr/sbin/sendmail".into(),
+            bounces: None,
             from: "wchat <no-reply@example.com>".to_owned(),
         };
         assert!(

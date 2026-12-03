@@ -731,7 +731,7 @@ pub fn build(
             } else if cx.query("registered")?.is_some() {
                 match cx.query("confirm")?.as_deref() {
                     Some("email") => {
-                        "If that email was new here, your account is made and a link to confirm it is on its way. Sign in below: you can read now, and post once you follow the link."
+                        "If that email was new here, your account is made and a link to confirm it is on its way. Sign in below: you can read now, and post once you follow the link. Not in your inbox in a few minutes? Look in spam or junk; your account page sends it again."
                     }
                     Some("admin") => {
                         "If that email was new here, your account is made. Sign in below: you can read now, and post once an administrator approves it."

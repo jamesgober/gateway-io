@@ -8,6 +8,7 @@
 <section class="confirm" aria-labelledby="confirm-title">
 <h2 id="confirm-title">Confirm your email</h2>
 <p>A link went to your email when you made the account. Open it while signed in to confirm the address. Until then you can read, but not post.</p>
+<p>Not there? Look in your spam or junk folder. If it still doesn't come, tell the site's admins: they can approve your account.</p>
 <form method="post" action="{{ page.profile.confirm_send }}"><input type="hidden" name="csrf_token" value="{{ page.profile.csrf }}"><button type="submit">Send the link again</button></form>
 </section>
 {% elif page.profile.confirm == "admin" %}

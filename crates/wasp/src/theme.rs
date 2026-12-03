@@ -371,6 +371,16 @@ pub struct Security {
     pub email: String,
     /// The level the list shows, or empty for every account.
     pub filter: String,
+    /// The words the list was searched for (email or name), as typed.
+    pub account_q: String,
+    /// How many accounts match the level and the search.
+    pub account_count: i64,
+    /// "Page 2 of 5" when the matches take more than one page; else empty.
+    pub account_pages: String,
+    /// The address of the page before, or empty.
+    pub account_prev: String,
+    /// The address of the page after, or empty.
+    pub account_next: String,
     /// The levels, the shown one selected (administrator only).
     pub levels: Arc<Vec<Arc<Choice>>>,
     /// The site has mail: a new account may get a set-password link, and
@@ -456,6 +466,10 @@ pub struct Security {
     pub status_uptime: String,
     /// Why it last started.
     pub status_restart: String,
+    /// Whether the site's mail gets out, in words (with mail), or empty.
+    pub status_mail: String,
+    /// Mail is failing: a mail was refused or came back.
+    pub status_mail_bad: bool,
 }
 
 /// One audit line on the audit log page (`page.security.audit`).
@@ -610,6 +624,11 @@ luminess::view!(Security as "security" {
     edit: text,
     email: text,
     filter: text,
+    account_q: text,
+    account_count: int,
+    account_pages: text,
+    account_prev: text,
+    account_next: text,
     levels: list(object(Choice)),
     mail: bool,
     email_change: text,
@@ -650,6 +669,8 @@ luminess::view!(Security as "security" {
     status_memory: text,
     status_uptime: text,
     status_restart: text,
+    status_mail: text,
+    status_mail_bad: bool,
 });
 
 /// The profile form on the account page (`page.profile`): the name the

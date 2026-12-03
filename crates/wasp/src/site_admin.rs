@@ -294,6 +294,11 @@ fn status_page(s: &Accounts, cx: &mut NexCx<'_>, user: UserId) -> web_net::Resul
         );
         view.status_restart = n.last_start;
     }
+    if let Some(mail) = &s.mail {
+        let (bad, said) = crate::mail_health::report(&mail.from, mail.bounces.as_deref());
+        view.status_mail = said;
+        view.status_mail_bad = bad;
+    }
     cx.render_named("admin/status", &s.pages.security_page("Status", view))
 }
 

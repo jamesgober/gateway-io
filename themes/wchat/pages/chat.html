@@ -21,6 +21,7 @@
 <span id="room-name" class="room-name"># The chatroom</span>
 <button type="button" id="invite" class="leave" hidden>Invite</button>
 <button type="button" id="leave" class="leave" hidden>Leave</button>
+<select id="alerts" class="leave alerts" aria-label="Alerts for this conversation" title="When the sound and desktop alerts go off for this conversation"><option value="all">Alerts: all</option><option value="mentions">Alerts: mentions</option><option value="off">Alerts: off</option></select>
 <span id="conn" class="conn" role="status">Connecting…</span>
 <button type="button" id="people-toggle" class="people-toggle" aria-controls="people" aria-expanded="false">Online <span id="online-count" class="count">0</span><span id="unread-total" class="count unread" hidden></span></button>
 <a class="account-link" href="{{ page.site.account }}" title="Your account">Account</a>
@@ -75,6 +76,7 @@
 <ol id="messages" class="messages" aria-live="polite"></ol>
 </div>
 <button type="button" id="pill" class="pill" hidden>New messages</button>
+<button type="button" id="jump" class="pill jump" hidden>Unread messages · Jump up</button>
 <p id="unconfirmed" class="unconfirmed" role="status" hidden><span id="unconfirmed-text"></span> <a href="{{ page.site.account }}">Your account</a></p>
 </section>
 <section id="thread" class="thread" aria-label="Thread" hidden>

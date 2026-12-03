@@ -28,6 +28,8 @@ pub mod install;
 #[cfg(feature = "store-nex")]
 pub mod json;
 #[cfg(feature = "store-nex")]
+pub mod mail_health;
+#[cfg(feature = "store-nex")]
 pub mod nex;
 #[cfg(feature = "store-nex")]
 mod site_confirm;
@@ -761,7 +763,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("jobs", &["queue", "threads"]),
-    ("mail", &["from", "sendmail"]),
+    ("mail", &["from", "sendmail", "bounces"]),
     ("hello", &["slow_route"]),
 ];
 

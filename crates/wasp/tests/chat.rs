@@ -552,6 +552,32 @@ fn the_rules_hold_for_every_frame() {
 }
 
 #[test]
+fn the_wchat_script_names_each_function_once() {
+    // Two functions of one name in one scope: the later one is the only one,
+    // and calls meant for the first go to it.
+    for file in ["chat.js", "password.js", "emoji.js", "theme.js"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../themes/wchat/static")
+            .join(file);
+        let text = std::fs::read_to_string(&path).expect("script");
+        let mut seen = std::collections::HashMap::new();
+        for line in text.lines() {
+            let indent = line.len() - line.trim_start().len();
+            let Some(rest) = line.trim_start().strip_prefix("function ") else {
+                continue;
+            };
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if let Some(first) = seen.insert((indent, name.clone()), line.to_owned()) {
+                panic!("{file}: `{name}` twice at one depth:\n{first}\n{line}");
+            }
+        }
+    }
+}
+
+#[test]
 fn the_chat_page_is_for_members() {
     let data = temp_dir("page");
     let (door, addr) = open(&data.0);

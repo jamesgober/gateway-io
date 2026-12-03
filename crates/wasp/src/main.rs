@@ -120,6 +120,14 @@ fn main() -> ExitCode {
                     .map_err(|e| format!("{path}: {e}"))
             })
             .and_then(|config| wasp::check_config(&config));
+        // With mail, whether other servers will take it: a warning only.
+        #[cfg(all(unix, feature = "store-nex"))]
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && text.lines().any(|l| l.trim() == "[mail]")
+            && let Some(why) = wasp::mail_health::reverse_dns()
+        {
+            wasp::errln!("warning: mail: {why}");
+        }
         return match checked {
             Ok(()) => {
                 wasp::outln!("{path}: ok");
@@ -262,16 +270,25 @@ fn main() -> ExitCode {
         };
     }
 
-    // `wasp account add <email> [name] [realm] [level]` and `wasp account
-    // remove <email> [realm]`: on a running site, through its admin socket.
+    // `wasp account add <email> [name] [realm] [level]`, `wasp account
+    // remove <email> [realm]`, `wasp account held [realm]` and `wasp account
+    // approve <email> [realm]`: on a running site, through its admin socket.
     // The password is read as `wasp password` reads it.
     #[cfg(all(unix, feature = "store-nex"))]
     if args.first().map(String::as_str) == Some("account")
         && matches!(
             args.get(1).map(String::as_str),
-            Some("add" | "remove" | "list")
+            Some("add" | "remove" | "list" | "held" | "approve")
         )
     {
+        if args.get(1).map(String::as_str) == Some("held") {
+            let request = wasp::admin_socket::held_request(args.get(2).map(String::as_str));
+            if let Some(done) = ask_running(&boot.foundation().config(), &request, "no list") {
+                return done;
+            }
+            wasp::errln!("no list: no running site answered on its admin socket");
+            return ExitCode::from(REFUSED);
+        }
         if args.get(1).map(String::as_str) == Some("list") {
             let matching = args.get(2).map_or("", String::as_str);
             let request =
@@ -283,13 +300,19 @@ fn main() -> ExitCode {
             return ExitCode::from(REFUSED);
         }
         let adding = args.get(1).map(String::as_str) == Some("add");
+        let approving = args.get(1).map(String::as_str) == Some("approve");
         let Some(account) = args.get(2) else {
             wasp::errln!(
-                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], or wasp account list <text> [realm]"
+                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], wasp account approve <email> [realm], wasp account held [realm], or wasp account list <text> [realm]"
             );
             return ExitCode::from(64);
         };
-        let (refused, request) = if adding {
+        let (refused, request) = if approving {
+            (
+                "account not approved",
+                wasp::admin_socket::approve_request(account, args.get(3).map(String::as_str)),
+            )
+        } else if adding {
             let password = match new_password() {
                 Ok(p) => p,
                 Err(why) => {
@@ -430,6 +453,25 @@ fn main() -> ExitCode {
         && let Err(error) = boot.start(admin)
     {
         return failed(boot.foundation(), &error);
+    }
+
+    // With mail: a server without a reverse name that points back to it
+    // has its mail turned away by the large services. Said once, in the
+    // background (a name server may be slow).
+    #[cfg(all(unix, feature = "store-nex"))]
+    if boot
+        .foundation()
+        .config()
+        .get::<String>("mail.from")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        std::thread::spawn(|| {
+            if let Some(why) = wasp::mail_health::reverse_dns() {
+                wasp::events::warn(format!("mail: {why}"));
+            }
+        });
     }
 
     // PHASE 4: the door opens last.

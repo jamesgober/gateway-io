@@ -307,6 +307,7 @@ mod tests {
     fn the_mail_refuses_a_header_with_a_line_break() {
         let mail = Mail {
             sendmail: "/usr/sbin/sendmail".into(),
+            bounces: None,
             from: "site <no-reply@example.com>".to_owned(),
         };
         assert!(mail_text(&mail, "a@example.com\nBcc: b@example.com", "s", "b").is_none());

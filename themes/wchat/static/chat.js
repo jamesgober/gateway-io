@@ -398,7 +398,7 @@
   }
 
   // The spans back as they'd be typed, for the edit box.
-  function typed(body) {
+  function asTyped(body) {
     return body.map((s) => {
       const marks = s.marks || [];
       if (marks.includes('mention') && s.account) { drafted.set(s.text, s.account); return s.text; }
@@ -460,7 +460,7 @@
     const area = document.createElement('textarea');
     area.rows = 2;
     area.maxLength = 4000;
-    area.value = typed(li.body || []);
+    area.value = asTyped(li.body || []);
     area.setAttribute('aria-label', 'Edit your message');
     const save = document.createElement('button');
     save.type = 'submit';
@@ -469,7 +469,12 @@
     cancel.type = 'button';
     cancel.className = 'quiet';
     cancel.textContent = 'Cancel';
-    const done = () => { box.remove(); body.hidden = false; li.classList.remove('editing'); actions(li); };
+    const done = () => {
+      // Back to the box below when the edit had the keyboard.
+      const back = box.contains(document.activeElement) && !touch;
+      box.remove(); body.hidden = false; li.classList.remove('editing'); actions(li);
+      if (back) text.focus();
+    };
     cancel.addEventListener('click', done);
     area.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') { e.preventDefault(); done(); }
@@ -479,7 +484,7 @@
       e.preventDefault();
       const t = area.value.replace(/\s+$/, '');
       if (!t.trim()) return;
-      if (t === typed(li.body || [])) { done(); return; }
+      if (t === asTyped(li.body || [])) { done(); return; }
       counter += 1;
       const nonce = 'e' + counter;
       editing.set(nonce, done);
@@ -967,6 +972,37 @@
   let soundOn = pref('chat.sound', false);
   let titleOn = pref('chat.title', false);
   let notifyOn = canNotify && pref('chat.notify', false) && Notification.permission === 'granted';
+  // Each conversation's alerts: `all` (every message), `mentions` (only
+  // what names you) or `off`. A private conversation alerts on everything
+  // and a room on mentions until you choose. Kept in this browser.
+  const ALERTS_KEY = 'chat.alerts';
+  let alertChoices = {};
+  try {
+    const v = JSON.parse(localStorage.getItem(ALERTS_KEY) || '{}');
+    if (v && typeof v === 'object' && !Array.isArray(v)) alertChoices = v;
+  } catch (_) { /* nothing kept */ }
+  const alertsSelect = $('alerts');
+  function alertsOf(id) {
+    const c = alertChoices[id];
+    if (dms.has(id)) return c === 'off' ? 'off' : 'all';
+    return c === 'all' || c === 'off' ? c : 'mentions';
+  }
+  function drawAlertChoice() {
+    const dm = dms.has(view);
+    const mentions = alertsSelect.querySelector('option[value="mentions"]');
+    mentions.hidden = dm;
+    mentions.disabled = dm;
+    alertsSelect.value = alertsOf(view);
+  }
+  alertsSelect.addEventListener('change', () => {
+    if (!view) return;
+    const v = alertsSelect.value;
+    const usual = dms.has(view) ? 'all' : 'mentions';
+    if (v === usual) delete alertChoices[view]; else alertChoices[view] = v;
+    const keys = Object.keys(alertChoices);
+    if (keys.length > 200) for (const k of keys.slice(0, keys.length - 200)) delete alertChoices[k];
+    try { localStorage.setItem(ALERTS_KEY, JSON.stringify(alertChoices)); } catch (_) { /* private mode */ }
+  });
   // Rooms where someone mentioned me and I haven't looked since:
   // id -> { name, count, last }. Kept by the server for rooms that keep
   // their messages, so it survives a reload.
@@ -1030,9 +1066,12 @@
       o.stop(t + 0.3);
     } catch (_) { /* no sound, then */ }
   }
-  // A message addressed to me arrived: `why` is 'dm' or 'mention'.
+  // A message for me arrived: `why` is 'dm', 'mention', 'everyone', or
+  // 'room' (any message in a room set to alert on all).
   function alertFor(m, why) {
     if (m.author === me) return;
+    const how = alertsOf(m.conversation);
+    if (how === 'off' || (why === 'room' && how !== 'all')) return;
     const away = document.hidden || m.conversation !== view;
     const now = Date.now();
     if (soundOn && away && now - lastChime > 1500) { lastChime = now; chime(); }
@@ -1106,10 +1145,64 @@
     }
     leave.hidden = !r || view === room;
     inviteButton.hidden = !keeper(view);
+    drawAlertChoice();
     drawRoomInfo();
     drawTitle();
     drawPeople();
   }
+  // What you were writing stays with each conversation while you look at
+  // another, and over a reload of this tab, never past it: a shared
+  // computer keeps nothing once the tab is closed.
+  const DRAFTS_KEY = 'chat.drafts';
+  const drafts = new Map(); // conversation -> { text, at: [['@Name', account]] }
+  try {
+    const v = JSON.parse(sessionStorage.getItem(DRAFTS_KEY) || '{}');
+    for (const [id, d] of Object.entries(v)) {
+      if (id.length <= 64 && d && typeof d.text === 'string') drafts.set(id, { text: d.text.slice(0, 4000), at: Array.isArray(d.at) ? d.at : [] });
+    }
+  } catch (_) { /* nothing kept */ }
+  function keepDraft() {
+    if (!view) return;
+    if (text.value.trim()) drafts.set(view, { text: text.value, at: [...drafted] }); else drafts.delete(view);
+    try { sessionStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries([...drafts].slice(-30)))); } catch (_) { /* private mode */ }
+  }
+  function takeDraft(id) {
+    const d = drafts.get(id);
+    drafted.clear();
+    for (const x of (d && d.at) || []) {
+      if (Array.isArray(x) && typeof x[0] === 'string' && typeof x[1] === 'string') drafted.set(x[0], x[1]);
+    }
+    text.value = d ? d.text : '';
+    fit();
+  }
+
+  // Where the unread messages begin, in the conversation just opened: a
+  // line above the first one, and a button up to it while it's off screen.
+  let newMark = null; // { id, number, count }
+  const jump = $('jump');
+  function markNew() {
+    if (!newMark || newMark.id !== view) return;
+    const at = [...shown.keys()].filter((n) => n >= newMark.number).sort((a, b) => a - b)[0];
+    const li = at === undefined ? null : shown.get(at);
+    list.querySelectorAll('.first-new').forEach((x) => { if (x !== li) x.classList.remove('first-new'); });
+    if (li && (at === newMark.number || more === null || [...shown.keys()].some((n) => n < newMark.number))) li.classList.add('first-new');
+    drawJump();
+  }
+  function drawJump() {
+    const li = list.querySelector('.first-new');
+    const above = li ? li.getBoundingClientRect().top < log.getBoundingClientRect().top : newMark && newMark.id === view;
+    jump.hidden = !newMark || newMark.id !== view || !above;
+    if (!jump.hidden) jump.textContent = (newMark.count === 1 ? '1 unread message' : newMark.count + ' unread messages') + ' · Jump up';
+  }
+  jump.addEventListener('click', () => {
+    if (!newMark) return;
+    const li = list.querySelector('.first-new');
+    if (li) { li.scrollIntoView({ block: 'start' }); jump.hidden = true; return; }
+    flash = { id: view, number: newMark.number };
+    pointAt();
+  });
+  log.addEventListener('scroll', () => { if (!jump.hidden) drawJump(); }, { passive: true });
+
   // Puts `id` on screen: its history from the server, read up to its end.
   function show(id) {
     drawer(false);
@@ -1118,6 +1211,16 @@
     closeRoomPanel();
     if (!id || id === view) return;
     if (threadView) closeThread();
+    keepDraft();
+    {
+      const r = rooms.get(id);
+      const d = dms.get(id);
+      const count = (r ? r.unread : 0) + (d ? d.unread : 0);
+      // A private conversation knows where you stopped reading; a room is
+      // counted from its newest message once the page is here.
+      newMark = count > 0 ? { id, count, number: d && d.read ? d.read + 1 : 0 } : null;
+    }
+    jump.hidden = true;
     view = id;
     list.textContent = '';
     shown.clear();
@@ -1133,6 +1236,7 @@
     const d = dms.get(id);
     if (d) d.unread = 0;
     heading();
+    takeDraft(id);
     drawConvs();
     drawTyping();
     send({ op: 'history', conversation: id, limit: PAGE });
@@ -1373,6 +1477,7 @@
     rooms.delete(id);
     presence.delete(id);
     saveRooms();
+    drafts.delete(id);
     if (view === id) {
       view = null;
       show(room);
@@ -1566,6 +1671,7 @@
     li.scrollIntoView({ block: 'center' });
     li.classList.add('flash');
     setTimeout(() => li.classList.remove('flash'), 2500);
+    drawJump();
   }
   dirMore.addEventListener('click', () => listRooms(true));
   $('dir-search').addEventListener('submit', (e) => { e.preventDefault(); listRooms(false); });
@@ -1669,9 +1775,11 @@
     post(t, 'n' + Date.now().toString(36) + counter);
     drafted.clear();
     text.value = '';
+    keepDraft();
     fit();
     text.focus();
   });
+  text.addEventListener('input', keepDraft);
   // Enter sends on a keyboard; Shift+Enter is a new line. On a phone Enter
   // is a new line and the Send button sends.
   text.addEventListener('keydown', (e) => {
@@ -1684,6 +1792,13 @@
       }
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); choose(picks[pick]); return; }
       if (e.key === 'Escape') { e.preventDefault(); hideSuggest(); return; }
+    }
+    // Up in an empty box edits your last message here.
+    if (e.key === 'ArrowUp' && !text.value && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      const li = [...list.children].reverse().find((x) => x.dataset.author === me && Number(x.dataset.number) > 0
+        && !x.classList.contains('pending') && x.querySelector('.text') && !(x.body || []).some((s) => s.file));
+      if (li) { e.preventDefault(); li.scrollIntoView({ block: 'nearest' }); startEdit(li); }
+      return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'b' || e.key === 'i')) {
       e.preventDefault();
@@ -2306,6 +2421,7 @@
           send({ op: 'rooms', invited: true });
           if (!view || (!rooms.has(view) && !dms.has(view))) view = room;
           heading();
+          if (!text.value) takeDraft(view);
           drawConvs();
           send({ op: 'history', conversation: view, limit: PAGE });
           for (const [nonce, p] of pending) if (!p.sent && !p.li.classList.contains('failed')) push(nonce);
@@ -2346,6 +2462,11 @@
         loadingOlder = false;
         place(f.messages || [], how);
         edge();
+        if (newMark && newMark.id === view && !newMark.number && how === 'first') {
+          const top = Math.max(0, ...(f.messages || []).map((m) => m.number || 0));
+          newMark.number = Math.max(1, top - newMark.count + 1);
+        }
+        if (newMark && newMark.id === view && newMark.number) markNew();
         if (flash && flash.id === view) pointAt();
         break;
       }
@@ -2362,6 +2483,7 @@
             if (dms.has(m.conversation)) known(m.conversation, undefined, undefined, m.at, m.number);
           } else if (rooms.has(m.conversation)) {
             rooms.get(m.conversation).unread += 1;
+            alertFor(m, 'room');
           } else if (!m.group) {
             const d = known(m.conversation, dms.has(m.conversation) ? undefined : m.author, undefined, m.at, m.number);
             d.unread += 1;
@@ -2377,6 +2499,7 @@
         }
         if (dms.has(m.conversation)) known(m.conversation, undefined, undefined, m.at, m.number);
         if (shown.has(m.number)) break;
+        if (document.hidden && !m.thread && rooms.has(m.conversation)) alertFor(m, 'room');
         if (m.author === me && !m.thread && [...pending.values()].some((p) => p.sent && !p.thread)) {
           // Mine, here before the server's `sent`: wait for that a moment.
           early.set(m.number, m);

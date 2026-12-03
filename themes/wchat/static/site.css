@@ -102,6 +102,10 @@ body.plain { min-height: 100vh; }
 .stack { display: grid; gap: 0.9rem; }
 .stack label { display: grid; gap: 0.3rem; font-weight: 600; }
 .stack small { font-weight: 400; color: var(--muted); }
+/* The hint under a new password. */
+.stack small.strength { display: block; margin-top: -0.4rem; font-size: 0.85rem; }
+.stack small.strength.weak { color: var(--bad); }
+.stack small.strength.strong { color: var(--ok); }
 .stack input, .stack select, .stack textarea, .dir-search input {
   width: 100%; padding: 0.65em 0.75em; font-size: 16px; color: var(--text);
   background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
@@ -233,6 +237,16 @@ form.edit button { padding: 0.2rem 0.8rem; font-size: 0.85rem; }
   padding: 0.2em 0.6em; font-size: 0.8rem; font-weight: 600;
   background: transparent; color: var(--muted); border: 1px solid var(--line);
 }
+select.alerts { width: auto; max-width: 9.5rem; border-radius: 6px; cursor: pointer; }
+select.alerts option { color: var(--text); background: var(--panel); }
+/* Where the unread messages begin, and the way up to it. */
+.msg.first-new { margin-top: 1.1rem; }
+.msg.first-new::before {
+  content: "New"; position: absolute; left: 0; right: 0; top: -0.75rem;
+  border-top: 1px solid var(--accent); text-align: right; padding-right: 1rem;
+  font-size: 0.7rem; font-weight: 700; line-height: 1.1; color: var(--accent);
+}
+.pill.jump { top: 0.6rem; bottom: auto; }
 
 /* The rooms directory, over the messages. */
 .directory {

@@ -4,12 +4,14 @@
 <h1>{{ page.title }}</h1>
 {% if page.security.error %}<p class="error" role="alert">{{ page.security.error }}</p>{% endif %}
 {% if page.security.notice %}<p class="notice" role="status">{{ page.security.notice }}</p>{% endif %}
-<form class="inline" method="get" action="">
+<form class="inline" method="get" action="" role="search">
+<label>Find <input type="search" name="q" value="{{ page.security.account_q }}" maxlength="200" placeholder="email or name"></label>
 <label>Show <select name="level">
 <option value=""{% if not page.security.filter %} selected{% endif %}>every level</option>
 {%- for l in page.security.levels %}<option value="{{ l.value }}"{% if l.selected %} selected{% endif %}>{{ l.value }}</option>{% endfor -%}
 </select></label> <button type="submit">Show</button>
 </form>
+<p class="muted">{{ page.security.account_count }} {% if page.security.account_count == 1 %}account{% else %}accounts{% endif %}{% if page.security.account_q or page.security.filter %} match{% if page.security.account_count == 1 %}es{% endif %}{% endif %}.{% if page.security.account_pages %} {{ page.security.account_pages }}.{% endif %}</p>
 <table class="entries">
 <thead><tr><th>Email</th><th>Name</th><th>Level</th><th>Standing</th><th>Two-step</th><th></th></tr></thead>
 <tbody>
@@ -40,6 +42,7 @@
 {%- endfor %}
 </tbody>
 </table>
+{% if page.security.account_prev or page.security.account_next %}<p>{% if page.security.account_prev %}<a href="{{ page.security.account_prev }}" rel="prev">Previous</a> {% endif %}{% if page.security.account_next %}<a href="{{ page.security.account_next }}" rel="next">Next</a>{% endif %}</p>{% endif %}
 <h2>Add an account</h2>
 <form method="post" action="{{ page.security.add }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}">
 <label>Email <input type="email" name="email" required></label>
