@@ -360,7 +360,7 @@ form.edit button { padding: 0.2rem 0.8rem; font-size: 0.85rem; }
   background: transparent; color: var(--accent); border: 1px solid var(--line); border-radius: 6px;
 }
 .replies-link time { font-weight: 400; color: var(--muted); }
-.in-thread { margin-left: 0.4rem; padding: 0; background: none; border: 0; color: var(--accent); font-size: 0.75rem; }
+.in-thread { margin-left: 0.4rem; padding: 0; background: none; border: 0; color: var(--accent); font-size: 0.75rem; white-space: nowrap; }
 #chat:not(.classic) #messages > .msg.reply { display: none; }
 @media (max-width: 760px) {
   .thread {
