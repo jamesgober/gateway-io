@@ -24,6 +24,8 @@ const MAX_FILES: usize = 500;
 const MAX_READ: u64 = 256 * 1024;
 /// How often the mailbox is looked at, at most.
 const LOOK_EVERY_MS: u64 = 60_000;
+/// How long a mail goes without coming back before it counts as sent.
+const QUIET_MS: u64 = 10 * 60_000;
 
 /// A mail that came back.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,8 +117,13 @@ pub fn report(from: &str, bounces: Option<&Path>) -> (bool, String) {
             look(dir, from, now);
         }
     }
-    let s = state();
-    let last_bounce = s.bounces.first();
+    describe(&state(), now)
+}
+
+/// The words of [`report`] for `s` at `now`. A bounce stops counting once a
+/// later mail has gone out and [`QUIET_MS`] passed with nothing back, so the
+/// page says the mail works again soon after the cause is fixed.
+fn describe(s: &State, now: u64) -> (bool, String) {
     let failed = s.failed.as_ref().filter(|(at, _)| *at > s.sent_ms);
     if let Some((at, why)) = failed {
         return (
@@ -127,7 +134,19 @@ pub fn report(from: &str, bounces: Option<&Path>) -> (bool, String) {
             ),
         );
     }
-    if let Some(b) = last_bounce {
+    if let Some(b) = s.bounces.first() {
+        if s.sent_ms > b.at_ms && now.saturating_sub(s.sent_ms) >= QUIET_MS {
+            return (
+                false,
+                format!(
+                    "The last mail went out {}; none came back since. Before it, a mail to {} came back ({}): {}",
+                    stamp(s.sent_ms),
+                    b.to,
+                    stamp(b.at_ms),
+                    b.why
+                ),
+            );
+        }
         let more = s.bounces.len() - 1;
         return (
             true,
@@ -547,6 +566,30 @@ mod tests {
         );
         assert_ne!(a, b);
         assert!(message_id("broken").ends_with("@localhost>"));
+    }
+
+    #[test]
+    fn a_bounce_stops_counting_once_later_mail_gets_through() {
+        let bounce = Bounce {
+            at_ms: 1_000_000,
+            to: "a@example.com".into(),
+            why: "550 no PTR".into(),
+        };
+        let mut s = State {
+            bounces: vec![bounce],
+            ..State::default()
+        };
+        assert!(describe(&s, 2_000_000).0, "a bounce and nothing since");
+        s.sent_ms = 1_500_000;
+        assert!(
+            describe(&s, 1_600_000).0,
+            "sent since, but too soon to tell"
+        );
+        let (bad, words) = describe(&s, 1_500_000 + QUIET_MS);
+        assert!(!bad, "{words}");
+        assert!(words.contains("none came back since") && words.contains("550 no PTR"));
+        s.failed = Some((1_700_000, "sendmail: 75".into()));
+        assert!(describe(&s, 9_000_000).0, "a refusal after the last send");
     }
 
     #[test]
