@@ -14,14 +14,14 @@ publish = false
 # net-io 0.7: serve-net 0.9, bouncer-io and web-net 0.12 are built on it, and the
 # gate and control-line types cross between them, so one net-io version must be in the tree.
 [workspace.dependencies]
-serve-net = { version = "0.9", default-features = false, features = ["http1", "h2", "ws"] }
+serve-net = { version = "0.10", default-features = false, features = ["http1", "h2", "ws"] }
 # The WebSocket protocol under serve-net's `ws` feature: its limits and origin policy.
 ws-net = { version = "0.9", default-features = false }
 net-io = "0.7.3"
 bouncer-io = { version = "0.12", features = ["net-io"] }
 system-suite = { version = "0.9.5", default-features = false, features = ["kernel", "sys", "signals", "config", "log"] }
-web-net = { version = "0.12", default-features = false }
-luminess = { version = "0.10.2", features = ["web-net"] }
+web-net = { version = "0.13", default-features = false }
+luminess = { version = "0.10.3", features = ["web-net"] }
 bison-db = { version = "1.1", default-features = false, features = ["std"] }
 gatekeeper-io = "0.7"
 # nex-db is not on crates.io: its git tag, never a path.
