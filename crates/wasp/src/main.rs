@@ -30,6 +30,13 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     let parent = std::os::unix::process::parent_id();
 
+    // Run by cPanel as the plugin's page (`wasp/index.live.cgi`): one
+    // visit, then out.
+    #[cfg(all(unix, feature = "store-nex"))]
+    if wasp::cpanel::is_page() {
+        return wasp::cpanel::page();
+    }
+
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // `--allow-root`, anywhere: the one way to run the site as root.
     let allow_root = args.iter().any(|a| a == "--allow-root");
