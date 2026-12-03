@@ -931,10 +931,10 @@ pub fn keep_notes(old: &str, new: &str) -> String {
         let t = line.trim();
         if let Some(name) = table_name(t) {
             table = name.to_owned();
-        } else if let Some(key) = key_of(t) {
-            if let Some((_, _, note)) = notes.iter().find(|(s, k, _)| *s == table && k == key) {
-                out.push_str(note);
-            }
+        } else if let Some(key) = key_of(t)
+            && let Some((_, _, note)) = notes.iter().find(|(s, k, _)| *s == table && k == key)
+        {
+            out.push_str(note);
         }
         out.push_str(line);
     }
