@@ -305,6 +305,21 @@ impl Chat {
         Ok((found, complete))
     }
 
+    /// What message `m` said before its edits, the oldest first: when each
+    /// version was written and its text. Rooms only; nothing for a message
+    /// never edited.
+    pub fn earlier(&self, m: &Message) -> Result<Vec<(u64, String)>, StoreError> {
+        if m.edited_ms == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .store
+            .edits(&m.conversation, m.number)?
+            .into_iter()
+            .map(|(at, body)| (at, body.iter().map(|s| s.text.as_str()).collect()))
+            .collect())
+    }
+
     /// Where conversation `id` is, in words for the admin page: a room's
     /// name, a group's, or a private message.
     #[must_use]

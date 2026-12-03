@@ -1,0 +1,17 @@
+{% extends "base" %}
+{% block content %}
+<article>
+<h1>{{ page.title }}</h1>
+{% if page.form.notice %}<p class="notice" role="status">{{ page.form.notice }}</p>{% endif %}
+{% if page.form.error %}<p class="error" role="alert">{{ page.form.error }}</p>{% endif %}
+{% if page.form.action %}<form class="stack" method="post" action="{{ page.form.action }}">
+<input type="hidden" name="csrf_token" value="{{ page.form.csrf }}">
+<input type="hidden" name="ticket" value="{{ page.form.ticket }}">
+<label>Your name <input name="name" value="{{ page.form.name }}" maxlength="60" autocomplete="name" required></label>
+<label>Email <small>(optional, if you'd like an answer)</small> <input type="email" name="email" value="{{ page.form.email }}" maxlength="254" autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false"></label>
+<label>Message <textarea name="text" rows="8" maxlength="5000" required>{{ page.form.text }}</textarea></label>
+<div class="hp" aria-hidden="true"><label>Website <input name="website" tabindex="-1" autocomplete="off"></label></div>
+<button type="submit">Send</button>
+</form>{% endif %}
+</article>
+{% endblock %}

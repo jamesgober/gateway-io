@@ -45,7 +45,7 @@ form_net::form! {
 
 /// An account in words: its name and email, or its id when the site no
 /// longer knows it.
-fn who(s: &Accounts, account: u128) -> Result<String, web_net::Error> {
+pub(crate) fn who(s: &Accounts, account: u128) -> Result<String, web_net::Error> {
     let user = UserId(account);
     let email = s.auth.identifier_of(user).map_err(store)?;
     let name = s.auth.display_name(user).map_err(store)?;
@@ -414,17 +414,23 @@ fn messages_page(s: &Accounts, chat: &Chat, cx: &mut NexCx<'_>, user: UserId) ->
         .filter(|_| asked.len() == 32)
         .ok_or_else(|| web_net::Error::not_found("admin.messages"))?;
     let (found, complete) = chat.recent_by(account).map_err(store)?;
-    let recent = found
-        .into_iter()
-        .map(|(room, m)| {
-            Arc::new(crate::theme::RecentView {
-                when: when(SystemTime::UNIX_EPOCH + Duration::from_millis(m.at_ms)),
-                room,
-                text: m.body.iter().map(|x| x.text.as_str()).collect(),
-                edited: m.edited_ms > 0,
-            })
-        })
-        .collect();
+    let at = |ms: u64| when(SystemTime::UNIX_EPOCH + Duration::from_millis(ms));
+    let mut recent = Vec::with_capacity(found.len());
+    for (room, m) in found {
+        let earlier = chat
+            .earlier(&m)
+            .map_err(store)?
+            .into_iter()
+            .map(|(ms, text)| Arc::new(crate::theme::EarlierView { when: at(ms), text }))
+            .collect();
+        recent.push(Arc::new(crate::theme::RecentView {
+            when: at(m.at_ms),
+            room,
+            text: m.body.iter().map(|x| x.text.as_str()).collect(),
+            edited: m.edited_ms > 0,
+            earlier: Arc::new(earlier),
+        }));
+    }
     let view = crate::theme::Security {
         recent_who: who(s, account)?,
         recent: Arc::new(recent),

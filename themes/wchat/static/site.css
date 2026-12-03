@@ -228,6 +228,8 @@ form.edit button { padding: 0.2rem 0.8rem; font-size: 0.85rem; }
 .msg.mentions-me { box-shadow: inset 3px 0 0 var(--accent); }
 .online button { padding-top: 0.25rem; padding-bottom: 0.25rem; }
 .online button .label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.online .role { margin-left: auto; flex: none; font-size: 0.7rem; line-height: 1; padding: 0.15rem 0.35rem; border-radius: 0.6rem; border: 1px solid currentColor; opacity: 0.75; text-transform: lowercase; }
+.online .role-owner, .online .role-admin { color: var(--accent); opacity: 1; }
 .hint { margin: 0.5rem 0 0; font-size: 0.8rem; color: var(--muted); }
 .convs + .browse { margin: -0.75rem 0 1.25rem; }
 .browse {
@@ -508,3 +510,5 @@ select.alerts option { color: var(--text); background: var(--panel); }
 /* A removed account's name, and its deleted messages nobody replied to. */
 li.msg.vanished { display: none; }
 [data-account].left, .classic [data-account].left { color: var(--muted); font-weight: 400; font-style: italic; }
+/* Desktop alerts the browser blocks for this site. */
+#notify.blocked { text-decoration: line-through; opacity: 0.7; }

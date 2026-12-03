@@ -36,3 +36,6 @@ code.uri { word-break: break-all; font-size: 0.85rem; }
 details { margin-top: 0.3rem; }
 details summary { cursor: pointer; color: var(--muted); }
 details form { display: flex; flex-wrap: wrap; align-items: end; gap: 0.4rem; margin: 0.4rem 0; }
+/* The contact form: the field people never see, and a message kept as typed. */
+.hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
+p.pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }

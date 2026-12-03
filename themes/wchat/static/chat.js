@@ -66,6 +66,7 @@
   const dms = new Map(); // conversation -> { other, unread, at, last }
   const rooms = new Map(); // room -> { name, topic, unread, entered } (the chatroom first)
   const presence = new Map(); // room -> Set of accounts in it
+  const roomAdmins = new Map(); // room -> Set of the site's admins in it
   const ROOMS_KEY = 'chat.rooms';
   let dirCat = '';
   let dirAfter = null;
@@ -628,10 +629,25 @@
 
   // Who is here: in the room on screen, or the chatroom.
   const shownRoom = () => (rooms.has(view) ? view : room);
+  // Each one's part in the room: its owner, a site admin, one of its
+  // moderators, or none. The list goes in that order, then by name.
+  const ROLES = { owner: 'owner', admin: 'admin', moderator: 'mod' };
+  function roleIn(id, a) {
+    const r = rooms.get(id);
+    if (r && r.owner === a) return 'owner';
+    if ((roomAdmins.get(id) || new Set()).has(a)) return 'admin';
+    if (r && (r.moderators || []).includes(a)) return 'moderator';
+    return '';
+  }
+  const ROLE_ORDER = { owner: 0, admin: 1, moderator: 2, '': 3 };
   function drawPeople() {
     online.textContent = '';
-    const present = presence.get(shownRoom()) || new Set();
-    const sorted = [...present].sort((a, b) => (a === me ? -1 : b === me ? 1 : nameOf(a).localeCompare(nameOf(b))));
+    const at = shownRoom();
+    const present = presence.get(at) || new Set();
+    const roles = new Map([...present].map((a) => [a, roleIn(at, a)]));
+    const sorted = [...present].sort((a, b) =>
+      ROLE_ORDER[roles.get(a)] - ROLE_ORDER[roles.get(b)]
+      || (a === me ? -1 : b === me ? 1 : nameOf(a).localeCompare(nameOf(b))));
     for (const a of sorted) {
       const li = document.createElement('li');
       const dot = document.createElement('span');
@@ -645,8 +661,17 @@
       n.textContent = nameOf(a) + (a === me ? ' (you)' : '');
       const b = document.createElement('button');
       b.type = 'button';
-      b.title = (a === me ? 'Your profile' : 'Profile of ' + nameOf(a)) + (isAway ? ' (away)' : '');
+      const role = roles.get(a);
+      b.title = (a === me ? 'Your profile' : 'Profile of ' + nameOf(a))
+        + (role ? ' (' + (role === 'admin' ? 'site admin' : role === 'owner' ? 'room owner' : 'moderator') + ')' : '')
+        + (isAway ? ' (away)' : '');
       b.append(dot, n);
+      if (role) {
+        const tag = document.createElement('span');
+        tag.className = 'role role-' + role;
+        tag.textContent = ROLES[role];
+        b.append(tag);
+      }
       b.addEventListener('click', () => openCard(a));
       li.appendChild(b);
       online.appendChild(li);
@@ -1085,7 +1110,24 @@
     titleButton.setAttribute('aria-pressed', titleOn ? 'true' : 'false');
     notifyButton.hidden = !canNotify;
     notifyButton.setAttribute('aria-pressed', notifyOn ? 'true' : 'false');
+    // Blocked in the browser: only its site settings let them back.
+    const blocked = canNotify && Notification.permission === 'denied';
+    notifyButton.classList.toggle('blocked', blocked);
+    notifyButton.title = blocked
+      ? "Notifications are blocked for this site: allow them in your browser's site settings, then click here"
+      : 'Notifications for private messages and mentions while this tab is in the background';
   }
+  // Permission can change in the browser's settings while the page is
+  // open: look again when you come back to it.
+  function recheckNotify() {
+    if (!canNotify) return;
+    if (notifyOn && Notification.permission !== 'granted') {
+      notifyOn = false;
+      keep('chat.notify', false);
+    }
+    drawAlerts();
+  }
+  window.addEventListener('focus', recheckNotify);
   soundButton.addEventListener('click', () => {
     soundOn = !soundOn;
     keep('chat.sound', soundOn);
@@ -1105,8 +1147,18 @@
     notifyOn = p === 'granted';
     keep('chat.notify', notifyOn);
     drawAlerts();
-    if (!notifyOn) {
-      say('Notifications are blocked for this site in your browser', 'wait');
+    if (notifyOn) {
+      try {
+        const n = new Notification('Desktop alerts are on', {
+          body: 'Private messages and mentions show here while this tab is in the background.',
+          tag: 'chat-alerts-on',
+        });
+        setTimeout(() => n.close(), 5000);
+      } catch (_) { /* some browsers notify only from a service worker */ }
+    } else {
+      say(p === 'denied'
+        ? "Notifications are blocked for this site: allow them in your browser's site settings"
+        : 'Notifications were not allowed', 'wait');
       setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
     }
   });
@@ -1144,10 +1196,12 @@
     if (m.author === me) return;
     const how = alertsOf(m.conversation);
     if (how === 'off' || (why === 'room' && how !== 'all')) return;
-    const away = document.hidden || m.conversation !== view;
+    // Not looking: the tab is hidden, or the window is behind another.
+    const elsewhere = document.hidden || !document.hasFocus();
+    const away = elsewhere || m.conversation !== view;
     const now = Date.now();
     if (soundOn && away && now - lastChime > 1500) { lastChime = now; chime(); }
-    if (notifyOn && document.hidden && Notification.permission === 'granted') {
+    if (notifyOn && elsewhere && Notification.permission === 'granted') {
       const said = (m.body || []).map((s) => s.text).join('');
       try {
         const from = nameOf(m.author);
@@ -1439,7 +1493,9 @@
     r.pins = Array.isArray(f.pins) ? f.pins : [];
     r.entered = true;
     r.access = f.access || 'public';
-    r.keeps = f.owner === me || (Array.isArray(f.moderators) && f.moderators.includes(me));
+    r.owner = f.owner || '';
+    r.moderators = Array.isArray(f.moderators) ? f.moderators : [];
+    r.keeps = r.owner === me || r.moderators.includes(me);
     // The server shows a room's words only to whoever moderates it; a
     // change pushed to everyone leaves them out, so who keeps the room is
     // read from its owner and moderators too.
@@ -1448,6 +1504,7 @@
     r.list = Array.isArray(f.list) ? f.list : null;
     rooms.set(f.id, r);
     if (f.id === view) shown.forEach((li) => actions(li));
+    if (shownRoom() === f.id) drawPeople();
     if (r.list) want(r.list);
     invites.delete(f.id);
     drawInvites();
@@ -1548,6 +1605,7 @@
     if (!rooms.has(id) || id === room) return;
     rooms.delete(id);
     presence.delete(id);
+    roomAdmins.delete(id);
     saveRooms();
     drafts.delete(id);
     if (view === id) {
@@ -2684,6 +2742,7 @@
         if (!rooms.has(f.room)) break;
         const set = new Set(f.items || []);
         presence.set(f.room, set);
+        roomAdmins.set(f.room, new Set(f.admins || []));
         for (const a of set) if (a !== me) awayPeople.delete(a);
         for (const a of f.away || []) if (a !== me) awayPeople.add(a);
         want([...set]);
@@ -2695,6 +2754,10 @@
         if (!rooms.has(f.room)) break;
         if (!presence.has(f.room)) presence.set(f.room, new Set());
         presence.get(f.room).add(f.account);
+        if (f.admin) {
+          if (!roomAdmins.has(f.room)) roomAdmins.set(f.room, new Set());
+          roomAdmins.get(f.room).add(f.account);
+        }
         want([f.account]);
         drawPeople();
         if (invitePanel.open) drawList();

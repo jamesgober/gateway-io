@@ -3,12 +3,17 @@
 <article>
 <h1>{{ page.title }}</h1>
 {% if page.security.error %}<p class="error" role="alert">{{ page.security.error }}</p>{% endif %}
-<p class="muted">The latest messages of {{ page.security.recent_who }} in the chat's rooms, the newest first, to help decide about a report. Private messages and groups are never shown here.{% if page.security.recent_more %} Only the most recent are shown.{% endif %}</p>
+<p class="muted">The latest messages of {{ page.security.recent_who }} in the chat's rooms, the newest first, to help decide about a report. Private messages and groups are never shown here. For an edited message, what it said before is under it.{% if page.security.recent_more %} Only the most recent are shown.{% endif %}</p>
 <table class="entries">
 <thead><tr><th>When</th><th>Room</th><th>Message</th></tr></thead>
 <tbody>
 {%- for m in page.security.recent %}
-<tr><td>{{ m.when }}</td><td>#{{ m.room }}</td><td>{{ m.text }}{% if m.edited %} <span class="muted">(edited)</span>{% endif %}</td></tr>
+<tr><td>{{ m.when }}</td><td>#{{ m.room }}</td><td>{{ m.text }}{% if m.edited %} <span class="muted">(edited)</span>{% endif %}
+{%- if m.earlier %}
+<details><summary>Before the edits</summary><ol>
+{%- for e in m.earlier %}<li><span class="muted">{{ e.when }}:</span> {{ e.text }}</li>{% endfor %}
+</ol></details>
+{%- endif %}</td></tr>
 {%- else %}
 <tr><td colspan="3">No messages in the rooms.</td></tr>
 {%- endfor %}

@@ -11,7 +11,7 @@
 <body>
 <header>
 <a class="brand" href="{{ page.site.admin }}">{{ page.site.name }}</a>
-<nav>{% if page.editor or page.security.editor %}<a href="{{ page.site.admin }}">Content</a> {% endif %}{% if page.editor.admin or page.security.admin %}<a href="{{ page.site.admin }}/accounts">Accounts</a> <a href="{{ page.site.admin }}/audit">Audit log</a> <a href="{{ page.site.admin }}/status">Status</a> {% if page.editor.chat or page.security.chat %}<a href="{{ page.site.admin }}/reports">Reports</a> <a href="{{ page.site.admin }}/files">Files</a> {% endif %}{% endif %}<a href="{{ page.site.account }}">Account</a> <a href="{{ page.site.home }}">View site</a></nav>
+<nav>{% if page.editor or page.security.editor %}<a href="{{ page.site.admin }}">Content</a> {% endif %}{% if page.editor.admin or page.security.admin %}<a href="{{ page.site.admin }}/accounts">Accounts</a> <a href="{{ page.site.admin }}/audit">Audit log</a> <a href="{{ page.site.admin }}/status">Status</a> {% if page.editor.contact or page.security.contact %}<a href="{{ page.site.admin }}/contact">Contact</a> {% endif %}{% if page.editor.chat or page.security.chat %}<a href="{{ page.site.admin }}/reports">Reports</a> <a href="{{ page.site.admin }}/files">Files</a> {% endif %}{% endif %}<a href="{{ page.site.account }}">Account</a> <a href="{{ page.site.home }}">View site</a></nav>
 </header>
 <main>
 {% block content %}{% endblock %}

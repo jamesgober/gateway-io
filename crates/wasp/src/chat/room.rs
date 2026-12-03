@@ -1127,13 +1127,17 @@ impl ChatConn {
             first
         };
         if first {
-            chat.push_room(
-                &id,
-                &presence_event("entered", &id, self.account),
-                Some(self.account),
-                Some(self.account),
-                true,
-            );
+            let o = Obj::new()
+                .str("op", "entered")
+                .str("room", &id.to_string())
+                .str("account", &hex(self.account));
+            // A site admin shows as one in the room's list.
+            let entered = if self.rank >= 2 {
+                o.raw("admin", "true").end()
+            } else {
+                o.end()
+            };
+            chat.push_room(&id, &entered, Some(self.account), Some(self.account), true);
         }
         Ok(room_json(&id, &r, chat.people(&id), self.moderates(&r)))
     }
@@ -1178,11 +1182,12 @@ impl ChatConn {
                 None,
             ));
         }
-        let mut people: Vec<u128> = lock(&self.chat.presence)
+        let mut seated: Vec<(u128, u8)> = lock(&self.chat.presence)
             .get(&id)
-            .map(|r| r.keys().copied().collect())
+            .map(|r| r.iter().map(|(a, s)| (*a, s.rank)).collect())
             .unwrap_or_default();
-        people.sort_unstable();
+        seated.sort_unstable();
+        let people: Vec<u128> = seated.iter().map(|(a, _)| *a).collect();
         let from = number_of(v, "after").unwrap_or(0) as usize;
         let page: Vec<String> = people
             .iter()
@@ -1198,11 +1203,20 @@ impl ChatConn {
             .filter(|a| self.chat.is_away(**a))
             .map(|a| hex(*a))
             .collect();
+        // The site's admins there, for the list's badges.
+        let admins: Vec<String> = seated
+            .iter()
+            .skip(from)
+            .take(WHO_PAGE)
+            .filter(|(_, rank)| *rank >= 2)
+            .map(|(a, _)| hex(*a))
+            .collect();
         let o = Obj::new()
             .str("op", "who")
             .str("room", &id.to_string())
             .strs("items", page.iter().map(String::as_str))
-            .strs("away", away.iter().map(String::as_str));
+            .strs("away", away.iter().map(String::as_str))
+            .strs("admins", admins.iter().map(String::as_str));
         Ok(if next < people.len() {
             o.num("more", next as u64).end()
         } else {
