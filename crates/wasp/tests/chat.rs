@@ -1289,12 +1289,22 @@ fn an_admin_sees_an_accounts_room_messages_but_never_its_private_ones() {
     );
     ann.ask(&format!(r#"{{"op":"enter","room":"{room}"}}"#));
     bob.ask(&format!(r#"{{"op":"enter","room":"{room}"}}"#));
+    let mut numbers = Vec::new();
     for text in ["bob says one", "bob says two"] {
-        bob.ask(&format!(
-            r#"{{"op":"send","conversation":"{room}","body":[{{"text":"{text}"}}]}}"#
+        numbers.push(n(
+            &bob.ask(&format!(
+                r#"{{"op":"send","conversation":"{room}","body":[{{"text":"{text}"}}]}}"#
+            )),
+            "number",
         ));
         std::thread::sleep(Duration::from_millis(5));
     }
+    // An edit in the room keeps what it replaced for the admins.
+    let edit = |number: i64, text: &str| {
+        format!(
+            r#"{{"op":"edit","conversation":"{room}","number":{number},"body":[{{"text":"{text}"}}]}}"#
+        )
+    };
     ann.ask(&format!(
         r#"{{"op":"send","conversation":"{room}","body":[{{"text":"ann says hi"}}]}}"#
     ));
@@ -1302,19 +1312,39 @@ fn an_admin_sees_an_accounts_room_messages_but_never_its_private_ones() {
         &bob.ask(&format!(r#"{{"op":"open","with":"{ann_id}"}}"#)),
         "id",
     );
-    bob.ask(&format!(
-        r#"{{"op":"send","conversation":"{dm}","body":[{{"text":"a private word"}}]}}"#
+    let private = n(
+        &bob.ask(&format!(
+            r#"{{"op":"send","conversation":"{dm}","body":[{{"text":"a private word"}}]}}"#
+        )),
+        "number",
+    );
+    bob.send(&format!(
+        r#"{{"op":"edit","conversation":"{dm}","number":{private},"body":[{{"text":"a private change"}}]}}"#
     ));
+    bob.next_op("saved");
+    for text in ["bob was rude", "bob was polite"] {
+        bob.send(&edit(numbers[0], text));
+        bob.next_op("saved");
+    }
 
     let path = format!("/admin/messages?account={bob_id}");
     assert_ne!(call(addr, "GET", &path, &ann_s, "").status, 200);
     let page = call(addr, "GET", &path, &boss, "");
     assert_eq!(page.status, 200, "{}", page.body);
     let (one, two) = (
-        page.body.find("bob says one").expect("one"),
+        page.body.find("bob was polite").expect("one"),
         page.body.find("bob says two").expect("two"),
     );
     assert!(two < one, "the newest first: {}", page.body);
+    let (said, rude) = (
+        page.body.find("bob says one").expect("the first version"),
+        page.body.find("bob was rude").expect("the second version"),
+    );
+    assert!(
+        one < said && said < rude && page.body.contains("Before the edits"),
+        "the earlier versions, the oldest first: {}",
+        page.body
+    );
     assert!(
         page.body.contains("#Lobby") && page.body.contains(BOB),
         "{}",
@@ -1322,6 +1352,19 @@ fn an_admin_sees_an_accounts_room_messages_but_never_its_private_ones() {
     );
     assert!(!page.body.contains("ann says hi"), "{}", page.body);
     assert!(!page.body.contains("a private word"), "{}", page.body);
+    assert!(!page.body.contains("a private change"), "{}", page.body);
+    // A delete takes the old text with it.
+    bob.send(&format!(
+        r#"{{"op":"delete","conversation":"{room}","number":{}}}"#,
+        numbers[0]
+    ));
+    bob.next_op("removed");
+    let page = call(addr, "GET", &path, &boss, "");
+    assert!(
+        !page.body.contains("bob says one") && !page.body.contains("bob was rude"),
+        "{}",
+        page.body
+    );
     // Ann has written in the room too; a bad id is no page.
     let anns = call(
         addr,

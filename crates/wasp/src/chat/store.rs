@@ -151,6 +151,21 @@ pub trait ChatStore: Send + Sync + 'static {
     /// Deletes messages `from` to `to` (both included) of conversation
     /// `id`, those that are there.
     fn delete_messages(&self, id: &ConvId, from: u64, to: u64) -> Result<(), StoreError>;
+    /// Keeps `body`, what message `number` of room `id` said from `at_ms`
+    /// until an edit replaced it, for the site's admins: the newest
+    /// [`EDITS_KEPT`] such versions of one message.
+    fn add_edit(
+        &self,
+        id: &ConvId,
+        number: u64,
+        at_ms: u64,
+        body: &[Span],
+    ) -> Result<(), StoreError>;
+    /// The versions edits replaced, the oldest first: when each was
+    /// written, and what it said.
+    fn edits(&self, id: &ConvId, number: u64) -> Result<Vec<Version>, StoreError>;
+    /// Forgets them: the message is deleted, and its old text with it.
+    fn forget_edits(&self, id: &ConvId, number: u64) -> Result<(), StoreError>;
     /// Notes that message `number` of conversation `id` mentions `account`.
     fn add_mention(&self, account: u128, id: &ConvId, number: u64) -> Result<(), StoreError>;
     /// Where `account` is mentioned and not read since: each conversation,
@@ -300,7 +315,14 @@ struct Inner {
     reports: BTreeMap<u128, Report>,
     blob_refs: HashMap<BlobId, u64>,
     unreferenced: HashMap<BlobId, u64>,
+    edits: HashMap<(ConvId, u64), Vec<Version>>,
 }
+
+/// The most earlier versions kept of one edited message.
+pub const EDITS_KEPT: usize = 10;
+
+/// A version an edit replaced: when it was written, and what it said.
+pub type Version = (u64, Vec<Span>);
 
 impl MemoryChat {
     /// An empty store.
@@ -734,10 +756,37 @@ impl ChatStore for MemoryChat {
                     i.messages.remove(id);
                 }
             }
-            // A thread goes with its parent.
+            // A thread goes with its parent, and the old text with it.
             i.threads
                 .retain(|(c, p), _| c != id || *p < from || *p > to);
+            i.edits.retain(|(c, n), _| c != id || *n < from || *n > to);
         });
+        Ok(())
+    }
+
+    fn add_edit(
+        &self,
+        id: &ConvId,
+        number: u64,
+        at_ms: u64,
+        body: &[Span],
+    ) -> Result<(), StoreError> {
+        self.with(|i| {
+            let kept = i.edits.entry((*id, number)).or_default();
+            kept.push((at_ms, body.to_vec()));
+            if kept.len() > EDITS_KEPT {
+                kept.drain(..kept.len() - EDITS_KEPT);
+            }
+        });
+        Ok(())
+    }
+
+    fn edits(&self, id: &ConvId, number: u64) -> Result<Vec<Version>, StoreError> {
+        Ok(self.with(|i| i.edits.get(&(*id, number)).cloned().unwrap_or_default()))
+    }
+
+    fn forget_edits(&self, id: &ConvId, number: u64) -> Result<(), StoreError> {
+        self.with(|i| i.edits.remove(&(*id, number)));
         Ok(())
     }
 }

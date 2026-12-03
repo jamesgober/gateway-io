@@ -3094,6 +3094,16 @@ mod tests {
             who.contains(&format!("{:032x}", 2)) && who.contains(&format!("{:032x}", 3)),
             "{who}"
         );
+        assert!(who.contains(r#""admins":[]"#), "no admin here yet: {who}");
+        // A site admin who comes in is named as one, for the list's badge.
+        let boss = admin(&chat, 4);
+        boss.handle(&format!(r#"{{"op":"enter","room":"{id}"}}"#));
+        let who = ann.handle(&format!(r#"{{"op":"who","room":"{id}"}}"#));
+        assert!(
+            who.contains(&format!(r#""admins":["{:032x}"]"#, 4)),
+            "{who}"
+        );
+        boss.handle(&format!(r#"{{"op":"exit","room":"{id}"}}"#));
         assert_eq!(op(&send(&ann, "hello")), "sent");
         // The filters: the site's and the room's, whole words only.
         assert_eq!(code(&send(&ann, "well DARN")), "chat.filtered");

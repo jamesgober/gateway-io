@@ -9,8 +9,13 @@
 //! "message":..}` (with its `edited` time) or `{"op":"deleted",
 //! "conversation":..,"number":n,"by":"author" or "moderator"}`. A deleted
 //! message keeps its number and place with no text: history shows it with
-//! `"deleted":"author"` or `"moderator"` and an empty body. The old text is
-//! kept nowhere.
+//! `"deleted":"author"` or `"moderator"` and an empty body, and its old
+//! text is kept nowhere.
+//!
+//! In a room, what an edit replaces is kept for the site's admins (the
+//! newest ten versions), so a message changed after the harm
+//! is done still shows what it said. Private messages and groups keep no
+//! earlier versions, and a delete forgets them.
 //!
 //! Only its author edits a message, within `chat.edit_minutes`, under the
 //! same rules as a send (marks, length, a room's mutes and words, blocks in
@@ -221,6 +226,16 @@ impl ChatConn {
                 s.file
                     .is_some_and(|f| !body.iter().any(|n| n.file == Some(f)))
             });
+            if access.room().is_some() {
+                let since = if m.edited_ms > 0 {
+                    m.edited_ms
+                } else {
+                    m.at_ms
+                };
+                chat.store
+                    .add_edit(&id, number, since, &m.body)
+                    .map_err(|_| unavailable())?;
+            }
             m.body = body;
             m.edited_ms = now.max(m.at_ms + 1);
             if !chat.store.replace(&m).map_err(|_| unavailable())? {
@@ -290,6 +305,11 @@ impl ChatConn {
             m.body.clear();
             m.reactions.clear();
             m.deleted_by = Some(self.account);
+            if access.room().is_some() {
+                chat.store
+                    .forget_edits(&id, number)
+                    .map_err(|_| unavailable())?;
+            }
             if !chat.store.replace(&m).map_err(|_| unavailable())? {
                 return Err(no_message());
             }

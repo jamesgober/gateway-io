@@ -33,11 +33,13 @@ use crate::policy::{MfaMode, Policy, PolicyCell, Rules};
 
 mod accounts;
 pub mod chat;
+mod contact;
 mod keys;
 mod pictures;
 pub use accounts::{
     AccountRow, Added, CodeCheck, EmailChange, LEVELS, SessionRow, SignInFrom, level_of,
 };
+pub use contact::{CONTACT_MAX, ContactMessage};
 pub use keys::{
     DEFAULT_EXPIRY, EXPIRIES, KeyRow, MAX_KEYS, MAX_LABEL, NewKey, SCOPES, SESSION, Scope, Scopes,
 };

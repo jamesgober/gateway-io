@@ -1,0 +1,21 @@
+{% extends "base" %}
+{% block content %}
+<article>
+<h1>{{ page.title }}</h1>
+{% if page.security.error %}<p class="error" role="alert">{{ page.security.error }}</p>{% endif %}
+{% if page.security.notice %}<p class="notice" role="status">{{ page.security.notice }}</p>{% endif %}
+<p class="muted">What people sent through the contact form, the newest first. Mark one done when it needs nothing more; it is deleted then.</p>
+<table class="entries">
+<thead><tr><th>When</th><th>From</th><th>Message</th><th></th></tr></thead>
+<tbody>
+{%- for c in page.security.contacts %}
+<tr><td>{{ c.when }}</td><td>{{ c.name }}{% if c.email %}<br><a href="mailto:{{ c.email }}">{{ c.email }}</a>{% endif %}{% if c.account %}<br><span class="muted">signed in as {{ c.account }}</span>{% endif %}</td>
+<td><p class="pre">{{ c.text }}</p></td>
+<td><form class="inline" method="post" action="{{ page.security.dismiss }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}"><input type="hidden" name="message" value="{{ c.id }}"><button type="submit">Done</button></form></td></tr>
+{%- else %}
+<tr><td colspan="4">No messages.</td></tr>
+{%- endfor %}
+</tbody>
+</table>
+</article>
+{% endblock %}

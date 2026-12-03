@@ -46,3 +46,6 @@ button.danger { background: var(--danger); border-color: var(--danger); margin-t
 .picture-edit .picture { width: 6rem; height: 6rem; border-radius: 50%; object-fit: cover; }
 .picture-edit .picture.none { display: inline-block; border: 1px dashed currentColor; opacity: 0.4; }
 .picture-edit form.stack { flex: 1; min-width: 14rem; }
+/* The contact form: its thank-you, and the field people never see. */
+p.notice { color: var(--accent); }
+.hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }

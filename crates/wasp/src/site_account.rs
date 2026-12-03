@@ -492,6 +492,12 @@ pub(crate) struct Accounts {
     pub(crate) api: bool,
     /// Anyone may make an account at `/register`.
     pub(crate) register: bool,
+    /// A contact form at `/contact`.
+    pub(crate) contact: bool,
+    /// Contact messages per client address.
+    pub(crate) contacts: Arc<Attempts>,
+    /// The whole site's contact messages.
+    pub(crate) contact_pace: Arc<crate::site_nex::Pace>,
     /// How sign-up is held back.
     pub(crate) signup: crate::site::SignupRules,
     /// When the last "too many sign-ups" audit line was written, in
@@ -541,6 +547,7 @@ impl Accounts {
             editor: perms.contains(EDITOR),
             admin: perms.contains(ADMIN),
             chat: self.chat.is_some(),
+            contact: self.contact,
             sessions: Arc::new(
                 a.sessions_of(
                     user,
@@ -1835,6 +1842,7 @@ fn levels(selected: &str) -> Arc<Vec<Arc<Choice>>> {
 pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     let mut all = sign_in_routes(acc);
     all.extend(crate::site_register::routes(acc));
+    all.extend(crate::site_contact::routes(acc));
     all.extend(crate::site_forgot::routes(acc));
     all.extend(crate::site_email::routes(acc));
     all.extend(crate::site_confirm::routes(acc));

@@ -522,3 +522,110 @@ fn a_realm_keeps_its_sessions_and_keys_in_it() {
     assert_eq!(get_with(addr, "blog.test", "/json/me", &bearer).status, 401);
     let _ = door.close(Duration::from_secs(2));
 }
+
+/// The value of the hidden field `name` on a page.
+fn hidden(page: &Got, name: &str) -> String {
+    let key = format!("name=\"{name}\" value=\"");
+    let at = page.body.find(&key).expect("field") + key.len();
+    let rest = &page.body[at..];
+    rest[..rest.find('"').expect("end")].to_owned()
+}
+
+#[test]
+fn a_contact_form_keeps_messages_for_the_admins_until_done() {
+    let data = temp_dir("contact");
+    let conf = config_with(&data.0, "contact = true\n", "");
+    let (door, addr, db) = open_db(&conf);
+    NexAuth::new(db)
+        .ensure_account(
+            "boss@example.com",
+            PASSWORD,
+            &[MEMBER_ROLE, EDITOR_ROLE, wasp::nex::ADMIN_ROLE],
+        )
+        .expect("admin");
+    // Only where it is on.
+    assert_eq!(get(addr, "main.test", "/contact", &[]).status, 404);
+    let first = get(addr, "blog.test", "/contact", &[]);
+    assert_eq!(first.status, 303, "{first:?}");
+    let pre = first.cookie("__Host-nexpre").expect("pre");
+    let form = get(addr, "blog.test", "/contact", &[&pre]);
+    assert_eq!(form.status, 200, "{form:?}");
+    let body = |name: &str, text: &str, website: &str, page: &Got| {
+        format!(
+            "name={}&email=ann%40example.com&text={}&website={website}&ticket={}&csrf_token={}",
+            encode(name),
+            encode(text),
+            encode(&hidden(page, "ticket")),
+            encode(&page.csrf())
+        )
+    };
+    // Sent back at once, or with the hidden field filled in: a bot, thanked
+    // and not kept.
+    let bot = post(
+        addr,
+        "blog.test",
+        "/contact",
+        &[&pre],
+        &body("Bot", "buy now", "", &form),
+    );
+    assert_eq!(bot.status, 303, "{bot:?}");
+    std::thread::sleep(Duration::from_millis(3100));
+    let filled = post(
+        addr,
+        "blog.test",
+        "/contact",
+        &[&pre],
+        &body("Bot", "buy later", "x", &form),
+    );
+    assert_eq!(filled.status, 303, "{filled:?}");
+    // A message with no name is refused, with what was typed kept.
+    let no_name = post(
+        addr,
+        "blog.test",
+        "/contact",
+        &[&pre],
+        &body("", "Hello there", "", &form),
+    );
+    assert_eq!(no_name.status, 422, "{no_name:?}");
+    assert!(no_name.body.contains("Hello there"), "{}", no_name.body);
+    let sent = post(
+        addr,
+        "blog.test",
+        "/contact",
+        &[&pre],
+        &body("Ann", "Is the <b>shop</b> open?\nThanks", "", &form),
+    );
+    assert_eq!(sent.status, 303, "{sent:?}");
+    let thanked = get(addr, "blog.test", "/contact?sent=1", &[&pre]);
+    assert!(
+        thanked.body.contains("your message was sent"),
+        "{}",
+        thanked.body
+    );
+
+    // The admins see it; an editor doesn't.
+    let ed = sign_in(addr, "blog.test");
+    assert_ne!(get(addr, "blog.test", "/admin/contact", &[&ed]).status, 200);
+    let boss = sign_in_as(addr, "blog.test", "boss@example.com", PASSWORD).expect("boss");
+    let inbox = get(addr, "blog.test", "/admin/contact", &[&boss]);
+    assert_eq!(inbox.status, 200, "{inbox:?}");
+    assert!(
+        inbox.body.contains("Is the &lt;b&gt;shop&lt;/b&gt; open?")
+            && inbox.body.contains("ann@example.com"),
+        "{}",
+        inbox.body
+    );
+    assert!(!inbox.body.contains("buy now") && !inbox.body.contains("buy later"));
+    let id = hidden(&inbox, "message");
+    let done = post(
+        addr,
+        "blog.test",
+        "/admin/contact/done",
+        &[&boss],
+        &format!("message={id}&csrf_token={}", encode(&inbox.csrf())),
+    );
+    assert_eq!(done.status, 303, "{done:?}");
+    let after = get(addr, "blog.test", "/admin/contact", &[&boss]);
+    assert!(after.body.contains("No messages."), "{}", after.body);
+    let _ = door.close(Duration::from_secs(2));
+}
