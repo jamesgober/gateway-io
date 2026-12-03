@@ -678,6 +678,7 @@
   // background. Only for what's addressed to you: private messages, and
   // messages that mention you. The choices stay in this browser.
   const TITLE = document.title;
+  let baseTitle = TITLE; // where you are, as heading() last put it
   const soundButton = $('sound');
   const notifyButton = $('notify');
   const canNotify = 'Notification' in window;
@@ -762,7 +763,7 @@
     let sum = hiddenNew;
     for (const x of atMe.values()) sum += x.count;
     for (const d of dms.values()) sum += d.unread;
-    document.title = sum > 0 ? '(' + (sum > 99 ? '99+' : sum) + ') ' + TITLE : TITLE;
+    document.title = sum > 0 ? '(' + (sum > 99 ? '99+' : sum) + ') ' + baseTitle : baseTitle;
   }
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && hiddenNew) { hiddenNew = 0; drawTitle(); }
@@ -797,30 +798,32 @@
   function heading() {
     const d = dms.get(view);
     const r = rooms.get(view);
-    const site = document.title.split(' | ').slice(-1)[0];
+    const site = TITLE.split(' | ').slice(-1)[0];
     if (d) {
       const label = nameOf(d.other);
       title.textContent = '@ ' + label;
       title.title = '';
       start.textContent = 'This is the start of your conversation with ' + label + '.';
       text.placeholder = 'Message ' + label;
-      document.title = label + ' | ' + site;
+      baseTitle = label + ' | ' + site;
     } else {
       const name = r ? r.name : LOBBY;
       title.textContent = '# ' + name;
       title.title = r && r.topic ? r.topic : '';
       start.textContent = view === room || !r ? 'This is the start of the chatroom.' : 'This is the start of #' + name + '.';
       text.placeholder = view === room || !r ? 'Message the chatroom' : 'Message #' + name;
-      document.title = name + ' | ' + site;
+      baseTitle = name + ' | ' + site;
     }
     leave.hidden = !r || view === room;
     inviteButton.hidden = !keeper(view);
+    drawTitle();
     drawPeople();
   }
   // Puts `id` on screen: its history from the server, read up to its end.
   function show(id) {
     drawer(false);
     closeDirectory();
+    closeFinder();
     if (!id || id === view) return;
     view = id;
     list.textContent = '';
@@ -992,6 +995,7 @@
   // The directory: public rooms by category, the busiest first.
   function openDirectory() {
     drawer(false);
+    closeFinder();
     dir.hidden = false;
     dirOpen = true;
     send({ op: 'categories' });
@@ -1072,6 +1076,100 @@
   let wantView = null; // a room to show once it is entered
   $('browse').addEventListener('click', openDirectory);
   $('dir-close').addEventListener('click', closeDirectory);
+
+  // Search in your own messages: the server looks through what you can
+  // read and answers with the newest matches.
+  const finder = $('finder');
+  const findQ = $('find-q');
+  const findList = $('find-list');
+  const findNote = $('find-note');
+  let flash = null; // { id, number } to point at once its page is on screen
+  function openFinder() {
+    drawer(false);
+    closeDirectory();
+    finder.hidden = false;
+    findQ.focus();
+    findQ.select();
+  }
+  function closeFinder() { finder.hidden = true; }
+  $('find').addEventListener('click', openFinder);
+  $('find-close').addEventListener('click', closeFinder);
+  $('find-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const q = findQ.value.trim();
+    findList.textContent = '';
+    if ([...q].length < 2) { findNote.textContent = 'Type at least two letters.'; return; }
+    findNote.textContent = 'Searching…';
+    send({ op: 'search', q });
+  });
+  function drawFound(f) {
+    if (f.q !== findQ.value.trim()) return;
+    findList.textContent = '';
+    const items = f.items || [];
+    want(items.map((x) => x.message.author));
+    const needle = f.q.toLowerCase();
+    for (const x of items) {
+      const m = x.message;
+      const li = document.createElement('li');
+      const b = document.createElement('button');
+      b.type = 'button';
+      const where = document.createElement('span');
+      where.className = 'where';
+      if (x.kind === 'room') where.textContent = '# ' + (x.name || 'room');
+      else if (x.kind === 'group') where.textContent = x.name || 'group';
+      else {
+        const d = dms.get(x.conversation);
+        const other = d ? d.other : (m.author !== me ? m.author : null);
+        where.textContent = '@ ' + (other ? nameOf(other) : 'private');
+      }
+      const who = document.createElement('span');
+      who.className = 'when';
+      who.textContent = nameOf(m.author) + ' · ' + new Date(m.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+      const said = document.createElement('span');
+      said.className = 'said';
+      const t = (m.body || []).map((sp) => sp.text).join('');
+      const at = t.toLowerCase().indexOf(needle);
+      if (at >= 0) {
+        const from = Math.max(0, at - 60);
+        said.append((from > 0 ? '…' : '') + t.slice(from, at));
+        const mk = document.createElement('mark');
+        mk.textContent = t.slice(at, at + needle.length);
+        said.append(mk, t.slice(at + needle.length, at + needle.length + 120));
+      } else {
+        said.textContent = t.slice(0, 180);
+      }
+      b.append(where, who, said);
+      b.addEventListener('click', () => go(x));
+      li.appendChild(b);
+      findList.appendChild(li);
+    }
+    findNote.textContent = !items.length ? 'Nothing found.'
+      : (f.complete ? '' : 'These are the newest matches; older messages were not all searched.');
+  }
+  // Opens where a match is, and points at it once it's on the page.
+  function go(x) {
+    const id = x.conversation;
+    const m = x.message;
+    closeFinder();
+    flash = { id, number: m.number };
+    if (x.kind === 'room' && !rooms.has(id)) { wantView = id; send({ op: 'enter', room: id }); return; }
+    if (x.kind === 'direct' && !dms.has(id) && m.author !== me) known(id, m.author);
+    if (id === view) pointAt(); else show(id);
+  }
+  function pointAt() {
+    if (!flash || flash.id !== view) return;
+    const li = list.querySelector('[data-number="' + flash.number + '"]');
+    if (!li) {
+      // Further back than the page holds: fetch older pages, a few at most.
+      flash.tries = (flash.tries || 0) + 1;
+      if (flash.tries <= 10 && !older.hidden) older.click(); else flash = null;
+      return;
+    }
+    flash = null;
+    li.scrollIntoView({ block: 'center' });
+    li.classList.add('flash');
+    setTimeout(() => li.classList.remove('flash'), 2500);
+  }
   dirMore.addEventListener('click', () => listRooms(true));
   $('dir-search').addEventListener('submit', (e) => { e.preventDefault(); listRooms(false); });
   make.addEventListener('submit', (e) => {
@@ -1359,7 +1457,7 @@
   }
   toggle.addEventListener('click', () => drawer(!people.classList.contains('open')));
   scrim.addEventListener('click', () => drawer(false));
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { drawer(false); closeDirectory(); } });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { drawer(false); closeDirectory(); closeFinder(); } });
   document.addEventListener('visibilitychange', markRead);
 
   // The page is as tall as what is visible, so the box stays above an
@@ -1507,6 +1605,7 @@
         loadingOlder = false;
         place(f.messages || [], how);
         edge();
+        if (flash && flash.id === view) pointAt();
         break;
       }
       case 'message': {
@@ -1587,6 +1686,9 @@
         drawConvs();
         break;
       }
+      case 'found':
+        drawFound(f);
+        break;
       case 'mentions':
         for (const it of f.items || []) {
           if (!it.conversation || !it.count) continue;

@@ -465,6 +465,16 @@ impl super::Chat {
         Ok(cache)
     }
 
+    /// Every room that keeps its messages.
+    pub(super) fn kept_rooms(&self) -> Result<Vec<ConvId>, String> {
+        Ok(self.room_cache()?.as_ref().map_or_else(Vec::new, |c| {
+            c.iter()
+                .filter(|(_, r)| r.persistent)
+                .map(|(id, _)| *id)
+                .collect()
+        }))
+    }
+
     /// The record of room `id`, when there is one.
     pub(super) fn room(&self, id: &ConvId) -> Result<Option<Arc<Room>>, String> {
         Ok(self.room_cache()?.as_ref().and_then(|c| c.get(id).cloned()))

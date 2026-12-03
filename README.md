@@ -547,6 +547,8 @@ Each account may hold `ws.per_account` connections (then 429) and send `ws.rate`
 
 With nex-db accounts, members can send each other direct messages, talk in groups, and meet in rooms. It is off until `[chat] enabled = true`. Then the site has a WebSocket route at `/ws/chat` and a page at `/chat` that uses it (the default theme has one; a theme without `pages/chat.html` gets the route only).
 
+`search` looks for `q` (2 to 100 characters, case ignored) in the text of what you can read on this site: your private conversations and groups, and the rooms that keep their messages and that you may enter, only as far back as you could scroll in each, never a deleted message and never one by someone you blocked. `conversation` narrows it to one. It reads at most 5,000 messages, the most recently active conversations first and at most 1,000 in one, and says `"complete":false` when there was more it didn't read. A search costs a send from the budgets below. On the chat page it's **Search messages**; a match opens where it was said.
+
 In a room, whoever a message mentions hears it wherever they are: `{"op":"mentioned","conversation":..,"name":..,"message":..}` on each of their connections, unless they blocked the writer or may not enter the room. A room that keeps its messages keeps the count for them too, and their next connection gets `{"op":"mentions","items":[{"conversation":..,"name":..,"count":n,"last":n}]}` after its conversations; `read` on the room clears it. The pushes come out of the writer's budget below. On the chat page, typing `@` offers the people in the room (or the other side of a private conversation), a mention of you is highlighted, and a room where you were mentioned shows `@n` until you open it.
 
 The chat page puts what's waiting for you in the tab's title, like `(3) The chatroom`: private messages and mentions of you, not every line in a room. It plays a short chime when one arrives while you're looking elsewhere, which you can turn off, and with **Desktop** turned on (the browser asks first) it shows a notification for each while the tab is in the background. Both choices stay in the browser.
@@ -595,6 +597,7 @@ Every frame is one JSON object with an `op`. Account and conversation ids are 32
 | `{"op":"delete","conversation":..,"number":n}` | `{"op":"removed","conversation":..,"number":n}` |
 | `{"op":"react","conversation":..,"number":n,"emoji":"👍","on":true}` | `{"op":"reacted","conversation":..,"number":n,"emoji":..,"on":true}` |
 | `{"op":"read","conversation":..,"number":n}` | `{"op":"read","conversation":..,"member":..,"number":n}`, with the marker as it stands (it never goes back) |
+| `{"op":"search","q":"..","conversation":..}` | `{"op":"found","q":..,"items":[{"conversation":..,"kind":..,"name":..,"message":..}],"complete":true}`, newest first, at most 50 |
 | `{"op":"mute","conversation":..,"on":true}` | `{"op":"muted","conversation":..,"on":true}` |
 | `{"op":"block","account":..,"on":true}` | `{"op":"blocked","account":..,"on":true}` |
 | `{"op":"names","accounts":[..]}` | `{"op":"names","items":[{"account":..,"name":..}]}`: the names accounts show others (the one they signed up with, else the part of the email before `@`), up to 100 at a time; an account it does not know is left out |
