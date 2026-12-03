@@ -45,6 +45,8 @@ const STRIPES: usize = 64;
 const READ_KIND: &str = "chat_read";
 const MUTE_KIND: &str = "chat_mute";
 const BLOCK_KIND: &str = "chat_block";
+/// Someone an account muted (`/h/<who>/<whom>`).
+const HUSH_KIND: &str = "chat_hush";
 const USAGE_KIND: &str = "chat_usage";
 const GROUP_KIND: &str = "chat_group";
 const INVITE_KIND: &str = "chat_invite";
@@ -534,6 +536,41 @@ impl NexChat {
     /// conversation's last number) is never published over. The old entity
     /// is deleted, with its revisions, and the new one put, in one commit.
     /// Nothing is written when the entity already holds `fields`.
+    /// Everyone `who` named in records of `kind` at `/<letter>/<who>/<whom>`
+    /// (blocks, mutes), at most 10,000.
+    fn pairs_of(&self, kind: &str, letter: &str, who: u128) -> Result<Vec<u128>, StoreError> {
+        let content = self.content();
+        let mut page = content
+            .list(
+                &nex_db::Listing::latest(kind)
+                    .site(self.site.as_ref())
+                    .by_author(account_id(who))
+                    .limit(1000),
+            )
+            .map_err(nex)?;
+        let prefix = format!("/{letter}/{}/", hex(who));
+        let mut out = Vec::new();
+        loop {
+            for item in page.items() {
+                if let Some(a) = item
+                    .route()
+                    .and_then(|(_, p)| p.strip_prefix(&prefix))
+                    .and_then(|h| u128::from_str_radix(h, 16).ok())
+                {
+                    out.push(a);
+                }
+            }
+            if out.len() >= 10_000 {
+                break;
+            }
+            match page.next() {
+                Some(c) => page = content.next_page(c).map_err(nex)?,
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
     fn upsert(
         &self,
         kind: &str,
@@ -795,36 +832,20 @@ impl ChatStore for NexChat {
     }
 
     fn blocks_of(&self, who: u128) -> Result<Vec<u128>, StoreError> {
-        let content = self.content();
-        let mut page = content
-            .list(
-                &nex_db::Listing::latest(BLOCK_KIND)
-                    .site(self.site.as_ref())
-                    .by_author(account_id(who))
-                    .limit(1000),
-            )
-            .map_err(nex)?;
-        let prefix = format!("/b/{}/", hex(who));
-        let mut out = Vec::new();
-        loop {
-            for item in page.items() {
-                if let Some(a) = item
-                    .route()
-                    .and_then(|(_, p)| p.strip_prefix(&prefix))
-                    .and_then(|h| u128::from_str_radix(h, 16).ok())
-                {
-                    out.push(a);
-                }
-            }
-            if out.len() >= 10_000 {
-                break;
-            }
-            match page.next() {
-                Some(c) => page = content.next_page(c).map_err(nex)?,
-                None => break,
-            }
+        self.pairs_of(BLOCK_KIND, "b", who)
+    }
+
+    fn set_hushed(&self, who: u128, whom: u128, on: bool) -> Result<(), StoreError> {
+        let path = format!("/h/{}/{}", hex(who), hex(whom));
+        if on {
+            self.upsert(HUSH_KIND, &path, Some(who), &[("on", "1".to_owned())])
+        } else {
+            self.remove(&path)
         }
-        Ok(out)
+    }
+
+    fn hushed_of(&self, who: u128) -> Result<Vec<u128>, StoreError> {
+        self.pairs_of(HUSH_KIND, "h", who)
     }
 
     fn usage(&self, account: u128) -> Result<Usage, StoreError> {
@@ -1556,6 +1577,26 @@ mod tests {
         assert!(chat.edits(&id, 4).expect("gone").is_empty());
         chat.delete_messages(&id, 1, 3).expect("delete");
         assert!(chat.edits(&id, 3).expect("gone").is_empty());
+    }
+
+    #[test]
+    fn mutes_and_blocks_are_kept_apart_per_person() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        chat.set_hushed(1, 2, true).expect("mute");
+        chat.set_hushed(1, 3, true).expect("mute");
+        chat.set_hushed(1, 3, true).expect("twice is once");
+        chat.set_hushed(4, 1, true).expect("someone else's");
+        chat.set_blocked(1, 5, true).expect("block");
+        let mut muted = chat.hushed_of(1).expect("list");
+        muted.sort_unstable();
+        assert_eq!(muted, vec![2, 3]);
+        assert_eq!(chat.blocks_of(1).expect("list"), vec![5]);
+        assert_eq!(chat.hushed_of(4).expect("list"), vec![1]);
+        chat.set_hushed(1, 2, false).expect("unmute");
+        chat.set_hushed(1, 9, false).expect("never muted");
+        assert_eq!(chat.hushed_of(1).expect("list"), vec![3]);
+        assert!(chat.hushed_of(7).expect("list").is_empty());
     }
 
     #[test]

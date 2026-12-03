@@ -325,6 +325,7 @@
   function fill(li, m, pushed) {
     const body = li.querySelector('.text');
     body.textContent = '';
+    li.last = m;
     li.body = m.body || [];
     li.classList.toggle('gone', !!m.deleted);
     if (m.reactions !== undefined || m.deleted || !pushed) {
@@ -343,6 +344,18 @@
     vanish(li);
     if (m.deleted) {
       body.textContent = m.deleted === 'moderator' ? 'Removed by a moderator' : 'Message deleted';
+      return;
+    }
+    // Someone I muted, outside a private conversation: folded until asked.
+    const folded = hushed.has(li.dataset.author) && !li.unfolded && !dms.has(m.conversation || view);
+    li.classList.toggle('hushed', folded);
+    if (folded) {
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'unfold';
+      open.textContent = 'Muted. Show';
+      open.addEventListener('click', (e) => { e.stopPropagation(); li.unfolded = true; fill(li, li.last, true); });
+      body.appendChild(open);
       return;
     }
     li.body.forEach((s) => body.appendChild(span(s)));
@@ -938,10 +951,13 @@
   // the room you are in mutes, puts out or bans; a site admin bans from the
   // whole site. The server decides; these only ask.
   let blocked = new Set();
+  // Muted: for me alone, lighter than a block.
+  let hushed = new Set();
   let siteAdmin = false;
   const cardMod = $('profile-mod');
   const cardOwn = $('profile-own');
   const cardBlock = $('profile-block');
+  const cardHush = $('profile-hush');
   const cardSiteBan = $('profile-site-ban');
   const cardNote = $('profile-note');
   const roomBan = $('profile-ban');
@@ -951,6 +967,7 @@
     const r = rooms.get(view);
     cardOwn.hidden = !other;
     cardBlock.textContent = blocked.has(a) ? 'Unblock' : 'Block';
+    cardHush.textContent = hushed.has(a) ? 'Unmute' : 'Mute for me';
     cardMod.hidden = !other || !r || !r.moderates;
     if (r) roomBan.textContent = 'Ban from #' + r.name;
     cardSiteBan.hidden = !other || !siteAdmin;
@@ -970,6 +987,17 @@
   cardBlock.addEventListener('click', () => {
     if (cardFor) moderate({ op: 'block', account: cardFor, on: !blocked.has(cardFor) });
   });
+  cardHush.addEventListener('click', () => {
+    if (cardFor) moderate({ op: 'hush', account: cardFor, on: !hushed.has(cardFor) });
+  });
+  // Folds or unfolds what someone wrote, once they are muted or unmuted.
+  function refold(account) {
+    document.querySelectorAll('li.msg').forEach((li) => {
+      if (li.dataset.author !== account || !li.last) return;
+      li.unfolded = false;
+      fill(li, li.last, true);
+    });
+  }
   const hold = (op, minutes) => {
     if (!cardFor || !rooms.get(view)) return;
     const f = { op, room: view, account: cardFor };
@@ -1231,7 +1259,7 @@
   // A message for me arrived: `why` is 'dm', 'mention', 'everyone', or
   // 'room' (any message in a room set to alert on all).
   function alertFor(m, why) {
-    if (m.author === me) return;
+    if (m.author === me || hushed.has(m.author)) return;
     const how = alertsOf(m.conversation);
     if (how === 'off' || (why === 'room' && how !== 'all')) return;
     // Not looking: the tab is hidden, or the window is behind another.
@@ -1627,8 +1655,69 @@
   inviteButton.addEventListener('click', () => {
     panelError.hidden = true;
     drawList();
-    if (keeper(view) && !invitePanel.open) invitePanel.showModal();
+    if (keeper(view) && !invitePanel.open) {
+      linkList.textContent = '';
+      send({ op: 'room_links', room: view });
+      invitePanel.showModal();
+    }
   });
+  // Invite links, made here: a new link shows once, until the panel closes.
+  const linkList = $('link-list');
+  const linkNew = $('link-new');
+  const linkUrl = $('link-url');
+  const linkCopy = $('link-copy');
+  function drawLinks(f) {
+    if (f.room !== view) return;
+    linkList.textContent = '';
+    for (const l of f.links || []) {
+      const li = document.createElement('li');
+      const n = document.createElement('span');
+      n.className = 'label link-about';
+      const ends = new Date(l.until).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+      const used = l.uses ? l.used + ' of ' + l.uses + ' used' : 'used ' + l.used + (l.used === 1 ? ' time' : ' times');
+      n.textContent = 'By ' + nameOf(l.by) + ', until ' + ends + ', ' + used;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'quiet';
+      b.textContent = 'Take back';
+      b.addEventListener('click', () => send({ op: 'room_unlink', room: view, link: l.id }));
+      li.append(n, b);
+      linkList.appendChild(li);
+    }
+    if (!linkList.children.length) {
+      const li = document.createElement('li');
+      li.className = 'hint';
+      li.textContent = 'No links yet.';
+      linkList.appendChild(li);
+    }
+  }
+  $('link-make').addEventListener('click', () => {
+    if (!keeper(view)) return;
+    panelError.hidden = true;
+    send({ op: 'room_link', room: view, hours: Number($('link-hours').value), uses: Number($('link-uses').value) });
+  });
+  linkCopy.addEventListener('click', () => {
+    linkUrl.select();
+    const done = () => {
+      linkCopy.textContent = 'Copied';
+      setTimeout(() => { linkCopy.textContent = 'Copy'; }, 2000);
+    };
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(linkUrl.value).then(done, () => {});
+    else if (document.execCommand('copy')) done();
+  });
+  invitePanel.addEventListener('close', () => {
+    linkUrl.value = '';
+    linkNew.hidden = true;
+  });
+  // Opened from an invite link (?join=<room>.<token>): read once, then
+  // taken off the address so it stays out of the history.
+  let joinLink = null;
+  {
+    const j = new URLSearchParams(location.search).get('join');
+    const m = j && /^([0-9a-f]{32})\.([0-9a-f]{32})$/.exec(j);
+    if (j) history.replaceState(null, '', location.pathname + location.hash);
+    if (m) joinLink = { room: m[1], token: m[2] };
+  }
   $('invite-close').addEventListener('click', () => invitePanel.close());
   invitePanel.addEventListener('click', (e) => { if (e.target === invitePanel) invitePanel.close(); });
   function listChanged(f, on) {
@@ -2526,6 +2615,11 @@
           want([me]);
         }
         if (Array.isArray(f.blocked)) blocked = new Set(f.blocked);
+        if (Array.isArray(f.hushed)) {
+          const was = hushed;
+          hushed = new Set(f.hushed);
+          for (const a of new Set([...was, ...hushed])) if (was.has(a) !== hushed.has(a)) refold(a);
+        }
         if (typeof f.admin === 'boolean') siteAdmin = f.admin;
         // Waiting to be confirmed after sign-up: reads, and is told why it
         // can't post.
@@ -2587,6 +2681,10 @@
           say('Live', 'ok');
           send({ op: 'who', room });
           send({ op: 'rooms', invited: true });
+          if (joinLink) {
+            send({ op: 'join_link', room: joinLink.room, token: joinLink.token, nonce: 'j1' });
+            joinLink = null;
+          }
           if (!view || (!rooms.has(view) && !dms.has(view))) view = room;
           heading();
           if (!text.value) takeDraft(view);
@@ -2809,6 +2907,24 @@
       case 'profile':
         drawCard(f);
         break;
+      case 'link_joined':
+        invites.delete(f.room);
+        drawInvites();
+        say('You joined #' + (f.name || 'a room'), 'ok');
+        setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
+        wantView = f.room;
+        send({ op: 'enter', room: f.room });
+        break;
+      case 'room_link':
+        linkUrl.value = location.origin + location.pathname + '?join=' + f.room + '.' + f.token;
+        linkNew.hidden = false;
+        linkUrl.select();
+        drawLinks(f);
+        break;
+      case 'room_links':
+      case 'room_unlink':
+        drawLinks(f);
+        break;
       case 'room_invited':
         if (!rooms.has(f.room)) {
           invites.set(f.room, f.name || 'room');
@@ -2838,6 +2954,11 @@
         rename();
         break;
       case 'error':
+        if (f.nonce === 'j1') {
+          say(f.message || 'That invite link does not work', 'wait');
+          setTimeout(() => { if (room) say('Live', 'ok'); }, 6000);
+          break;
+        }
         if (f.nonce && f.nonce === reportNonce) {
           reportSend.disabled = false;
           reportError.textContent = f.message || 'The report was not sent.';
@@ -2922,6 +3043,14 @@
         if (card.open && cardFor === f.account) {
           cardBlock.textContent = f.on ? 'Unblock' : 'Block';
           cardSays(f.on ? 'Blocked. You no longer see what they write, and they cannot message you.' : 'Unblocked.');
+        }
+        break;
+      case 'hushed':
+        if (f.on) hushed.add(f.account); else hushed.delete(f.account);
+        refold(f.account);
+        if (card.open && cardFor === f.account) {
+          cardHush.textContent = f.on ? 'Unmute' : 'Mute for me';
+          cardSays(f.on ? 'Muted, for you alone. Their messages in rooms fold away and set off no alerts. They are not told.' : 'Unmuted.');
         }
         break;
       case 'reported':

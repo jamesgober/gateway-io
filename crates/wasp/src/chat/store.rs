@@ -120,6 +120,11 @@ pub trait ChatStore: Send + Sync + 'static {
     fn set_blocked(&self, who: u128, whom: u128, on: bool) -> Result<(), StoreError>;
     /// Everyone `who` blocked (at most 10,000).
     fn blocks_of(&self, who: u128) -> Result<Vec<u128>, StoreError>;
+    /// `who` mutes or unmutes `whom`: lighter than a block, only `who`
+    /// stops seeing and hearing from `whom` in rooms.
+    fn set_hushed(&self, who: u128, whom: u128, on: bool) -> Result<(), StoreError>;
+    /// Everyone `who` muted (at most 10,000).
+    fn hushed_of(&self, who: u128) -> Result<Vec<u128>, StoreError>;
     /// What `account` has used of its quotas.
     fn usage(&self, account: u128) -> Result<Usage, StoreError>;
     /// Keeps what `account` has used.
@@ -303,6 +308,7 @@ struct Inner {
     read: HashMap<(ConvId, u128), u64>,
     muted: BTreeSet<(ConvId, u128)>,
     blocked: BTreeSet<(u128, u128)>,
+    hushed: BTreeSet<(u128, u128)>,
     usage: HashMap<u128, Usage>,
     groups: HashMap<ConvId, Group>,
     invites: BTreeSet<(u128, ConvId)>,
@@ -483,6 +489,27 @@ impl ChatStore for MemoryChat {
             i.blocked
                 .iter()
                 .filter(|(a, _)| *a == who)
+                .map(|(_, b)| *b)
+                .take(10_000)
+                .collect()
+        }))
+    }
+
+    fn set_hushed(&self, who: u128, whom: u128, on: bool) -> Result<(), StoreError> {
+        self.with(|i| {
+            if on {
+                i.hushed.insert((who, whom));
+            } else {
+                i.hushed.remove(&(who, whom));
+            }
+        });
+        Ok(())
+    }
+
+    fn hushed_of(&self, who: u128) -> Result<Vec<u128>, StoreError> {
+        Ok(self.with(|i| {
+            i.hushed
+                .range((who, 0)..=(who, u128::MAX))
                 .map(|(_, b)| *b)
                 .take(10_000)
                 .collect()
