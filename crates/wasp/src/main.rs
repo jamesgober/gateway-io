@@ -120,6 +120,14 @@ fn main() -> ExitCode {
                     .map_err(|e| format!("{path}: {e}"))
             })
             .and_then(|config| wasp::check_config(&config));
+        // With mail, whether other servers will take it: a warning only.
+        #[cfg(all(unix, feature = "store-nex"))]
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && text.lines().any(|l| l.trim() == "[mail]")
+            && let Some(why) = wasp::mail_health::reverse_dns()
+        {
+            wasp::errln!("warning: mail: {why}");
+        }
         return match checked {
             Ok(()) => {
                 wasp::outln!("{path}: ok");
@@ -445,6 +453,25 @@ fn main() -> ExitCode {
         && let Err(error) = boot.start(admin)
     {
         return failed(boot.foundation(), &error);
+    }
+
+    // With mail: a server without a reverse name that points back to it
+    // has its mail turned away by the large services. Said once, in the
+    // background (a name server may be slow).
+    #[cfg(all(unix, feature = "store-nex"))]
+    if boot
+        .foundation()
+        .config()
+        .get::<String>("mail.from")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        std::thread::spawn(|| {
+            if let Some(why) = wasp::mail_health::reverse_dns() {
+                wasp::events::warn(format!("mail: {why}"));
+            }
+        });
     }
 
     // PHASE 4: the door opens last.

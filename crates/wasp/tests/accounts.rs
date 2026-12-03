@@ -612,8 +612,12 @@ fn the_account_list_is_searched_and_shown_a_page_at_a_time() {
     let conf = config(&data.0, "");
     let (door, addr, auth) = open_with_auth(&conf);
     for i in 0..52 {
-        auth.ensure_account(&format!("pager{i:02}@example.com"), PASSWORD, &[MEMBER_ROLE])
-            .expect("account");
+        auth.ensure_account(
+            &format!("pager{i:02}@example.com"),
+            PASSWORD,
+            &[MEMBER_ROLE],
+        )
+        .expect("account");
     }
     let admin = sign_in(addr, ADMIN, PASSWORD);
     let rows = |page: &Got| page.body.matches("<tr><td>").count();
@@ -626,7 +630,11 @@ fn the_account_list_is_searched_and_shown_a_page_at_a_time() {
     // 54 in all: 50 on the first page, 4 on the second.
     let first = get(addr, "/admin/accounts", &[&admin]);
     assert_eq!(first.status, 200, "{first:?}");
-    assert!(first.body.contains("54 accounts. Page 1 of 2."), "{}", first.body);
+    assert!(
+        first.body.contains("54 accounts. Page 1 of 2."),
+        "{}",
+        first.body
+    );
     assert_eq!(rows(&first), 50);
     assert_eq!(link(&first, "prev"), None);
     let next = link(&first, "next").expect("a next page");
@@ -642,7 +650,10 @@ fn the_account_list_is_searched_and_shown_a_page_at_a_time() {
     let found = get(addr, "/admin/accounts?q=PAGER0", &[&admin]);
     assert!(found.body.contains("10 accounts match."), "{}", found.body);
     assert_eq!(rows(&found), 10);
-    assert!(found.body.contains("value=\"PAGER0\""), "the words stay in the box");
+    assert!(
+        found.body.contains("value=\"PAGER0\""),
+        "the words stay in the box"
+    );
     let one = get(addr, "/admin/accounts?q=pager51%40", &[&admin]);
     assert!(one.body.contains("1 account matches."), "{}", one.body);
     let none = get(addr, "/admin/accounts?q=pager&level=admin", &[&admin]);

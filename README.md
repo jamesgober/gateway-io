@@ -346,7 +346,7 @@ With nex-db, every signed-in account has `/account/security`:
 - **API keys.** With the API on, make a key for a program, with a label, its scopes and an expiry, and revoke it. See [API](#api).
 - **Two-step sign-in.** Turn it on with an authenticator app and your password. You get the key to type in and its setup link, then a code to confirm, then recovery codes shown once. With it on, signing in asks for a code, or a recovery code, on a second page. "Don't ask on this device" skips the code for `auth.mfa.remember_device`. A password change, turning two-step off, signing out everywhere and "Forget remembered devices" undo that.
 
-An account with the `admin` role has `/admin/accounts`. It lists every account with its email, name, level and standing, and can show one level at a time. From there an administrator:
+An account with the `admin` role has `/admin/accounts`. It lists the accounts with their email, name, level and standing, 50 to a page, can show one level at a time, and finds accounts by part of the email or name. From there an administrator:
 
 - **Adds an account** with an email, a name, a level and a password. With `[mail]` set, leave the password empty and the account gets a link to choose its own, which works once, for three days.
 - **Changes an account's** name, level or email. A new email is refused when another account has it, and that check holds when two changes race.
@@ -414,7 +414,10 @@ With `[mail]` set too, the sign-in page links to `/forgot`. It mails a link to s
 [mail]
 from = "Chat <no-reply@chat.example.com>"
 # sendmail = "/usr/sbin/sendmail"
+# bounces = "/home/chat/mail"
 ```
+
+A mail that doesn't arrive should never leave someone stuck without anyone knowing. `/admin/status` has a **Mail** line: the last mail sent, or **Mail is failing** with the reason when `sendmail` refused one or a mail came back. Bounces are read from the mailbox the sender's bounces go to (`mail.bounces`, a Maildir; on a cPanel account `~/mail` is found by itself), only the ones for this site's own mail, from the last seven days. A few minutes after each mail the box is looked at once more, and a new bounce is a warning in the log. The check-your-email notice and the account page tell people to look in spam, and that the site's admins can approve them. `wasp check`, and the boot, warn when the server's address has no reverse DNS name, or a name that doesn't point back to it, since big mail providers refuse mail from such a server.
 
 ### Sign-in settings
 
@@ -611,6 +614,8 @@ In a room, whoever a message mentions hears it wherever they are: `{"op":"mentio
 Whoever keeps a room (its owner, its moderators, and a site admin outside private rooms) can call on everyone with `@here` (whoever is in the room now) or `@room` (also everyone on a private room's list and its moderators, there or not), written as a word in the message's plain text. Each person called gets the same `mentioned` push with `"everyone":"here"` or `"room"`, and a room that keeps its messages keeps the count, as for a mention. It's at most once a minute per room; a second call within the minute is sent as a message and calls nobody. From anyone else, `@room` and `@here` are only words. Blocks hold, and someone the message also names is told once. On the chat page, `@` offers `@room` and `@here` to whoever keeps the room.
 
 The chat page shows how many new messages wait beside each room and private conversation, and `@n` beside a room where you were mentioned. Under **Alerts** you can also have what's addressed to you, private messages and mentions of you (not every line in a room), counted in the tab's title, like `(3) The chatroom` (**Title**), a short chime when one arrives while you're looking elsewhere (**Sound**), and with **Desktop** (the browser asks first) a notification for each while the tab is in the background. All three start off, and the choices stay in the browser. **Look** picks light, dark, or as the device is set (the default), for the sign-in pages too.
+
+Beside **Leave**, each conversation has its own alerts: **All**, **Mentions** (a room's default: only what names you) or **Off**; a private conversation starts on **All**. Opening a conversation with new messages puts a **New** line above the first one, and while that line is above the screen a button jumps up to it, fetching older pages when needed. What you started to write stays in the box per conversation, through a switch or a reload of the tab. In an empty box the up arrow edits your last message.
 
 While you write, the others in the conversation see `Ann is typing…` above the box: the page says so at most every few seconds, and the line goes after six quiet seconds or with the message. After five minutes with no key, click or touch on the page, or with the tab hidden that long, the people in your rooms see you as away (a hollow dot beside your name) until you're back.
 
@@ -823,6 +828,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `ws.recheck` | `15s` | how often an open connection's caller is checked again |
 | `mail.from` | none | the sender of the site's mail (password reset links), like `Chat <no-reply@chat.example.com>`; without it there is no `/forgot` |
 | `mail.sendmail` | `/usr/sbin/sendmail` | the program the mail is handed to (`-t -i`, the message on standard input) |
+| `mail.bounces` | `$HOME/mail` when it is a Maildir | the Maildir bounced mail comes back to, read for `/admin/status`; `""` turns it off |
 | `chat.enabled` | false | the messenger, with nex-db accounts |
 | `chat.path` | `/ws/chat` | the messenger's WebSocket route, under `site.base` |
 | `chat.max_length` | 4000 | characters in one message |

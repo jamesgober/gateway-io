@@ -398,7 +398,7 @@
   }
 
   // The spans back as they'd be typed, for the edit box.
-  function typed(body) {
+  function asTyped(body) {
     return body.map((s) => {
       const marks = s.marks || [];
       if (marks.includes('mention') && s.account) { drafted.set(s.text, s.account); return s.text; }
@@ -460,7 +460,7 @@
     const area = document.createElement('textarea');
     area.rows = 2;
     area.maxLength = 4000;
-    area.value = typed(li.body || []);
+    area.value = asTyped(li.body || []);
     area.setAttribute('aria-label', 'Edit your message');
     const save = document.createElement('button');
     save.type = 'submit';
@@ -484,7 +484,7 @@
       e.preventDefault();
       const t = area.value.replace(/\s+$/, '');
       if (!t.trim()) return;
-      if (t === typed(li.body || [])) { done(); return; }
+      if (t === asTyped(li.body || [])) { done(); return; }
       counter += 1;
       const nonce = 'e' + counter;
       editing.set(nonce, done);
@@ -1671,6 +1671,7 @@
     li.scrollIntoView({ block: 'center' });
     li.classList.add('flash');
     setTimeout(() => li.classList.remove('flash'), 2500);
+    drawJump();
   }
   dirMore.addEventListener('click', () => listRooms(true));
   $('dir-search').addEventListener('submit', (e) => { e.preventDefault(); listRooms(false); });

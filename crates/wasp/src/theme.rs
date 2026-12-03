@@ -466,6 +466,10 @@ pub struct Security {
     pub status_uptime: String,
     /// Why it last started.
     pub status_restart: String,
+    /// Whether the site's mail gets out, in words (with mail), or empty.
+    pub status_mail: String,
+    /// Mail is failing: a mail was refused or came back.
+    pub status_mail_bad: bool,
 }
 
 /// One audit line on the audit log page (`page.security.audit`).
@@ -665,6 +669,8 @@ luminess::view!(Security as "security" {
     status_memory: text,
     status_uptime: text,
     status_restart: text,
+    status_mail: text,
+    status_mail_bad: bool,
 });
 
 /// The profile form on the account page (`page.profile`): the name the

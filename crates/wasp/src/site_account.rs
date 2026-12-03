@@ -1536,8 +1536,16 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
             } else {
                 String::new()
             },
-            account_prev: if page > 1 { at(page - 1) } else { String::new() },
-            account_next: if page < pages { at(page + 1) } else { String::new() },
+            account_prev: if page > 1 {
+                at(page - 1)
+            } else {
+                String::new()
+            },
+            account_next: if page < pages {
+                at(page + 1)
+            } else {
+                String::new()
+            },
             account_q: q,
             filter,
             mail: s.mail.is_some(),
