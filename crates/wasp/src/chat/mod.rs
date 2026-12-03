@@ -14,6 +14,7 @@
 //! | `{"op":"mute","conversation":..,"on":true}` | `{"op":"muted","conversation":..,"on":true}` |
 //! | `{"op":"block","account":..,"on":true}` | `{"op":"blocked","account":..,"on":true}` |
 //! | `{"op":"report",..}` | `{"op":"reported","account":..}` (see [`reports`]) |
+//! | `{"op":"typing",..}`, `{"op":"away",..}` | nothing (see [`presence`]) |
 //!
 //! The first page of conversations also says who the caller blocked
 //! (`blocked`) and whether the caller is one of the site's admins
@@ -30,6 +31,7 @@ mod edit;
 pub mod files;
 pub mod group;
 mod mentions;
+pub mod presence;
 mod reactions;
 pub mod reports;
 pub mod room;
@@ -859,6 +861,10 @@ pub struct Chat {
     filter_logged: Mutex<HashMap<u128, u64>>,
     /// Reports are counted and changed one at a time, so the bounds hold.
     reporting: Mutex<()>,
+    /// When each account last said it was typing, in each conversation.
+    typing: Mutex<HashMap<(u128, ConvId), u64>>,
+    /// Who said they are away, until they are back or gone.
+    away: Mutex<std::collections::HashSet<u128>>,
 }
 
 impl std::fmt::Debug for Chat {
@@ -982,6 +988,8 @@ impl Chat {
             blocks: Mutex::new(HashMap::new()),
             filter_logged: Mutex::new(HashMap::new()),
             reporting: Mutex::new(()),
+            typing: Mutex::new(HashMap::new()),
+            away: Mutex::new(std::collections::HashSet::new()),
             settings,
         })
     }
@@ -1356,6 +1364,8 @@ impl ChatConn {
             Some("mute") => self.mute(&v),
             Some("block") => self.block(&v),
             Some("report") => self.report(&v),
+            Some("typing") => self.typing(&v),
+            Some("away") => self.away(&v),
             Some("names") => self.names(&v),
             Some("profile") => self.profile(&v),
             Some(op) => self.group_op(op, &v),
@@ -1955,7 +1965,10 @@ impl WebSocketService for ChatConn {
             WsMessage::Text(t) => self.handle(t),
             _ => error("chat.bad_frame", "Frames are JSON text.", None),
         };
-        let _ = conn.send_text(&answer);
+        // Typing and away have no answer.
+        if !answer.is_empty() {
+            let _ = conn.send_text(&answer);
+        }
     }
 
     fn closed(&self, _env: &Envelope, _code: Option<u16>) {
@@ -1966,6 +1979,10 @@ impl WebSocketService for ChatConn {
                 if conns.is_empty() {
                     live.remove(&self.account);
                 }
+            }
+            // Away ends with the account's last connection.
+            if !live.contains_key(&self.account) {
+                lock(&self.chat.away).remove(&self.account);
             }
         }
         self.chat.leave_rooms(self.account, self.id);
@@ -3292,6 +3309,36 @@ mod tests {
             site.handle(r#"{"op":"conversations"}"#)
                 .contains(r#""admin":true"#)
         );
+    }
+
+    #[test]
+    fn typing_and_away_have_no_answer_and_who_lists_the_away() {
+        let chat = chat(ChatSettings::default());
+        let ed = editor(&chat, 1);
+        let ann = member(&chat, 2);
+        let bob = member(&chat, 3);
+        let id = id_of(&ed.handle(r#"{"op":"create_room","name":"Lobby"}"#));
+        for c in [&ann, &bob] {
+            c.handle(&format!(r#"{{"op":"enter","room":"{id}"}}"#));
+        }
+        let typing = format!(r#"{{"op":"typing","conversation":"{id}"}}"#);
+        assert_eq!(ann.handle(&typing), "");
+        assert_eq!(ann.handle(&typing), "", "a second one is dropped");
+        assert_eq!(lock(&chat.typing).len(), 1);
+        // Never for a conversation you can't read, and nothing is noted.
+        let dm = id_of(&bob.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 1)));
+        assert_eq!(
+            code(&ann.handle(&format!(r#"{{"op":"typing","conversation":"{dm}"}}"#))),
+            "chat.not_a_member"
+        );
+        assert_eq!(lock(&chat.typing).len(), 1);
+        assert_eq!(code(&ann.handle(r#"{"op":"away"}"#)), "chat.bad_away");
+        assert_eq!(ann.handle(r#"{"op":"away","on":true}"#), "");
+        let who = bob.handle(&format!(r#"{{"op":"who","room":"{id}"}}"#));
+        assert!(who.contains(&format!(r#""away":["{:032x}"]"#, 2)), "{who}");
+        assert_eq!(ann.handle(r#"{"op":"away","on":false}"#), "");
+        let who = bob.handle(&format!(r#"{{"op":"who","room":"{id}"}}"#));
+        assert!(who.contains(r#""away":[]"#), "{who}");
     }
 
     // The security read of groups and rooms: one test per finding.
