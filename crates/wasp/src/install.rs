@@ -153,6 +153,27 @@ pub(crate) mod unix {
         }
     }
 
+    /// The commit a bundle's folder is named for: `<name>` in
+    /// `wasp-<name>-x86_64-linux-musl` when it is 7 to 40 hex digits.
+    pub(crate) fn commit_of_label(label: &str) -> Option<String> {
+        let name = label.strip_prefix("wasp-")?;
+        let name = name.split('-').next()?;
+        ((7..=40).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| name.to_ascii_lowercase())
+    }
+
+    /// The commit in `wasp --version`'s line (`wasp 0.1.0 (abc1234)`), or
+    /// empty.
+    pub(crate) fn commit_of_version(line: &str) -> String {
+        line.trim()
+            .strip_suffix(')')
+            .and_then(|l| l.rsplit_once('('))
+            .map(|(_, c)| c)
+            .filter(|c| c.bytes().all(|b| b.is_ascii_hexdigit()))
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+
     fn last_lines(text: &str, n: usize) -> String {
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         lines[lines.len().saturating_sub(n)..].join(" / ")
@@ -587,16 +608,18 @@ pub(crate) mod unix {
         let mut bundle = None;
         let mut dir = None;
         let mut service = None;
+        let mut commit = None;
         let mut it = args.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--dir" => dir = it.next().map(PathBuf::from),
                 "--service" => service = it.next().cloned(),
+                "--commit" => commit = it.next().cloned(),
                 s if s.starts_with('-') => return Err(format!("unknown option {s}")),
                 s => bundle = Some(PathBuf::from(s)),
             }
         }
-        let bundle = bundle.ok_or("usage: wasp upgrade <bundle.tar.gz> [--dir <application folder>] [--service <systemd unit>]")?;
+        let bundle = bundle.ok_or("usage: wasp upgrade <bundle.tar.gz> [--dir <application folder>] [--service <systemd unit>] [--commit <commit>]")?;
         let dir = match dir {
             Some(d) => d,
             None => std::env::current_exe()
@@ -682,6 +705,38 @@ pub(crate) mod unix {
         }
         crate::outln!("checked   the new wasp reads wasp.conf");
 
+        // 3b. The new binary is the build the bundle is named for (or the
+        // one `--commit` asks for): a bundle packed from a stale build is
+        // refused before anything changes.
+        let label = new
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let wanted = commit.or_else(|| commit_of_label(&label));
+        if let Some(wanted) = wanted {
+            let said = Command::new(new.join("wasp"))
+                .arg("--version")
+                .stdin(Stdio::null())
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let built = commit_of_version(&said);
+            if !crate::same_commit(&built, &wanted) {
+                remove(&unpack)?;
+                let built = if built.is_empty() {
+                    "names no commit".to_owned()
+                } else {
+                    format!("is built from {built}")
+                };
+                journal.line(&format!(
+                    "refused {label}: its wasp {built}, not {wanted}; nothing changed"
+                ));
+                return Err(format!(
+                    "the bundle's wasp {built}, not {wanted}: refused, nothing changed"
+                ));
+            }
+            crate::outln!("checked   the new wasp is built from {wanted}");
+        }
+
         // 4. The running files, kept.
         let keep = dir.join("previous.wasp-new");
         remove(&keep)?;
@@ -706,9 +761,6 @@ pub(crate) mod unix {
             own_tree(&dir.join(item), owner.uid(), owner.gid())?;
         }
         remove(&unpack)?;
-        let label = new
-            .file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         journal.line(&format!("{label} put in, previous files in previous/"));
         crate::outln!("put in    {label}");
 
@@ -2553,8 +2605,29 @@ pub(crate) mod unix {
 #[cfg(all(test, unix))]
 mod tests {
     use super::unix::{
-        config_from_example, directives, nginx_include, passenger_include, userdata_value,
+        commit_of_label, commit_of_version, config_from_example, directives, nginx_include,
+        passenger_include, userdata_value,
     };
+
+    #[test]
+    fn a_bundle_names_its_commit_and_the_binary_says_its_own() {
+        assert_eq!(
+            commit_of_label("wasp-e3f2388-x86_64-linux-musl").as_deref(),
+            Some("e3f2388")
+        );
+        assert_eq!(commit_of_label("wasp-release-x86_64-linux-musl"), None);
+        assert_eq!(commit_of_label("wasp-abc-x86_64-linux-musl"), None);
+        assert_eq!(commit_of_label("other-e3f2388"), None);
+        assert_eq!(commit_of_version("wasp 0.1.0 (e3f2388)  "), "e3f2388");
+        assert_eq!(commit_of_version("wasp 0.1.0 (no commit named)"), "");
+        assert_eq!(
+            commit_of_version("wasp: no command `--version` in this build"),
+            ""
+        );
+        assert!(crate::same_commit("e3f2388", "E3F2388ab12"));
+        assert!(!crate::same_commit("e3f2388", "9cc8763"));
+        assert!(!crate::same_commit("", "e3f2388"));
+    }
 
     #[test]
     fn the_example_config_gets_the_domains_and_the_admin() {

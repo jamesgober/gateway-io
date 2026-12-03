@@ -12,6 +12,17 @@ NAME="wasp-${2:?a name, such as the commit}-x86_64-linux-musl"
 OUT="${3:?an output folder}"
 [ -x "$BIN" ] || { echo "not an executable: $BIN" >&2; exit 1; }
 [ -f deploy/wasp.conf.example ] || { echo "run from the repository's root" >&2; exit 1; }
+# A name that is a commit must be the commit the binary says it was built
+# from (`GIT_COMMIT` at build time), so a stale build is never packed under
+# a new name.
+NAMED="$2"
+if printf '%s' "$NAMED" | grep -Eq '^[0-9a-f]{7,40}$'; then
+    BUILT="$("$BIN" --version 2>/dev/null | sed -n 's/^wasp .* (\([0-9a-f]\{7,40\}\))$/\1/p')"
+    if [ -z "$BUILT" ] || { [ "${BUILT#"$NAMED"}" = "$BUILT" ] && [ "${NAMED#"$BUILT"}" = "$NAMED" ]; }; then
+        echo "the binary is built from ${BUILT:-no named commit}, not $NAMED: build it with GIT_COMMIT=$NAMED" >&2
+        exit 1
+    fi
+fi
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT

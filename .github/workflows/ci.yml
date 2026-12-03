@@ -76,7 +76,11 @@ jobs:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
       - name: Build (nex-db with two-step sign-in and app bundles, no C toolchain)
-        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa,apps
+        run: GIT_COMMIT="$(git rev-parse --short=7 HEAD)" cargo build --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa,apps
+      - name: The binary names its commit
+        run: |
+          target/x86_64-unknown-linux-musl/release/wasp --version
+          target/x86_64-unknown-linux-musl/release/wasp --version | grep -q "($(git rev-parse --short=7 HEAD))"
       - name: No C crypto in it
         run: |
           out=$(cargo tree --locked --target x86_64-unknown-linux-musl -e normal,build -p wasp --no-default-features --features store-nex,mfa,apps -i aws-lc-sys 2>&1 || true)

@@ -10,8 +10,10 @@ A static Linux binary, so the host's C library does not matter:
 
 ```bash
 rustup target add x86_64-unknown-linux-musl
-cargo build --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa
+GIT_COMMIT="$(git rev-parse --short=7 HEAD)" cargo build --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa
 ```
+
+`GIT_COMMIT` puts the commit in the binary, so `wasp --version` says what it is built from. `bundle.sh` and `wasp upgrade` both refuse a binary that names another commit than the bundle. Build releases from a clean checkout of that commit, in a target dir no other checkout builds into: a build of an older checkout in a shared target dir can reuse a newer one.
 
 `--no-default-features --features store-nex,mfa,apps` builds the site on nex-db alone (accounts with `auth.store = "nex"`, content with `content.store = "nex"`), with two-step sign-in and app bundles, and with no C dependency, so it needs no C toolchain. The default build has the in-memory gatekeeper instead, whose crypto library needs a C compiler for musl (`musl-tools`).
 
