@@ -1223,6 +1223,79 @@ fn a_report_reaches_the_admin_page_and_a_ban_there_ends_it() {
 }
 
 #[test]
+fn an_admin_sees_an_accounts_room_messages_but_never_its_private_ones() {
+    let data = temp_dir("recentby");
+    let (door, addr, auth) = open_auth(&data.0, CHAT_ON);
+    auth.ensure_account(
+        "boss@example.com",
+        PASSWORD,
+        &[MEMBER_ROLE, EDITOR_ROLE, ADMIN_ROLE],
+    )
+    .expect("admin");
+    let boss = sign_in(addr, "boss@example.com");
+    let (ann_s, bob_s) = (sign_in(addr, ANN), sign_in(addr, BOB));
+    let (mut ed, _) = member(addr, &boss);
+    let (mut ann, ann_id) = member(addr, &ann_s);
+    let (mut bob, bob_id) = member(addr, &bob_s);
+    let room = s(
+        &ed.ask(r#"{"op":"create_room","name":"Lobby","topic":"Say hi"}"#),
+        "id",
+    );
+    ann.ask(&format!(r#"{{"op":"enter","room":"{room}"}}"#));
+    bob.ask(&format!(r#"{{"op":"enter","room":"{room}"}}"#));
+    for text in ["bob says one", "bob says two"] {
+        bob.ask(&format!(
+            r#"{{"op":"send","conversation":"{room}","body":[{{"text":"{text}"}}]}}"#
+        ));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    ann.ask(&format!(
+        r#"{{"op":"send","conversation":"{room}","body":[{{"text":"ann says hi"}}]}}"#
+    ));
+    let dm = s(
+        &bob.ask(&format!(r#"{{"op":"open","with":"{ann_id}"}}"#)),
+        "id",
+    );
+    bob.ask(&format!(
+        r#"{{"op":"send","conversation":"{dm}","body":[{{"text":"a private word"}}]}}"#
+    ));
+
+    let path = format!("/admin/messages?account={bob_id}");
+    assert_ne!(call(addr, "GET", &path, &ann_s, "").status, 200);
+    let page = call(addr, "GET", &path, &boss, "");
+    assert_eq!(page.status, 200, "{}", page.body);
+    let (one, two) = (
+        page.body.find("bob says one").expect("one"),
+        page.body.find("bob says two").expect("two"),
+    );
+    assert!(two < one, "the newest first: {}", page.body);
+    assert!(
+        page.body.contains("#Lobby") && page.body.contains(BOB),
+        "{}",
+        page.body
+    );
+    assert!(!page.body.contains("ann says hi"), "{}", page.body);
+    assert!(!page.body.contains("a private word"), "{}", page.body);
+    // Ann has written in the room too; a bad id is no page.
+    let anns = call(
+        addr,
+        "GET",
+        &format!("/admin/messages?account={ann_id}"),
+        &boss,
+        "",
+    );
+    assert!(anns.body.contains("ann says hi") && !anns.body.contains("bob says"));
+    assert_eq!(
+        call(addr, "GET", "/admin/messages?account=zz", &boss, "").status,
+        404
+    );
+    // The accounts page links to it.
+    let list = call(addr, "GET", "/admin/accounts", &boss, "");
+    assert!(list.body.contains(&path), "{}", list.body);
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
 fn the_audit_page_shows_this_sites_lines_only_and_filters_them() {
     let data = temp_dir("auditpage");
     let (door, addr, auth) = open_auth(&data.0, CHAT_ON);

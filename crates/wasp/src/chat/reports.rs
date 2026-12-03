@@ -12,8 +12,8 @@
 
 use super::store::{ConvKind, Report};
 use super::{
-    Chat, ChatConn, ConvId, account_of, conv_of, error, hex, lock, now_ms, number_of, room,
-    unavailable,
+    Chat, ChatConn, ConvId, Message, account_of, conv_of, error, hex, lock, now_ms, number_of,
+    room, unavailable,
 };
 use crate::api::Obj;
 use crate::content::StoreError;
@@ -30,6 +30,15 @@ pub const REASON_MAX: usize = 500;
 
 /// The most characters of a message kept with its report.
 pub const EXCERPT_MAX: usize = 500;
+
+/// The most messages [`Chat::recent_by`] reads.
+pub const RECENT_SCAN: u64 = 20_000;
+
+/// The most messages [`Chat::recent_by`] reads in one room.
+pub const RECENT_PER_ROOM: u64 = 5000;
+
+/// The most messages [`Chat::recent_by`] answers with.
+pub const RECENT_MAX: usize = 100;
 
 fn bad() -> String {
     error(
@@ -243,6 +252,57 @@ impl Chat {
     #[must_use]
     pub fn is_admin(&self, account: u128) -> bool {
         self.directory.is_admin(account)
+    }
+
+    /// `account`'s latest messages in the rooms that keep theirs, the
+    /// newest first, for an admin deciding about it: (room name, message).
+    /// Never private messages or groups. Reads at most [`RECENT_SCAN`]
+    /// messages, [`RECENT_PER_ROOM`] in one room, the most recently active
+    /// rooms first; `false` when there was more it did not read.
+    ///
+    /// # Errors
+    ///
+    /// The store failing.
+    pub fn recent_by(&self, account: u128) -> Result<(Vec<(String, Message)>, bool), StoreError> {
+        let ids = self.kept_rooms().map_err(StoreError::unavailable)?;
+        let mut rooms = Vec::new();
+        for id in ids {
+            if let (Some(c), Some(r)) = (self.store.conversation(&id)?, self.store.room(&id)?) {
+                rooms.push((c, r.name));
+            }
+        }
+        rooms.sort_by_key(|(c, _)| std::cmp::Reverse(c.at_ms));
+        let mut found: Vec<(String, Message)> = Vec::new();
+        let mut left = RECENT_SCAN;
+        let mut complete = true;
+        for (c, name) in &rooms {
+            if c.last == 0 {
+                continue;
+            }
+            if left == 0 {
+                complete = false;
+                break;
+            }
+            let take = c.last.min(RECENT_PER_ROOM).min(left);
+            if take < c.last {
+                complete = false;
+            }
+            left -= take;
+            for n in (c.last + 1 - take..=c.last).rev() {
+                if let Some(m) = self.store.message(&c.id, n)?
+                    && m.author == account
+                    && m.deleted_by.is_none()
+                {
+                    found.push((name.clone(), m));
+                }
+            }
+        }
+        found.sort_by_key(|(_, m)| std::cmp::Reverse(m.at_ms));
+        if found.len() > RECENT_MAX {
+            found.truncate(RECENT_MAX);
+            complete = false;
+        }
+        Ok((found, complete))
     }
 
     /// Where conversation `id` is, in words for the admin page: a room's

@@ -1,0 +1,20 @@
+title: Help
+description: How to use the chat: writing, mentions, rooms, private messages, alerts and keys.
+
+Writing. Type in the box and press Enter to send. Shift+Enter starts a new line. On a phone, the Send button sends. **Two stars** make text bold, and _underscores_ or *one star* make it italic; Ctrl+B and Ctrl+I (Cmd on a Mac) do the same to what you selected. Web addresses become links. Type a colon and a few letters, like :smile, to pick an emoji, or use the emoji button.
+
+Your messages. In an empty box, the up arrow edits your last message; Esc leaves the edit without saving. Every message of yours has Edit and Delete under its menu. What you started to write stays in the box for each conversation, even when you switch or reload the page.
+
+Mentions. Type @ and the first letters of a name, then pick the person from the list (arrow keys and Enter, or Tab). They get an alert. A room's keepers can write @here to call everyone in the room.
+
+Rooms. The rooms list shows the rooms you are in, with the number of new messages beside each. Browse rooms finds others to join, and Make a room starts your own, public or private. Leave takes you out of a room. Opening a room with new messages puts a New line above the first one, and a button jumps up to it.
+
+Private messages. Click a name in the Online list to see their profile and write to them. Only the two of you can read it.
+
+Replies and reactions. Reply opens a thread under a message, so a side talk doesn't crowd the room. React puts a small emoji on a message; click it again to take it off.
+
+Alerts. Beside Leave, each conversation has its own alerts: all, mentions (rooms start here) or off. Under Alerts at the bottom of the side panel, Title counts new messages in the tab's title, Sound plays a short chime, and Desktop shows a notification while the tab is in the background. Search messages finds what you wrote before.
+
+Files and photos. The paperclip button (Send a file) sends a file or a photo. Photos are made smaller before they go, and camera details are taken out.
+
+Trouble. If something is wrong with a message or a person, use Report under the message and the moderators will look. If you can't post yet, your account is waiting to be confirmed: look for the email (and in your spam folder), or ask the site's admins to approve you.
