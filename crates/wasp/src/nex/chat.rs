@@ -67,6 +67,11 @@ const BLOB_REFS_KIND: &str = "chat_blob_refs";
 const UNREFERENCED_KIND: &str = "chat_blob_unreferenced";
 /// A report for the admins (`/r/<id>`), authored by whoever made it.
 const REPORT_KIND: &str = "chat_report";
+/// The versions edits replaced of one room message, at `/c/<id>/e/<number>`:
+/// field `v`, one line each, its time, a tab, and its body's JSON.
+const EDITS_KIND: &str = "chat_edits";
+const TAB: char = '\t';
+const NEWLINE: &str = "\n";
 
 /// The messenger's store for one realm.
 #[derive(Clone, Debug)]
@@ -1154,10 +1159,53 @@ impl ChatStore for NexChat {
             }
         }
         for n in from..=to {
-            // A thread goes with its parent.
+            // A thread goes with its parent, and the old text with it.
             self.remove(&format!("/c/{id}/t/{n:020}"))?;
+            self.remove(&format!("/c/{id}/e/{n:020}"))?;
         }
         Ok(())
+    }
+
+    fn add_edit(
+        &self,
+        id: &ConvId,
+        number: u64,
+        at_ms: u64,
+        body: &[crate::chat::Span],
+    ) -> Result<(), StoreError> {
+        let path = format!("/c/{id}/e/{number:020}");
+        let _held = self.stripe(id);
+        let mut kept = self.edits(id, number)?;
+        kept.push((at_ms, body.to_vec()));
+        if kept.len() > crate::chat::store::EDITS_KEPT {
+            kept.drain(..kept.len() - crate::chat::store::EDITS_KEPT);
+        }
+        let v: Vec<String> = kept
+            .iter()
+            .map(|(at, b)| format!("{at}{TAB}{}", crate::chat::spans_json(b)))
+            .collect();
+        self.upsert(EDITS_KIND, &path, None, &[("v", v.join(NEWLINE))])
+    }
+
+    fn edits(
+        &self,
+        id: &ConvId,
+        number: u64,
+    ) -> Result<Vec<crate::chat::store::Version>, StoreError> {
+        let Some((_, e)) = self.entry(&format!("/c/{id}/e/{number:020}"))? else {
+            return Ok(Vec::new());
+        };
+        Ok(Self::text(&e, "v")
+            .lines()
+            .filter_map(|l| {
+                let (at, body) = l.split_once(TAB)?;
+                Some((at.parse().ok()?, crate::chat::spans_from_json(body)?))
+            })
+            .collect())
+    }
+
+    fn forget_edits(&self, id: &ConvId, number: u64) -> Result<(), StoreError> {
+        self.remove(&format!("/c/{id}/e/{number:020}"))
     }
 
     fn put_file(&self, file: &ChatFile, bytes: &[u8]) -> Result<(), StoreError> {
@@ -1478,6 +1526,36 @@ mod tests {
                 members_invite: false,
             },
         }
+    }
+
+    #[test]
+    fn earlier_versions_are_kept_the_newest_ten_and_go_with_the_message() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        let id = ConvId([5; 16]);
+        let said = |t: &str| {
+            vec![crate::chat::Span {
+                text: t.to_owned(),
+                marks: 0,
+                href: None,
+                mention: None,
+                file: None,
+            }]
+        };
+        assert!(chat.edits(&id, 3).expect("none").is_empty());
+        for n in 0..12u64 {
+            chat.add_edit(&id, 3, n, &said(&format!("line {n}\nand \"more\"")))
+                .expect("add");
+        }
+        let kept = chat.edits(&id, 3).expect("kept");
+        assert_eq!(kept.len(), crate::chat::store::EDITS_KEPT);
+        assert_eq!(kept[0].0, 2, "the oldest two went");
+        assert_eq!(kept[9].1, said("line 11\nand \"more\""));
+        chat.add_edit(&id, 4, 1, &said("four")).expect("add");
+        chat.forget_edits(&id, 4).expect("forget");
+        assert!(chat.edits(&id, 4).expect("gone").is_empty());
+        chat.delete_messages(&id, 1, 3).expect("delete");
+        assert!(chat.edits(&id, 3).expect("gone").is_empty());
     }
 
     #[test]

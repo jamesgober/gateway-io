@@ -67,11 +67,14 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("files", include_str!("../admin/pages/files.html")),
     ("status", include_str!("../admin/pages/status.html")),
     ("reset", include_str!("../admin/pages/reset.html")),
+    ("contact", include_str!("../admin/pages/contact.html")),
+    ("inbox", include_str!("../admin/pages/inbox.html")),
 ];
 
 /// Site pages the admin theme stands in for when a site theme has none:
-/// the set-password page, there whenever the site has mail.
-const ADMIN_FALLBACK: &[&str] = &["reset"];
+/// the set-password page, there whenever the site has mail, and the
+/// contact form.
+const ADMIN_FALLBACK: &[&str] = &["reset", "contact"];
 
 /// The built-in admin theme's error page (`errors/error.html`).
 const ADMIN_ERRORS: &[(&str, &str)] = &[("error", include_str!("../admin/errors/error.html"))];
@@ -136,9 +139,13 @@ pub struct Form {
     pub name: String,
     /// The sign-up form's ticket, for the hidden `ticket` field.
     pub ticket: String,
+    /// The message to fill in again after a refusal (the contact form).
+    pub text: String,
+    /// What was done, shown above the form (a message was sent), or empty.
+    pub notice: String,
 }
 
-luminess::view!(Form as "form" { action: text, csrf: text, error: text, email: text, user: text, editor: bool, name: text, ticket: text });
+luminess::view!(Form as "form" { action: text, csrf: text, error: text, email: text, user: text, editor: bool, name: text, ticket: text, text: text, notice: text });
 
 /// The content editor (`page.editor`): every entry, and the entry form with
 /// what the editor typed (kept after a refusal).
@@ -182,6 +189,8 @@ pub struct Editor {
     pub admin: bool,
     /// Whether the site has a messenger (a link to its reports).
     pub chat: bool,
+    /// Whether the site has a contact form (a link to its messages).
+    pub contact: bool,
     /// Where the home page's text is edited (or started).
     pub home: String,
 }
@@ -254,6 +263,7 @@ luminess::view!(Editor as "editor" {
     fields: list(object(FieldInput)),
     admin: bool,
     chat: bool,
+    contact: bool,
     home: text,
 });
 
@@ -419,6 +429,11 @@ pub struct Security {
     pub max_keys: i64,
     /// Whether the site has a messenger (its admin pages: reports).
     pub chat: bool,
+    /// Whether the site has a contact form (its admin page: the messages).
+    pub contact: bool,
+    /// What came through the contact form, the newest first
+    /// (administrator only).
+    pub contacts: Arc<Vec<Arc<ContactView>>>,
     /// What people reported, waiting for an admin (administrator only).
     pub reports: Arc<Vec<Arc<ReportView>>>,
     /// The dismiss button's address (administrator only).
@@ -550,6 +565,8 @@ pub struct RecentView {
     pub text: String,
     /// Whether it was edited since.
     pub edited: bool,
+    /// What it said before its edits, the oldest first.
+    pub earlier: Arc<Vec<Arc<EarlierView>>>,
 }
 
 luminess::view!(RecentView as "recent" {
@@ -557,6 +574,47 @@ luminess::view!(RecentView as "recent" {
     room: text,
     text: text,
     edited: bool,
+    earlier: list(object(EarlierView)),
+});
+
+/// One message from the contact form (`page.security.contacts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContactView {
+    /// Its id, for the done button.
+    pub id: String,
+    /// When it came, in words (UTC).
+    pub when: String,
+    /// The name it gives.
+    pub name: String,
+    /// The email it gives, or empty.
+    pub email: String,
+    /// The account that sent it, in words, or empty for a guest.
+    pub account: String,
+    /// What it says.
+    pub text: String,
+}
+
+luminess::view!(ContactView as "contact" {
+    id: text,
+    when: text,
+    name: text,
+    email: text,
+    account: text,
+    text: text,
+});
+
+/// One version an edit replaced (`m.earlier` on the messages page).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EarlierView {
+    /// When that version was written, in words (UTC).
+    pub when: String,
+    /// What it said.
+    pub text: String,
+}
+
+luminess::view!(EarlierView as "earlier" {
+    when: text,
+    text: text,
 });
 
 /// One API key on the account page (`page.security.keys`).
@@ -677,6 +735,8 @@ luminess::view!(Security as "security" {
     expiries: list(object(Choice)),
     max_keys: int,
     chat: bool,
+    contact: bool,
+    contacts: list(object(ContactView)),
     reports: list(object(ReportView)),
     dismiss: text,
     ban: text,

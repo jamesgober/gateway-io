@@ -267,6 +267,7 @@ fn editor(cx: &mut NexCx<'_>, pages: &Pages) -> Result<Editor, web_net::Error> {
             )
         },
         chat: pages.chat,
+        contact: pages.contact,
         ..Editor::default()
     })
 }
@@ -770,6 +771,9 @@ pub fn build(
         spent: Arc::default(),
         api: settings.api.enabled,
         register: settings.register,
+        contact: settings.contact,
+        contacts: Arc::new(Attempts::default()),
+        contact_pace: Arc::default(),
         signup: settings.signup,
         busy_logged: Arc::default(),
         pace: Arc::default(),
@@ -822,6 +826,7 @@ pub fn build(
     for route in crate::site_admin::audit_routes(&accounts)
         .into_iter()
         .chain(crate::site_admin::routes(&accounts))
+        .chain(crate::site_contact::admin_routes(&accounts))
     {
         builder = builder.route(route);
     }

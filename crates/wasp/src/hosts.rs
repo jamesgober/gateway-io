@@ -61,6 +61,9 @@ pub struct HostProfile {
     /// Anyone may make an account at `/register` (a realm of its own
     /// only).
     pub register: bool,
+    /// A contact form at `/contact`, whose messages wait at
+    /// `/admin/contact`.
+    pub contact: bool,
     /// How sign-up is held back (`register_verify`, `register_per_address`,
     /// `register_per_hour`).
     pub signup: crate::site::SignupRules,
@@ -89,6 +92,7 @@ const PROFILE_KEYS: &[&str] = &[
     "admin",
     "api",
     "chat",
+    "contact",
     "content",
     "errors",
     "hosts",
@@ -315,6 +319,7 @@ impl HostProfiles {
                 ));
             }
             let signup = signup_rules(config, &at, register)?;
+            let contact: bool = config.get_or(&format!("{at}.contact"), false).map_err(e)?;
             let lobby: Option<String> = config.get(&format!("{at}.chat.lobby")).map_err(e)?;
             if let Some(l) = &lobby
                 && (l.trim().is_empty()
@@ -351,6 +356,7 @@ impl HostProfiles {
                 realm,
                 admin,
                 register,
+                contact,
                 signup,
                 lobby,
                 profile,

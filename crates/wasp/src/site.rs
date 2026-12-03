@@ -83,6 +83,8 @@ pub struct SiteSettings {
     pub chat: Option<String>,
     /// Anyone may make an account at `/register` (`[host.<name>] register`).
     pub register: bool,
+    /// A contact form at `/contact` (`[host.<name>] contact`).
+    pub contact: bool,
     /// How sign-up is held back (`[host.<name>] register_*`).
     pub signup: SignupRules,
     /// The public room the site keeps (`[host.<name>.chat] lobby`).
@@ -198,6 +200,7 @@ impl Default for SiteSettings {
             ws_echo: None,
             chat: None,
             register: false,
+            contact: false,
             signup: SignupRules::default(),
             lobby: None,
             mail: None,
@@ -290,6 +293,7 @@ impl SiteSettings {
             ws_echo: ws_echo(config)?,
             chat: None,
             register: false,
+            contact: false,
             signup: SignupRules::default(),
             lobby: None,
             mail: mail(config)?,
@@ -309,6 +313,9 @@ pub(crate) struct Pages {
     /// reports.
     #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
     pub(crate) chat: bool,
+    /// The site has a contact form (a link to its messages).
+    #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+    pub(crate) contact: bool,
 }
 
 impl Pages {
@@ -331,6 +338,7 @@ impl Pages {
                 .unwrap_or_default(),
             content: Arc::new(content),
             chat: cfg!(feature = "store-nex") && settings.chat.is_some(),
+            contact: cfg!(feature = "store-nex") && settings.contact,
         }
     }
 
