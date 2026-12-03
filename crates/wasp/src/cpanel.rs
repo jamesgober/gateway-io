@@ -55,16 +55,13 @@ pub fn page() -> ExitCode {
         None
     };
     let body = render(&home, notice.as_ref());
+    // cPanel's own header and footer. Read as two strings from the answer,
+    // which is larger than wasp's JSON reader takes (its objects are capped).
     let dom = live
         .as_mut()
-        .and_then(|l| l.uapi("Chrome", "get_dom", r#"{"page_title":"WASP"}"#));
-    let part = |k: &str| {
-        dom.as_ref()
-            .and_then(|d| d.get(k))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
-    let (header, footer) = match (part("header"), part("footer")) {
+        .and_then(|l| l.uapi("Chrome", "get_dom", r#"{"page_title":"WASP"}"#))
+        .unwrap_or_default();
+    let (header, footer) = match (json_string(&dom, "header"), json_string(&dom, "footer")) {
         (Some(h), Some(f)) => (h, f),
         _ => (
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>WASP</title></head><body>".to_owned(),
@@ -114,20 +111,59 @@ impl Live {
         String::from_utf8(out).ok()
     }
 
-    /// A UAPI call's `data`.
-    fn uapi(&mut self, module: &str, func: &str, args: &str) -> Option<Value> {
+    /// A UAPI call's answer: the JSON between the result tags.
+    fn uapi(&mut self, module: &str, func: &str, args: &str) -> Option<String> {
         let said = self.ask(&format!(
             "<cpanelaction>\n{{\"module\":\"{module}\",\"reqtype\":\"exec\",\"func\":\"{func}\",\"apiversion\":\"uapi\",\"args\":{args}}}\n</cpanelaction>"
         ))?;
         let from = said.find("<cpanelresult>")? + "<cpanelresult>".len();
         let to = said.rfind("</cpanelresult>")?;
-        let v = json::parse(said.get(from..to)?).ok()?;
-        v.get("cpanelresult")?.get("result")?.get("data").cloned()
+        said.get(from..to).map(str::to_owned)
     }
 
     fn end(mut self) {
         let _ = self.ask("<cpanelxml shutdown=\"1\" />");
     }
+}
+
+/// The first string value of `"key"` in a JSON text, its escapes undone.
+fn json_string(text: &str, key: &str) -> Option<String> {
+    let at = text.find(&format!("\"{key}\":\""))? + key.len() + 4;
+    let mut out = String::new();
+    let mut it = text[at..].chars();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match it.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                'u' => {
+                    let hex4 = |it: &mut std::str::Chars<'_>| {
+                        let h: String = it.by_ref().take(4).collect();
+                        u32::from_str_radix(&h, 16).ok()
+                    };
+                    let mut v = hex4(&mut it)?;
+                    if (0xd800..0xdc00).contains(&v) {
+                        if it.next()? != '\\' || it.next()? != 'u' {
+                            return None;
+                        }
+                        let low = hex4(&mut it)?;
+                        if !(0xdc00..0xe000).contains(&low) {
+                            return None;
+                        }
+                        v = 0x10000 + ((v - 0xd800) << 10) + (low - 0xdc00);
+                    }
+                    out.push(char::from_u32(v)?);
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
 }
 
 /// The posted form, `application/x-www-form-urlencoded`, at most
@@ -521,6 +557,19 @@ mod tests {
         assert_eq!(field(form, "bad").as_deref(), Some("%zz"));
         assert_eq!(field(form, "end").as_deref(), Some("%4"));
         assert_eq!(field(form, "none"), None);
+    }
+
+    #[test]
+    fn a_json_string_is_read_with_its_escapes() {
+        let text = r#"{"cpanelresult":{"result":{"data":{"header":"<a href=\"/x\">é😀<\/a>\n","footer":"</div>"}}}}"#;
+        assert_eq!(
+            json_string(text, "header").as_deref(),
+            Some("<a href=\"/x\">\u{e9}\u{1f600}</a>\n")
+        );
+        assert_eq!(json_string(text, "footer").as_deref(), Some("</div>"));
+        assert_eq!(json_string(text, "none"), None);
+        assert_eq!(json_string(r#"{"header":"cut"#, "header"), None);
+        assert_eq!(json_string(r#"{"header":"\ud83d"}"#, "header"), None);
     }
 
     #[test]
