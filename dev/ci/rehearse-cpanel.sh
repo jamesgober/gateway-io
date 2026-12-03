@@ -195,7 +195,10 @@ exec 7<>"$ACCOUNT/stdin"
 (exec 7>&- && cd "$APP" && STUB_SOCKET="$STUB" exec node "$here/passenger-stub.js" "$APP/app.js") \
     <"$ACCOUNT/stdin" >>"$LOG" 2>&1 &
 PID=$!
-wait_ready "unix:$STUB@$HOST"
+# Passenger names the client on every request it passes on, so every request
+# here does too: one without it is refused, as it should be.
+PCLIENT='!~Passenger-Client-Address: 198.51.100.9'
+wait_ready "unix:$STUB@$HOST" --header "$PCLIENT"
 expect 200 site "unix:$STUB@$HOST" get /health?passenger \
     --header '!~Passenger-Client-Address: 198.51.100.7' --header 'X-Forwarded-For: 203.0.113.67, 198.51.100.7'
 sleep 1
@@ -205,7 +208,7 @@ expect 200 site "unix:$STUB@$HOST" get /health?passenger --header '!~Passenger-C
 sleep 1
 grep -q '"path":"/health".*"client":"198.51.100.8"' "$LOG" || fail "under Passenger, with no X-Forwarded-For, the client is not 198.51.100.8"
 echo "ok: the client is Passenger's"
-SITE_SCHEME=https site "unix:$STUB@$HOST" ws /ws/chat --jar "$JAR" || fail "the chat socket does not open under Passenger"
+SITE_SCHEME=https site "unix:$STUB@$HOST" ws /ws/chat --jar "$JAR" --header "$PCLIENT" || fail "the chat socket does not open under Passenger"
 exec 7>&-
 code=0
 wait "$PID" || code=$?
