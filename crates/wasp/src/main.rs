@@ -232,7 +232,13 @@ fn main() -> ExitCode {
             &password,
         ) {
             Ok(()) => {
-                keep_audit(&data, "password_reset_by_operator", account, "");
+                keep_audit(
+                    &boot.foundation().config(),
+                    &data,
+                    "password_reset_by_operator",
+                    account,
+                    "",
+                );
                 println!("password set for {account}: every session it had is signed out");
                 ExitCode::SUCCESS
             }
@@ -265,7 +271,13 @@ fn main() -> ExitCode {
         let data = boot.foundation().paths().data().to_path_buf();
         return match wasp::change_email(&boot.foundation().config(), &data, account, new, realm) {
             Ok(done) => {
-                keep_audit(&data, "email_changed", new, account);
+                keep_audit(
+                    &boot.foundation().config(),
+                    &data,
+                    "email_changed",
+                    new,
+                    account,
+                );
                 println!("{done}");
                 ExitCode::SUCCESS
             }
@@ -384,8 +396,14 @@ fn close_database(nex: wasp::nex::NexDb) {
 /// An audit line for a change made on a stopped site, by this command.
 /// A line that can't be kept is said, not fatal: the change is made.
 #[cfg(feature = "store-nex")]
-fn keep_audit(data: &std::path::Path, action: &str, account: &str, detail: &str) {
-    let file = data.join(wasp::events::AUDIT_FILE);
+fn keep_audit(
+    config: &wasp_core::suite::config::Config,
+    data: &std::path::Path,
+    action: &str,
+    account: &str,
+    detail: &str,
+) {
+    let file = wasp::audit::folder(config, data).join(wasp::events::AUDIT_FILE);
     if let Err(why) = wasp::events::append_audit(&file, "command line", action, account, detail) {
         eprintln!("wasp: the audit line was not kept: {why}");
     }
