@@ -15,6 +15,7 @@
 //! | `email` | `account`, `new`, `realm`? | gives the account a new email |
 //! | `account_add` | `account`, `password`, `name`?, `level`?, `realm`? | makes an account (`member` when no level is given) |
 //! | `account_remove` | `account`, `realm`? | removes an account, as the admin page does |
+//! | `account_list` | `match`?, `realm`? | the realm's account emails, one a line (those holding `match` when given) |
 //!
 //! The answer is `{"result":"ok"|"refused","message":"..."}`. Every change
 //! writes an audit line by `admin socket`. `realm` is the realm's name
@@ -232,13 +233,22 @@ fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
     if op == "ping" {
         return (true, "wasp is running".to_owned());
     }
-    if !matches!(op, "password" | "email" | "account_add" | "account_remove") {
+    if !matches!(
+        op,
+        "password" | "email" | "account_add" | "account_remove" | "account_list"
+    ) {
         return (false, format!("unknown op `{op}`"));
     }
     let realm = text("realm").unwrap_or(DEFAULT_REALM);
     let Some(auth) = realms.iter().find(|a| a.realm() == realm) else {
         return (false, format!("this site has no realm `{realm}`"));
     };
+    if op == "account_list" {
+        return match list(auth, text("match").unwrap_or_default()) {
+            Ok(said) => (true, said),
+            Err(why) => (false, why),
+        };
+    }
     let Some(account) = text("account") else {
         return (false, "no account named".to_owned());
     };
@@ -328,6 +338,31 @@ fn remove(auth: &NexAuth, email: &str) -> Result<String, String> {
     Ok(format!("{email} is removed"))
 }
 
+/// The emails of `auth`'s accounts that hold `matching` (all when it is
+/// empty), sorted, one a line, after a count.
+fn list(auth: &NexAuth, matching: &str) -> Result<String, String> {
+    let matching = matching.trim().to_lowercase();
+    let mut emails: Vec<String> = auth
+        .accounts()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(email, _)| email)
+        .filter(|e| e.contains(&matching))
+        .collect();
+    emails.sort();
+    let mut said = format!(
+        "{} account{} in realm {}",
+        emails.len(),
+        if emails.len() == 1 { "" } else { "s" },
+        auth.realm()
+    );
+    for e in &emails {
+        said.push('\n');
+        said.push_str(e);
+    }
+    Ok(said)
+}
+
 fn new_of(request: &Value) -> &str {
     request
         .get("new")
@@ -410,6 +445,16 @@ pub fn add_request(
     }
 }
 
+/// The request that lists the accounts whose email holds `matching`.
+#[must_use]
+pub fn list_request(matching: &str, realm: Option<&str>) -> String {
+    let o = Obj::new().str("op", "account_list").str("match", matching);
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
 /// The request that removes `account`.
 #[must_use]
 pub fn remove_request(account: &str, realm: Option<&str>) -> String {
@@ -477,7 +522,7 @@ mod tests {
         let realms = socket.realms.clone();
         let server = std::thread::spawn(move || {
             let mut served = 0;
-            while served < 7 {
+            while served < 9 {
                 match listener.accept() {
                     Ok((s, _)) => {
                         serve(&realms, s);
@@ -520,6 +565,11 @@ mod tests {
             .known("check-1@example.invalid")
             .expect("known")
             .expect("made");
+        let (ok, msg) = ask(&path, &list_request("check-", None)).expect("answer");
+        assert!(ok, "{msg}");
+        assert_eq!(msg, "1 account in realm users\ncheck-1@example.invalid");
+        let (ok, msg) = ask(&path, &list_request("", None)).expect("answer");
+        assert!(ok && msg.starts_with("2 accounts"), "{msg}");
         let (ok, msg) = ask(
             &path,
             &add_request(

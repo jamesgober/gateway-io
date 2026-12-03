@@ -93,9 +93,10 @@ A running site can also make and remove accounts from the command line, which is
 ```bash
 ./wasp account add check-1@example.com "Check One" [realm]
 ./wasp account remove check-1@example.com [realm]
+./wasp account list check- [realm]
 ```
 
-`add` reads the password as `wasp password` does and makes a member account. `remove` does what the admin page's **Remove** does: the account, its sessions and its directory entry go, and what it wrote stays. The boot account is never removed this way. Both need the running site's admin socket.
+`add` reads the password as `wasp password` does and makes a member account. `remove` does what the admin page's **Remove** does: the account, its sessions and its directory entry go, and what it wrote stays. The boot account is never removed this way. `list` shows the emails that hold its text (every account with `""`). All three need the running site's admin socket.
 
 The stores are cargo features of `wasp`: `gatekeeper` (on by default) and `store-nex` (off). A site on nex-db alone, with durable accounts and no C dependency:
 

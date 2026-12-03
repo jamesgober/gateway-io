@@ -254,12 +254,25 @@ fn main() -> ExitCode {
     // password is read as `wasp password` reads it.
     #[cfg(all(unix, feature = "store-nex"))]
     if args.first().map(String::as_str) == Some("account")
-        && matches!(args.get(1).map(String::as_str), Some("add" | "remove"))
+        && matches!(
+            args.get(1).map(String::as_str),
+            Some("add" | "remove" | "list")
+        )
     {
+        if args.get(1).map(String::as_str) == Some("list") {
+            let matching = args.get(2).map_or("", String::as_str);
+            let request =
+                wasp::admin_socket::list_request(matching, args.get(3).map(String::as_str));
+            if let Some(done) = ask_running(&boot.foundation().config(), &request, "no list") {
+                return done;
+            }
+            eprintln!("no list: no running site answered on its admin socket");
+            return ExitCode::from(REFUSED);
+        }
         let adding = args.get(1).map(String::as_str) == Some("add");
         let Some(account) = args.get(2) else {
             eprintln!(
-                "usage: wasp account add <email> [name] [realm], or wasp account remove <email> [realm]"
+                "usage: wasp account add <email> [name] [realm], wasp account remove <email> [realm], or wasp account list <text> [realm]"
             );
             return ExitCode::from(64);
         };
@@ -301,7 +314,7 @@ fn main() -> ExitCode {
             (args.get(1).map(String::as_str), args.get(2), args.get(3))
         else {
             eprintln!(
-                "usage: wasp account email <account email> <new email> [realm], wasp account add <email> [name] [realm], or wasp account remove <email> [realm]"
+                "usage: wasp account email <account email> <new email> [realm], wasp account add <email> [name] [realm], wasp account remove <email> [realm], or wasp account list <text> [realm]"
             );
             return ExitCode::from(64);
         };
