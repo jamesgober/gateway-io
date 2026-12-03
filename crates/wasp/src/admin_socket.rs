@@ -17,6 +17,8 @@
 //! | `account_add` | `account`, `password`, `name`?, `level`?, `realm`? | makes an account (`member` when no level is given) |
 //! | `account_remove` | `account`, `realm`? | removes an account, as the admin page does |
 //! | `account_list` | `match`?, `realm`? | the realm's account emails, one a line (those holding `match` when given) |
+//! | `account_held` | `realm`? | the accounts waiting to be confirmed before they may post, one a line |
+//! | `account_approve` | `account`, `realm`? | lets a waiting account post, as **Approve** on the admin page does |
 //!
 //! The answer is `{"result":"ok"|"refused","message":"..."}`. Every change
 //! writes an audit line by `admin socket`. `realm` is the realm's name
@@ -239,7 +241,13 @@ fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
     }
     if !matches!(
         op,
-        "password" | "email" | "account_add" | "account_remove" | "account_list"
+        "password"
+            | "email"
+            | "account_add"
+            | "account_remove"
+            | "account_list"
+            | "account_held"
+            | "account_approve"
     ) {
         return (false, format!("unknown op `{op}`"));
     }
@@ -249,6 +257,12 @@ fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
     };
     if op == "account_list" {
         return match list(auth, text("match").unwrap_or_default()) {
+            Ok(said) => (true, said),
+            Err(why) => (false, why),
+        };
+    }
+    if op == "account_held" {
+        return match held(auth) {
             Ok(said) => (true, said),
             Err(why) => (false, why),
         };
@@ -282,6 +296,7 @@ fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
                 password,
             )
         }
+        "account_approve" => approve(auth, account),
         _ => remove(auth, account),
     };
     match result {
@@ -299,6 +314,9 @@ fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
                 ),
                 "account_add" => {
                     crate::events::audit_with(auth.realm(), BY, "account_added", account, level);
+                }
+                "account_approve" => {
+                    crate::events::audit(auth.realm(), BY, "account_approved", account);
                 }
                 _ => crate::events::audit(auth.realm(), BY, "account_removed", account),
             }
@@ -350,6 +368,45 @@ fn remove(auth: &NexAuth, email: &str) -> Result<String, String> {
     }
     auth.remove(user).map_err(e)?;
     Ok(format!("{email} is removed"))
+}
+
+/// Lets `email`'s account post when it is waiting to be confirmed, as an
+/// administrator's **Approve** does.
+fn approve(auth: &NexAuth, email: &str) -> Result<String, String> {
+    let e = |e: crate::content::StoreError| e.to_string();
+    let email = email.trim();
+    let Some(user) = auth.known(email).map_err(e)? else {
+        return Err(format!("there is no account `{email}`"));
+    };
+    if auth.confirm(user, None).map_err(e)? {
+        Ok(format!("{email} is approved: it may post now"))
+    } else {
+        Err(format!("{email} is not waiting to be confirmed"))
+    }
+}
+
+/// The emails of `auth`'s accounts waiting to be confirmed, sorted, one a
+/// line, after a count.
+fn held(auth: &NexAuth) -> Result<String, String> {
+    let e = |e: crate::content::StoreError| e.to_string();
+    let mut emails = Vec::new();
+    for (email, user) in auth.accounts().map_err(e)? {
+        if auth.is_held(user).map_err(e)? {
+            emails.push(email);
+        }
+    }
+    emails.sort();
+    let mut said = format!(
+        "{} account{} waiting in realm {}",
+        emails.len(),
+        if emails.len() == 1 { "" } else { "s" },
+        auth.realm()
+    );
+    for e in &emails {
+        said.push('\n');
+        said.push_str(e);
+    }
+    Ok(said)
 }
 
 /// The emails of `auth`'s accounts that hold `matching` (all when it is
@@ -499,6 +556,28 @@ pub fn list_request(matching: &str, realm: Option<&str>) -> String {
     }
 }
 
+/// The request that lets a waiting `account` post.
+#[must_use]
+pub fn approve_request(account: &str, realm: Option<&str>) -> String {
+    let o = Obj::new()
+        .str("op", "account_approve")
+        .str("account", account);
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
+/// The request that lists the accounts waiting to be confirmed.
+#[must_use]
+pub fn held_request(realm: Option<&str>) -> String {
+    let o = Obj::new().str("op", "account_held");
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
 /// The request that removes `account`.
 #[must_use]
 pub fn remove_request(account: &str, realm: Option<&str>) -> String {
@@ -547,6 +626,37 @@ mod tests {
             json::parse(r#"{"op":"email","account":"a@b.test","new":"c@d.test"}"#).expect("json");
         let (ok, why) = answer(&[], &v);
         assert!(!ok && why.contains("no realm"));
+    }
+
+    #[test]
+    fn a_waiting_account_is_listed_and_approved() {
+        use crate::nex::{MEMBER_ROLE, NexDb};
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        for who in ["ann@example.com", "bob@example.com"] {
+            auth.ensure_account(who, "correct horse battery staple", &[MEMBER_ROLE])
+                .expect("account");
+        }
+        let bob = auth.known("bob@example.com").expect("known").expect("bob");
+        auth.hold_new(bob).expect("hold");
+        let realms = [auth.clone()];
+        let ask = |r: &str| answer(&realms, &json::parse(r).expect("json"));
+        assert_eq!(
+            ask(&held_request(None)),
+            (true, "1 account waiting in realm users\nbob@example.com".to_owned())
+        );
+        let (ok, said) = ask(&approve_request("ann@example.com", None));
+        assert!(!ok && said.contains("not waiting"), "{said}");
+        let (ok, said) = ask(&approve_request(" bob@example.com", None));
+        assert!(ok, "{said}");
+        assert!(!auth.is_held(bob).expect("held"));
+        assert_eq!(
+            ask(&held_request(None)),
+            (true, "0 accounts waiting in realm users".to_owned())
+        );
+        let (ok, said) = ask(&approve_request("nobody@example.com", None));
+        assert!(!ok && said.contains("no account"), "{said}");
+        let (ok, said) = ask(&held_request(Some("elsewhere")));
+        assert!(!ok && said.contains("no realm"), "{said}");
     }
 
     #[test]
