@@ -105,8 +105,15 @@
 
   // Spans: what a message is made of.
   function span(s) {
-    let node = document.createTextNode(s.text);
     const marks = s.marks || [];
+    if (marks.includes('mention') && typeof s.account === 'string') {
+      const el = document.createElement('span');
+      el.className = 'mention' + (s.account === me ? ' me' : '');
+      el.dataset.mention = s.account;
+      el.textContent = s.text;
+      return el;
+    }
+    let node = document.createTextNode(s.text);
     const wrap = (tag) => { const el = document.createElement(tag); el.appendChild(node); node = el; };
     if (marks.includes('code')) wrap('code');
     if (marks.includes('bold')) wrap('strong');
@@ -151,8 +158,35 @@
       re.lastIndex = last;
     }
     marked(t.slice(last), [], out);
+    const done = mentionSpans(out);
     // A message holds at most 64 spans: past that it goes as it was typed.
-    return out.length && out.length <= 64 ? out : [{ text: t }];
+    return done.length && done.length <= 64 ? done : [{ text: t }];
+  }
+  // Mentions: `@Name` picked from the list while typing (or kept from the
+  // message being edited) goes as a mention of that account. Typed by
+  // hand, it's plain text.
+  const drafted = new Map(); // '@Name' -> account
+  function mentionSpans(spans) {
+    if (!drafted.size) return spans;
+    const tags = [...drafted.keys()].sort((a, b) => b.length - a.length);
+    const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp('(' + tags.map(esc).join('|') + ')(?![\\p{L}\\p{N}_])', 'gu');
+    const out = [];
+    let count = 0;
+    for (const sp of spans) {
+      if ((sp.marks || []).length) { out.push(sp); continue; }
+      let last = 0;
+      let m;
+      re.lastIndex = 0;
+      while ((m = re.exec(sp.text)) && count < 20) {
+        if (m.index > last) out.push({ text: sp.text.slice(last, m.index) });
+        out.push({ text: m[1], marks: ['mention'], account: drafted.get(m[1]) });
+        count += 1;
+        last = m.index + m[1].length;
+      }
+      if (last < sp.text.length) out.push({ text: sp.text.slice(last) });
+    }
+    return out;
   }
 
   const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
@@ -210,6 +244,7 @@
       return;
     }
     li.body.forEach((s) => body.appendChild(span(s)));
+    li.classList.toggle('mentions-me', li.body.some((s) => s.account === me && (s.marks || []).includes('mention')));
     if (m.edited) {
       const mark = document.createElement('span');
       mark.className = 'edited';
@@ -284,6 +319,7 @@
   function typed(body) {
     return body.map((s) => {
       const marks = s.marks || [];
+      if (marks.includes('mention') && s.account) { drafted.set(s.text, s.account); return s.text; }
       if (marks.includes('link') && s.href) return s.href;
       let t = s.text;
       if (marks.includes('italic')) t = '_' + t + '_';
@@ -605,7 +641,7 @@
     want([d.other]);
     return d;
   }
-  function convButton(id, label, unread, account) {
+  function convButton(id, label, unread, account, at) {
     const li = document.createElement('li');
     const b = document.createElement('button');
     b.type = 'button';
@@ -621,8 +657,19 @@
       c.textContent = unread > 99 ? '99+' : String(unread);
       b.appendChild(c);
     }
-    b.setAttribute('aria-label', (account ? nameOf(account) : label) + (unread ? ', ' + unread + ' unread' : ''));
-    b.addEventListener('click', () => show(id));
+    if (at && at.count) {
+      b.classList.add('has-unread');
+      const c = document.createElement('span');
+      c.className = 'count at';
+      c.textContent = '@' + (at.count > 99 ? '99+' : String(at.count));
+      b.appendChild(c);
+    }
+    b.setAttribute('aria-label', (account ? nameOf(account) : label) + (unread ? ', ' + unread + ' unread' : '')
+      + (at && at.count ? ', mentioned you ' + (at.count === 1 ? 'once' : at.count + ' times') : ''));
+    b.addEventListener('click', () => {
+      if (!account && !rooms.has(id)) { wantView = id; send({ op: 'enter', room: id }); return; }
+      show(id);
+    });
     li.appendChild(b);
     return li;
   }
@@ -638,7 +685,10 @@
   const keep = (k, on) => { try { localStorage.setItem(k, on ? '1' : '0'); } catch (_) { /* private mode */ } };
   let soundOn = pref('chat.sound', true);
   let notifyOn = canNotify && pref('chat.notify', false) && Notification.permission === 'granted';
-  let mentions = 0; // mentions of me in rooms not on screen
+  // Rooms where someone mentioned me and I haven't looked since:
+  // id -> { name, count, last }. Kept by the server for rooms that keep
+  // their messages, so it survives a reload.
+  const atMe = new Map();
   let hiddenNew = 0; // for me, in the conversation on screen, while the tab was hidden
   function drawAlerts() {
     soundButton.setAttribute('aria-pressed', soundOn ? 'true' : 'false');
@@ -709,7 +759,8 @@
     }
   }
   function drawTitle() {
-    let sum = mentions + hiddenNew;
+    let sum = hiddenNew;
+    for (const x of atMe.values()) sum += x.count;
     for (const d of dms.values()) sum += d.unread;
     document.title = sum > 0 ? '(' + (sum > 99 ? '99+' : sum) + ') ' + TITLE : TITLE;
   }
@@ -723,8 +774,12 @@
     roomList.textContent = '';
     let sum = 0;
     for (const [id, r] of rooms) {
-      roomList.appendChild(convButton(id, '# ' + r.name, r.unread));
+      roomList.appendChild(convButton(id, '# ' + r.name, r.unread, undefined, atMe.get(id)));
       sum += r.unread;
+    }
+    // Mentioned in a room you're not in on this page: one click enters it.
+    for (const [id, x] of atMe) {
+      if (!rooms.has(id)) roomList.appendChild(convButton(id, '# ' + x.name, 0, undefined, x));
     }
     const sorted = [...dms].sort((x, y) => y[1].at - x[1].at);
     for (const [id, d] of sorted) {
@@ -778,6 +833,7 @@
     start.hidden = true;
     const r = rooms.get(id);
     if (r) r.unread = 0;
+    if (r) readMentions(id);
     const d = dms.get(id);
     if (d) d.unread = 0;
     heading();
@@ -785,6 +841,14 @@
     send({ op: 'history', conversation: id, limit: PAGE });
     for (const [nonce, p] of pending) if (p.conv === id && !p.sent && !p.li.classList.contains('failed')) push(nonce);
     if (!touch) text.focus();
+  }
+  // Looking at a room clears the mentions of you in it, here and on the
+  // server.
+  function readMentions(id) {
+    const x = atMe.get(id);
+    if (!x) return;
+    atMe.delete(id);
+    send({ op: 'read', conversation: id, number: Math.max(1, x.last || 1) });
   }
   // Rooms you joined stay joined in this browser, and are entered again
   // after a reconnect.
@@ -1032,13 +1096,14 @@
 
   // Sending: on the page at once, confirmed when the server numbers it.
   function post(t, nonce) {
-    const m = { conversation: view, number: 0, author: me, at: Date.now(), body: spansOf(t) };
+    const body = spansOf(t);
+    const m = { conversation: view, number: 0, author: me, at: Date.now(), body };
     const li = item(m);
     li.classList.add('pending');
     li.dataset.nonce = nonce;
     list.appendChild(li);
     group(li);
-    pending.set(nonce, { li, text: t, sent: false, conv: view });
+    pending.set(nonce, { li, text: t, body, sent: false, conv: view });
     toBottom(true);
     seen();
     push(nonce);
@@ -1046,7 +1111,7 @@
   function push(nonce) {
     const p = pending.get(nonce);
     if (!p || !p.conv || !room) return;
-    p.sent = send({ op: 'send', conversation: p.conv, body: spansOf(p.text), nonce });
+    p.sent = send({ op: 'send', conversation: p.conv, body: p.body, nonce });
   }
   function failed(nonce, why) {
     const p = pending.get(nonce);
@@ -1089,6 +1154,7 @@
     if (!t.trim() || !view) return;
     counter += 1;
     post(t, 'n' + Date.now().toString(36) + counter);
+    drafted.clear();
     text.value = '';
     fit();
     text.focus();
@@ -1202,30 +1268,61 @@
   function hideSuggest() { suggest.hidden = true; picks = []; }
   function drawSuggest() {
     suggest.textContent = '';
-    picks.forEach(([code, e], i) => {
+    picks.forEach((p, i) => {
       const li = document.createElement('li');
       li.role = 'option';
       li.setAttribute('aria-selected', i === pick ? 'true' : 'false');
       const g = document.createElement('span');
       g.className = 'glyph';
-      g.textContent = e;
-      li.append(g, document.createTextNode(':' + code + ':'));
+      if (p.account) {
+        g.textContent = '@';
+        li.append(g, document.createTextNode(p.name));
+      } else {
+        g.textContent = p[1];
+        li.append(g, document.createTextNode(':' + p[0] + ':'));
+      }
       li.addEventListener('pointerdown', (ev) => { ev.preventDefault(); choose(picks[i]); });
       suggest.appendChild(li);
     });
     suggest.hidden = picks.length === 0;
   }
-  // The :word being typed just before the caret.
+  // The :word or @name being typed just before the caret.
   function typing() {
     const at = text.selectionStart;
     if (at !== text.selectionEnd) return null;
-    const m = /(^|[\s(]):([a-z0-9_+-]{2,30})$/i.exec(text.value.slice(0, at));
+    const before = text.value.slice(0, at);
+    const n = /(^|[\s(])@([^\s@]{0,30})$/u.exec(before);
+    if (n) return { from: at - n[2].length - 1, to: at, word: n[2].toLowerCase(), at: true };
+    const m = /(^|[\s(]):([a-z0-9_+-]{2,30})$/i.exec(before);
     return m ? { from: at - m[2].length - 1, to: at, word: m[2].toLowerCase() } : null;
   }
   function choose(p) {
     const w = typing();
-    if (w && p) insert(p[1] + ' ', w.from, w.to);
+    if (w && p && p.account) {
+      const tag = '@' + p.name;
+      insert(tag + ' ', w.from, w.to);
+      drafted.set(tag, p.account);
+    } else if (w && p) {
+      insert(p[1] + ' ', w.from, w.to);
+    }
     hideSuggest();
+  }
+  // Who can be mentioned here: whoever is in the room (or on its list),
+  // or the other side of a private conversation.
+  function mentionable(word) {
+    const d = dms.get(view);
+    const r = rooms.get(view);
+    const who = new Set(d ? [d.other] : [...(presence.get(view) || [])].concat(r && r.list ? r.list : []));
+    who.delete(me);
+    const out = [];
+    for (const a of who) {
+      const name = names.get(a);
+      if (!name || name.length > 63) continue;
+      const l = name.toLowerCase();
+      if (!word || l.startsWith(word)) out.unshift({ account: a, name });
+      else if (l.includes(word)) out.push({ account: a, name });
+    }
+    return out.slice(0, 6);
   }
   text.addEventListener('input', () => {
     // A whole :code: becomes its emoji as soon as it's closed.
@@ -1240,6 +1337,12 @@
     }
     const w = typing();
     if (!w) { hideSuggest(); return; }
+    if (w.at) {
+      picks = mentionable(w.word);
+      pick = 0;
+      drawSuggest();
+      return;
+    }
     const all = [...CODES];
     const starts = all.filter(([c]) => c.startsWith(w.word));
     const has = all.filter(([c]) => !c.startsWith(w.word) && c.includes(w.word));
@@ -1467,6 +1570,30 @@
         break;
       case 'reaction':
         reacted(f);
+        break;
+      case 'mentioned': {
+        const m = f.message;
+        if (!m || !f.conversation) break;
+        if (f.conversation === view && !document.hidden) {
+          send({ op: 'read', conversation: f.conversation, number: m.number });
+          break;
+        }
+        const x = atMe.get(f.conversation) || { name: f.name || 'room', count: 0, last: 0 };
+        x.count += 1;
+        x.last = Math.max(x.last, m.number || 0);
+        if (f.name) x.name = f.name;
+        atMe.set(f.conversation, x);
+        alertFor(m, 'mention');
+        drawConvs();
+        break;
+      }
+      case 'mentions':
+        for (const it of f.items || []) {
+          if (!it.conversation || !it.count) continue;
+          const r = rooms.get(it.conversation);
+          atMe.set(it.conversation, { name: r ? r.name : (it.name || 'a room'), count: it.count, last: it.last || 0 });
+        }
+        drawConvs();
         break;
       case 'who': {
         if (!rooms.has(f.room)) break;

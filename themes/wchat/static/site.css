@@ -197,6 +197,10 @@ form.edit button { padding: 0.2rem 0.8rem; font-size: 0.85rem; }
 .convs .label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .convs .has-unread .label { font-weight: 700; }
 .count.unread { background: var(--bad); margin-left: 0.3em; }
+.count.at { background: var(--accent); color: var(--accent-text); margin-left: 0.3em; }
+.mention { color: var(--accent); font-weight: 600; }
+.mention.me { background: color-mix(in srgb, var(--accent) 18%, transparent); border-radius: 4px; padding: 0 0.15em; }
+.msg.mentions-me { box-shadow: inset 3px 0 0 var(--accent); }
 .online button { padding-top: 0.25rem; padding-bottom: 0.25rem; }
 .online button .label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hint { margin: 0.5rem 0 0; font-size: 0.8rem; color: var(--muted); }

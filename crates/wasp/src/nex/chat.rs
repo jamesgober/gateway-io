@@ -19,6 +19,7 @@ const USAGE_KIND: &str = "chat_usage";
 const GROUP_KIND: &str = "chat_group";
 const INVITE_KIND: &str = "chat_invite";
 const ROOM_KIND: &str = "chat_room";
+const MENTION_KIND: &str = "chat_mention";
 
 /// The messenger's store for one realm.
 #[derive(Clone, Debug)]
@@ -551,6 +552,61 @@ impl ChatStore for NexChat {
             }
         }
         Ok(out)
+    }
+
+    fn add_mention(&self, account: u128, id: &ConvId, number: u64) -> Result<(), StoreError> {
+        let path = format!("/a/{}/n/{id}", hex(account));
+        let (count, last) = self.entry(&path)?.map_or((0, 0), |(_, e)| {
+            (Self::number(&e, "count"), Self::number(&e, "last"))
+        });
+        self.upsert(
+            MENTION_KIND,
+            &path,
+            Some(account),
+            &[
+                ("conversation", id.to_string()),
+                ("count", (count + 1).to_string()),
+                ("last", last.max(number).to_string()),
+            ],
+        )
+    }
+
+    fn mentions_of(&self, account: u128) -> Result<Vec<(ConvId, u64, u64)>, StoreError> {
+        let content = self.content();
+        let page = content
+            .list(
+                &nex_db::Listing::latest(MENTION_KIND)
+                    .updated()
+                    .site(self.site.as_ref())
+                    .by_author(account_id(account))
+                    .limit(1000),
+            )
+            .map_err(nex)?;
+        let prefix = format!("/a/{}/n/", hex(account));
+        let mut out = Vec::new();
+        for item in page.items() {
+            let Some(path) = item
+                .route()
+                .filter(|(site, _)| *site == &*self.site)
+                .map(|(_, p)| p.to_owned())
+            else {
+                continue;
+            };
+            let Some(id) = path
+                .strip_prefix(&prefix)
+                .and_then(|h| h.parse::<ConvId>().ok())
+            else {
+                continue;
+            };
+            if let Some((_, e)) = self.entry(&path)? {
+                out.push((id, Self::number(&e, "count"), Self::number(&e, "last")));
+            }
+        }
+        Ok(out)
+    }
+
+    fn clear_mentions(&self, account: u128, id: &ConvId) -> Result<(), StoreError> {
+        self.remove(&format!("/a/{}/n/{id}", hex(account)))
     }
 
     fn delete_messages(&self, id: &ConvId, from: u64, to: u64) -> Result<(), StoreError> {

@@ -148,6 +148,13 @@ pub trait ChatStore: Send + Sync + 'static {
     /// Deletes messages `from` to `to` (both included) of conversation
     /// `id`, those that are there.
     fn delete_messages(&self, id: &ConvId, from: u64, to: u64) -> Result<(), StoreError>;
+    /// Notes that message `number` of conversation `id` mentions `account`.
+    fn add_mention(&self, account: u128, id: &ConvId, number: u64) -> Result<(), StoreError>;
+    /// Where `account` is mentioned and not read since: each conversation,
+    /// how many times, and the last message that did (at most 1,000).
+    fn mentions_of(&self, account: u128) -> Result<Vec<(ConvId, u64, u64)>, StoreError>;
+    /// Forgets the mentions of `account` in conversation `id`.
+    fn clear_mentions(&self, account: u128, id: &ConvId) -> Result<(), StoreError>;
 }
 
 /// Everything in memory: gone at a restart. For tests and trials.
@@ -170,6 +177,7 @@ struct Inner {
     groups: HashMap<ConvId, Group>,
     invites: BTreeSet<(u128, ConvId)>,
     rooms: HashMap<ConvId, Room>,
+    mentions: BTreeMap<(u128, ConvId), (u64, u64)>,
 }
 
 impl MemoryChat {
@@ -423,6 +431,32 @@ impl ChatStore for MemoryChat {
 
     fn rooms(&self) -> Result<Vec<(ConvId, Room)>, StoreError> {
         Ok(self.with(|i| i.rooms.iter().map(|(k, v)| (*k, v.clone())).collect()))
+    }
+
+    fn add_mention(&self, account: u128, id: &ConvId, number: u64) -> Result<(), StoreError> {
+        self.with(|i| {
+            let m = i.mentions.entry((account, *id)).or_insert((0, 0));
+            m.0 += 1;
+            m.1 = m.1.max(number);
+        });
+        Ok(())
+    }
+
+    fn mentions_of(&self, account: u128) -> Result<Vec<(ConvId, u64, u64)>, StoreError> {
+        Ok(self.with(|i| {
+            i.mentions
+                .range((account, ConvId([0; 16]))..=(account, ConvId([0xff; 16])))
+                .map(|((_, id), (n, last))| (*id, *n, *last))
+                .take(1000)
+                .collect()
+        }))
+    }
+
+    fn clear_mentions(&self, account: u128, id: &ConvId) -> Result<(), StoreError> {
+        self.with(|i| {
+            i.mentions.remove(&(account, *id));
+        });
+        Ok(())
     }
 
     fn delete_messages(&self, id: &ConvId, from: u64, to: u64) -> Result<(), StoreError> {

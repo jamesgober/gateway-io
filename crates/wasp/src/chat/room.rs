@@ -1286,6 +1286,7 @@ impl ChatConn {
             m.number = *n;
         }
         chat.wrote(id, self.account, now);
+        chat.mention_in_room(id, r, &m);
         let push = Obj::new()
             .str("op", "message")
             .raw(
