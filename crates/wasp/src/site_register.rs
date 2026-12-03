@@ -198,7 +198,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         {
             cx.status(429);
             cx.set_header("retry-after", "3600");
-            crate::events::audit(&from, "register_refused_address", &email);
+            crate::events::audit(s.auth.realm(), &from, "register_refused_address", &email);
             return page(
                 &s,
                 cx,
@@ -222,7 +222,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             }
             // A bot: told what a person is told, and nothing is made.
             _ => {
-                crate::events::audit(&from, "register_refused_bot", &email);
+                crate::events::audit(s.auth.realm(), &from, "register_refused_bot", &email);
                 return done(cx);
             }
         }
@@ -244,7 +244,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             .signups
             .admit(email_key(&email), now, PER_EMAIL, Duration::from_secs(86_400))
         {
-            crate::events::audit(&from, "register_refused_email", &email);
+            crate::events::audit(s.auth.realm(), &from, "register_refused_email", &email);
             return done(cx);
         }
         if s
@@ -252,7 +252,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             .as_deref()
             .is_some_and(|b| b.trim().eq_ignore_ascii_case(&email))
         {
-            crate::events::audit(&from, "register_refused_boot", &email);
+            crate::events::audit(s.auth.realm(), &from, "register_refused_boot", &email);
             return done(cx);
         }
         // Argon2id runs here, on this worker, at most a few at once.
@@ -265,8 +265,8 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             .register(&email, &name, form.password.expose())
             .map_err(|_| web_net::Error::unavailable("auth.unavailable"))?
         {
-            Registered::Made(_) => crate::events::audit(&email, "registered", &email),
-            Registered::Taken => crate::events::audit(&from, "register_taken", &email),
+            Registered::Made(_) => crate::events::audit(s.auth.realm(), &email, "registered", &email),
+            Registered::Taken => crate::events::audit(s.auth.realm(), &from, "register_taken", &email),
             Registered::Weak(why) => {
                 cx.status(422);
                 return page(&s, cx, &why, &name, &email);

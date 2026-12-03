@@ -36,6 +36,7 @@ enum Line {
     Warn(String),
     #[cfg(feature = "store-nex")]
     Audit {
+        realm: String,
         by: String,
         action: &'static str,
         account: String,
@@ -44,6 +45,25 @@ enum Line {
 }
 
 static QUEUE_TX: OnceLock<SyncSender<Line>> = OnceLock::new();
+
+/// The folder the audit files are written to, once [`connect`] ran.
+#[cfg(feature = "store-nex")]
+static AUDIT_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Reads audit files from `folder` when the events thread never ran (a
+/// test serving a site without it). The first folder set wins.
+#[cfg(feature = "store-nex")]
+#[doc(hidden)]
+pub fn read_audit_from(folder: std::path::PathBuf) {
+    let _ = AUDIT_DIR.set(folder);
+}
+
+/// The folder the running site writes its audit files to (for the admin
+/// page that reads them back), once the events thread runs.
+#[cfg(feature = "store-nex")]
+pub fn audit_folder() -> Option<&'static std::path::Path> {
+    AUDIT_DIR.get().map(std::path::PathBuf::as_path)
+}
 
 fn push(line: Line) {
     if let Some(tx) = QUEUE_TX.get() {
@@ -62,7 +82,9 @@ pub fn connect(foundation: &Foundation) {
     let f = foundation.clone();
     #[cfg(feature = "store-nex")]
     let audit = AuditOut {
-        data: crate::audit::folder(&foundation.config(), foundation.paths().data()),
+        data: AUDIT_DIR
+            .get_or_init(|| crate::audit::folder(&foundation.config(), foundation.paths().data()))
+            .clone(),
         settings: crate::audit::AuditSettings::from_config(&foundation.config())
             .unwrap_or_default(),
         backup: crate::backup::BackupSettings::from_config(&foundation.config())
@@ -128,6 +150,7 @@ pub fn connect(foundation: &Foundation) {
                     }
                     #[cfg(feature = "store-nex")]
                     Line::Audit {
+                        realm,
                         by,
                         action,
                         account,
@@ -136,7 +159,7 @@ pub fn connect(foundation: &Foundation) {
                         // Kept whatever the log's level: the audit file is
                         // the record, the log line a copy for whoever reads
                         // the log.
-                        match audit.write(&by, action, &account, &detail) {
+                        match audit.write(&realm, &by, action, &account, &detail) {
                             Ok(Some(rotated)) => {
                                 log::info!(f.log(), "audit file", rotated = rotated.as_str());
                             }
@@ -154,6 +177,7 @@ pub fn connect(foundation: &Foundation) {
                             log::info!(
                                 f.log(),
                                 "audit",
+                                realm = realm.as_str(),
                                 by = by.as_str(),
                                 action = action,
                                 account = account.as_str()
@@ -162,6 +186,7 @@ pub fn connect(foundation: &Foundation) {
                             log::info!(
                                 f.log(),
                                 "audit",
+                                realm = realm.as_str(),
                                 by = by.as_str(),
                                 action = action,
                                 account = account.as_str(),
@@ -184,6 +209,7 @@ pub fn connect(foundation: &Foundation) {
                     if lost > 0 {
                         log::warn!(f.log(), "audit lines lost", count = lost);
                         handle(Line::Audit {
+                            realm: String::new(),
                             by: "wasp".to_owned(),
                             action: "audit_lines_lost",
                             account: String::new(),
@@ -208,6 +234,7 @@ impl AuditOut {
     /// Sets a full file aside first, then adds the line. Says a rotation.
     fn write(
         &self,
+        realm: &str,
         by: &str,
         action: &str,
         account: &str,
@@ -217,7 +244,7 @@ impl AuditOut {
             .unwrap_or_else(|why| Some(format!("not set aside: {why}")));
         crate::audit::append(
             &self.data.join(crate::audit::FILE),
-            &crate::audit::line(by, action, account, detail),
+            &crate::audit::line(realm, by, action, account, detail),
         )?;
         Ok(rotated)
     }
@@ -327,12 +354,16 @@ pub const AUDIT_FILE: &str = crate::audit::FILE;
 #[cfg(feature = "store-nex")]
 pub fn append_audit(
     path: &std::path::Path,
+    realm: &str,
     by: &str,
     action: &str,
     account: &str,
     detail: &str,
 ) -> Result<(), String> {
-    crate::audit::append(path, &crate::audit::line(by, action, account, detail))
+    crate::audit::append(
+        path,
+        &crate::audit::line(realm, by, action, account, detail),
+    )
 }
 
 /// An account action, in the audit file (see [`AUDIT_FILE`]) and in the
@@ -343,13 +374,13 @@ pub fn append_audit(
 /// `account_enabled`, `account_removed`, `api_key_made`,
 /// `api_key_revoked`), and to which account.
 #[cfg(feature = "store-nex")]
-pub fn audit(by: &str, action: &'static str, account: &str) {
-    audit_with(by, action, account, "");
+pub fn audit(realm: &str, by: &str, action: &'static str, account: &str) {
+    audit_with(realm, by, action, account, "");
 }
 
 /// [`audit`], with what it was done to (an API key's id and label).
 #[cfg(feature = "store-nex")]
-pub fn audit_with(by: &str, action: &'static str, account: &str, detail: &str) {
+pub fn audit_with(realm: &str, by: &str, action: &'static str, account: &str, detail: &str) {
     // An audit line is a record: it waits a moment for room, then goes to
     // the overflow, and is counted if even that is full. Never dropped
     // silently, and the caller is never held for long.
@@ -358,6 +389,7 @@ pub fn audit_with(by: &str, action: &'static str, account: &str, detail: &str) {
             tx,
             &AUDIT_SPILL,
             Line::Audit {
+                realm: realm.to_owned(),
                 by: by.to_owned(),
                 action,
                 account: account.to_owned(),

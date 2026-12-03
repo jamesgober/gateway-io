@@ -501,7 +501,7 @@ pub(crate) mod unix {
             return;
         };
         let file = data.join(crate::events::AUDIT_FILE);
-        match crate::events::append_audit(&file, "installer", action, "", detail) {
+        match crate::events::append_audit(&file, "", "installer", action, "", detail) {
             Ok(()) => {
                 let _ = own(&file, meta.uid(), meta.gid());
             }

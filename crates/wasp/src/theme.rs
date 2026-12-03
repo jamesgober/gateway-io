@@ -62,6 +62,8 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("code", include_str!("../admin/pages/code.html")),
     ("accounts", include_str!("../admin/pages/accounts.html")),
     ("reports", include_str!("../admin/pages/reports.html")),
+    ("audit", include_str!("../admin/pages/audit.html")),
+    ("files", include_str!("../admin/pages/files.html")),
     ("reset", include_str!("../admin/pages/reset.html")),
 ];
 
@@ -408,7 +410,56 @@ pub struct Security {
     pub dismiss: String,
     /// The ban button's address (administrator only).
     pub ban: String,
+    /// The audit log's lines on this page, the newest first (administrator
+    /// only).
+    pub audit: Arc<Vec<Arc<AuditView>>>,
+    /// The audit log's filter: a name, email or id, as typed.
+    pub audit_user: String,
+    /// The audit log's filter: one action, or empty for any.
+    pub audit_action: String,
+    /// The actions to filter by, with the one chosen selected.
+    pub audit_actions: Arc<Vec<Arc<Choice>>>,
+    /// The address of the next older page, or empty.
+    pub audit_older: String,
+    /// The address of the newest page with the same filter, when this one
+    /// is an older page; else empty.
+    pub audit_newest: String,
+    /// The realm keeps chat files (the files page has numbers).
+    pub files_on: bool,
+    /// How many files the blob store holds (a file sent twice is kept once).
+    pub file_count: i64,
+    /// Their size in all, in words.
+    pub file_bytes: String,
+    /// How many no message points at any more, to be swept.
+    pub file_waiting: i64,
+    /// The largest file one may send, in words.
+    pub file_max: String,
+    /// The most bytes of files one account keeps, in words.
+    pub file_quota: String,
 }
+
+/// One audit line on the audit log page (`page.security.audit`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditView {
+    /// When, in words (UTC).
+    pub when: String,
+    /// Who did it: name and email, or what did it (`admin socket`).
+    pub by: String,
+    /// What.
+    pub action: String,
+    /// To whom: name and email, or empty.
+    pub account: String,
+    /// What it was done to, or empty.
+    pub detail: String,
+}
+
+luminess::view!(AuditView as "audit_line" {
+    when: text,
+    by: text,
+    action: text,
+    account: text,
+    detail: text,
+});
 
 /// One report on the administrator's reports page
 /// (`page.security.reports`).
@@ -560,6 +611,18 @@ luminess::view!(Security as "security" {
     reports: list(object(ReportView)),
     dismiss: text,
     ban: text,
+    audit: list(object(AuditView)),
+    audit_user: text,
+    audit_action: text,
+    audit_actions: list(object(Choice)),
+    audit_older: text,
+    audit_newest: text,
+    files_on: bool,
+    file_count: int,
+    file_bytes: text,
+    file_waiting: int,
+    file_max: text,
+    file_quota: text,
 });
 
 /// The profile form on the account page (`page.profile`): the name the

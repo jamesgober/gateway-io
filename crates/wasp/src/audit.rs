@@ -93,15 +93,21 @@ impl AuditSettings {
     }
 }
 
-/// One audit line: `{"at":..,"by":..,"action":..,"account":..,"detail":..}`,
-/// `at` in seconds since 1970, `detail` only when there is one.
+/// One audit line:
+/// `{"at":..,"realm":..,"by":..,"action":..,"account":..,"detail":..}`, `at`
+/// in seconds since 1970, `realm` (the site's realm) and `detail` only when
+/// there is one. A line with no realm (the installer's, and lines from before
+/// it was kept) belongs to no one site.
 #[must_use]
-pub fn line(by: &str, action: &str, account: &str, detail: &str) -> String {
+pub fn line(realm: &str, by: &str, action: &str, account: &str, detail: &str) -> String {
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let mut obj = crate::api::Obj::new()
-        .num("at", at)
+    let mut obj = crate::api::Obj::new().num("at", at);
+    if !realm.is_empty() {
+        obj = obj.str("realm", realm);
+    }
+    let mut obj = obj
         .str("by", by)
         .str("action", action)
         .str("account", account);
@@ -287,6 +293,250 @@ fn private(dir: &Path) {
     let _ = dir;
 }
 
+/// The most bytes one page of the audit page reads; past it the page offers
+/// older lines from where it stopped.
+pub const SCAN_MAX: u64 = 4 * 1024 * 1024;
+
+/// One line read back (see [`read_back`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Entry {
+    /// When, in seconds since 1970.
+    pub at: u64,
+    /// Who did it: an email, an account id, or what (`admin socket`).
+    pub by: String,
+    /// What.
+    pub action: String,
+    /// To which account.
+    pub account: String,
+    /// What it was done to, or empty.
+    pub detail: String,
+}
+
+/// Where a page of [`read_back`] starts: a file in the audit folder and the
+/// byte the lines to read end at. Written as `<file>:<byte>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    /// `audit.log` or a file set aside.
+    pub file: String,
+    /// The lines read end before this byte.
+    pub offset: u64,
+}
+
+impl std::fmt::Display for Cursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.file, self.offset)
+    }
+}
+
+impl std::str::FromStr for Cursor {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Cursor, ()> {
+        let (file, offset) = s.rsplit_once(':').ok_or(())?;
+        Ok(Cursor {
+            file: file.to_owned(),
+            offset: offset.parse().map_err(|_| ())?,
+        })
+    }
+}
+
+/// What one page asks for.
+#[derive(Clone, Debug, Default)]
+pub struct Query {
+    /// The site's realm: only its lines are read.
+    pub realm: String,
+    /// Text a line's `by` or `account` holds, case ignored; empty is anyone.
+    pub user: String,
+    /// More values `by` or `account` may be exactly (an account's id when
+    /// `user` is its email).
+    pub ids: Vec<String>,
+    /// The action, exactly; empty is any.
+    pub action: String,
+    /// Where to start; `None` is the newest line.
+    pub from: Option<Cursor>,
+    /// The most lines.
+    pub limit: usize,
+}
+
+/// One page read back.
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    /// The lines, the newest first.
+    pub entries: Vec<Entry>,
+    /// Where the next older page starts, when there may be more.
+    pub more: Option<Cursor>,
+    /// Every action seen in the realm's lines read, for the filter.
+    pub actions: std::collections::BTreeSet<String>,
+}
+
+/// The audit files in `folder`, the newest first: `audit.log`, then the
+/// ones set aside, latest first.
+fn files_newest_first(folder: &Path) -> Vec<String> {
+    let mut aside: Vec<(u64, u64, String)> = std::fs::read_dir(folder)
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let stem = name.strip_prefix("audit-")?.strip_suffix(".log")?;
+                    let (at, n) = match stem.split_once('-') {
+                        Some((a, n)) => (a.parse().ok()?, n.parse().ok()?),
+                        None => (stem.parse().ok()?, 0),
+                    };
+                    Some((at, n, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    aside.sort_unstable_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+    let mut out = Vec::with_capacity(aside.len() + 1);
+    if folder.join(FILE).is_file() {
+        out.push(FILE.to_owned());
+    }
+    out.extend(aside.into_iter().map(|(_, _, n)| n));
+    out
+}
+
+/// Bytes `[start, end)` of `path`.
+fn read_range(path: &Path, start: u64, end: u64) -> Result<Vec<u8>, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    f.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    f.take(end - start)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(out)
+}
+
+/// One line as an [`Entry`], when it is the realm's.
+fn entry_of(line: &[u8], realm: &str) -> Option<Entry> {
+    let v = crate::json::parse(std::str::from_utf8(line).ok()?).ok()?;
+    let s = |k: &str| {
+        v.get(k)
+            .and_then(crate::json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    if realm.is_empty() || s("realm") != realm {
+        return None;
+    }
+    Some(Entry {
+        at: v
+            .get("at")
+            .and_then(crate::json::Value::as_int)
+            .and_then(|n| u64::try_from(n).ok())
+            .unwrap_or(0),
+        by: s("by"),
+        action: s("action"),
+        account: s("account"),
+        detail: s("detail"),
+    })
+}
+
+fn wanted(e: &Entry, q: &Query) -> bool {
+    if !q.action.is_empty() && e.action != q.action {
+        return false;
+    }
+    if q.user.is_empty() {
+        return true;
+    }
+    let user = q.user.to_lowercase();
+    e.by.to_lowercase().contains(&user)
+        || e.account.to_lowercase().contains(&user)
+        || q.ids.iter().any(|id| e.by == *id || e.account == *id)
+}
+
+/// Reads the realm's lines back from the audit files in `folder`, the
+/// newest first, at most `q.limit` and at most [`SCAN_MAX`] bytes a call.
+/// Lines with no realm (the installer's, and those from before the realm
+/// was kept) are never read: they belong to no one site.
+///
+/// # Errors
+///
+/// When a file can't be read.
+pub fn read_back(folder: &Path, q: &Query) -> Result<Found, String> {
+    read_back_within(folder, q, SCAN_MAX)
+}
+
+/// [`read_back`], reading at most `budget` bytes.
+fn read_back_within(folder: &Path, q: &Query, budget: u64) -> Result<Found, String> {
+    let files = files_newest_first(folder);
+    let mut found = Found::default();
+    let size = |name: &str| std::fs::metadata(folder.join(name)).map_or(0, |m| m.len());
+    let (mut at, mut end) = match &q.from {
+        // Only a file of the folder, never a path.
+        Some(c) => match files.iter().position(|f| *f == c.file) {
+            Some(i) => (i, c.offset.min(size(&files[i]))),
+            None => return Ok(found),
+        },
+        None => match files.first() {
+            Some(f) => (0, size(f)),
+            None => return Ok(found),
+        },
+    };
+    let mut budget = budget;
+    loop {
+        let name = &files[at];
+        let start = end.saturating_sub(budget);
+        let window = read_range(&folder.join(name), start, end)?;
+        budget -= end - start;
+        // A line cut by the window's start is left for the next page.
+        let cut = if start == 0 {
+            0
+        } else {
+            window
+                .iter()
+                .position(|b| *b == b'\n')
+                .map_or(window.len(), |p| p + 1)
+        };
+        let mut line_end = window.len();
+        while line_end > cut {
+            let line_start = window[cut..line_end - 1]
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map_or(cut, |p| cut + p + 1);
+            let line = &window[line_start..line_end];
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            if let Some(e) = entry_of(line, &q.realm) {
+                found.actions.insert(e.action.clone());
+                if wanted(&e, q) {
+                    found.entries.push(e);
+                    if found.entries.len() >= q.limit {
+                        found.more = Some(Cursor {
+                            file: name.clone(),
+                            offset: start + line_start as u64,
+                        })
+                        .filter(|c| c.offset > 0 || at + 1 < files.len());
+                        return Ok(found);
+                    }
+                }
+            }
+            line_end = line_start;
+        }
+        if start > 0 {
+            // Out of budget part way through a file. One line longer than
+            // the whole budget is stepped over rather than read for ever.
+            let next = start + cut as u64;
+            found.more = Some(Cursor {
+                file: name.clone(),
+                offset: if next >= end { start } else { next },
+            });
+            return Ok(found);
+        }
+        at += 1;
+        if at >= files.len() {
+            return Ok(found);
+        }
+        end = size(&files[at]);
+        if budget == 0 {
+            found.more = Some(Cursor {
+                file: files[at].clone(),
+                offset: end,
+            });
+            return Ok(found);
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,8 +606,97 @@ path = \"nex\"
     }
 
     #[test]
+    fn lines_read_back_newest_first_by_realm_and_page_across_files() {
+        let data = folder("read-back");
+        let at = |n: u64| {
+            format!(
+                "{{\"at\":{n},\"realm\":\"{}\",\"by\":\"u{}@x.test\",\"action\":\"{}\",\"account\":\"\"}}\n",
+                if n.is_multiple_of(2) {
+                    "wchat"
+                } else {
+                    "users"
+                },
+                n % 3,
+                if n.is_multiple_of(5) { "five" } else { "other" }
+            )
+        };
+        // An older file set aside, then the current one; lines with no
+        // realm are no one site's.
+        let old: String = (1..=20).map(at).collect();
+        std::fs::write(data.join("audit-100.log"), old).expect("old");
+        let mut now: String = (21..=40).map(at).collect();
+        now.push_str(
+            "{\"at\":41,\"by\":\"installer\",\"action\":\"installed\",\"account\":\"\"}\n",
+        );
+        std::fs::write(data.join(FILE), now).expect("now");
+        let q = |from: Option<Cursor>| Query {
+            realm: "wchat".into(),
+            limit: 6,
+            from,
+            ..Query::default()
+        };
+        let mut seen = Vec::new();
+        let mut from = None;
+        loop {
+            let found = read_back(&data, &q(from)).expect("read");
+            seen.extend(found.entries.iter().map(|e| e.at));
+            match found.more {
+                Some(c) => from = Some(c),
+                None => break,
+            }
+        }
+        let want: Vec<u64> = (1..=40u64).rev().filter(|n| n.is_multiple_of(2)).collect();
+        assert_eq!(seen, want);
+        // Filters: an action, and a user by part of an email.
+        let found = read_back(
+            &data,
+            &Query {
+                realm: "wchat".into(),
+                action: "five".into(),
+                user: "U1@".into(),
+                limit: 50,
+                ..Query::default()
+            },
+        )
+        .expect("read");
+        assert_eq!(
+            found.entries.iter().map(|e| e.at).collect::<Vec<_>>(),
+            [40, 10]
+        );
+        assert!(found.actions.contains("other") && !found.actions.contains("installed"));
+        // A cursor naming anything but a file there reads nothing.
+        let found = read_back(
+            &data,
+            &q(Some(Cursor {
+                file: "../wasp.conf".into(),
+                offset: 10,
+            })),
+        )
+        .expect("read");
+        assert!(found.entries.is_empty() && found.more.is_none());
+        // A small budget: every page stops part way, and the pages still
+        // add up to every line once, none cut in two.
+        let mut seen = Vec::new();
+        let mut from = None;
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages < 1000, "paging never ends");
+            let found = read_back_within(&data, &q(from), 300).expect("read");
+            seen.extend(found.entries.iter().map(|e| e.at));
+            match found.more {
+                Some(c) => from = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!(seen, want);
+        assert!(pages > 10, "{pages}");
+    }
+
+    #[test]
     fn a_line_is_one_json_object() {
         let l = line(
+            "wchat",
             "admin socket",
             "password_reset_by_operator",
             "a\"b@x.test",
@@ -369,7 +708,14 @@ path = \"nex\"
             v.get("account").and_then(crate::json::Value::as_str),
             Some("a\"b@x.test")
         );
+        assert_eq!(
+            v.get("realm").and_then(crate::json::Value::as_str),
+            Some("wchat")
+        );
         assert!(v.get("detail").is_none());
+        // No realm, no field: the line belongs to no one site.
+        let l = line("", "installer", "installed", "", "");
+        assert!(!l.contains("realm"), "{l}");
     }
 
     #[test]
@@ -420,9 +766,9 @@ path = \"nex\"
         let data = folder("backup-data");
         let backup = folder("backup-backup");
         let restored = folder("backup-restored");
-        append(&data.join(FILE), &line("x", "a", "b", "")).expect("append");
+        append(&data.join(FILE), &line("", "x", "a", "b", "")).expect("append");
         assert_eq!(back_up(&data, &backup).expect("back up"), 1);
-        append(&data.join(FILE), &line("x", "c", "d", "")).expect("append");
+        append(&data.join(FILE), &line("", "x", "c", "d", "")).expect("append");
         back_up(&data, &backup).expect("again");
         let copy = std::fs::read_to_string(backup.join(BACKUP_FOLDER).join(FILE)).expect("copy");
         assert_eq!(

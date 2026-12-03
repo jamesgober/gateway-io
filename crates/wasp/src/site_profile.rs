@@ -219,7 +219,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         {
             Ok(()) => {
                 let by = s.who(user);
-                crate::events::audit_with(&by, "profile_changed", &by, "");
+                crate::events::audit_with(s.auth.realm(), &by, "profile_changed", &by, "");
                 cx.redirect(303, "/account?saved=1")
             }
             Err(why) => {
@@ -302,7 +302,7 @@ fn picture_routes(acc: &Accounts) -> Vec<NexRoute> {
         {
             Ok(_) => {
                 let by = s.who(user);
-                crate::events::audit_with(&by, "picture_changed", &by, "");
+                crate::events::audit_with(s.auth.realm(), &by, "picture_changed", &by, "");
                 cx.redirect(303, "/account?picture=1")
             }
             Err(PictureRefused::Size) if form.image.bytes().is_empty() => {
@@ -324,7 +324,7 @@ fn picture_routes(acc: &Accounts) -> Vec<NexRoute> {
         let user = user_of(cx)?;
         s.auth.remove_picture(user).map_err(store)?;
         let by = s.who(user);
-        crate::events::audit_with(&by, "picture_removed", &by, "");
+        crate::events::audit_with(s.auth.realm(), &by, "picture_removed", &by, "");
         cx.redirect(303, "/account?picture=0")
     })
     .allow(SIGNED_IN)

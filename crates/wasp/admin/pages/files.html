@@ -1,0 +1,20 @@
+{% extends "base" %}
+{% block content %}
+<article>
+<h1>{{ page.title }}</h1>
+{% if page.security.files_on %}
+<p class="muted">The files people sent in the chat on this site, kept apart from the database. A file sent twice is kept once. A file no message points at any more is swept within the hour.</p>
+<table class="entries">
+<tbody>
+<tr><th>Files kept</th><td>{{ page.security.file_count }}</td></tr>
+<tr><th>Their size</th><td>{{ page.security.file_bytes }}</td></tr>
+<tr><th>Waiting to be swept</th><td>{{ page.security.file_waiting }}</td></tr>
+<tr><th>Largest file one may send</th><td>{{ page.security.file_max }}</td></tr>
+<tr><th>Most one account keeps</th><td>{{ page.security.file_quota }}</td></tr>
+</tbody>
+</table>
+{% else %}
+<p>This site keeps no chat files.</p>
+{% endif %}
+</article>
+{% endblock %}

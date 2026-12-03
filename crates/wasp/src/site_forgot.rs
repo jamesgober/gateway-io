@@ -311,7 +311,12 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         {
             cx.status(429);
             cx.set_header("retry-after", "3600");
-            crate::events::audit(&from, "password_reset_refused_address", &email);
+            crate::events::audit(
+                s.auth.realm(),
+                &from,
+                "password_reset_refused_address",
+                &email,
+            );
             return page(
                 &s,
                 cx,
@@ -339,30 +344,35 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             .resets
             .admit(email_key(&email), now, PER_EMAIL, Duration::from_secs(3600))
         {
-            crate::events::audit(&from, "password_reset_refused_email", &email);
+            crate::events::audit(
+                s.auth.realm(),
+                &from,
+                "password_reset_refused_email",
+                &email,
+            );
             return sent(cx);
         }
         if s.boot
             .as_deref()
             .is_some_and(|b| b.trim().eq_ignore_ascii_case(&email))
         {
-            crate::events::audit(&from, "password_reset_refused_boot", &email);
+            crate::events::audit(s.auth.realm(), &from, "password_reset_refused_boot", &email);
             return sent(cx);
         }
         let unavailable = |_| web_net::Error::unavailable("auth.unavailable");
         let user = match s.auth.known(&email).map_err(unavailable)? {
             Some(u) if s.auth.may_sign_in(u).map_err(unavailable)? => u,
             _ => {
-                crate::events::audit(&from, "password_reset_unknown", &email);
+                crate::events::audit(s.auth.realm(), &from, "password_reset_unknown", &email);
                 return sent(cx);
             }
         };
         if s.auth.is_boot(user).map_err(unavailable)? {
-            crate::events::audit(&from, "password_reset_refused_boot", &email);
+            crate::events::audit(s.auth.realm(), &from, "password_reset_refused_boot", &email);
             return sent(cx);
         }
         if mail_link(&s, cx, user, &email, false)? {
-            crate::events::audit(&from, "password_reset_sent", &email);
+            crate::events::audit(s.auth.realm(), &from, "password_reset_sent", &email);
         }
         sent(cx)
     })
@@ -425,7 +435,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
                 Some(("/reset", "", &form.token)),
             );
         }
-        crate::events::audit(&from, "password_reset", &email);
+        crate::events::audit(s.auth.realm(), &from, "password_reset", &email);
         let to = format!(
             "/sign-in?reset=1&next={}",
             query_value(&cx.url(&s.welcome)?)

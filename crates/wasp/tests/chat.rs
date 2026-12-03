@@ -1151,6 +1151,82 @@ fn a_report_reaches_the_admin_page_and_a_ban_there_ends_it() {
 }
 
 #[test]
+fn the_audit_page_shows_this_sites_lines_only_and_filters_them() {
+    let data = temp_dir("auditpage");
+    let (door, addr, auth) = open_auth(&data.0, CHAT_ON);
+    auth.ensure_account(
+        "boss@example.com",
+        PASSWORD,
+        &[MEMBER_ROLE, EDITOR_ROLE, ADMIN_ROLE],
+    )
+    .expect("admin");
+    let id = |who: &str| format!("{:032x}", auth.known(who).expect("read").expect("there").0);
+    let (ann, bob) = (id(ANN), id(BOB));
+    // This site's realm is nex-db's default; another site's lines and the
+    // lines that name no site never show.
+    let folder = data.0.join("audit");
+    std::fs::create_dir_all(&folder).expect("folder");
+    std::fs::write(
+        folder.join("audit.log"),
+        format!(
+            "{{\"at\":1,\"by\":\"installer\",\"action\":\"installed\",\"account\":\"\"}}\n\
+             {{\"at\":2,\"realm\":\"users\",\"by\":\"{ANN}\",\"action\":\"registered\",\"account\":\"{ANN}\"}}\n\
+             {{\"at\":3,\"realm\":\"elsewhere\",\"by\":\"x@example.com\",\"action\":\"secret_other\",\"account\":\"\"}}\n\
+             {{\"at\":4,\"realm\":\"users\",\"by\":\"{ann}\",\"action\":\"chat.report\",\"account\":\"{bob}\",\"detail\":\"report=1\"}}\n"
+        ),
+    )
+    .expect("lines");
+    wasp::events::read_audit_from(folder);
+    let boss = sign_in(addr, "boss@example.com");
+    let page = |q: &str| call(addr, "GET", &format!("/admin/audit{q}"), &boss, "");
+    let all = page("");
+    assert_eq!(all.status, 200, "{}", all.body);
+    assert!(
+        all.body.contains("<td>registered</td>") && all.body.contains("<td>chat.report</td>"),
+        "{}",
+        all.body
+    );
+    // An id is shown as the account it is.
+    assert!(all.body.contains(BOB), "{}", all.body);
+    assert!(!all.body.contains("secret_other") && !all.body.contains("installed"));
+    // Newest first.
+    assert!(all.body.find("<td>chat.report</td>") < all.body.find("<td>registered</td>"));
+    let reports = page("?action=chat.report");
+    assert!(
+        reports.body.contains("<td>chat.report</td>")
+            && !reports.body.contains("<td>registered</td>"),
+        "{}",
+        reports.body
+    );
+    // A user by email finds the lines that name its id too.
+    let of_ann = page(&format!("?user={}", encode(ANN)));
+    assert!(
+        of_ann.body.contains("<td>registered</td>") && of_ann.body.contains("<td>chat.report</td>"),
+        "{}",
+        of_ann.body
+    );
+    let of_bob = page(&format!("?user={}", encode(BOB)));
+    assert!(
+        !of_bob.body.contains("<td>registered</td>")
+            && of_bob.body.contains("<td>chat.report</td>"),
+        "{}",
+        of_bob.body
+    );
+    // A cursor that names anything but an audit file reads nothing.
+    let away = page("?from=..%2Fnex%3A10");
+    assert_eq!(away.status, 200);
+    assert!(!away.body.contains("<td>registered</td>"), "{}", away.body);
+    // Administrators only, and the files page beside it.
+    let member = sign_in(addr, ANN);
+    assert_ne!(call(addr, "GET", "/admin/audit", &member, "").status, 200);
+    assert_ne!(call(addr, "GET", "/admin/files", &member, "").status, 200);
+    let files = call(addr, "GET", "/admin/files", &boss, "");
+    assert_eq!(files.status, 200, "{}", files.body);
+    assert!(files.body.contains("<h1>Files</h1>"), "{}", files.body);
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
 fn a_backup_made_while_the_site_runs_restores_the_whole_site() {
     let data = temp_dir("backup");
     let (door, addr, _, db) = open_nex(&data.0, CHAT_ON);

@@ -135,6 +135,22 @@ pub trait BlobStore: Send + Sync {
     ///
     /// The store's.
     fn list(&self) -> Result<Vec<BlobId>, BlobError>;
+
+    /// How many blobs are here and their bytes in all (for the admin page).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn usage(&self) -> Result<BlobUsage, BlobError>;
+}
+
+/// What a store holds (see [`BlobStore::usage`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlobUsage {
+    /// How many blobs.
+    pub blobs: u64,
+    /// Their bytes in all.
+    pub bytes: u64,
 }
 
 /// Reads all of blob `id` from `store`.
@@ -333,6 +349,18 @@ impl BlobStore for LocalBlobs {
             }
         }
         Ok(out)
+    }
+
+    fn usage(&self) -> Result<BlobUsage, BlobError> {
+        let mut usage = BlobUsage::default();
+        for id in self.list()? {
+            // One deleted since it was listed is simply not counted.
+            if let Ok(m) = fs::metadata(self.path(&id)) {
+                usage.blobs += 1;
+                usage.bytes += m.len();
+            }
+        }
+        Ok(usage)
     }
 }
 

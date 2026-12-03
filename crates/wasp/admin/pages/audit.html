@@ -1,0 +1,25 @@
+{% extends "base" %}
+{% block content %}
+<article>
+<h1>{{ page.title }}</h1>
+<p class="muted">What was done to the accounts of this site, and by whom: sign-ups, password and email changes, two-step, keys, moderation in the chat. The newest first, read from the audit files beside the database. Lines from before the site was named in them, and the installer's, are only in the files.</p>
+<form class="inline" method="get" action="">
+<label>Who <input name="user" value="{{ page.security.audit_user }}" maxlength="200" placeholder="name, email or id"></label>
+<label>Action <select name="action">
+<option value=""{% if not page.security.audit_action %} selected{% endif %}>any</option>
+{%- for a in page.security.audit_actions %}<option value="{{ a.value }}"{% if a.selected %} selected{% endif %}>{{ a.value }}</option>{% endfor -%}
+</select></label> <button type="submit">Show</button>
+</form>
+<table class="entries">
+<thead><tr><th>When</th><th>By</th><th>Action</th><th>Account</th><th>Detail</th></tr></thead>
+<tbody>
+{%- for l in page.security.audit %}
+<tr><td>{{ l.when }}</td><td>{{ l.by }}</td><td>{{ l.action }}</td><td>{{ l.account }}</td><td>{{ l.detail }}</td></tr>
+{%- else %}
+<tr><td colspan="5">Nothing{% if page.security.audit_user or page.security.audit_action %} that matches{% endif %}{% if page.security.audit_older %} here{% endif %}.</td></tr>
+{%- endfor %}
+</tbody>
+</table>
+<p>{% if page.security.audit_newest %}<a href="{{ page.security.audit_newest }}">Newest</a> {% endif %}{% if page.security.audit_older %}<a href="{{ page.security.audit_older }}">Older</a>{% endif %}</p>
+</article>
+{% endblock %}
