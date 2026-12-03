@@ -311,6 +311,14 @@ The levels are `member`, `editor` (edits the content) and `admin` (manages the a
 
 Every one of these writes an audit line: who, what, and which account. The record is `audit.log` in the data folder, one JSON line each (`{"at":..,"by":..,"action":..,"account":..}`, `at` in seconds since 1970), owner-only, kept whatever the log's level and never dropped when the site is busy. The log gets a copy as an `audit` info line. `wasp password` and `wasp account email` add theirs there too, from the admin socket while the site runs (`by` is `admin socket`) or straight from the command when it is stopped (`command line`). `wasp install`, `upgrade`, `rollback` and `uninstall` add `wasp_installed`, `wasp_upgraded`, `wasp_upgrade_rolled_back`, `wasp_rolled_back` and `wasp_uninstalled` lines (`by` is `installer`).
 
+A slow or full disk never holds a request: a line waits at most 20 ms for room, then goes to an overflow of 4096 lines that is written as soon as the disk catches up. A line even that has no room for is counted, and the count is written as an `audit_lines_lost` line, so nothing goes missing without a trace. When `audit.log` reaches `audit_log.max_size` it is set aside as `audit-<seconds>.log` and a new one begun. The newest `audit_log.keep` files set aside stay; an older one is removed only once the backup (`[backup]`) holds a copy of it, and with no backup set none is ever removed. Every backup copies the audit files, and `wasp restore` puts them back.
+
+```toml
+[audit_log]
+max_size = 10485760   # bytes, 64 KiB to 1 GiB (10 MiB)
+keep = 10             # 1 to 1000
+```
+
 These pages come from the admin theme, so a site theme can't change them, and they are never cached.
 
 ### Profiles

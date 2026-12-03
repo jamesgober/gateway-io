@@ -6,7 +6,8 @@
 //! ```text
 //!  <backup.path>/
 //!  ├─ nex/        nex-db's backup: a base, then the log since, appended
-//!  └─ gate.key    the master secret (owner-only), as it was at the backup
+//!  ├─ gate.key    the master secret (owner-only), as it was at the backup
+//!  └─ audit/      the audit files: each set aside once, audit.log each time
 //! ```
 //!
 //! A backup is made when the site starts, every `backup.every` while it
@@ -142,7 +143,8 @@ fn prune_set_aside(to: &Path) {
 }
 
 /// Makes a data folder from a backup: the database into `<data>/nex`, at
-/// the last commit the backup holds, and the master secret beside it.
+/// the last commit the backup holds, the master secret beside it, and the
+/// audit files.
 /// Revocations made after the backup's point are applied again when the
 /// restored database first opens, so a restore never brings back access
 /// that was taken away.
@@ -186,8 +188,9 @@ pub fn restore(backup: &Path, data: &Path) -> Result<String, String> {
     } else {
         "without a master secret (none was in the backup: open forms and remembered devices start again)"
     };
+    let audit = crate::audit::restore(backup, data)?;
     Ok(format!(
-        "restored {} into {}, {secret}",
+        "restored {} into {}, {secret}, with {audit} audit file(s)",
         backup.display(),
         into.display()
     ))
@@ -210,6 +213,7 @@ pub struct Backups {
     settings: BackupSettings,
     db: NexDb,
     secret: Option<PathBuf>,
+    audit: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     link: Option<Link>,
@@ -231,19 +235,46 @@ impl Backups {
             settings,
             db,
             secret,
+            audit: None,
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             link: None,
         }
     }
 
-    fn once(db: &NexDb, to: &Path, secret: Option<&Path>, link: Option<&Link>, when: &str) {
+    /// The same, with the audit files in the data folder `data` copied too.
+    #[must_use]
+    pub fn with_audit(mut self, data: Option<PathBuf>) -> Backups {
+        self.audit = data;
+        self
+    }
+
+    fn once(
+        db: &NexDb,
+        to: &Path,
+        secret: Option<&Path>,
+        audit: Option<&Path>,
+        link: Option<&Link>,
+        when: &str,
+    ) {
         let result = make(db, to, secret);
+        // The audit files even when the database's backup failed: they are
+        // the record of what was done.
+        let audit = audit.map(|data| crate::audit::back_up(data, to));
         let Some(link) = link else {
             return;
         };
         let log = link.foundation().log();
         let shown = to.display().to_string();
+        if let Some(Err(reason)) = &audit {
+            log::warn!(
+                log,
+                "audit files not backed up",
+                when = when,
+                path = shown.as_str(),
+                reason = reason.as_str()
+            );
+        }
         match result {
             Ok(made) => {
                 if let Some(old) = &made.set_aside {
@@ -284,16 +315,24 @@ impl Subsystem for Backups {
 
     fn start(&mut self, link: &Link) -> Result<(), Failure> {
         self.link = Some(link.clone());
-        let (db, to, secret, every, stop, link) = (
+        let (db, to, secret, audit, every, stop, link) = (
             self.db.clone(),
             self.settings.path.clone(),
             self.secret.clone(),
+            self.audit.clone(),
             self.settings.every,
             self.stop.clone(),
             link.clone(),
         );
         // The first at once: a site never runs long without one.
-        Self::once(&db, &to, secret.as_deref(), Some(&link), "start");
+        Self::once(
+            &db,
+            &to,
+            secret.as_deref(),
+            audit.as_deref(),
+            Some(&link),
+            "start",
+        );
         let thread = std::thread::Builder::new()
             .name("wasp-backup".into())
             .spawn(move || {
@@ -302,7 +341,14 @@ impl Subsystem for Backups {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    Self::once(&db, &to, secret.as_deref(), Some(&link), "every");
+                    Self::once(
+                        &db,
+                        &to,
+                        secret.as_deref(),
+                        audit.as_deref(),
+                        Some(&link),
+                        "every",
+                    );
                 }
             })?;
         self.thread = Some(thread);
@@ -320,6 +366,7 @@ impl Subsystem for Backups {
             &self.db,
             &self.settings.path,
             self.secret.as_deref(),
+            self.audit.as_deref(),
             self.link.as_ref(),
             "stop",
         );

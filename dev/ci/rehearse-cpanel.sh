@@ -231,6 +231,10 @@ echo "ok: the end of standard input stopped it cleanly"
 
 step "8b. Restore from the backup"
 "$APP/wasp" restore "$ACCOUNT/wasp-backups" "$ACCOUNT/wasp-data-restored" || fail "wasp restore failed"
+grep -q '"action":"password_reset_by_operator"' "$ACCOUNT/wasp-backups/audit/audit.log" || fail "the backup holds no audit file"
+grep -q '"action":"password_reset_by_operator"' "$ACCOUNT/wasp-data-restored/audit.log" || fail "the restore did not bring the audit file back"
+[ "$(stat -c %a "$ACCOUNT/wasp-data-restored/audit.log")" = 600 ] || fail "the restored audit file is not owner-only"
+echo "ok: the backup holds the audit file, and the restore brings it back"
 sed -i "s|^path = \"data/nex\"|path = \"$ACCOUNT/wasp-data-restored/nex\"|" "$APP/wasp.conf"
 grep -q "wasp-data-restored/nex" "$APP/wasp.conf" || fail "no nex.path line to change"
 start_app

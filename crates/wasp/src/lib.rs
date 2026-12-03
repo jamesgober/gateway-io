@@ -5,6 +5,8 @@
 #[cfg(all(unix, feature = "store-nex"))]
 pub mod admin_socket;
 pub mod api;
+#[cfg(feature = "store-nex")]
+pub mod audit;
 #[cfg(feature = "gatekeeper")]
 pub mod auth;
 #[cfg(feature = "store-nex")]
@@ -717,6 +719,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ("nex", &["lock_wait", "path"]),
     ("admin", &["custom_theme", "socket", "theme"]),
     ("api", &["burst", "enabled", "prefix", "rate"]),
+    ("audit_log", &["keep", "max_size"]),
     ("backup", &["every", "path"]),
     (
         "chat",
@@ -1303,15 +1306,24 @@ fn wire_with(
     let theme = watchers
         .next()
         .ok_or_else(|| "no theme was loaded".to_owned())?;
-    // Backups need the database they back up.
+    // Backups need the database they back up; the audit files go with it.
+    #[cfg(feature = "store-nex")]
+    audit::AuditSettings::from_config(config)?;
+    #[cfg(not(feature = "store-nex"))]
+    if config.contains("audit_log") {
+        return Err("[audit_log] needs nex-db: build wasp with the `store-nex` feature".to_owned());
+    }
     #[cfg(feature = "store-nex")]
     let backups = match (backup::BackupSettings::from_config(config)?, &shared.nex) {
         (None, _) => None,
-        (Some(settings), Some(db)) => Some(backup::Backups::new(
-            settings,
-            db.clone(),
-            master_secret_path(config, secret_dir)?,
-        )),
+        (Some(settings), Some(db)) => Some(
+            backup::Backups::new(
+                settings,
+                db.clone(),
+                master_secret_path(config, secret_dir)?,
+            )
+            .with_audit(secret_dir.map(std::path::Path::to_path_buf)),
+        ),
         (Some(_), None) => {
             return Err(
                 "backup.path backs up the nex-db database: set content.store or auth.store to \"nex\""
