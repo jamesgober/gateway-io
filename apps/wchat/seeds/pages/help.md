@@ -9,7 +9,7 @@ Mentions. Type @ and the first letters of a name, then pick the person from the 
 
 Rooms. The rooms list shows the rooms you are in, with the number of new messages beside each. Browse rooms finds others to join, and Make a room starts your own, public or private. Leave takes you out of a room. Opening a room with new messages puts a New line above the first one, and a button jumps up to it. In a private room, Invite lets its keepers add people by name or make an invite link. A link runs out after the time you pick and, if you like, after a number of uses, and you can take it back. Anyone signed in who opens it joins the room.
 
-Private messages. Click a name in the Online list to see their profile and write to them. Only the two of you can read it.
+Private messages. Click a name in the Online list (on a phone, tap Chats at the top first) to see their profile and write to them. Only the two of you can read it.
 
 Mute and block. On someone's profile, Mute for me folds their messages in rooms away and stops their alerts, for you alone. They are not told and can still message you; click Muted. Show to read one. Block goes further: you no longer see what they write, and they cannot message you.
 
