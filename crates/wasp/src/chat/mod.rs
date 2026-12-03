@@ -23,6 +23,7 @@
 
 mod edit;
 pub mod group;
+mod mentions;
 mod reactions;
 pub mod room;
 pub mod store;
@@ -137,9 +138,23 @@ const MARKS: &[Mark] = &[
         bit: 64,
         advanced: true,
     },
+    Mark {
+        name: "mention",
+        bit: 128,
+        advanced: false,
+    },
 ];
 
 const LINK: u8 = 4;
+
+/// The `mention` mark: the span is `@` and a name, and `account` says whose.
+const MENTION: u8 = 128;
+
+/// The most characters in a mention, `@` included.
+const MENTION_MAX: usize = 64;
+
+/// The most people one message mentions; past it the rest are plain text.
+pub const MENTIONS_MAX: usize = 20;
 
 /// The most spans in one message.
 pub const MAX_SPANS: usize = 64;
@@ -153,6 +168,8 @@ pub struct Span {
     pub marks: u8,
     /// The address, with the `link` mark.
     pub href: Option<String>,
+    /// Whom it mentions, with the `mention` mark.
+    pub mention: Option<u128>,
 }
 
 /// One message.
@@ -188,9 +205,10 @@ pub fn spans_json(body: &[Span]) -> String {
             .map(|m| m.name)
             .collect();
         let o = Obj::new().str("text", &s.text).strs("marks", marks);
-        match &s.href {
-            Some(h) => o.str("href", h).end(),
-            None => o.end(),
+        match (&s.href, s.mention) {
+            (Some(h), _) => o.str("href", h).end(),
+            (None, Some(a)) => o.str("account", &hex(a)).end(),
+            (None, None) => o.end(),
         }
     }))
 }
@@ -248,10 +266,27 @@ fn read_spans(v: &Value, advanced: bool, max_len: usize) -> Result<Vec<Span>, &'
             (false, Some(_)) => return Err("an address belongs to a link"),
             (false, None) => None,
         };
+        let mention = match (
+            marks & MENTION != 0,
+            item.get("account").and_then(Value::as_str),
+        ) {
+            (true, _) if marks & LINK != 0 => return Err("a mention is not a link"),
+            (true, Some(a))
+                if a.len() == 32
+                    && text.starts_with('@')
+                    && text.chars().count() <= MENTION_MAX =>
+            {
+                Some(u128::from_str_radix(a, 16).map_err(|_| "a mention names an account")?)
+            }
+            (true, _) => return Err("a mention is @ and a name, with its account"),
+            (false, Some(_)) => return Err("an account belongs to a mention"),
+            (false, None) => None,
+        };
         out.push(Span {
             text: text.to_owned(),
             marks,
             href,
+            mention,
         });
     }
     if total == 0 {
@@ -1703,7 +1738,8 @@ impl ChatConn {
         let access = chat.access(&id, self.account, self.rank)?;
         let c = access.conversation();
         if let Access::Room(..) = access {
-            // A room keeps no read markers.
+            // A room keeps no read markers; reading it clears its mentions.
+            let _ = chat.store.clear_mentions(self.account, &id);
             return Ok(Obj::new()
                 .str("op", "read")
                 .str("conversation", &id.to_string())
@@ -1806,11 +1842,15 @@ impl WebSocketService for ChatConn {
                 id: self.id,
                 sender: conn.sender(),
             });
-        // Catching up: the first page of conversations, with what is unread.
+        // Catching up: the first page of conversations, with what is unread,
+        // then the rooms that mention this account.
         let summary = self
             .conversations(&Value::Obj(Vec::new()))
             .unwrap_or_else(|e| e);
         let _ = conn.send_text(&summary);
+        if let Some(m) = self.chat.mentions_summary(self.account) {
+            let _ = conn.send_text(&m);
+        }
     }
 
     fn message(&self, _env: &Envelope, message: WsMessage<'_>, conn: &mut WebSocketConn<'_>) {
@@ -2148,6 +2188,7 @@ mod tests {
                 text: "first".to_owned(),
                 marks: 0,
                 href: None,
+                mention: None,
             }],
             edited_ms: 0,
             deleted_by: None,
@@ -3482,6 +3523,7 @@ mod tests {
                 text: "old".to_owned(),
                 marks: 0,
                 href: None,
+                mention: None,
             }],
             edited_ms: 0,
             deleted_by: None,
@@ -3661,5 +3703,77 @@ mod tests {
             code(&eve.handle(&react_frame(&id, 1, up, true))),
             "chat.not_a_member"
         );
+    }
+
+    #[test]
+    fn a_mention_is_at_and_a_name_with_its_account() {
+        let v = |t: &str| crate::json::parse(t).expect("json");
+        let ok = read_spans(
+            &v(r#"[{"text":"hi "},{"text":"@Bob","marks":["mention"],"account":"00000000000000000000000000000002"}]"#),
+            false,
+            100,
+        )
+        .expect("a mention");
+        assert_eq!(ok[1].mention, Some(2));
+        assert_eq!(spans_from_json(&spans_json(&ok)), Some(ok));
+        for (bad, why) in [
+            (
+                r#"[{"text":"@Bob","marks":["mention"]}]"#,
+                "with its account",
+            ),
+            (
+                r#"[{"text":"Bob","marks":["mention"],"account":"00000000000000000000000000000002"}]"#,
+                "with its account",
+            ),
+            (
+                r#"[{"text":"@Bob","marks":["mention"],"account":"zz000000000000000000000000000002"}]"#,
+                "names an account",
+            ),
+            (
+                r#"[{"text":"@Bob","account":"00000000000000000000000000000002"}]"#,
+                "belongs to a mention",
+            ),
+            (
+                r#"[{"text":"@Bob","marks":["mention","link"],"href":"https://a.example","account":"00000000000000000000000000000002"}]"#,
+                "not a link",
+            ),
+        ] {
+            let e = read_spans(&v(bad), false, 100).expect_err(bad);
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_room_mention_is_kept_until_the_room_is_read() {
+        let chat = chat(room_settings());
+        let ed = editor(&chat, 1);
+        let bob = member(&chat, 2);
+        let lobby = id_of(&ed.handle(r#"{"op":"create_room","name":"Lobby"}"#));
+        ed.handle(&format!(r#"{{"op":"enter","room":"{lobby}"}}"#));
+        let sent = ed.handle(&format!(
+            r#"{{"op":"send","conversation":"{lobby}","body":[{{"text":"@Bob","marks":["mention"],"account":"{:032x}"}},{{"text":" look"}}]}}"#,
+            2
+        ));
+        assert_eq!(op(&sent), "sent", "{sent}");
+        // Bob was not in the room: the count waits for him.
+        let summary = chat.mentions_summary(2).expect("mentioned");
+        assert!(
+            summary.contains(&lobby)
+                && summary.contains("\"count\":1")
+                && summary.contains("\"name\":\""),
+            "{summary}"
+        );
+        assert!(chat.mentions_summary(1).is_none(), "never the writer");
+        bob.handle(&format!(
+            r#"{{"op":"read","conversation":"{lobby}","number":1}}"#
+        ));
+        assert!(chat.mentions_summary(2).is_none(), "read, so cleared");
+        // Someone who blocked the writer is not told.
+        bob.handle(r#"{"op":"block","account":"00000000000000000000000000000001","on":true}"#);
+        ed.handle(&format!(
+            r#"{{"op":"send","conversation":"{lobby}","body":[{{"text":"@Bob","marks":["mention"],"account":"{:032x}"}}]}}"#,
+            2
+        ));
+        assert!(chat.mentions_summary(2).is_none(), "blocked");
     }
 }

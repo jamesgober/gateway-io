@@ -782,6 +782,7 @@ fn a_taken_number_is_never_written_over() {
             text: "first".to_owned(),
             marks: 0,
             href: None,
+            mention: None,
         }],
         edited_ms: 0,
         deleted_by: None,
