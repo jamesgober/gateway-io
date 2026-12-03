@@ -16,7 +16,9 @@ gatekeeper-io = { workspace = true, optional = true }
 # The gates' master secret: read from its file, held page-locked.
 key-vault = { workspace = true, optional = true }
 # Random secrets (a new master secret, the CSRF key) and session digests.
-crypt-io = { workspace = true, optional = true }
+# Every build has SHA-256 (pure Rust, no C) for seeding; the features below
+# add what they use, which a build without them leaves out.
+crypt-io = { workspace = true, features = ["std", "hash-sha2"] }
 # nex-db: one embedded database for content and accounts (`store-nex`).
 nex-db = { workspace = true, optional = true }
 # The web site: site, url, router, handlers.
@@ -34,13 +36,23 @@ default = ["gatekeeper", "tls"]
 # The gatekeeper (accounts and sessions in memory) as the site's gates. It
 # brings the only C dependency: a build without it links a static musl
 # binary without a C toolchain.
-gatekeeper = ["gateway-io/gatekeeper", "dep:gatekeeper-io", "dep:key-vault", "dep:crypt-io"]
+gatekeeper = [
+    "gateway-io/gatekeeper", "dep:gatekeeper-io", "dep:key-vault",
+    "crypt-io/std", "crypt-io/zeroize", "crypt-io/aead-chacha20", "crypt-io/aead-aes-gcm",
+    "crypt-io/hash-blake3", "crypt-io/hash-sha2", "crypt-io/mac-hmac", "crypt-io/mac-blake3",
+    "crypt-io/kdf-hkdf", "crypt-io/kdf-argon2", "crypt-io/stream",
+]
 # TLS termination (`[tls]`, G-90). Its crypto (ring) needs a C compiler, so
 # the static cPanel bundle, behind Apache's TLS, leaves it out.
 tls = ["gateway-io/tls"]
 # nex-db as a store: `content.store = "nex"` and `auth.store = "nex"`.
 # Optional: no part of the process outside its adapter depends on it.
-store-nex = ["dep:nex-db", "dep:crypt-io"]
+store-nex = [
+    "dep:nex-db",
+    "crypt-io/std", "crypt-io/zeroize", "crypt-io/aead-chacha20", "crypt-io/aead-aes-gcm",
+    "crypt-io/hash-blake3", "crypt-io/hash-sha2", "crypt-io/mac-hmac", "crypt-io/mac-blake3",
+    "crypt-io/kdf-hkdf", "crypt-io/kdf-argon2", "crypt-io/stream",
+]
 # Two-step sign-in (TOTP) for nex-db accounts, through nex-db's `totp`:
 # pure Rust, so the static musl build has it too.
 mfa = ["store-nex", "nex-db/totp"]
