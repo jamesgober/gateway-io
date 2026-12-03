@@ -413,7 +413,10 @@ form.edit button { padding: 0.2rem 0.8rem; font-size: 0.85rem; }
 .profile-fields { display: grid; grid-template-columns: max-content 1fr; gap: 0.35rem 0.9rem; margin: 1rem 0 0; }
 .profile-fields dt { font-weight: 600; color: var(--muted); }
 .profile-fields dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.profile .actions { margin: 1rem 0 0; display: flex; gap: 0.5rem; }
+.profile .actions { margin: 1rem 0 0; display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.profile button.danger { background: transparent; color: var(--bad); border: 1px solid var(--bad); }
+#report-form label { display: block; margin: 0.8rem 0 0.3rem; }
+#report-form textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 0.4rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); resize: vertical; }
 .msg .who[role="button"] { cursor: pointer; }
 .msg .who[role="button"]:hover, .msg .who[role="button"]:focus-visible { text-decoration: underline; }
 .stack textarea { font-family: inherit; resize: vertical; }

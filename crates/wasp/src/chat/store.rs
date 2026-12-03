@@ -206,6 +206,34 @@ pub trait ChatStore: Send + Sync + 'static {
     fn files_used(&self, owner: u128) -> Result<u64, StoreError>;
     /// Sets the bytes of files `owner` keeps.
     fn set_files_used(&self, owner: u128, bytes: u64) -> Result<(), StoreError>;
+    /// Keeps a report for the admins.
+    fn add_report(&self, report: &Report) -> Result<(), StoreError>;
+    /// The reports waiting for an admin, the newest first, at most `limit`.
+    fn reports(&self, limit: usize) -> Result<Vec<Report>, StoreError>;
+    /// Deletes report `id`: `false` when it was not there.
+    fn remove_report(&self, id: u128) -> Result<bool, StoreError>;
+}
+
+/// What someone reported to the site's admins: an account, and the message
+/// that made them report it when there was one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// Its id, random.
+    pub id: u128,
+    /// When it was made (ms since 1970).
+    pub at_ms: u64,
+    /// Who reported.
+    pub by: u128,
+    /// Whom.
+    pub account: u128,
+    /// Where the message was, when a message was reported.
+    pub conversation: Option<ConvId>,
+    /// The message's number there; 0 for none.
+    pub number: u64,
+    /// What the reporter said, plain text; may be empty.
+    pub reason: String,
+    /// The message's text when it was reported, cut short; empty for none.
+    pub excerpt: String,
 }
 
 /// A file sent in chat: who sent it, where, and what it is. Its bytes are
@@ -267,6 +295,7 @@ struct Inner {
     thread_unread: BTreeMap<(u128, ConvId, u64), (u64, u64)>,
     files: HashMap<u128, (ChatFile, Vec<u8>)>,
     files_used: HashMap<u128, u64>,
+    reports: BTreeMap<u128, Report>,
     blob_refs: HashMap<BlobId, u64>,
     unreferenced: HashMap<BlobId, u64>,
 }
@@ -673,6 +702,26 @@ impl ChatStore for MemoryChat {
             i.files_used.insert(owner, bytes);
         });
         Ok(())
+    }
+
+    fn add_report(&self, report: &Report) -> Result<(), StoreError> {
+        self.with(|i| {
+            i.reports.insert(report.id, report.clone());
+        });
+        Ok(())
+    }
+
+    fn reports(&self, limit: usize) -> Result<Vec<Report>, StoreError> {
+        Ok(self.with(|i| {
+            let mut all: Vec<Report> = i.reports.values().cloned().collect();
+            all.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then(b.id.cmp(&a.id)));
+            all.truncate(limit);
+            all
+        }))
+    }
+
+    fn remove_report(&self, id: u128) -> Result<bool, StoreError> {
+        Ok(self.with(|i| i.reports.remove(&id).is_some()))
     }
 
     fn delete_messages(&self, id: &ConvId, from: u64, to: u64) -> Result<(), StoreError> {

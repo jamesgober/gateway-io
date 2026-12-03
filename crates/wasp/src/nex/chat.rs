@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::{NexDb, StoreError, nex};
 use crate::blob::BlobId;
-use crate::chat::store::{ChatFile, ChatStore, Conversation, Thread, Usage};
+use crate::chat::store::{ChatFile, ChatStore, Conversation, Report, Thread, Usage};
 use crate::chat::{ConvId, Group, Message, Room};
 
 const CONV_KIND: &str = "chat_conv";
@@ -36,6 +36,8 @@ const FILES_USED_KIND: &str = "chat_files_used";
 const BLOB_REFS_KIND: &str = "chat_blob_refs";
 /// A blob nothing points at, and since when (`/z/<blob>`).
 const UNREFERENCED_KIND: &str = "chat_blob_unreferenced";
+/// A report for the admins (`/r/<id>`), authored by whoever made it.
+const REPORT_KIND: &str = "chat_report";
 
 /// The messenger's store for one realm.
 #[derive(Clone, Debug)]
@@ -931,6 +933,85 @@ impl ChatStore for NexChat {
             &[("bytes", bytes.to_string())],
         )
     }
+
+    fn add_report(&self, r: &Report) -> Result<(), StoreError> {
+        let mut fields = vec![
+            ("by", hex(r.by)),
+            ("account", hex(r.account)),
+            ("at", r.at_ms.to_string()),
+            ("reason", r.reason.clone()),
+        ];
+        if let Some(c) = r.conversation {
+            fields.push(("conversation", c.to_string()));
+            fields.push(("number", r.number.to_string()));
+            fields.push(("excerpt", r.excerpt.clone()));
+        }
+        self.upsert(
+            REPORT_KIND,
+            &format!("/r/{}", hex(r.id)),
+            Some(r.by),
+            &fields,
+        )
+    }
+
+    fn reports(&self, limit: usize) -> Result<Vec<Report>, StoreError> {
+        let content = self.content();
+        let page = content
+            .list(
+                &nex_db::Listing::latest(REPORT_KIND)
+                    .updated()
+                    .site(self.site.as_ref())
+                    .limit(limit.clamp(1, 1000)),
+            )
+            .map_err(nex)?;
+        let mut out = Vec::new();
+        for item in page.items() {
+            let Some(path) = item
+                .route()
+                .filter(|(site, _)| *site == &*self.site)
+                .map(|(_, path)| path.to_owned())
+            else {
+                continue;
+            };
+            let Some(id) = path
+                .strip_prefix("/r/")
+                .and_then(|h| u128::from_str_radix(h, 16).ok())
+            else {
+                continue;
+            };
+            let Some((_, e)) = self.entry(&path)? else {
+                continue;
+            };
+            let (Ok(by), Ok(account)) = (
+                u128::from_str_radix(&Self::text(&e, "by"), 16),
+                u128::from_str_radix(&Self::text(&e, "account"), 16),
+            ) else {
+                continue;
+            };
+            out.push(Report {
+                id,
+                at_ms: Self::number(&e, "at"),
+                by,
+                account,
+                conversation: Self::text(&e, "conversation").parse().ok(),
+                number: Self::number(&e, "number"),
+                reason: Self::text(&e, "reason"),
+                excerpt: Self::text(&e, "excerpt"),
+            });
+        }
+        out.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then(b.id.cmp(&a.id)));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    fn remove_report(&self, id: u128) -> Result<bool, StoreError> {
+        let path = format!("/r/{}", hex(id));
+        if self.entry(&path)?.is_none() {
+            return Ok(false);
+        }
+        self.remove(&path)?;
+        Ok(true)
+    }
 }
 
 impl NexChat {
@@ -997,6 +1078,42 @@ mod tests {
                 members_invite: false,
             },
         }
+    }
+
+    #[test]
+    fn reports_are_kept_listed_newest_first_and_removed() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        let first = Report {
+            id: 0x11,
+            at_ms: 5,
+            by: 1,
+            account: 2,
+            conversation: Some(ConvId([3; 16])),
+            number: 7,
+            reason: "spam".to_owned(),
+            excerpt: "buy now".to_owned(),
+        };
+        let second = Report {
+            id: 0x22,
+            at_ms: 9,
+            by: 4,
+            account: 2,
+            conversation: None,
+            number: 0,
+            reason: String::new(),
+            excerpt: String::new(),
+        };
+        chat.add_report(&first).expect("add");
+        chat.add_report(&second).expect("add");
+        assert_eq!(
+            chat.reports(10).expect("list"),
+            vec![second.clone(), first.clone()]
+        );
+        assert_eq!(chat.reports(1).expect("list"), vec![second]);
+        assert!(chat.remove_report(0x22).expect("remove"));
+        assert!(!chat.remove_report(0x22).expect("remove"));
+        assert_eq!(chat.reports(10).expect("list"), vec![first]);
     }
 
     #[test]

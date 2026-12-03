@@ -13,6 +13,11 @@
 //! | `{"op":"read","conversation":..,"number":n}` | `{"op":"read",..}`, pushed to the other member when the marker moves |
 //! | `{"op":"mute","conversation":..,"on":true}` | `{"op":"muted","conversation":..,"on":true}` |
 //! | `{"op":"block","account":..,"on":true}` | `{"op":"blocked","account":..,"on":true}` |
+//! | `{"op":"report",..}` | `{"op":"reported","account":..}` (see [`reports`]) |
+//!
+//! The first page of conversations also says who the caller blocked
+//! (`blocked`) and whether the caller is one of the site's admins
+//! (`admin`), so a page can show the right buttons.
 //!
 //! Every open connection of each member gets `{"op":"message","message":..}`
 //! for a new message (not a member who muted the conversation), and
@@ -26,6 +31,7 @@ pub mod files;
 pub mod group;
 mod mentions;
 mod reactions;
+pub mod reports;
 pub mod room;
 mod search;
 pub mod store;
@@ -42,8 +48,9 @@ use wasp_core::suite::config::Config;
 
 pub use group::{Group, GroupMember, GroupRole, GroupSettings, Invite};
 pub use reactions::{REACTIONS, reactions_from_text, reactions_text};
+pub use reports::Banned;
 pub use room::{Hold, Room, RoomAccess};
-pub use store::{ChatStore, ConvKind, Conversation, MemoryChat, Usage};
+pub use store::{ChatStore, ConvKind, Conversation, MemoryChat, Report, Usage};
 
 use crate::api::{Obj, list};
 use crate::json::{self, Value};
@@ -850,6 +857,8 @@ pub struct Chat {
     blocks: Mutex<HashMap<u128, Arc<std::collections::HashSet<u128>>>>,
     /// When each account's last filtered message went to the log.
     filter_logged: Mutex<HashMap<u128, u64>>,
+    /// Reports are counted and changed one at a time, so the bounds hold.
+    reporting: Mutex<()>,
 }
 
 impl std::fmt::Debug for Chat {
@@ -972,6 +981,7 @@ impl Chat {
             site_words: settings.rooms.filter.iter().cloned().collect(),
             blocks: Mutex::new(HashMap::new()),
             filter_logged: Mutex::new(HashMap::new()),
+            reporting: Mutex::new(()),
             settings,
         })
     }
@@ -1345,6 +1355,7 @@ impl ChatConn {
             Some("read") => self.read(&v),
             Some("mute") => self.mute(&v),
             Some("block") => self.block(&v),
+            Some("report") => self.report(&v),
             Some("names") => self.names(&v),
             Some("profile") => self.profile(&v),
             Some(op) => self.group_op(op, &v),
@@ -1502,7 +1513,17 @@ impl ChatConn {
             .str("me", &hex(self.account));
         let o = match after {
             Some(a) => o.str("after", a),
-            None => o.null("after"),
+            None => {
+                let mut blocked: Vec<String> = chat
+                    .blocks_of(self.account)
+                    .iter()
+                    .map(|a| hex(*a))
+                    .collect();
+                blocked.sort();
+                o.null("after")
+                    .strs("blocked", blocked.iter().map(String::as_str))
+                    .raw("admin", if self.rank >= 2 { "true" } else { "false" })
+            }
         };
         let o = o.raw("items", &list(items));
         Ok(match more {
@@ -3135,6 +3156,142 @@ mod tests {
         assert_eq!(code(&ban(&site, 8)), "chat.not_allowed", "never oneself");
         assert_eq!(op(&ban(&site, 2)), "account_banned");
         assert_eq!(*lock(&directory.banned), vec![2]);
+    }
+
+    #[test]
+    fn reports_wait_for_an_admin_bounded_and_a_ban_closes_them() {
+        let directory = Arc::new(Staffed::default());
+        let chat = Chat::new(
+            Arc::new(MemoryChat::new()),
+            directory.clone(),
+            "users",
+            ChatSettings {
+                rate: 0,
+                ..ChatSettings::default()
+            },
+        );
+        let ann = member(&chat, 1);
+        let bob = member(&chat, 2);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        let sent = ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"buy my thing"}}]}}"#
+        ));
+        assert_eq!(op(&sent), "sent", "{sent}");
+        // A message: its author is the one reported, its text kept.
+        let r = bob.handle(&format!(
+            r#"{{"op":"report","conversation":"{id}","number":1,"reason":"spam"}}"#
+        ));
+        assert_eq!(op(&r), "reported", "{r}");
+        assert_eq!(
+            field(&r, "account").and_then(|v| v.as_str().map(str::to_owned)),
+            Some(format!("{:032x}", 1))
+        );
+        // Again is the same report, not a second one.
+        bob.handle(&format!(
+            r#"{{"op":"report","conversation":"{id}","number":1,"reason":"spam"}}"#
+        ));
+        let waiting = chat.reports().expect("reports");
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].excerpt, "buy my thing");
+        assert_eq!(waiting[0].reason, "spam");
+        assert_eq!((waiting[0].by, waiting[0].account), (2, 1));
+        // Not oneself, not a message one cannot read, not a bad reason.
+        assert_eq!(
+            code(&ann.handle(&format!(
+                r#"{{"op":"report","conversation":"{id}","number":1}}"#
+            ))),
+            "chat.self"
+        );
+        let cara = member(&chat, 3);
+        assert_eq!(
+            code(&cara.handle(&format!(
+                r#"{{"op":"report","conversation":"{id}","number":1}}"#
+            ))),
+            "chat.not_a_member"
+        );
+        let long = "x".repeat(501);
+        assert_eq!(
+            code(&cara.handle(&format!(
+                r#"{{"op":"report","account":"{:032x}","reason":"{long}"}}"#,
+                1
+            ))),
+            "chat.bad_report"
+        );
+        // Ten waiting from one account, then a refusal in words.
+        for n in 10..19_u128 {
+            let r = cara.handle(&format!(r#"{{"op":"report","account":"{n:032x}"}}"#));
+            assert_eq!(op(&r), "reported", "{r}");
+        }
+        let r = cara.handle(&format!(r#"{{"op":"report","account":"{:032x}"}}"#, 1));
+        assert_eq!(op(&r), "reported", "the tenth: {r}");
+        let r = cara.handle(&format!(r#"{{"op":"report","account":"{:032x}"}}"#, 20));
+        assert_eq!(code(&r), "chat.reports_waiting", "{r}");
+        assert_eq!(chat.reports().expect("reports").len(), 11);
+        // An admin is never banned from a report; a dismissal closes one.
+        let admin_report = cara.handle(&format!(r#"{{"op":"report","account":"{:032x}"}}"#, 9));
+        assert_eq!(code(&admin_report), "chat.reports_waiting");
+        let one = chat
+            .reports()
+            .expect("reports")
+            .into_iter()
+            .find(|r| r.account == 10)
+            .expect("one on 10");
+        assert!(chat.dismiss_report(9, one.id).expect("dismiss"));
+        assert!(!chat.dismiss_report(9, one.id).expect("dismiss"));
+        let r = cara.handle(&format!(r#"{{"op":"report","account":"{:032x}"}}"#, 9));
+        assert_eq!(op(&r), "reported", "{r}");
+        let on_admin = chat
+            .reports()
+            .expect("reports")
+            .into_iter()
+            .find(|r| r.account == 9)
+            .expect("one on 9");
+        assert_eq!(
+            chat.ban_reported(8, on_admin.id).expect("ban"),
+            Banned::Admin
+        );
+        // A ban closes every report on the account.
+        let on_ann = chat
+            .reports()
+            .expect("reports")
+            .into_iter()
+            .find(|r| r.account == 1)
+            .expect("one on 1");
+        assert_eq!(chat.ban_reported(9, on_ann.id).expect("ban"), Banned::Done);
+        assert_eq!(*lock(&directory.banned), vec![1]);
+        assert!(
+            chat.reports()
+                .expect("reports")
+                .iter()
+                .all(|r| r.account != 1)
+        );
+        assert_eq!(
+            chat.ban_reported(9, on_ann.id).expect("ban"),
+            Banned::NoReport
+        );
+    }
+
+    #[test]
+    fn the_first_page_says_who_is_blocked_and_whether_an_admin() {
+        let chat = Chat::new(
+            Arc::new(MemoryChat::new()),
+            Arc::new(Staffed::default()),
+            "users",
+            ChatSettings::default(),
+        );
+        let ann = member(&chat, 1);
+        ann.handle(r#"{"op":"block","account":"00000000000000000000000000000002","on":true}"#);
+        let first = ann.handle(r#"{"op":"conversations"}"#);
+        assert!(
+            first.contains(r#""blocked":["00000000000000000000000000000002"]"#),
+            "{first}"
+        );
+        assert!(first.contains(r#""admin":false"#), "{first}");
+        let site = admin(&chat, 9);
+        assert!(
+            site.handle(r#"{"op":"conversations"}"#)
+                .contains(r#""admin":true"#)
+        );
     }
 
     // The security read of groups and rooms: one test per finding.

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gateway_io::{Door, Settings, WebServices};
 use wasp::json::{self, Value};
-use wasp::nex::{EDITOR_ROLE, MEMBER_ROLE, NexAuth};
+use wasp::nex::{ADMIN_ROLE, EDITOR_ROLE, MEMBER_ROLE, NexAuth};
 use wasp_core::suite::config::Config;
 use wasp_core::suite::kernel::UrgentLine;
 use ws_net::{Connection, Event};
@@ -1021,6 +1021,74 @@ fn in_a_room_a_block_keeps_the_blocked_out_of_sight() {
                 || (s(f, "op") == "entered" && s(f, "account") == ann_id)),
         "{frames:?}"
     );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn a_report_reaches_the_admin_page_and_a_ban_there_ends_it() {
+    let data = temp_dir("reports");
+    let (door, addr, auth) = open_auth(&data.0, CHAT_ON);
+    auth.ensure_account(
+        "boss@example.com",
+        PASSWORD,
+        &[MEMBER_ROLE, EDITOR_ROLE, ADMIN_ROLE],
+    )
+    .expect("admin");
+    let (ann_s, bob_s) = (sign_in(addr, ANN), sign_in(addr, BOB));
+    let (mut ann, _) = member(addr, &ann_s);
+    let (mut bob, bob_id) = member(addr, &bob_s);
+    let id = s(
+        &ann.ask(&format!(r#"{{"op":"open","with":"{bob_id}"}}"#)),
+        "id",
+    );
+    bob.ask(&format!(
+        r#"{{"op":"send","conversation":"{id}","body":[{{"text":"a rude thing"}}]}}"#
+    ));
+    let done = ann.ask(&format!(
+        r#"{{"op":"report","conversation":"{id}","number":1,"reason":"rude"}}"#
+    ));
+    assert_eq!(
+        (s(&done, "op"), s(&done, "account")),
+        ("reported".into(), bob_id.clone())
+    );
+    // Only an admin sees the page.
+    assert_ne!(call(addr, "GET", "/admin/reports", &ann_s, "").status, 200);
+    let boss = sign_in(addr, "boss@example.com");
+    let page = call(addr, "GET", "/admin/reports", &boss, "");
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains("a rude thing"), "{}", page.body);
+    assert!(page.body.contains("a private message"), "{}", page.body);
+    assert!(page.body.contains(BOB) && page.body.contains(ANN));
+    let at = page
+        .body
+        .find("name=\"report\" value=\"")
+        .expect("a report")
+        + 21;
+    let report = &page.body[at..at + 32];
+    // A ban needs the box ticked.
+    let unticked = call(
+        addr,
+        "POST",
+        "/admin/reports/ban",
+        &boss,
+        &format!("report={report}&csrf_token={}", encode(&page.csrf())),
+    );
+    assert_eq!(unticked.status, 422);
+    let banned = call(
+        addr,
+        "POST",
+        "/admin/reports/ban",
+        &boss,
+        &format!(
+            "report={report}&confirm=on&csrf_token={}",
+            encode(&page.csrf())
+        ),
+    );
+    assert_eq!(banned.status, 303, "{}", banned.body);
+    let after = call(addr, "GET", "/admin/reports", &boss, "");
+    assert!(after.body.contains("Nothing reported."), "{}", after.body);
+    // Bob is out: his session ends and he cannot sign in.
+    assert_ne!(call(addr, "GET", "/chat", &bob_s, "").status, 200);
     let _ = door.close(Duration::from_secs(2));
 }
 

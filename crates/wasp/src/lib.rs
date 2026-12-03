@@ -48,6 +48,8 @@ pub mod site;
 #[cfg(feature = "store-nex")]
 pub mod site_account;
 #[cfg(feature = "store-nex")]
+mod site_admin;
+#[cfg(feature = "store-nex")]
 mod site_files;
 #[cfg(feature = "store-nex")]
 pub mod site_nex;
