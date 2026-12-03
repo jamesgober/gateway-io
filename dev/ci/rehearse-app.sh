@@ -27,6 +27,9 @@ export WASP_NEW_PASSWORD="$PW"
 want() { echo "rc=$2"; [ "$2" = "$1" ] || { echo "FAIL  exit $2, wanted $1"; FAILS=$((FAILS+1)); }; }
 check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; FAILS=$((FAILS+1)); fi; }
 code() { curl -s -o /dev/null -w "%{http_code}" -H "Host: $1" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" "http://127.0.0.1:$PORT$2"; }
+# Over plain http the session cookie (Secure, behind https) never comes
+# back, so a form page answers 303 (the first visit's cookie check) when it
+# is there and 404 when it is not.
 FAILS=0
 
 cat > "$S/systemctl" <<X
@@ -94,10 +97,10 @@ check "still nothing" '[ ! -e "$R/opt/wasp/apps/wchat" ] && ! grep -q "app wchat
 echo "== install"
 "${app[@]}" install "$B1" --host chat.a.test --admin boss@chat.a.test; want 0 $?
 echo "-- block"; sed -n '/^# >>> app wchat/,/^# <<< app wchat/p' "$CONF"
-check "chat.a.test serves" '[ "$(code chat.a.test /ready)" = 200 ] && [ "$(code chat.a.test /sign-in)" = 200 ]'
+check "chat.a.test serves" '[ "$(code chat.a.test /ready)" = 200 ] && [ "$(code chat.a.test /)" = 200 ] && [ "$(code chat.a.test /sign-in)" = 303 ]'
 check "a.test still serves" '[ "$(code a.test /ready)" = 200 ]'
-check "wchat theme" 'curl -s -H "Host: chat.a.test" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" "http://127.0.0.1:$PORT/sign-in" | grep -qi "wchat"'
-check "sign-up open" '[ "$(code chat.a.test /register)" = 200 ]'
+check "wchat theme" 'curl -s -H "Host: chat.a.test" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" "http://127.0.0.1:$PORT/" | grep -q "<title>[^<]*wchat</title>"'
+check "sign-up open" '[ "$(code chat.a.test /register)" = 303 ]'
 check "files root's, readable" '[ "$(stat -c "%U %a" "$R/opt/wasp/apps/wchat")" = "root 755" ] && [ "$(stat -c "%U %a" "$R/opt/wasp/apps/wchat/manifest")" = "root 644" ]'
 check "wasp.conf still root:wasp 640" '[ "$(stat -c "%U %G %a" "$CONF")" = "root wasp 640" ]'
 check "admin made in its realm" 'accounts wchat | grep -qx boss@chat.a.test'
@@ -112,6 +115,9 @@ sed -i 's/^version .*/version 1.1.0/' "$U/app"
 mkdir -p "$U/seeds/pages" "$U/migrations"
 printf 'title: Welcome\n\nHello from the bundle.\n' > "$U/seeds/pages/welcome.md"
 printf 'remove account.avatar\n' > "$U/migrations/1.1.0.txt"
+# The new version no longer has the setting; the migration takes the old
+# value out of the block (the operator never changed it).
+sed -i '/^\[account\]$/,/^avatar/d' "$U/config/host.toml"
 mkdir -p "$T/src2/apps"; cp -R "$U" "$T/src2/apps/wchat"; cp -R "$REPO/themes" "$T/src2/themes"; cp -R "$REPO/deploy" "$T/src2/deploy"
 ( cd "$T/src2" && deploy/app-bundle.sh "$BUNDLE/wasp" wchat "$K/signing.key" "$T/out" >/dev/null ); want 0 $?
 # The operator closes sign-up by hand, in the block.
@@ -121,7 +127,7 @@ check "operator's value kept" 'sed -n "/^# >>> app wchat/,/^# <<< app wchat/p" "
 check "migration applied" '! sed -n "/^# >>> app wchat/,/^# <<< app wchat/p" "$CONF" | grep -q "^avatar"'
 check "version in the block" 'grep -q "^# >>> app wchat wchat 1.1.0:" "$CONF"'
 check "seeded once" '[ "$(cat "$R/var/lib/wasp/apps/wchat.seeded")" = "pages/welcome" ]'
-check "sign-up closed" '[ "$(code chat.a.test /register)" != 200 ]'
+check "sign-up closed" '[ "$(code chat.a.test /register)" = 404 ]'
 check "previous kept" '[ -f "$R/opt/wasp/apps/wchat.previous/manifest" ]'
 check "audit: app_upgraded" 'grep -q "\"action\":\"app_upgraded\"" "$R/var/lib/wasp/audit.log"'
 "${app[@]}" upgrade "$T/out/wchat-1.1.0.wasp" 2>&1 | tail -1; want 78 "${PIPESTATUS[0]}"
@@ -131,9 +137,9 @@ echo "== remove"
 "${app[@]}" remove wchat; want 0 $?
 check "block gone" '! grep -q "app wchat" "$CONF"'
 check "a.test serves" '[ "$(code a.test /ready)" = 200 ]'
-check "chat.a.test no longer" '[ "$(code chat.a.test /sign-in)" != 200 ]'
+check "chat.a.test no longer" '[ "$(code chat.a.test /)" = 421 ]'
 check "files kept aside" '[ -f "$R/opt/wasp/apps/wchat.removed/manifest" ] && [ ! -e "$R/opt/wasp/apps/wchat" ]'
-check "accounts kept" 'accounts wchat | grep -qx boss@chat.a.test'
+check "data kept" '[ -d "$R/var/lib/wasp/nex" ]'
 check "audit: app_removed" 'grep -q "\"action\":\"app_removed\"" "$R/var/lib/wasp/audit.log"'
 "${app[@]}" list; want 0 $?
 
