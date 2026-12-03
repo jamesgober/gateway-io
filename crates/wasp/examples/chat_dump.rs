@@ -3,12 +3,12 @@
 //! buckets and one taken after must be the same.
 //!
 //! ```text
-//! cargo run --release -p wasp --features store-nex --example chat_dump -- <nex folder> > messages.txt
-//! cargo run --release -p wasp --features store-nex --example chat_dump -- <nex folder> --bucket
+//! cargo run --release -p wasp --features store-nex --example chat_dump -- <nex folder> [realm ...] > messages.txt
+//! cargo run --release -p wasp --features store-nex --example chat_dump -- <nex folder> --bucket [realm ...]
 //! ```
 //!
-//! `--bucket` moves any messages still kept one per entity into buckets
-//! first (no backup: run it on a copy).
+//! The realms default to `users`. `--bucket` moves any messages still kept
+//! one per entity into buckets first (no backup: run it on a copy).
 
 #[cfg(feature = "store-nex")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -17,38 +17,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use wasp::nex::NexDb;
     use wasp::nex::chat::NexChat;
 
-    let mut args = std::env::args().skip(1);
-    let dir = std::path::PathBuf::from(
-        args.next()
-            .ok_or("usage: chat_dump <nex folder> [--bucket]")?,
-    );
-    let bucket = args.next().as_deref() == Some("--bucket");
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        return Err("usage: chat_dump <nex folder> [--bucket] [realm ...]".into());
+    }
+    let dir = std::path::PathBuf::from(args.remove(0));
+    let bucket = args.first().map(String::as_str) == Some("--bucket");
+    if bucket {
+        args.remove(0);
+    }
+    if args.is_empty() {
+        args.push(wasp::nex::DEFAULT_REALM.to_owned());
+    }
 
     // The conversations, by realm, from the database itself: the chat
     // store has no list of them all.
     let mut convs: std::collections::BTreeMap<String, Vec<(ConvId, u64)>> = Default::default();
     {
         let db = nex_db::Database::builder(&dir).open()?;
-        for e in db.content().stream(nex_db::Listing::latest("chat_conv")) {
-            let e = e?;
-            let Some((site, path)) = e.route() else {
-                continue;
+        for realm in &args {
+            let site = if realm == wasp::nex::DEFAULT_REALM {
+                "wasp-chat".to_owned()
+            } else {
+                format!("wasp-chat-{realm}")
             };
-            let Some(id) = path.strip_prefix("/c/").filter(|p| !p.contains('/')) else {
-                continue;
-            };
-            let realm = match site.strip_prefix("wasp-chat") {
-                Some("") => wasp::nex::DEFAULT_REALM.to_owned(),
-                Some(rest) => rest.trim_start_matches('-').to_owned(),
-                None => continue,
-            };
-            let last = e
-                .field("last")
-                .and_then(nex_db::Value::as_text)
-                .and_then(|t| t.parse().ok())
-                .unwrap_or(0);
-            let id: ConvId = id.parse().map_err(|()| format!("conversation id {id}"))?;
-            convs.entry(realm).or_default().push((id, last));
+            let list = convs.entry(realm.clone()).or_default();
+            for e in db
+                .content()
+                .stream(nex_db::Listing::latest("chat_conv").site(site))
+            {
+                let e = e?;
+                let Some((_, path)) = e.route() else {
+                    continue;
+                };
+                let Some(id) = path.strip_prefix("/c/").filter(|p| !p.contains('/')) else {
+                    continue;
+                };
+                let last = e
+                    .field("last")
+                    .and_then(nex_db::Value::as_text)
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or(0);
+                let id: ConvId = id.parse().map_err(|()| format!("conversation id {id}"))?;
+                list.push((id, last));
+            }
         }
     }
 

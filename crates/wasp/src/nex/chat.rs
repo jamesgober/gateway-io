@@ -196,6 +196,10 @@ fn account_id(account: u128) -> nex_db::AccountId {
     nex_db::AccountId::from_bytes(account.to_be_bytes())
 }
 
+/// A message on its way into its bucket: its number, the entity it was
+/// kept in, and its record.
+type Moving = (u64, nex_db::EntityId, String);
+
 impl NexChat {
     /// The store for `realm` (`users`, nex-db's default, or a realm of its
     /// own).
@@ -337,8 +341,7 @@ impl NexChat {
             if page.items().is_empty() {
                 return Ok(moved);
             }
-            let mut groups: BTreeMap<(ConvId, u64), Vec<(u64, nex_db::EntityId, String)>> =
-                BTreeMap::new();
+            let mut groups: BTreeMap<(ConvId, u64), Vec<Moving>> = BTreeMap::new();
             let mut strays = Vec::new();
             for item in page.items() {
                 let place = item.route().and_then(|(_, p)| {
