@@ -46,7 +46,6 @@ const AT_ONCE: usize = 8;
 const ASK_WAIT: Duration = Duration::from_secs(2);
 
 /// `wasp whm <list | probe <home>>`.
-#[must_use]
 pub fn command(args: &[String]) -> ExitCode {
     let root = wasp_core::suite::sys::process::is_elevated().unwrap_or(false);
     match args.first().map(String::as_str) {
