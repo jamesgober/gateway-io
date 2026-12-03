@@ -357,3 +357,9 @@ body.room { overflow: hidden; overscroll-behavior: none; }
 #invites li { flex-wrap: wrap; }
 #invites .label { flex-basis: 100%; }
 .profile h3 { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 1rem 0 0.4rem; }
+
+/* The account page's picture. */
+.picture-edit { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 1rem; margin: 0 0 1.2rem; }
+.picture-edit .picture { width: 6rem; height: 6rem; border-radius: 50%; object-fit: cover; }
+.picture-edit .picture.none { display: inline-block; border: 1px dashed currentColor; opacity: 0.4; }
+.picture-edit form.stack { flex: 1; min-width: 14rem; }

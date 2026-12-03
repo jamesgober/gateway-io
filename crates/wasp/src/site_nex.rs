@@ -577,6 +577,12 @@ pub fn build(
     let account: NexRoute = get("/account", move |cx: &mut NexCx<'_>| {
         let notice = if cx.query("saved")?.is_some() {
             "Your profile is saved."
+        } else if let Some(p) = cx.query("picture")? {
+            if p == "0" {
+                "Your picture is taken away."
+            } else {
+                "Your picture is saved."
+            }
         } else {
             ""
         };
@@ -677,6 +683,7 @@ pub fn build(
         register: settings.register,
         signups: Arc::new(Attempts::default()),
         resets: Arc::new(Attempts::default()),
+        pictures: Arc::new(Attempts::default()),
         mail: settings.mail.clone(),
         welcome: if settings.chat.is_some() && chat_page {
             "/chat".to_owned()

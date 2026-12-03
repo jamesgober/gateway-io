@@ -9,8 +9,9 @@
 //! - `show`: where others see it: `["chat"]` (the default) is the profile
 //!   card a name opens in the messenger; `[]` keeps it on the account page.
 //!
-//! `[account] avatar = true` adds the standard picture field: the address
-//! of an image (`https://` or a site path), shown to members in the card.
+//! `[account] avatar = true` adds the standard picture field: a PNG, JPEG
+//! or WebP the account uploads to the site (kept by `crate::nex`), shown to
+//! members on the card. It changes only by an upload, never by the form.
 //! Each value is kept in the account's directory entry as `f_<name>`.
 
 use std::sync::Arc;
@@ -165,8 +166,7 @@ impl ProfileFields {
                         label: "Picture".to_owned(),
                         kind: FieldType::Media,
                         required: false,
-                        help: "The address of an image: https:// or a path on this site."
-                            .to_owned(),
+                        help: String::new(),
                         options: Vec::new(),
                         order: i64::MIN,
                     },
@@ -186,14 +186,6 @@ pub(crate) fn check(field: &ProfileField, value: &str) -> Result<String, String>
     if field.decl.required && (v.is_empty() || (field.decl.kind == FieldType::Bool && v == "false"))
     {
         return Err("is required".to_owned());
-    }
-    // A picture is shown as an image: never a plain http address on an
-    // https page, never another scheme.
-    if field.decl.name == AVATAR
-        && !v.is_empty()
-        && !(v.starts_with("https://") || v.starts_with('/'))
-    {
-        return Err("must be an https:// address or a path on this site".to_owned());
     }
     Ok(v)
 }
@@ -266,14 +258,6 @@ mod tests {
              [account.fields.ok]\ntype = \"bool\"\nrequired = true\n",
         )
         .expect("ok");
-        let avatar = f.get("avatar").expect("avatar");
-        assert_eq!(
-            check(avatar, " https://x.test/a.png ").as_deref(),
-            Ok("https://x.test/a.png")
-        );
-        assert_eq!(check(avatar, "/media/a.png").as_deref(), Ok("/media/a.png"));
-        assert!(check(avatar, "http://x.test/a.png").is_err());
-        assert!(check(avatar, "javascript:alert(1)").is_err());
         assert!(check(f.get("age").expect("age"), "ten").is_err());
         assert!(check(f.get("ok").expect("ok"), "").is_err());
         assert_eq!(check(f.get("ok").expect("ok"), "on").as_deref(), Ok("true"));

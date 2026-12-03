@@ -528,6 +528,16 @@ pub struct ProfileView {
     pub error: String,
     /// What the last save did.
     pub notice: String,
+    /// The realm has pictures (`[account] avatar = true`).
+    pub pictures: bool,
+    /// The account's picture address, or empty.
+    pub picture: String,
+    /// Where a new picture is posted.
+    pub picture_action: String,
+    /// Where the picture is taken away.
+    pub picture_remove: String,
+    /// The largest picture, in KB.
+    pub picture_max_kb: u64,
 }
 
 luminess::view!(ProfileView as "profile" {
@@ -537,6 +547,11 @@ luminess::view!(ProfileView as "profile" {
     fields: list(object(FieldInput)),
     error: text,
     notice: text,
+    pictures: bool,
+    picture: text,
+    picture_action: text,
+    picture_remove: text,
+    picture_max_kb: int,
 });
 
 /// What a page's `<head>` says to search engines and when it is shared

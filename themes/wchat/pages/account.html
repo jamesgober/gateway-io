@@ -8,6 +8,20 @@
 <h2>Profile</h2>
 {% if page.profile.error %}<p class="error" role="alert">{{ page.profile.error }}</p>{% endif %}
 {% if page.profile.notice %}<p class="notice" role="status">{{ page.profile.notice }}</p>{% endif %}
+{% if page.profile.pictures %}
+<div class="picture-edit">
+{% if page.profile.picture %}<img class="picture" src="{{ page.profile.picture }}" alt="Your picture" width="96" height="96">{% else %}<span class="picture none" aria-hidden="true"></span>{% endif %}
+<form class="stack" method="post" action="{{ page.profile.picture_action }}" enctype="multipart/form-data">
+<input type="hidden" name="csrf_token" value="{{ page.profile.csrf }}">
+<label>Picture <input type="file" name="image" accept="image/png,image/jpeg,image/webp" required><small>PNG, JPEG or WebP, up to {{ page.profile.picture_max_kb }} KB. Members see it on your profile.</small></label>
+<button type="submit">Upload</button>
+</form>
+{% if page.profile.picture %}<form method="post" action="{{ page.profile.picture_remove }}">
+<input type="hidden" name="csrf_token" value="{{ page.profile.csrf }}">
+<button type="submit" class="quiet">Remove picture</button>
+</form>{% endif %}
+</div>
+{% endif %}
 <form class="stack" method="post" action="{{ page.profile.action }}">
 <input type="hidden" name="csrf_token" value="{{ page.profile.csrf }}">
 <label>Name <input name="name" value="{{ page.profile.name }}" minlength="2" maxlength="32" autocomplete="nickname" required><small>The name others see.</small></label>

@@ -284,7 +284,7 @@ These pages come from the admin theme, so a site theme can't change them, and th
 - `visible`: who sees it. `everyone`, `members` (the default), or `me`, which keeps it on your own account page.
 - `show`: where others see it. `["chat"]` (the default) is the card that opens from a name in the messenger; `[]` shows it nowhere else.
 
-`avatar = true` adds a picture: the address of an image, `https://` or a path on the site. The site's default content policy loads images from the site only, so a picture from another site shows only where the policy allows it; one that can't load is left off the card. The form says under each field who sees it, a bad value is refused with what was typed kept, and every save is an `audit` line. In the messenger, a name in the online list or on a message opens that person's card, with what they share and a button to message them.
+`avatar = true` adds a picture each account uploads on its account page: a PNG, JPEG or WebP of up to 512 KB, up to 20 uploads a day. The type is read from the file's first bytes, never from its name or what the browser says, and a file that is anything else is refused. Pictures are kept on the site with the account, one each, and served only to signed-in members of the realm, with their own content type, `nosniff`, and a content policy that lets nothing run. A new picture gets a new address, so browsers can keep the old one as long as they like. The form says under each field who sees it, a bad value is refused with what was typed kept, and every save is an `audit` line. In the messenger, a name in the online list or on a message opens that person's card, with what they share and a button to message them.
 
 ```toml
 [host.chat.account]

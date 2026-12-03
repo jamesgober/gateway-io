@@ -289,7 +289,12 @@ impl NexAuth {
         }))
     }
 
-    fn set_field(&self, user: UserId, name: &str, value: &str) -> Result<(), StoreError> {
+    pub(super) fn set_field(
+        &self,
+        user: UserId,
+        name: &str,
+        value: &str,
+    ) -> Result<(), StoreError> {
         let Some((rid, _)) = self.entry(user)? else {
             return Err(StoreError::new(
                 StoreErrorKind::Invalid,
@@ -922,6 +927,10 @@ impl NexAuth {
         let mut patch = Patch::new().set("name", name);
         let empty = String::new();
         for (i, f) in self.profile_fields().all().iter().enumerate() {
+            // The picture changes only by an upload (`set_picture`).
+            if f.decl.name == crate::profile::AVATAR {
+                continue;
+            }
             match crate::profile::check(f, values.get(i).unwrap_or(&empty)) {
                 Ok(v) => patch = patch.set(f.key().as_str(), v.as_str()),
                 Err(why) => return Ok(Err(format!("{} {why}.", f.decl.label))),

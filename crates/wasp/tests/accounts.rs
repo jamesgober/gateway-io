@@ -166,19 +166,21 @@ impl Got {
     }
 }
 
-fn send(addr: SocketAddr, request: &str) -> Got {
+fn send(addr: SocketAddr, request: impl AsRef<[u8]>) -> Got {
+    let request = request.as_ref();
     let t = Instant::now();
     let mut s = TcpStream::connect(addr).expect("connect");
     let connected = t.elapsed();
     s.set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
-    s.write_all(request.as_bytes()).expect("write");
+    s.write_all(request).expect("write");
     let written = t.elapsed();
     let mut buf = Vec::new();
     let read = s.read_to_end(&mut buf);
     if buf.is_empty() {
         // No reply: say what the client saw, for the server's trace.
-        let first = request.lines().next().unwrap_or("");
+        let text = String::from_utf8_lossy(request);
+        let first = text.lines().next().unwrap_or("");
         let line = format!(
             "{:?} client NO REPLY to `{first}` from {:?}: connected after {connected:?}, written after {written:?}, read ended after {:?} with {read:?}\n",
             std::time::SystemTime::now()
@@ -224,7 +226,7 @@ fn get(addr: SocketAddr, target: &str, cookies: &[&str]) -> Got {
     };
     send(
         addr,
-        &format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n{c}Connection: close\r\n\r\n"),
+        format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n{c}Connection: close\r\n\r\n"),
     )
 }
 
@@ -236,7 +238,7 @@ fn post(addr: SocketAddr, target: &str, cookies: &[&str], body: &str) -> Got {
     };
     send(
         addr,
-        &format!(
+        format!(
             "POST {target} HTTP/1.1\r\nHost: localhost\r\n{c}Sec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         ),
@@ -1451,7 +1453,7 @@ fn an_account_edits_its_profile_and_others_see_only_what_is_shared() {
     let page = get(addr, "/account", &[&ann]);
     assert_eq!(page.status, 200, "{page:?}");
     for want in [
-        "name=\"f_avatar\"",
+        "name=\"image\"",
         "name=\"f_city\"",
         "name=\"f_phone\"",
         "Members see this on your profile.",
@@ -1470,13 +1472,8 @@ fn an_account_edits_its_profile_and_others_see_only_what_is_shared() {
     };
 
     // A refused value changes nothing and keeps what was typed.
-    let bad = save("name=Ann&f_city=Paris&f_avatar=http%3A%2F%2Fx.test%2Fa.png");
+    let bad = save("name=Ann&f_city=Paris&f_age=ten");
     assert_eq!(bad.status, 422, "{bad:?}");
-    assert!(
-        bad.body.contains("Picture must be an https:// address"),
-        "{}",
-        bad.body
-    );
     assert!(bad.body.contains("value=\"Paris\""), "{}", bad.body);
     let bad = save("name=Ann&f_age=ten");
     assert_eq!(bad.status, 422, "{bad:?}");
@@ -1521,11 +1518,7 @@ fn an_account_edits_its_profile_and_others_see_only_what_is_shared() {
         card(root_id),
         (
             "Ann Lee".to_owned(),
-            vec![
-                "avatar=https://x.test/a.png".to_owned(),
-                "city=Paris".to_owned(),
-                "age=30".to_owned()
-            ]
+            vec!["city=Paris".to_owned(), "age=30".to_owned()]
         )
     );
     assert!(card(ann_id).1.contains(&"phone=555".to_owned()));
@@ -1534,5 +1527,118 @@ fn an_account_edits_its_profile_and_others_see_only_what_is_shared() {
     let cleared = save("name=Ann+Lee&f_city=");
     assert_eq!(cleared.status, 303, "{cleared:?}");
     assert_eq!(card(root_id).1, Vec::<String>::new());
+    drop(door);
+}
+
+/// A `multipart/form-data` POST of one file, `image`, with the CSRF token.
+fn upload(addr: SocketAddr, cookie: &str, csrf: &str, file: &[u8]) -> Got {
+    let b = "wasptestboundary";
+    let mut body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"csrf_token\"\r\n\r\n{csrf}\r\n--{b}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"me.svg\"\r\nContent-Type: image/png\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(file);
+    body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    let mut req = format!(
+        "POST /account/picture HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: multipart/form-data; boundary={b}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    send(addr, req)
+}
+
+#[test]
+fn a_picture_is_uploaded_checked_by_its_bytes_and_served_to_members_only() {
+    let data = temp_dir("picture");
+    let conf = config(&data.0, PROFILE);
+    let (door, addr, _auth) = open_with_auth(&conf);
+    let ann = sign_in(addr, MEMBER, PASSWORD);
+    let csrf = || get(addr, "/account", &[&ann]).csrf();
+
+    // Refused by what the bytes are, whatever the browser said.
+    for (file, says) in [
+        (
+            &b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"[..],
+            "not a PNG, JPEG or WebP",
+        ),
+        (&b"GIF89a......"[..], "not a PNG, JPEG or WebP"),
+    ] {
+        let r = upload(addr, &ann, &csrf(), file);
+        assert_eq!(r.status, 422, "{r:?}");
+        assert!(r.body.contains(says), "{}", r.body);
+    }
+    let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+    big.resize(wasp::nex::PICTURE_MAX + 1, b'x');
+    let r = upload(addr, &ann, &csrf(), &big);
+    assert_eq!(r.status, 422, "{r:?}");
+    assert!(r.body.contains("too big"), "{}", r.body);
+    // Without the token, nothing is kept.
+    let r = upload(addr, &ann, "nope", b"\x89PNG\r\n\x1a\nabc");
+    assert_eq!(r.status, 403, "{r:?}");
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend((0..300u32).map(|i| (i * 7) as u8));
+    let r = upload(addr, &ann, &csrf(), &png);
+    assert_eq!(r.status, 303, "{r:?}");
+    assert_eq!(r.field("location"), Some("/account?picture=1"));
+    let page = get(addr, "/account?picture=1", &[&ann]);
+    assert!(
+        page.body.contains("Your picture is saved."),
+        "{}",
+        page.body
+    );
+    let src = page
+        .between("<img class=\"picture\" src=\"", "\"")
+        .expect("the picture on the page");
+    assert!(src.starts_with("/account/picture/"), "{src}");
+    let src = src.replace("&amp;", "&");
+
+    // Served as what it is, never sniffed, to members only.
+    let got = get(addr, &src, &[&ann]);
+    assert_eq!(got.status, 200, "{got:?}");
+    assert_eq!(got.field("content-type"), Some("image/png"));
+    assert_eq!(got.field("x-content-type-options"), Some("nosniff"));
+    assert_eq!(
+        got.field("content-security-policy"),
+        Some("default-src 'none'; sandbox")
+    );
+    assert_eq!(got.body, String::from_utf8_lossy(&png));
+    let root = sign_in(addr, ADMIN, PASSWORD);
+    assert_eq!(get(addr, &src, &[&root]).status, 200);
+    assert_ne!(get(addr, &src, &[]).status, 200);
+    assert_eq!(get(addr, "/account/picture/nothex", &[&ann]).status, 404);
+
+    // The profile form never sets the picture.
+    let save = post(
+        addr,
+        "/account/profile",
+        &[&ann],
+        &format!("name=Ann&f_avatar=%2Fx.png&csrf_token={}", encode(&csrf())),
+    );
+    assert_eq!(save.status, 303, "{save:?}");
+    assert_eq!(get(addr, &src, &[&ann]).status, 200);
+    let page = get(addr, "/account", &[&ann]);
+    assert!(
+        page.body.contains(&src.replace('&', "&amp;")) || page.body.contains(&src),
+        "{}",
+        page.body
+    );
+
+    // Taken away.
+    let r = post(
+        addr,
+        "/account/picture/remove",
+        &[&ann],
+        &format!("csrf_token={}", encode(&csrf())),
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    assert_eq!(get(addr, &src, &[&ann]).status, 404);
+    let page = get(addr, "/account", &[&ann]);
+    assert!(
+        !page.body.contains("<img class=\"picture\""),
+        "{}",
+        page.body
+    );
     drop(door);
 }

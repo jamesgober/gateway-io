@@ -5,19 +5,23 @@
 //! |---|---|---|
 //! | `GET /account` | signed in | the account page, with the profile form |
 //! | `POST /account/profile` | signed in | saves the name and every field at once |
+//! | `POST /account/picture` | signed in | a new picture (PNG, JPEG, WebP; `PICTURE_MAX`) |
+//! | `POST /account/picture/remove` | signed in | takes the picture away |
+//! | `GET /account/picture/:id` | signed in | a member's picture, by account id |
 
 use std::sync::Arc;
 
 use wasp_core::{Subject, UserId};
 use web_net::form_net;
-use web_net::post;
+use web_net::{get, post};
 
 use crate::content::FIELD_PREFIX;
-use crate::nex::NexAuth;
-use crate::profile::Visible;
+use crate::nex::{NexAuth, PICTURE_MAX, PictureRefused};
+use crate::profile::{AVATAR, Visible};
 use crate::site::Pages;
 use crate::site_account::{Accounts, SIGNED_IN, store};
 use crate::site_nex::{EDITOR, NexCx, NexRoute};
+use crate::site_register::email_key;
 use crate::theme::{Choice, FieldInput, Form, ProfileView};
 
 /// The most fields one save carries.
@@ -118,11 +122,22 @@ pub(crate) fn account_page(
         Some(s) => s,
         None => auth.profile_of(user).map_err(store)?.unwrap_or_default(),
     };
+    let picture = if auth.profile_fields().avatar() {
+        auth.profile_fields()
+            .all()
+            .iter()
+            .position(|f| f.decl.name == AVATAR)
+            .and_then(|i| values.get(i).cloned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let fields = auth
         .profile_fields()
         .all()
         .iter()
         .enumerate()
+        .filter(|(_, f)| f.decl.name != AVATAR)
         .map(|(i, f)| {
             let value = values.get(i).cloned().unwrap_or_default();
             let help = if f.decl.help.is_empty() {
@@ -163,6 +178,11 @@ pub(crate) fn account_page(
         fields: Arc::new(fields),
         error: error.to_owned(),
         notice: notice.to_owned(),
+        pictures: auth.profile_fields().avatar(),
+        picture,
+        picture_action: cx.url("/account/picture")?,
+        picture_remove: cx.url("/account/picture/remove")?,
+        picture_max_kb: (PICTURE_MAX / 1024) as u64,
     };
     let mut page = pages.page("Account", None, "", Some(form));
     page.profile = Some(Arc::new(profile));
@@ -218,5 +238,121 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     .allow(SIGNED_IN)
     .template("account")
     .name("account-profile");
-    vec![save]
+    let mut routes = vec![save];
+    routes.extend(picture_routes(acc));
+    routes
+}
+
+form_net::form! {
+    struct PictureForm { image: form_net::FileData }
+    ignore = ["csrf_token"];
+}
+
+/// Picture uploads one account may make in a day, kept or refused.
+const PICTURES_PER_DAY: u32 = 20;
+
+/// The picture routes: upload, remove, and serve.
+fn picture_routes(acc: &Accounts) -> Vec<NexRoute> {
+    // One file, a little over the largest picture, so a picture just over
+    // it is told so in words rather than refused by the parser.
+    let limits = form_net::Limits::DEFAULT
+        .with_max_files(1)
+        .with_max_fields(4)
+        .with_max_file_bytes(2 * PICTURE_MAX as u64)
+        .with_max_body_bytes(2 * PICTURE_MAX as u64 + 16 * 1024);
+    let s = acc.clone();
+    let upload: NexRoute = post("/account/picture", move |cx: &mut NexCx<'_>| {
+        let user = user_of(cx)?;
+        if !s.auth.profile_fields().avatar() {
+            return Err(web_net::Error::not_found("account.no_picture"));
+        }
+        let refuse = |cx: &mut NexCx<'_>, why: &str| {
+            cx.status(422);
+            account_page(&s.pages, &s.auth, cx, None, why, "")
+        };
+        let too_big = format!(
+            "That picture is too big: the largest is {} KB.",
+            PICTURE_MAX / 1024
+        );
+        let form: PictureForm = match cx.form() {
+            Ok(f) => f,
+            Err(e) if e.status_hint() == 413 => return refuse(cx, &too_big),
+            Err(e) => return Err(e.into()),
+        };
+        let day = std::time::Duration::from_secs(86_400);
+        if !s.pictures.admit(
+            email_key(&format!("picture {:032x}", user.0)),
+            std::time::Instant::now(),
+            PICTURES_PER_DAY,
+            day,
+        ) {
+            return refuse(
+                cx,
+                "That is a lot of new pictures for one day. Try again tomorrow.",
+            );
+        }
+        match s
+            .auth
+            .set_picture(user, form.image.bytes())
+            .map_err(store)?
+        {
+            Ok(_) => {
+                let by = s.who(user);
+                crate::events::audit_with(&by, "picture_changed", &by, "");
+                cx.redirect(303, "/account?picture=1")
+            }
+            Err(PictureRefused::Size) if form.image.bytes().is_empty() => {
+                refuse(cx, "Choose a picture to upload first.")
+            }
+            Err(PictureRefused::Size) => refuse(cx, &too_big),
+            Err(PictureRefused::Type) => {
+                refuse(cx, "That file is not a PNG, JPEG or WebP picture.")
+            }
+        }
+    })
+    .allow(SIGNED_IN)
+    .template("account")
+    .form_limits(limits)
+    .name("account-picture");
+
+    let s = acc.clone();
+    let remove: NexRoute = post("/account/picture/remove", move |cx: &mut NexCx<'_>| {
+        let user = user_of(cx)?;
+        s.auth.remove_picture(user).map_err(store)?;
+        let by = s.who(user);
+        crate::events::audit_with(&by, "picture_removed", &by, "");
+        cx.redirect(303, "/account?picture=0")
+    })
+    .allow(SIGNED_IN)
+    .template("account")
+    .name("account-picture-remove");
+
+    let s = acc.clone();
+    let serve: NexRoute = get("/account/picture/:id", move |cx: &mut NexCx<'_>| {
+        let id = cx.param("id")?;
+        let account = match (id.len(), u128::from_str_radix(&id, 16)) {
+            (32, Ok(a)) => a,
+            _ => return Err(web_net::Error::not_found("account.no_picture")),
+        };
+        if !s.auth.profile_fields().avatar() {
+            return Err(web_net::Error::not_found("account.no_picture"));
+        }
+        let Some((kind, bytes, at)) = s.auth.picture(account).map_err(store)? else {
+            return Err(web_net::Error::not_found("account.no_picture"));
+        };
+        // Only ever shown as an image: never sniffed, never run.
+        cx.set_header("x-content-type-options", "nosniff");
+        cx.set_header("content-security-policy", "default-src 'none'; sandbox");
+        cx.set_header("content-disposition", "inline");
+        // The address carries the version, so a copy never goes stale; it
+        // is a member's, so only the member's own browser keeps it.
+        cx.set_header("cache-control", "private, max-age=31536000, immutable");
+        if cx.not_modified(&format!("p{at:x}")) {
+            return Ok(());
+        }
+        cx.bytes(200, kind.media_type(), &bytes)
+    })
+    .allow(SIGNED_IN)
+    .name("account-picture-file");
+    vec![upload, remove, serve]
 }

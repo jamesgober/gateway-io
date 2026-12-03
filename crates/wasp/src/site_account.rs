@@ -497,6 +497,8 @@ pub(crate) struct Accounts {
     /// Password reset requests per client address and per email
     /// (`/forgot`).
     pub(crate) resets: Arc<Attempts>,
+    /// Picture uploads per account (`/account/picture`).
+    pub(crate) pictures: Arc<Attempts>,
     /// How the site sends mail; `/forgot` is on with sign-up and this.
     pub(crate) mail: Option<crate::site::Mail>,
     /// Where a new account goes after signing in: the messenger, when the

@@ -34,12 +34,14 @@ use crate::policy::{MfaMode, Policy, PolicyCell, Rules};
 mod accounts;
 pub mod chat;
 mod keys;
+mod pictures;
 pub use accounts::{
     AccountRow, Added, CodeCheck, EmailChange, LEVELS, SessionRow, SignInFrom, level_of,
 };
 pub use keys::{
     DEFAULT_EXPIRY, EXPIRIES, KeyRow, MAX_KEYS, MAX_LABEL, NewKey, SCOPES, SESSION, Scope, Scopes,
 };
+pub use pictures::{PICTURE_MAX, PictureRefused, PictureType};
 
 /// The site in nex-db's routes.
 const SITE: &str = nex_db::DEFAULT_SITE;
