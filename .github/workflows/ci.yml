@@ -106,3 +106,16 @@ jobs:
           nginx -v
       - name: Walk deploy/CPANEL.md
         run: bash dev/ci/rehearse-cpanel.sh dist
+
+  install-rehearsal:
+    name: wasp install rehearsal (cPanel and systemd)
+    needs: musl
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasp-bundle-x86_64-linux-musl
+          path: dist
+      - name: Install, run again, upgrade, uninstall on made-up servers
+        run: sudo bash dev/ci/rehearse-install.sh dist
