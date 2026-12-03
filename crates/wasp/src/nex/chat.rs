@@ -691,11 +691,13 @@ impl ChatStore for NexChat {
     fn append(&self, m: &Message) -> Result<bool, StoreError> {
         let (id, k) = (m.conversation, m.number / BUCKET);
         let _held = self.stripe(&id);
-        let b = self.read_bucket(&id, k)?;
+        // The cache is right for a bucket while its stripe is held: every
+        // write to it holds the stripe and puts what it wrote.
+        let b = self.bucket(&id, k)?;
         if b.records.contains_key(&m.number) {
             return Ok(false);
         }
-        let mut records = b.records;
+        let mut records = b.records.clone();
         let big = self.place(&id, &mut records, m.number, record(m));
         self.write_bucket(&id, k, b.rid, records, &[], big.into_iter().collect())?;
         Ok(true)
@@ -704,7 +706,7 @@ impl ChatStore for NexChat {
     fn replace(&self, m: &Message) -> Result<bool, StoreError> {
         let (id, k) = (m.conversation, m.number / BUCKET);
         let _held = self.stripe(&id);
-        let b = self.read_bucket(&id, k)?;
+        let b = self.bucket(&id, k)?;
         let was_big = match b.records.get(&m.number) {
             None => return Ok(false),
             Some(r) => r == BIG,
@@ -717,7 +719,7 @@ impl ChatStore for NexChat {
         } else {
             Vec::new()
         };
-        let mut records = b.records;
+        let mut records = b.records.clone();
         let big = self.place(&id, &mut records, m.number, record(m));
         self.write_bucket(&id, k, b.rid, records, &also, big.into_iter().collect())?;
         Ok(true)
