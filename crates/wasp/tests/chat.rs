@@ -13,7 +13,7 @@ use gateway_io::{Door, Settings, WebServices};
 use wasp::json::{self, Value};
 use wasp::nex::{ADMIN_ROLE, EDITOR_ROLE, MEMBER_ROLE, NexAuth};
 use wasp_core::suite::config::Config;
-use wasp_core::suite::kernel::UrgentLine;
+use wasp_core::suite::kernel::{Level, UrgentLine};
 use ws_net::{Connection, Event};
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -64,6 +64,15 @@ fn open_auth(data: &Path, more: &str) -> (Door, SocketAddr, NexAuth) {
 
 /// The site, its accounts, and its database.
 fn open_nex(data: &Path, more: &str) -> (Door, SocketAddr, NexAuth, wasp::nex::NexDb) {
+    open_nex_on(data, more, UrgentLine::detached())
+}
+
+/// The same, with the urgent line given (a test sheds through it).
+fn open_nex_on(
+    data: &Path,
+    more: &str,
+    line: UrgentLine,
+) -> (Door, SocketAddr, NexAuth, wasp::nex::NexDb) {
     let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
     let conf = Config::from_text(&format!(
         "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n[auth]\nstore = \"nex\"\n[content]\nstore = \"nex\"\n[nex]\npath = \"{}\"\n{more}",
@@ -106,7 +115,7 @@ fn open_nex(data: &Path, more: &str) -> (Door, SocketAddr, NexAuth, wasp::nex::N
         exempt: vec![std::net::IpAddr::from([127, 0, 0, 1])],
         ..Settings::from_config(&conf).expect("gateway settings")
     };
-    let door = Door::open(wiring.core, &settings, UrgentLine::detached(), web).expect("opens");
+    let door = Door::open(wiring.core, &settings, line, web).expect("opens");
     revoker.attach_to(&door);
     let addr = door.local_addr().expect("addr");
     (door, addr, auth, db)
@@ -575,6 +584,39 @@ fn the_wchat_script_names_each_function_once() {
             }
         }
     }
+}
+
+/// When the site sheds browsing under load, chat goes on: an open socket
+/// keeps sending and getting messages, and a member can still connect,
+/// while a guest's page is refused.
+#[test]
+fn a_shed_of_browsing_leaves_the_chat_running() {
+    let data = temp_dir("shed");
+    let line = UrgentLine::detached();
+    let (door, addr, _, _) = open_nex_on(&data.0, CHAT_ON, line.clone());
+    let (ann_s, bob_s) = (sign_in(addr, ANN), sign_in(addr, BOB));
+    let (mut ann, _) = member(addr, &ann_s);
+    let (mut bob, bob_id) = member(addr, &bob_s);
+    let id = s(
+        &ann.ask(&format!(r#"{{"op":"open","with":"{bob_id}"}}"#)),
+        "id",
+    );
+
+    line.set(Level::Shed, "a test").expect("shed");
+    assert_eq!(call(addr, "GET", "/", "", "").status, 503, "browsing is shed");
+    let sent = ann.ask(&format!(
+        r#"{{"op":"send","conversation":"{id}","nonce":"s1","body":[{{"text":"still here"}}]}}"#
+    ));
+    assert_eq!(s(&sent, "op"), "sent", "{sent:?}");
+    let pushed = bob.next_op("message");
+    assert_eq!(
+        s(pushed.get("message").expect("message"), "conversation"),
+        id
+    );
+    let (mut again, _) = member(addr, &bob_s);
+    let page = again.ask(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+    assert_eq!(texts(&page), ["still here"]);
+    drop(door);
 }
 
 #[test]

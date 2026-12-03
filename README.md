@@ -867,7 +867,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `jobs.queue` | 1024 | jobs that may wait; a full queue refuses new jobs |
 | `hello.slow_route` | false | `GET /slow?ms=N` waits, for drain tests (with `site.service = "hello"`; refused unless `gateway.listen` is a loopback address) |
 
-Under heavy load the gateway sheds on its own: when replies to page views get slow or the passports run short, page views are answered with 503 and a short `Retry-After`, while health checks, the content editor and sign-in are still served. It stops by itself once the load has passed (about two seconds of calm), and it never lowers a shed someone else set.
+Under heavy load the gateway sheds on its own: when replies to page views get slow or the passports run short, page views are answered with 503 and a short `Retry-After`, while health checks, the content editor, sign-in and the chat are still served (a member's open chat socket keeps working through it). It stops by itself once the load has passed (about two seconds of calm), and it never lowers a shed someone else set.
 
 A reload (SIGHUP on Linux, or `System::reload`) applies `door.ban`, `door.exempt`, `gateway.drain` and the sign-in settings at once; the listener and pool settings take effect at the next start. The door's decisions (bans added and lifted, banned sources refused, egress blocked) are written to the log.
 
