@@ -69,7 +69,9 @@ A lost password, with nex-db: set a new one from the command line, in the folder
 ./wasp password you@example.com
 ```
 
-It asks for the new password (or reads `WASP_NEW_PASSWORD`, or the first line of its input), checks it against the sign-in settings, signs out every session the account had, forgets its remembered devices, revokes its API keys, and lifts a lockout. A realm's account takes the realm after it: `./wasp password you@example.com blog`.
+It asks for the new password twice without showing it (or reads `WASP_NEW_PASSWORD`, or the first line of its input), checks it against the sign-in settings, signs out every session the account had, forgets its remembered devices, revokes its API keys, and lifts a lockout. A realm's account takes the realm after it: `./wasp password you@example.com blog`.
+
+On a new install, before the first start, the same command makes the boot account (`auth.admin`, or a host profile's `admin` with its realm after it), so its password never has to sit in the environment.
 
 To change the email an account signs in with:
 
@@ -101,6 +103,24 @@ curl -i http://127.0.0.1:8080/account
 ```
 
 The site: `/`, `/posts/:slug`, `/about` and every other page at `/:slug` (from the content store: in memory by default, or a bison-db file that survives restarts), `/account` (signed in only: guests get a 303 to `/sign-in?next=/account`), `/sign-in` (the form, and `POST` to sign in), `/sign-out` (`POST`), `/admin` (the content editor, below), `/health`, `/ready` (503 while a store cannot serve), `/theme/site.css`. Pages and error pages (404, 405, 500) are rendered by Luminess from `themes/default`; edit a template while the server runs and the next request has it (a template that does not compile is refused and the running theme stays).
+
+### Install, upgrade, roll back
+
+On a cPanel server, unpack the bundle and run, as root, from its folder:
+
+```bash
+./wasp install --account <cPanel account> --domain example.com --admin you@example.com
+```
+
+Add `--domain` again for each more domain the same site serves (they share one process and one database). It says what it found (the cPanel version, the newest Node from 18 on, whether nginx is in front, each domain's document root and Force HTTPS) and what it will do, asks for the admin password twice without showing it, and asks before changing anything. Then it lays out `~/wasp` (owner-only), writes `wasp.conf`, makes the admin account, registers the Passenger application with that Node, keeps one instance running, sends nginx's `/ws/` to the start shim, turns on Force HTTPS, checks that AutoSSL's challenge files are still served, sets the folders private, starts the site and checks `/ready`, the sign-in page and a WebSocket. Every file it changes is copied to `/root/wasp-install-backups/<time>/` first, each step is a line in `~/wasp/install.log`, and running it again does only what is not done yet. `--dry-run` says what it would do and changes nothing.
+
+To put a new build in, with the bundle and its `.sha256` beside it:
+
+```bash
+./wasp upgrade wasp-<commit>-x86_64-linux-musl.tar.gz --dir ~/wasp
+```
+
+It checks the checksum, has the new binary read `wasp.conf` first (`wasp check`), keeps the running files in `previous/`, puts the new ones in, restarts the application (Passenger, or `--service <unit>` for systemd) and waits for every site's `/ready`. A site that does not answer puts the previous files back by itself. `./wasp rollback` does that by hand; run it again to go forward. `wasp check` alone reads the configuration as a start would and opens nothing.
 
 ### Upgrading an install
 

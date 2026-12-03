@@ -15,6 +15,7 @@ pub mod content;
 pub mod events;
 pub mod hosts;
 pub mod import;
+pub mod install;
 #[cfg(feature = "store-nex")]
 pub mod json;
 #[cfg(feature = "store-nex")]
@@ -318,6 +319,10 @@ pub fn import(
 /// `nex.lock_wait` for it like a start does. `realm` is a host profile's
 /// realm; without it, the site's own.
 ///
+/// On a new install, before the first start, the boot account (`auth.admin`,
+/// or a host profile's `admin` for its realm) is made by its first password
+/// this way, so the password never has to sit in the environment.
+///
 /// # Errors
 ///
 /// When the site does not keep its accounts in nex-db, the database cannot
@@ -345,8 +350,51 @@ pub fn reset_password(
     if let Some(realm) = realm {
         auth = auth.in_realm(realm).map_err(|e| e.to_string())?;
     }
+    let e = |e: content::StoreError| e.to_string();
+    if let Some((key, env)) = boot_setting(config, identifier, realm)?
+        && auth.known(identifier).map_err(e)?.is_none()
+        && auth.boot_user().map_err(e)?.is_none()
+    {
+        return boot_account(
+            &auth,
+            identifier,
+            Some(password),
+            &key,
+            &env,
+            &mut Vec::new(),
+        );
+    }
     auth.reset_password(identifier, password)
         .map_err(|e| e.to_string())?
+}
+
+/// When `identifier` is the boot account the configuration names for
+/// `realm` (`auth.admin`, or the host profile's `admin`): the setting's key
+/// and the environment variable its first password would come from.
+#[cfg(feature = "store-nex")]
+fn boot_setting(
+    config: &Config,
+    identifier: &str,
+    realm: Option<&str>,
+) -> Result<Option<(String, String)>, String> {
+    let same = |admin: &str| admin.trim().eq_ignore_ascii_case(identifier.trim());
+    let get = |key: &str| -> Result<Option<String>, String> {
+        config.get(key).map_err(|e| e.to_string())
+    };
+    let Some(realm) = realm else {
+        return Ok(get("auth.admin")?
+            .filter(|a| same(a))
+            .map(|_| ("auth.admin".to_owned(), ADMIN_PASSWORD_ENV.to_owned())));
+    };
+    for name in config.keys("host") {
+        let at = format!("host.{name}");
+        if get(&format!("{at}.realm"))?.as_deref() == Some(realm)
+            && get(&format!("{at}.admin"))?.is_some_and(|a| same(&a))
+        {
+            return Ok(Some((format!("{at}.admin"), admin_password_env(realm))));
+        }
+    }
+    Ok(None)
 }
 
 /// `wasp account email <account> <new> [realm]` on a stopped site: as
@@ -610,6 +658,20 @@ pub fn wire_in(config: &Config, data_dir: &std::path::Path) -> Result<Wiring, St
         password.as_deref(),
         &|realm| std::env::var(admin_password_env(realm)).ok(),
     )
+}
+
+/// `wasp check`: the configuration read as a start would read it (a key
+/// this build does not know, a bad value), without opening anything.
+///
+/// # Errors
+///
+/// What a start would refuse, in words.
+pub fn check_config(config: &Config) -> Result<(), String> {
+    check_keys(config)?;
+    check_hosts(config, false)?;
+    site::SiteSettings::from_config(config)?;
+    profile::ProfileFields::from_config(config, "account")?;
+    Ok(())
 }
 
 /// Behind an application server (`port`), `site.hosts` must name the site:

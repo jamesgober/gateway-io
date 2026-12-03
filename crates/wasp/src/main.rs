@@ -51,6 +51,51 @@ fn main() -> ExitCode {
         };
     }
 
+    // `wasp install`, `wasp upgrade <bundle>`, `wasp rollback`: putting the
+    // site on a host and keeping it current (see `wasp::install`).
+    #[cfg(unix)]
+    {
+        let done = |r: Result<String, String>| match r {
+            Ok(said) => {
+                println!("{said}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                ExitCode::from(REFUSED)
+            }
+        };
+        match args.first().map(String::as_str) {
+            Some("install") => return done(wasp::install::install(&args[1..])),
+            Some("upgrade") => return done(wasp::install::upgrade(&args[1..])),
+            Some("rollback") => return done(wasp::install::rollback(&args[1..])),
+            _ => {}
+        }
+    }
+
+    // `wasp check`: reads the configuration (`WASP_CONFIG`, or `wasp.conf`
+    // here) as a start would, opens nothing, and says what it refuses.
+    if args.first().map(String::as_str) == Some("check") {
+        let path = std::env::var("WASP_CONFIG").unwrap_or_else(|_| "wasp.conf".to_owned());
+        let checked = std::fs::read_to_string(&path)
+            .map_err(|e| format!("{path}: {e}"))
+            .and_then(|text| {
+                wasp_core::suite::config::Config::from_text(&text)
+                    .map_err(|e| format!("{path}: {e}"))
+            })
+            .and_then(|config| wasp::check_config(&config));
+        return match checked {
+            Ok(()) => {
+                println!("{path}: ok");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("{path}: {why}");
+                ExitCode::from(REFUSED)
+            }
+        };
+    }
+
     // PHASE 0: the foundation and the kernel. Nothing is open yet.
     // No single-instance lock: a restart behind an application server
     // overlaps the old process's drain, and the database has its own lock.
@@ -336,20 +381,27 @@ fn new_password() -> Result<String, String> {
         return Ok(p);
     }
     let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        eprint!("New password (it shows as you type): ");
-        let _ = std::io::stderr().flush();
+    if !stdin.is_terminal() {
+        let mut line = String::new();
+        stdin
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| format!("reading it: {e}"))?;
+        let p = line.trim_end_matches(['\r', '\n']);
+        if p.is_empty() {
+            return Err("no password given: set WASP_NEW_PASSWORD or type it".to_owned());
+        }
+        return Ok(p.to_owned());
     }
-    let mut line = String::new();
-    stdin
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| format!("reading it: {e}"))?;
-    let p = line.trim_end_matches(['\r', '\n']);
-    if p.is_empty() {
-        return Err("no password given: set WASP_NEW_PASSWORD or type it".to_owned());
+    let first = wasp::install::read_hidden("New password: ")?;
+    if first.is_empty() {
+        return Err("no password given".to_owned());
     }
-    Ok(p.to_owned())
+    if wasp::install::read_hidden("The same again: ")? != first {
+        return Err("the two did not match".to_owned());
+    }
+    let _ = std::io::stderr().flush();
+    Ok(first)
 }
 
 fn say_how_to_fix_a_folder(error: &wasp_core::suite::Error) {
