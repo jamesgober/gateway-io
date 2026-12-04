@@ -18,6 +18,7 @@
 //! | `{"op":"typing",..}`, `{"op":"away",..}` | nothing (see [`presence`]) |
 //! | `{"op":"seen","accounts":[..]}` | `{"op":"seen","items":[{"account":..,"online":true}, {"account":..,"at":ms}]}` |
 //! | `{"op":"pin",..}`, `{"op":"pins",..}` | see [`pins`] |
+//! | `{"op":"save",..}`, `{"op":"saves"}`, `{"op":"locate",..}` | see [`saved`] |
 //!
 //! The first page of conversations also says who the caller blocked
 //! (`blocked`) and muted (`hushed`), and whether the caller is one of the site's admins
@@ -40,6 +41,7 @@ pub mod presence;
 mod reactions;
 pub mod reports;
 pub mod room;
+mod saved;
 mod search;
 pub mod store;
 mod threads;
@@ -1460,6 +1462,9 @@ impl ChatConn {
             Some("follow") => self.follow(&v),
             Some("thread_read") => self.thread_read(&v),
             Some("search") => self.search(&v),
+            Some("save") => self.save(&v),
+            Some("saves") => self.saves(),
+            Some("locate") => self.locate(&v),
             Some("read") => self.read(&v),
             Some("mute") => self.mute(&v),
             Some("block") => self.block(&v),
@@ -4501,6 +4506,112 @@ mod tests {
             assert_eq!(op(&make(&ann, "")), "room_link");
         }
         assert_eq!(code(&make(&ann, "")), "chat.full");
+    }
+
+    #[test]
+    fn saved_messages_are_yours_alone_and_a_link_opens_only_for_who_can_read() {
+        let chat = chat(room_settings());
+        let ann = member(&chat, 1);
+        let bob = member(&chat, 2);
+        let cat = member(&chat, 3);
+        let secret = id_of(&ann.handle(
+            r#"{"op":"create_room","name":"Secret","access":"private","persistent":true}"#,
+        ));
+        ann.handle(&format!(r#"{{"op":"enter","room":"{secret}"}}"#));
+        let say = |c: &ChatConn, conv: &str, t: &str| {
+            let sent = c.handle(&format!(
+                r#"{{"op":"send","conversation":"{conv}","body":[{{"text":"{t}"}}]}}"#
+            ));
+            field(&sent, "number")
+                .and_then(|v| v.as_int())
+                .unwrap_or_else(|| panic!("{sent}"))
+        };
+        let one = say(&ann, &secret, "first");
+        let two = say(&ann, &secret, "second");
+        let dm = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        let three = say(&bob, &dm, "from bob");
+        let save = |c: &ChatConn, conv: &str, n: i64, on: bool| {
+            c.handle(&format!(
+                r#"{{"op":"save","conversation":"{conv}","number":{n},"on":{on}}}"#
+            ))
+        };
+        let saved = save(&ann, &secret, one, true);
+        assert!(
+            saved.contains(r#""op":"saved""#) && saved.contains(r#""on":true"#),
+            "{saved}"
+        );
+        assert_eq!(
+            op(&save(&ann, &secret, one, true)),
+            "saved",
+            "twice is once"
+        );
+        assert_eq!(op(&save(&ann, &dm, three, true)), "saved");
+        assert_eq!(code(&save(&ann, &secret, 99, true)), "chat.no_message");
+        assert_eq!(code(&save(&ann, &secret, 0, true)), "chat.no_message");
+        assert_eq!(
+            code(&save(&cat, &secret, one, true)),
+            "chat.not_a_member",
+            "not his to read"
+        );
+        assert_eq!(code(&ann.handle(r#"{"op":"save"}"#)), "chat.bad_save");
+        let list = ann.handle(r#"{"op":"saves"}"#);
+        assert_eq!(op(&list), "saves", "{list}");
+        assert!(
+            list.contains("first") && list.contains("from bob") && !list.contains("second"),
+            "{list}"
+        );
+        assert!(list.contains(r#""name":"Secret""#) && list.contains(r#""kind":"direct""#));
+        assert!(
+            !bob.handle(r#"{"op":"saves"}"#).contains("first"),
+            "Ann's alone"
+        );
+        // A deleted message drops out of the list.
+        ann.handle(&format!(
+            r#"{{"op":"delete","conversation":"{secret}","number":{one}}}"#
+        ));
+        assert!(!ann.handle(r#"{"op":"saves"}"#).contains("first"));
+        assert_eq!(code(&save(&ann, &secret, one, true)), "chat.no_message");
+        // Taking one off always works.
+        assert_eq!(op(&save(&ann, &secret, one, false)), "saved");
+        assert_eq!(op(&save(&ann, &dm, three, false)), "saved");
+        assert!(!ann.handle(r#"{"op":"saves"}"#).contains("from bob"));
+        // A link to a message: only for who can read it.
+        let locate = |c: &ChatConn, conv: &str, n: i64| {
+            c.handle(&format!(
+                r#"{{"op":"locate","conversation":"{conv}","number":{n}}}"#
+            ))
+        };
+        let found = locate(&ann, &secret, two);
+        assert_eq!(op(&found), "located", "{found}");
+        assert!(
+            found.contains("second") && found.contains(r#""kind":"room""#),
+            "{found}"
+        );
+        assert_eq!(code(&locate(&cat, &secret, two)), "chat.not_a_member");
+        assert_eq!(
+            code(&locate(&ann, &secret, one)),
+            "chat.no_message",
+            "deleted"
+        );
+        assert_eq!(op(&locate(&bob, &dm, three)), "located");
+        assert_eq!(code(&locate(&cat, &dm, three)), "chat.not_a_member");
+        // The cap counts what is kept, readable or not.
+        let dm_id: ConvId = dm.parse().expect("id");
+        for k in 0..super::saved::SAVES_MAX as u64 {
+            chat.store
+                .set_saved(1, &dm_id, 1000 + k, 0, true)
+                .expect("kept");
+        }
+        assert_eq!(code(&save(&ann, &secret, two, true)), "chat.full");
+        chat.store
+            .set_saved(1, &dm_id, 1000, 0, false)
+            .expect("off");
+        assert_eq!(op(&save(&ann, &secret, two, true)), "saved");
+        assert_eq!(
+            op(&save(&ann, &secret, two, true)),
+            "saved",
+            "already saved"
+        );
     }
 
     #[test]

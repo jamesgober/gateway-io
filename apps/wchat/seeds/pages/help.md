@@ -15,6 +15,8 @@ Mute and block. On someone's profile, Mute for me folds their messages in rooms 
 
 Replies and reactions. Reply opens a thread under a message, so a side talk doesn't crowd the room. React puts a small emoji on a message; click it again to take it off.
 
+Saved messages and links. Save keeps a message on your own list, and Saved messages in the side panel opens it; click one to go back to it. Link copies a link to the message: anyone who can read it there opens it at that message.
+
 Alerts. Beside Leave, each conversation has its own alerts: all, mentions (rooms start here) or off. Under Alerts at the bottom of the side panel, Title counts new messages in the tab's title, Sound plays a short chime, and Desktop shows a notification while the tab is in the background. Search messages finds what you wrote before.
 
 Files and photos. The paperclip button (Send a file) sends a file or a photo. Photos are made smaller before they go, and camera details are taken out.

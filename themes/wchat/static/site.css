@@ -265,6 +265,7 @@ select.alerts option { color: var(--text); background: var(--panel); }
 .found .when { font-size: 0.8rem; color: var(--muted); }
 .found .said { overflow-wrap: anywhere; }
 .found mark { background: color-mix(in srgb, var(--accent) 25%, transparent); color: inherit; border-radius: 3px; }
+.dir-list.found button.unsave { display: inline-block; width: auto; margin: 0 0.8em 0.6em; padding: 0.2em 0.7em; font-size: 0.85rem; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); }
 .msg.flash { background: color-mix(in srgb, var(--accent) 16%, transparent); transition: background 0.6s; }
 .dir-head { display: flex; align-items: center; justify-content: space-between; }
 .dir-head h2 { margin: 0; font-size: 1.1rem; }
@@ -578,6 +579,7 @@ select.alerts option { color: var(--text); background: var(--panel); }
   .in-thread { min-height: 32px; padding: 0 0.3rem; }
   .text a.file { min-height: 44px; padding: 0.6em 0.8em; }
   .dir-list.found button { min-height: 44px; }
+  .dir-list.found button.unsave { min-height: 44px; padding: 0 1em; }
   .drawer-links a { display: inline-block; padding: 0.75rem 0; }
   .bar .brand { display: inline-flex; align-items: center; min-height: 44px; }
   .top nav a, .top .brand { display: inline-block; padding: 0.6rem 0; }
