@@ -13,7 +13,8 @@
 <meta property="og:title" content="{{ page.head.og_title }}">
 <link rel="stylesheet" href="{{ page.site.css }}">
 <link rel="icon" type="image/svg+xml" href="{{ page.site.icon }}">
-<link rel="manifest" href="{{ page.site.home }}theme/manifest.webmanifest">
+{% if page.site.feed %}<link rel="alternate" type="application/atom+xml" title="{{ page.site.name }}" href="{{ page.site.feed }}">
+{% endif %}<link rel="manifest" href="{{ page.site.home }}theme/manifest.webmanifest">
 <link rel="apple-touch-icon" href="{{ page.site.home }}theme/apple-touch-icon.png">
 <meta name="theme-color" content="#0b5cad">
 <meta name="mobile-web-app-capable" content="yes">

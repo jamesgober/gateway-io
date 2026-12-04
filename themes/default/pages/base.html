@@ -16,7 +16,8 @@
 {% endif %}<meta name="twitter:card" content="{{ page.head.twitter_card }}">
 <link rel="stylesheet" href="{{ page.site.css }}">
 <link rel="icon" type="image/svg+xml" href="{{ page.site.icon }}">
-</head>
+{% if page.site.feed %}<link rel="alternate" type="application/atom+xml" title="{{ page.site.name }}" href="{{ page.site.feed }}">
+{% endif %}</head>
 <body>
 <header>
 <a class="brand" href="{{ page.site.home }}">{{ page.site.name }}</a>

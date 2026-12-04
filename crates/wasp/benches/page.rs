@@ -44,6 +44,7 @@ fn main() {
         css: "/theme/site.css".into(),
         icon: "/theme/favicon.svg".into(),
         search: "/search".into(),
+        feed: "/feed.xml".into(),
     });
     let post = theme.pages().template("post").expect("post");
     let home = theme.pages().template("home").expect("home");

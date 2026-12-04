@@ -123,9 +123,12 @@ pub struct SiteInfo {
     pub icon: String,
     /// The search page's URL (`GET` with `q`).
     pub search: String,
+    /// The Atom feed's URL, or empty when the site has none (a
+    /// development site).
+    pub feed: String,
 }
 
-luminess::view!(SiteInfo as "site" { name: text, home: text, about: text, account: text, admin: text, css: text, icon: text, search: text });
+luminess::view!(SiteInfo as "site" { name: text, home: text, about: text, account: text, admin: text, css: text, icon: text, search: text, feed: text });
 
 /// One search result (`page.search.results`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -317,6 +317,114 @@ fn a_site_in_a_folder() {
 }
 
 #[test]
+fn feed_sitemap_and_robots_over_the_wire() {
+    let (door, addr) = open_site("[site]\nhosts = [\"example.com\", \"www.example.com\"]\n");
+    // Asked on the second host, with a forwarded host besides: every
+    // address still comes from the configured origin.
+    let feed = send(
+        addr,
+        "GET /feed.xml HTTP/1.1\r\nHost: www.example.com\r\nX-Forwarded-Host: attacker.example\r\nConnection: close\r\n\r\n",
+    )
+    .expect("feed");
+    assert_eq!(feed.status, 200, "{}", feed.head);
+    assert_eq!(
+        feed.field("content-type"),
+        Some("application/atom+xml; charset=utf-8")
+    );
+    assert!(
+        feed.body
+            .contains("<feed xmlns=\"http://www.w3.org/2005/Atom\">")
+    );
+    assert!(
+        feed.body
+            .contains("<id>https://example.com/posts/the-passport</id>"),
+        "{}",
+        feed.body
+    );
+    assert!(!feed.body.contains("www.example.com") && !feed.body.contains("attacker"));
+    let tag = feed.field("etag").expect("an etag").to_owned();
+    assert!(tag.starts_with('"') && tag.ends_with('"'), "{tag}");
+
+    // The same tag back: 304 and no body.
+    let again = send(
+        addr,
+        &format!(
+            "GET /feed.xml HTTP/1.1\r\nHost: example.com\r\nIf-None-Match: {tag}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .expect("again");
+    assert_eq!(again.status, 304, "{}", again.head);
+    assert!(again.body.is_empty());
+    assert_eq!(again.field("etag"), Some(tag.as_str()));
+    // A different tag: the whole feed.
+    let stale = send(
+        addr,
+        "GET /feed.xml HTTP/1.1\r\nHost: example.com\r\nIf-None-Match: \"0\"\r\nConnection: close\r\n\r\n",
+    )
+    .expect("stale");
+    assert_eq!((stale.status, &stale.body), (200, &feed.body));
+
+    let map = get_on(addr, "www.example.com", "/sitemap.xml").expect("sitemap");
+    assert_eq!(map.status, 200);
+    assert_eq!(
+        map.field("content-type"),
+        Some("application/xml; charset=utf-8")
+    );
+    assert!(
+        map.body.contains("<loc>https://example.com/</loc>"),
+        "{}",
+        map.body
+    );
+    assert!(map.field("etag").is_some());
+
+    let robots = get_on(addr, "example.com", "/robots.txt").expect("robots");
+    assert_eq!(robots.status, 200);
+    assert_eq!(
+        robots.field("content-type"),
+        Some("text/plain; charset=utf-8")
+    );
+    for p in ["/search", "/admin", "/account"] {
+        assert!(
+            robots.body.contains(&format!("Disallow: {p}/\n")),
+            "{}",
+            robots.body
+        );
+    }
+    assert!(
+        robots
+            .body
+            .ends_with("Sitemap: https://example.com/sitemap.xml\n")
+    );
+
+    // Every page's head names the feed.
+    let home = get_on(addr, "example.com", "/").expect("home");
+    assert!(
+        home.body.contains(
+            r#"<link rel="alternate" type="application/atom+xml" title="WASP" href="/feed.xml">"#
+        ),
+        "{}",
+        home.body
+    );
+
+    // A development site has no origin to make addresses from: no feed, no
+    // sitemap, no link to them, and a robots file that names none.
+    let (dev, dev_addr) = open_site("");
+    assert_eq!(get_path(dev_addr, "/feed.xml").map(|g| g.status), Some(404));
+    assert_eq!(
+        get_path(dev_addr, "/sitemap.xml").map(|g| g.status),
+        Some(404)
+    );
+    let dev_robots = get_path(dev_addr, "/robots.txt").expect("robots");
+    assert_eq!(dev_robots.status, 200);
+    assert!(!dev_robots.body.contains("Sitemap"));
+    let dev_home = get_path(dev_addr, "/").expect("home");
+    assert!(!dev_home.body.contains("application/atom+xml"));
+    settle(&door);
+    let _ = door.close(Duration::from_secs(1));
+    let _ = dev.close(Duration::from_secs(1));
+}
+
+#[test]
 fn a_domain_site_and_localhost() {
     let (door, addr) = open_site("[site]\nhosts = [\"example.com\"]\n");
     assert_eq!(

@@ -336,11 +336,27 @@ pub(crate) struct Pages {
     pub(crate) chat_mail: bool,
     /// Searches per client address (G-148).
     searches: Arc<crate::site_search::Limiter>,
+    /// The feed, sitemap and robots file, made again with each change
+    /// (G-150).
+    feeds: Arc<crate::site_feeds::Feeds>,
 }
 
 impl Pages {
     pub(crate) fn new(settings: &SiteSettings, content: Content) -> Pages {
         let base = settings.base.trim_end_matches('/');
+        let origin = settings
+            .hosts
+            .first()
+            .map(|h| format!("https://{h}"))
+            .unwrap_or_default();
+        let feeds = Arc::new(crate::site_feeds::Feeds::new(
+            &settings.name,
+            &origin,
+            base,
+            &content.snapshot(),
+        ));
+        let rebuild = feeds.clone();
+        let content = content.on_publish(move |next| rebuild.build(next));
         Pages {
             site: Arc::new(SiteInfo {
                 name: settings.name.clone(),
@@ -351,17 +367,15 @@ impl Pages {
                 css: format!("{base}/theme/site.css"),
                 icon: format!("{base}/theme/favicon.svg"),
                 search: format!("{base}/search"),
+                feed: feeds.feed_path(),
             }),
-            origin: settings
-                .hosts
-                .first()
-                .map(|h| format!("https://{h}"))
-                .unwrap_or_default(),
+            origin,
             content: Arc::new(content),
             chat: cfg!(feature = "store-nex") && settings.chat.is_some(),
             contact: cfg!(feature = "store-nex") && settings.contact,
             chat_mail: false,
             searches: Arc::default(),
+            feeds,
         }
     }
 
@@ -641,7 +655,7 @@ const GUEST_PAGES: CachePolicy = CachePolicy::Guests { max_age: 60 };
 
 pub(crate) fn content_routes<I: web_net::Identity, R: Send + Sync + 'static>(
     pages: &Pages,
-) -> [Route<I, R, SiteEngine>; 5] {
+) -> [Route<I, R, SiteEngine>; 8] {
     let p = pages.clone();
     let home = get("/", move |cx: &mut Context<'_, I, SiteEngine>| {
         cx.render(&p.home("Home"))
@@ -719,7 +733,57 @@ pub(crate) fn content_routes<I: web_net::Identity, R: Send + Sync + 'static>(
     .public()
     .template("search")
     .name("search");
-    [home, post_page, about, page, search]
+
+    // The feed, sitemap and robots file (G-150): made with each change,
+    // read here as they are, `304` to a client that has them already.
+    let p = pages.clone();
+    let feed = get(
+        crate::site_feeds::FEED_PATH,
+        move |cx: &mut Context<'_, I, SiteEngine>| {
+            let docs = p.feeds.docs();
+            let Some(doc) = docs.feed.as_ref() else {
+                return Err(web_net::Error::not_found("feed.none"));
+            };
+            send_doc(cx, doc, "application/atom+xml; charset=utf-8")
+        },
+    )
+    .public()
+    .name("feed");
+    let p = pages.clone();
+    let sitemap = get(
+        crate::site_feeds::SITEMAP_PATH,
+        move |cx: &mut Context<'_, I, SiteEngine>| {
+            let docs = p.feeds.docs();
+            let Some(doc) = docs.sitemap.as_ref() else {
+                return Err(web_net::Error::not_found("sitemap.none"));
+            };
+            send_doc(cx, doc, "application/xml; charset=utf-8")
+        },
+    )
+    .public()
+    .name("sitemap");
+    let p = pages.clone();
+    let robots = get("/robots.txt", move |cx: &mut Context<'_, I, SiteEngine>| {
+        let docs = p.feeds.docs();
+        send_doc(cx, &docs.robots, "text/plain; charset=utf-8")
+    })
+    .public()
+    .name("robots");
+    [home, post_page, about, page, search, feed, sitemap, robots]
+}
+
+/// A finished document with its tag; `304` when the client has it already.
+fn send_doc<I: web_net::Identity>(
+    cx: &mut Context<'_, I, SiteEngine>,
+    doc: &crate::site_feeds::Doc,
+    kind: &str,
+) -> web_net::Result {
+    cx.set_header("cache-control", "public, max-age=60");
+    cx.set_header("x-content-type-options", "nosniff");
+    if cx.not_modified(&doc.tag) {
+        return Ok(());
+    }
+    cx.bytes(200, kind, doc.body.as_bytes())
 }
 
 /// The site behind the gatekeeper (accounts and sessions in memory).
@@ -919,9 +983,13 @@ mod gatekeeper_site {
         .csrf_exempt("the gatekeeper checks the session-bound token and the origin itself")
         .name("sign-out");
 
-        let [home, post_page, about, page, search] = content_routes::<Session, Rule>(&pages);
+        let [home, post_page, about, page, search, feed, sitemap, robots] =
+            content_routes::<Session, Rule>(&pages);
         builder
             .route(search)
+            .route(feed)
+            .route(sitemap)
+            .route(robots)
             .route(home)
             .route(post_page)
             .route(about)
@@ -961,6 +1029,41 @@ mod tests {
             .expect("save");
         let entry = manifest.get(Kind::Page, "about").expect("entry");
         (Pages::new(&settings, Content::new(manifest)), entry)
+    }
+
+    #[test]
+    fn a_save_makes_the_feed_and_sitemap_again() {
+        let (p, _) = pages(Meta::default());
+        assert_eq!(p.site.feed, "/blog/feed.xml");
+        let before = p.feeds.docs();
+        assert!(!before.feed.as_ref().expect("feed").body.contains("fresh"));
+        let draft = Draft {
+            kind: Kind::Post,
+            slug: "fresh",
+            title: "Fresh",
+            summary: "",
+            body: "New.",
+            date: "2030-01-01",
+            meta: Meta::default(),
+            fields: Vec::new(),
+        };
+        p.content.save(&draft, None).expect("save");
+        let after = p.feeds.docs();
+        let feed = after.feed.as_ref().expect("feed");
+        assert!(feed.body.contains("https://example.com/blog/posts/fresh"));
+        assert_ne!(feed.tag, before.feed.as_ref().expect("feed").tag);
+        assert!(
+            after
+                .sitemap
+                .as_ref()
+                .expect("sitemap")
+                .body
+                .contains("<loc>https://example.com/blog/posts/fresh</loc>")
+        );
+        // Taking it away takes it out again.
+        p.content.remove("fresh").expect("remove");
+        assert_eq!(p.feeds.docs().feed, before.feed);
+        assert_eq!(p.feeds.docs().sitemap, before.sitemap);
     }
 
     #[test]

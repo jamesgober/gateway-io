@@ -112,7 +112,7 @@ curl -i http://127.0.0.1:8080/posts/hello-world
 curl -i http://127.0.0.1:8080/account
 ```
 
-The site: `/`, `/posts/:slug`, `/about` and every other page at `/:slug` (from the content store: in memory by default, or a bison-db file that survives restarts), `/account` (signed in only: guests get a 303 to `/sign-in?next=/account`), `/sign-in` (the form, and `POST` to sign in), `/sign-out` (`POST`), `/search` (below), `/admin` (the content editor, below), `/health`, `/ready` (503 while a store cannot serve), `/theme/site.css`. Pages and error pages (404, 405, 500) are rendered by Luminess from `themes/default`; edit a template while the server runs and the next request has it (a template that does not compile is refused and the running theme stays).
+The site: `/`, `/posts/:slug`, `/about` and every other page at `/:slug` (from the content store: in memory by default, or a bison-db file that survives restarts), `/account` (signed in only: guests get a 303 to `/sign-in?next=/account`), `/sign-in` (the form, and `POST` to sign in), `/sign-out` (`POST`), `/search` (below), `/feed.xml`, `/sitemap.xml` and `/robots.txt` (below), `/admin` (the content editor, below), `/health`, `/ready` (503 while a store cannot serve), `/theme/site.css`. Pages and error pages (404, 405, 500) are rendered by Luminess from `themes/default`; edit a template while the server runs and the next request has it (a template that does not compile is refused and the running theme stays).
 
 ### Install, upgrade, roll back
 
@@ -343,6 +343,16 @@ The editor shows the fields of the entry's kind. A theme reads them in `page.ent
 Every page of the default theme has a search box, and `/search?q=` lists the posts and pages whose title, summary or text hold every word you typed, in any case. A word of two letters or more also finds the words it starts, so `pass` finds `passport`. A title match comes first, then a summary match, then one in the text; among equals the newest post comes first. A result shows its summary, or the words around the match when it has none. It shows at most 50 results and says when there are more.
 
 Search reads a word index the site keeps beside its content and updates whenever a post or page is saved, edited or deleted, so a search costs about the same however many posts there are. The index leaves out the home page's text and any page or post whose robots field says `noindex`. One address may search 60 times a minute. The search page itself is marked `noindex` and is never kept in the guest cache, since every question is its own page. A theme without a `search` page gets the admin theme's.
+
+### Feed, sitemap and robots.txt
+
+`/feed.xml` is an Atom feed of the 20 newest posts, each with its title, date, summary and text. `/sitemap.xml` lists the site's root and every post and page. Both hold only what search holds: the home page's text and anything whose robots field says `noindex` stay out, and the root does too when the home page says `noindex`. The sitemap also leaves out an entry whose canonical address points somewhere else.
+
+Every address in them is a full `https://` address made from the first of `site.hosts`, whatever host the request came in on. A development site has no hosts to make one from, so it serves neither and its pages don't link to a feed.
+
+`/robots.txt` asks crawlers to stay out of search results, the editor, the account and sign-in pages, chat and the API, and names the sitemap. The rules end each path with `$`, `/` or `?`, so a page called `admin-tips` is still crawled. A site installed in a folder serves these under its folder, where crawlers only find the feed and sitemap through the links to them; the robots file that counts is the one at the host's root.
+
+All three are made when the site starts and again whenever a post or page is saved, edited or deleted, never per request. Each has an `ETag`, and a client that sends it back gets `304 Not Modified`. Every page of the default theme links to the feed in its `<head>` (`page.site.feed`, empty when there is none).
 
 ## Accounts
 

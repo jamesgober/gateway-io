@@ -369,7 +369,7 @@ pub(crate) fn field_value(decl: &FieldDecl, value: &str) -> Result<String, Strin
 }
 
 /// `YYYY-MM-DD` with a month of 1 to 12 and a day that month can have.
-fn date_ok(v: &str) -> bool {
+pub(crate) fn date_ok(v: &str) -> bool {
     let b = v.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return false;
@@ -1450,6 +1450,9 @@ fn date_of(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// A hook given each next manifest before it goes live.
+type OnPublish = Box<dyn Fn(&Manifest) + Send + Sync>;
+
 /// The content the site serves, shared by every request and the editor.
 ///
 /// A request takes a snapshot (one `Arc`, no lock held while it renders). A
@@ -1461,6 +1464,9 @@ pub struct Content {
     /// The search index of `live`, made again with every change (G-148).
     index: RwLock<Arc<crate::site_search::Index>>,
     writer: Mutex<()>,
+    /// Called with each next manifest before it goes live (to make the
+    /// feed and sitemap again, G-150).
+    built: Vec<OnPublish>,
     changed: Vec<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -1482,6 +1488,7 @@ impl Content {
             index: RwLock::new(Arc::new(index)),
             live: RwLock::new(Arc::new(manifest)),
             writer: Mutex::new(()),
+            built: Vec::new(),
             changed: Vec::new(),
         }
     }
@@ -1491,6 +1498,14 @@ impl Content {
     #[must_use]
     pub fn on_change(mut self, f: impl Fn() + Send + Sync + 'static) -> Content {
         self.changed.push(Box::new(f));
+        self
+    }
+
+    /// The same content, calling `f` with each next manifest just before
+    /// it goes live (one save at a time).
+    #[must_use]
+    pub(crate) fn on_publish(mut self, f: impl Fn(&Manifest) + Send + Sync + 'static) -> Content {
+        self.built.push(Box::new(f));
         self
     }
 
@@ -1515,6 +1530,9 @@ impl Content {
         // The index first, built before either is swapped, so a search
         // never reads an index older than the pages it links to for long.
         let index = Arc::new(crate::site_search::Index::build(&next.all()));
+        for f in &self.built {
+            f(&next);
+        }
         *self.live.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
         *self.index.write().unwrap_or_else(PoisonError::into_inner) = index;
         for f in &self.changed {
