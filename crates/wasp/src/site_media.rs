@@ -12,19 +12,25 @@
 //! word; an SVG (which can carry a script) is refused. A picture is served
 //! with its type from its bytes, `nosniff`, and a policy that runs nothing.
 //!
-//! Pictures stay when the entry that shows them is edited or removed: one
-//! may be shown by several entries, and an address once published keeps
-//! working.
+//! A picture no entry shows (live, scheduled or a draft) is removed by a
+//! sweep once [`PICTURE_GRACE`] has passed since it was last added, by the
+//! store's own time, so a picture just added, in a form that has not been
+//! saved yet, is never taken, on this server or another sharing the store;
+//! one several entries show stays until the last of them lets it go. The
+//! sweep runs in the background once an hour, and on asking (`wasp
+//! pictures sweep`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
 use web_net::{Body, get};
 
 use crate::blob::{BlobError, BlobId, BlobStore};
 use crate::chat::files::{FileKind, sniff};
+use crate::content::{Content, Entry};
 use crate::site_nex::{NexCx, NexRoute};
 
 /// The largest entry form with a picture of at most `max` bytes: one a
@@ -44,6 +50,13 @@ pub const PICTURE_EVERY: Duration = Duration::from_secs(3);
 /// The budgets kept at most; past it the full ones are let go.
 const BUDGETS: usize = 4096;
 
+/// How long after it was last added a picture no entry shows may be
+/// removed: time to save the form it was added in.
+pub const PICTURE_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How often the background sweep looks.
+const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
+
 /// The site's picture store: its largest picture, all its pictures' bytes
 /// together, and each editor's budget.
 #[derive(Clone)]
@@ -53,9 +66,261 @@ pub struct Pictures {
     quota_bytes: u64,
     burst: u32,
     every: Duration,
-    /// The bytes kept, read from the store the first time it is needed.
-    used: Arc<Mutex<Option<u64>>>,
+    /// The store's sweep, shared by every site using the store.
+    sweep: PictureSweep,
     budgets: Arc<Mutex<HashMap<u128, (f64, Instant)>>>,
+}
+
+/// The sweep of one picture store: it removes the pictures no entry of the
+/// sites using the store shows, once [`PICTURE_GRACE`] has passed since the
+/// store last had each put. Clones share it.
+#[derive(Clone)]
+pub struct PictureSweep {
+    inner: Arc<SweepInner>,
+}
+
+struct SweepInner {
+    store: Arc<dyn BlobStore>,
+    grace: Duration,
+    clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
+    /// The bytes kept, read from the store the first time it is needed and
+    /// again after a sweep removed some.
+    used: Mutex<Option<u64>>,
+    /// When this process last kept each picture: no sweep here takes one
+    /// within its grace, whatever the store says.
+    kept: Mutex<HashMap<BlobId, SystemTime>>,
+    /// The content of every site whose entries show these pictures.
+    contents: Mutex<Vec<Weak<Content>>>,
+    /// Whether the background sweep has started.
+    started: AtomicBool,
+}
+
+/// What a sweep did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// Pictures removed.
+    pub removed: usize,
+    /// Their bytes.
+    pub freed: u64,
+    /// Pictures an entry shows.
+    pub shown: usize,
+    /// Pictures no entry shows, added within their grace (or in a store
+    /// that can't say when).
+    pub waiting: usize,
+}
+
+impl Swept {
+    /// What the operator is told.
+    #[must_use]
+    pub fn words(&self) -> String {
+        format!(
+            "{} removed ({} KB), {} shown in entries, {} not shown and kept for now",
+            self.removed,
+            self.freed.div_ceil(1024),
+            self.shown,
+            self.waiting
+        )
+    }
+}
+
+/// The picture stores of a running site by realm, for the admin socket.
+pub type PictureSweeps = Arc<Mutex<Vec<(String, PictureSweep)>>>;
+
+impl PictureSweep {
+    /// The sweep of `store`.
+    #[must_use]
+    pub fn new(store: Arc<dyn BlobStore>) -> PictureSweep {
+        PictureSweep::with_clock(store, PICTURE_GRACE, Arc::new(SystemTime::now))
+    }
+
+    /// The same, with its own grace and clock (for tests).
+    #[must_use]
+    pub fn with_clock(
+        store: Arc<dyn BlobStore>,
+        grace: Duration,
+        clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
+    ) -> PictureSweep {
+        PictureSweep {
+            inner: Arc::new(SweepInner {
+                store,
+                grace,
+                clock,
+                used: Mutex::new(None),
+                kept: Mutex::new(HashMap::new()),
+                contents: Mutex::new(Vec::new()),
+                started: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// The store it sweeps.
+    #[must_use]
+    pub fn store(&self) -> Arc<dyn BlobStore> {
+        self.inner.store.clone()
+    }
+
+    /// Counts `content`'s entries in every sweep, and starts the background
+    /// sweep (once), which ends when no site using the store is left.
+    pub fn watch(&self, content: &Arc<Content>) {
+        lock(&self.inner.contents).push(Arc::downgrade(content));
+        if self.inner.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = Arc::downgrade(&self.inner);
+        let _ = std::thread::Builder::new()
+            .name("wasp-pictures".into())
+            .spawn(move || sweep_loop(&me));
+    }
+
+    /// Marks `id` as just kept: no sweep here takes it within its grace,
+    /// even one that has already listed it.
+    fn kept(&self, id: &BlobId) {
+        let now = (self.inner.clock)();
+        lock(&self.inner.kept).insert(*id, now);
+    }
+
+    /// Removes the pictures no entry shows that the store last had put
+    /// more than the grace ago, and this process has not kept within it.
+    ///
+    /// # Errors
+    ///
+    /// The store's, or that a site using the store is not there to say what
+    /// its entries show (nothing is removed then).
+    pub fn sweep(&self) -> Result<Swept, String> {
+        self.sweep_with(|| self.shown())
+    }
+
+    /// Every picture an entry of a site using the store names.
+    fn shown(&self) -> Result<HashSet<BlobId>, String> {
+        let contents = lock(&self.inner.contents).clone();
+        if contents.is_empty() {
+            return Err("no site shows these pictures yet".to_owned());
+        }
+        let mut ids = HashSet::new();
+        for content in contents {
+            let content = content
+                .upgrade()
+                .ok_or_else(|| "a site that shows these pictures has stopped".to_owned())?;
+            for entry in content.snapshot().all_any() {
+                shown_in(&entry, &mut ids);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// [`sweep`](Self::sweep), with what the entries show from `shown`,
+    /// read after the store is listed: a picture kept and saved in an entry
+    /// before that read is counted as shown, and one kept after it was not
+    /// listed, is marked kept, or has a new time in the store.
+    fn sweep_with(
+        &self,
+        shown: impl FnOnce() -> Result<HashSet<BlobId>, String>,
+    ) -> Result<Swept, String> {
+        let store = &self.inner.store;
+        let listed: HashSet<BlobId> = store
+            .list()
+            .map_err(|e| format!("listing the pictures: {e}"))?
+            .into_iter()
+            .collect();
+        let shown = shown()?;
+        let grace = self.inner.grace;
+        let mut out = Swept::default();
+        let mut failed = None;
+        {
+            // Held while removing, so a picture kept here meanwhile is either
+            // marked before it is looked at, or put again after it went.
+            let mut kept = lock(&self.inner.kept);
+            let now = (self.inner.clock)();
+            let age = |at: SystemTime| now.duration_since(at).unwrap_or(Duration::ZERO);
+            kept.retain(|_, at| age(*at) < grace);
+            for id in &listed {
+                if shown.contains(id) {
+                    out.shown += 1;
+                    continue;
+                }
+                if kept.contains_key(id) {
+                    out.waiting += 1;
+                    continue;
+                }
+                // The store's time, read just before removing: a picture put
+                // again on any server sharing the store stays.
+                match store.touched(id) {
+                    Ok(Some(at)) if age(at) >= grace => {}
+                    Ok(_) => {
+                        out.waiting += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        failed = Some(format!("reading a picture's time: {e}"));
+                        continue;
+                    }
+                }
+                let size = store.size(id).ok().flatten().unwrap_or(0);
+                match store.delete(id) {
+                    Ok(()) => {
+                        out.removed += 1;
+                        out.freed += size;
+                    }
+                    Err(e) => failed = Some(format!("removing a picture: {e}")),
+                }
+            }
+        }
+        if out.removed > 0 {
+            // Read again the next time a picture is kept.
+            *lock(&self.inner.used) = None;
+        }
+        match failed {
+            Some(why) => Err(why),
+            None => Ok(out),
+        }
+    }
+}
+
+/// The background sweep: once every [`SWEEP_EVERY`], until the store's
+/// sweep is gone or no site using it is left.
+fn sweep_loop(me: &Weak<SweepInner>) {
+    loop {
+        std::thread::park_timeout(SWEEP_EVERY);
+        let Some(inner) = me.upgrade() else {
+            return;
+        };
+        if lock(&inner.contents).iter().all(|c| c.strong_count() == 0) {
+            return;
+        }
+        if let Err(why) = (PictureSweep { inner }).sweep() {
+            crate::events::warn(format!("pictures: the sweep stopped: {why}"));
+        }
+    }
+}
+
+/// Adds the pictures `entry` names, in any of its text, to `ids`.
+fn shown_in(entry: &Entry, ids: &mut HashSet<BlobId>) {
+    let fields = entry.fields.iter().map(|f| f.value.as_str());
+    for text in [
+        entry.text.as_str(),
+        entry.body.as_str(),
+        entry.summary.as_str(),
+        entry.meta.og_image.as_str(),
+        entry.meta.canonical.as_str(),
+    ]
+    .into_iter()
+    .chain(fields)
+    {
+        named_in(text, ids);
+    }
+}
+
+/// Adds every `/media/<hash>` in `text` to `ids`.
+fn named_in(text: &str, ids: &mut HashSet<BlobId>) {
+    let mut rest = text;
+    while let Some(at) = rest.find(crate::content::PICTURES) {
+        rest = &rest[at + crate::content::PICTURES.len()..];
+        if let Some(hex) = rest.get(..64)
+            && let Ok(id) = hex.parse::<BlobId>()
+        {
+            ids.insert(id);
+        }
+    }
 }
 
 /// Why a picture was not kept.
@@ -102,14 +367,29 @@ impl Pictures {
     #[must_use]
     pub fn new(store: Arc<dyn BlobStore>, max_bytes: u64, quota_bytes: u64) -> Pictures {
         Pictures {
+            sweep: PictureSweep::new(store.clone()),
             store,
             max_bytes,
             quota_bytes,
             burst: PICTURE_BURST,
             every: PICTURE_EVERY,
-            used: Arc::new(Mutex::new(None)),
             budgets: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// The same, swept by `sweep` (made for the same store): every site
+    /// using one store shares its sweep, so a picture one site's entries
+    /// show is never taken for another's.
+    #[must_use]
+    pub fn sharing(mut self, sweep: &PictureSweep) -> Pictures {
+        self.sweep = sweep.clone();
+        self
+    }
+
+    /// The store's sweep.
+    #[must_use]
+    pub fn sweeper(&self) -> &PictureSweep {
+        &self.sweep
     }
 
     /// The same, with each editor's budget `burst` pictures, one back
@@ -153,14 +433,18 @@ impl Pictures {
             BlobError::Store(why) => Refused::Store(why),
         };
         let id = BlobId::of(&clean);
+        // Before the store is asked, so a sweep here under way doesn't take
+        // it; the store's own time keeps it from other servers' sweeps.
+        self.sweep.kept(&id);
         // The quota counts each kept set of bytes once.
-        let mut used = lock(&self.used);
+        let mut used = lock(&self.sweep.inner.used);
         let total = match *used {
             Some(n) => n,
             None => self.store.usage().map_err(store)?.bytes,
         };
         *used = Some(total);
-        if !self.store.exists(&id).map_err(store)? {
+        // The same bytes kept again are put again: their time is now.
+        if !self.store.touch(&id).map_err(store)? {
             if total.saturating_add(clean.len() as u64) > self.quota_bytes {
                 return Err(Refused::Quota(self.quota_bytes));
             }
@@ -677,6 +961,291 @@ mod tests {
             one.len() as u64 + 10,
         );
         assert!(matches!(again.keep(1, &jpeg(&[])), Err(Refused::Quota(_))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A site with a sweep of its own: a grace of 100 s, and a clock the
+    /// test moves (`ahead`, in seconds).
+    struct Site {
+        p: Pictures,
+        content: Arc<Content>,
+        ahead: Arc<std::sync::atomic::AtomicU64>,
+        dir: std::path::PathBuf,
+    }
+
+    const GRACE: u64 = 100;
+
+    fn swept_site(name: &str, quota: u64) -> Site {
+        let dir = std::env::temp_dir().join(format!("wasp-sweep-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store: Arc<dyn BlobStore> =
+            Arc::new(crate::blob::LocalBlobs::open(&dir).expect("store"));
+        let ahead = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (start, a) = (SystemTime::now(), ahead.clone());
+        let sweep = PictureSweep::with_clock(
+            store.clone(),
+            Duration::from_secs(GRACE),
+            Arc::new(move || start + Duration::from_secs(a.load(Ordering::SeqCst))),
+        );
+        let p = Pictures::new(store, 1 << 16, quota).sharing(&sweep);
+        let content = Arc::new(Content::new(crate::content::Manifest::new()));
+        sweep.watch(&content);
+        Site {
+            p,
+            content,
+            ahead,
+            dir,
+        }
+    }
+
+    impl Site {
+        fn at(&self, secs: u64) {
+            self.ahead.store(secs, Ordering::SeqCst);
+        }
+        fn sweep(&self) -> Swept {
+            self.p.sweeper().sweep().expect("swept")
+        }
+        fn post(&self, slug: &str, files: &[&str]) {
+            post_in(&self.content, slug, files);
+        }
+        fn there(&self, file: &str) -> bool {
+            let id: BlobId = file.split('.').next().expect("id").parse().expect("hash");
+            self.p.store.exists(&id).expect("store")
+        }
+    }
+
+    /// Saves a post in `content` showing `files`.
+    fn post_in(content: &Content, slug: &str, files: &[&str]) {
+        let body: Vec<String> = std::iter::once("Some text.".to_owned())
+            .chain(
+                files
+                    .iter()
+                    .map(|f| crate::content::picture_markup("A picture", f)),
+            )
+            .collect();
+        let body = body.join("\n\n");
+        content
+            .save(
+                &crate::content::Draft {
+                    kind: crate::content::Kind::Post,
+                    slug,
+                    title: "A post",
+                    summary: "",
+                    body: &body,
+                    date: "2026-12-04",
+                    meta: crate::content::Meta::default(),
+                    fields: Vec::new(),
+                    publish: crate::content::Publish::default(),
+                },
+                None,
+            )
+            .expect("saved");
+    }
+
+    /// A PNG of its own, told apart by `note`.
+    fn png_of(note: &str) -> Vec<u8> {
+        png(&[png_chunk(b"tEXt", note.as_bytes())])
+    }
+
+    #[test]
+    fn a_picture_no_entry_shows_goes_after_its_grace_and_a_shown_one_stays() {
+        let site = swept_site("grace", 1 << 20);
+        let shown = site.p.keep(1, &png_of("shown")).expect("kept");
+        let unsaved = site.p.keep(1, &png_of("unsaved")).expect("kept");
+        site.post("one", &[&shown]);
+        let first = site.sweep();
+        assert_eq!((first.shown, first.waiting, first.removed), (1, 1, 0));
+        // Just inside its grace: still there.
+        site.at(GRACE - 1);
+        assert_eq!(site.sweep().removed, 0);
+        assert!(site.there(&unsaved));
+        // Past it: gone, and the shown one stays.
+        site.at(GRACE + 1);
+        let swept = site.sweep();
+        assert_eq!((swept.removed, swept.shown, swept.waiting), (1, 1, 0));
+        assert!(swept.freed > 0);
+        assert!(!site.there(&unsaved));
+        assert!(site.there(&shown));
+        // A draft shows its pictures too.
+        let draft_pic = site.p.keep(1, &png_of("draft")).expect("kept");
+        site.content
+            .save(
+                &crate::content::Draft {
+                    kind: crate::content::Kind::Post,
+                    slug: "plan",
+                    title: "A plan",
+                    summary: "",
+                    body: &crate::content::picture_markup("", &draft_pic),
+                    date: "2026-12-04",
+                    meta: crate::content::Meta::default(),
+                    fields: Vec::new(),
+                    publish: crate::content::Publish {
+                        draft: true,
+                        ..crate::content::Publish::default()
+                    },
+                },
+                None,
+            )
+            .expect("draft");
+        site.at(10 * GRACE);
+        assert_eq!(site.sweep().removed, 0);
+        assert!(site.there(&draft_pic));
+        let _ = std::fs::remove_dir_all(&site.dir);
+    }
+
+    #[test]
+    fn a_picture_two_entries_show_stays_until_neither_does() {
+        let one = png_of("one");
+        let other = png_of("two");
+        assert_eq!(one.len(), other.len());
+        // Room for one of them.
+        let site = swept_site("shared", one.len() as u64 + 8);
+        let file = site.p.keep(1, &one).expect("kept");
+        assert_eq!(site.p.keep(2, &one).expect("again"), file, "one hash");
+        site.post("first", &[&file]);
+        site.post("second", &[&file]);
+        assert!(matches!(site.p.keep(1, &other), Err(Refused::Quota(_))));
+        site.content.remove("first").expect("removed");
+        site.at(GRACE + 1);
+        let swept = site.sweep();
+        assert_eq!((swept.removed, swept.shown), (0, 1), "the second shows it");
+        assert!(site.there(&file));
+        site.content.remove("second").expect("removed");
+        assert_eq!(site.sweep().removed, 1, "added longer ago than its grace");
+        assert!(!site.there(&file));
+        // Its bytes no longer count against the quota.
+        site.p.keep(1, &other).expect("room again");
+        let _ = std::fs::remove_dir_all(&site.dir);
+    }
+
+    #[test]
+    fn a_picture_kept_while_a_sweep_runs_is_never_taken() {
+        let site = swept_site("race", 1 << 20);
+        let old = png_of("old");
+        let old_file = site.p.keep(1, &old).expect("kept");
+        assert_eq!(site.sweep().waiting, 1);
+        site.at(5 * GRACE);
+        // The store is listed, and then, before the sweep decides, the same
+        // picture is added again and a new one too.
+        let mut new_file = String::new();
+        let swept = site
+            .p
+            .sweeper()
+            .sweep_with(|| {
+                assert_eq!(site.p.keep(1, &old).expect("again"), old_file);
+                new_file = site.p.keep(1, &png_of("new")).expect("kept");
+                site.p.sweeper().shown()
+            })
+            .expect("swept");
+        assert_eq!(swept.removed, 0, "{swept:?}");
+        assert!(site.there(&old_file) && site.there(&new_file));
+        // Saved within the grace: shown from then on.
+        site.post("late", &[&old_file, &new_file]);
+        site.at(20 * GRACE);
+        let swept = site.sweep();
+        assert_eq!((swept.removed, swept.shown), (0, 2));
+
+        // Pictures added from another thread while sweeps run: none goes.
+        let stop = Arc::new(AtomicBool::new(false));
+        let adder = {
+            let (p, stop) = (site.p.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut files = Vec::new();
+                for n in 0..200 {
+                    files.push(p.keep(n, &png_of(&format!("busy {n}"))).expect("kept"));
+                }
+                stop.store(true, Ordering::SeqCst);
+                files
+            })
+        };
+        let mut sweeps = 0;
+        while !stop.load(Ordering::SeqCst) || sweeps == 0 {
+            let swept = site.sweep();
+            assert_eq!(swept.removed, 0, "{swept:?}");
+            sweeps += 1;
+        }
+        let files = adder.join().expect("adder");
+        assert!(files.iter().all(|f| site.there(f)));
+        let _ = std::fs::remove_dir_all(&site.dir);
+    }
+
+    /// Sets the time the store last had `file` put to `ago` before now, as
+    /// if it was added then.
+    fn back_date(dir: &std::path::Path, file: &str, ago: Duration) {
+        let hex = file.split('.').next().expect("id");
+        let path = dir.join(&hex[..2]).join(&hex[2..4]).join(hex);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(SystemTime::now() - ago)
+            .expect("back-dated");
+    }
+
+    #[test]
+    fn a_picture_added_again_on_another_server_is_never_taken() {
+        let site = swept_site("two-servers", 1 << 20);
+        // Two pictures another server added long ago, that no entry shows.
+        let (gone, again) = (png_of("gone"), png_of("again"));
+        let mut files = Vec::new();
+        for bytes in [&gone, &again] {
+            let stored = site.p.store.put(&mut &bytes[..], 1 << 16).expect("put");
+            files.push(format!("{}.png", stored.id));
+            back_date(
+                &site.dir,
+                &files[files.len() - 1],
+                Duration::from_secs(10 * GRACE),
+            );
+        }
+        // That server adds one of them again, through its own handle on the
+        // same folder, with a sweep of its own: nothing here hears of it.
+        let other: Arc<dyn BlobStore> =
+            Arc::new(crate::blob::LocalBlobs::open(&site.dir).expect("store"));
+        let other = Pictures::new(other, 1 << 16, 1 << 20);
+        assert_eq!(other.keep(1, &again).expect("kept"), files[1]);
+        // A sweep here, as just after a restart, judges by the store's time.
+        let swept = site.sweep();
+        assert_eq!((swept.removed, swept.waiting), (1, 1), "{swept:?}");
+        assert!(!site.there(&files[0]));
+        assert!(site.there(&files[1]));
+        let _ = std::fs::remove_dir_all(&site.dir);
+    }
+
+    #[test]
+    fn sites_sharing_a_store_each_count_their_entries() {
+        let site = swept_site("two-sites", 1 << 20);
+        let other = Arc::new(Content::new(crate::content::Manifest::new()));
+        site.p.sweeper().watch(&other);
+        let theirs = site.p.keep(1, &png_of("theirs")).expect("kept");
+        post_in(&other, "elsewhere", &[&theirs]);
+        site.sweep();
+        site.at(5 * GRACE);
+        let swept = site.sweep();
+        assert_eq!((swept.removed, swept.shown), (0, 1));
+        // With a site gone, nothing is swept: its entries can't be read.
+        drop(other);
+        assert!(site.p.sweeper().sweep().is_err());
+        assert!(site.there(&theirs));
+        let _ = std::fs::remove_dir_all(&site.dir);
+    }
+
+    #[test]
+    fn pictures_are_found_wherever_an_entry_names_them() {
+        let hash = "ab".repeat(32);
+        let mut ids = HashSet::new();
+        named_in(&format!("![x](/media/{hash}.png)"), &mut ids);
+        named_in(
+            &format!("https://example.test/blog/media/{}.jpg", "cd".repeat(32)),
+            &mut ids,
+        );
+        named_in("/media/not-a-hash.png and /media/", &mut ids);
+        named_in(&format!("/media/{}", "AB".repeat(32)), &mut ids);
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&hash.parse().expect("hash")));
+        // A sweep with no site never removes anything.
+        let (p, dir) = pictures("no-site", 1 << 16, 1 << 20);
+        p.keep(1, &png(&[])).expect("kept");
+        assert!(p.sweeper().sweep().is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
