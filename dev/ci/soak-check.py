@@ -85,6 +85,24 @@ def main():
                 for key in ("rss_kb", "heap_total_kb", "heap_used_kb", "external_kb", "array_buffers_kb"):
                     a, b = median(h_early, key), median(h_late, key)
                     lines.append(f"| {key} | {a} KiB | {b} KiB | {b - a:+} |")
+        db = out / "db-memory.csv"
+        if db.exists():
+            held = list(csv.DictReader(open(db)))
+            d_early = [r for r in held if 600 <= int(r["seconds"]) <= 1800]
+            d_late = [r for r in held if int(r["seconds"]) >= end - 1800]
+            if d_early and d_late:
+                lines += [
+                    "",
+                    "What the database holds in memory (wasp's admin socket, counts unless named bytes):",
+                    "",
+                    "| | minutes 10-30 | last 30 minutes | change |",
+                    "|---|---|---|---|",
+                ]
+                for key in held[0]:
+                    if key == "seconds":
+                        continue
+                    a, b = median(d_early, key), median(d_late, key)
+                    lines.append(f"| {key} | {a} | {b} | {b - a:+} |")
 
     driver = (out / "driver.log").read_text(errors="replace")
     p99 = [int(m) for m in re.findall(r"p99 (\d+) us max", driver)]

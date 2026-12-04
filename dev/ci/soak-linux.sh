@@ -13,7 +13,8 @@
 # Only RssAnon growth fails the run. The shim also writes its JavaScript
 # heap every minute (shim-memory.csv, from shim-memory.js), and the largest
 # mappings of both processes are kept at minute 15 and at the end
-# (maps-*.txt).
+# (maps-*.txt). What the database holds in memory, by structure, comes
+# from wasp's admin socket every minute (db-memory.csv).
 #
 # Usage: dev/ci/soak-linux.sh <bundle folder> <soak driver binary> <seconds> <output folder>
 set -euo pipefail
@@ -119,6 +120,7 @@ sample() {
             "$(field "$PID" RssShmem)" \
             "$(ls "/proc/$PID/fd" 2>/dev/null | wc -l)" \
             "$(du -sk "$APP/data" 2>/dev/null | cut -f1)" >>"$OUT/samples.csv"
+        python3 "$here/db-memory.py" "$APP/run/admin.sock" "$((now - t0))" "$OUT/db-memory.csv" || true
         if [ -z "$taken" ] && [ "$((now - t0))" -ge 900 ]; then
             maps "$WASP_PID" "$OUT/maps-wasp-15min.txt"
             maps "$PID" "$OUT/maps-shim-15min.txt"
