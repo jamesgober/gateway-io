@@ -1,5 +1,6 @@
-//! Reactions: a small fixed set of emoji anyone who can read a message may
-//! put on it, one of each per account, and take off again.
+//! Reactions: any emoji anyone who can read a message may put on it, one
+//! of each per account, and take off again. A message holds at most
+//! [`KINDS_MAX`] different ones.
 //!
 //! | The client sends | The server answers |
 //! |---|---|
@@ -8,15 +9,15 @@
 //! Everyone who would hear a new message there gets `{"op":"reaction",
 //! "conversation":..,"number":n,"emoji":..,"account":..,"on":true,
 //! "count":n}`. A message carries `"reactions":[{"emoji":..,"count":n,
-//! "mine":true}]` (`mine` in history, for the reader's own). A reaction costs
-//! a send from the budgets; one that changes nothing costs nothing and
-//! tells no one.
+//! "mine":true}]` (`mine` in history, for the reader's own), in the order
+//! they were first given. A reaction costs a send from the budgets; one
+//! that changes nothing costs nothing and tells no one.
 
 use super::{
     Access, ChatConn, Obj, Value, cannot_write, error, hex, list, now_ms, room, unavailable,
 };
 
-/// The reactions there are, in the order they show.
+/// The reactions the page offers first, in the order it shows them.
 pub const REACTIONS: &[&str] = &[
     "\u{1F44D}",
     "\u{2764}\u{FE0F}",
@@ -29,57 +30,183 @@ pub const REACTIONS: &[&str] = &[
 /// The most accounts one reaction on one message holds.
 pub const REACTION_MAX: usize = 1000;
 
-/// Reactions as a store keeps them: `<index>:<hex>,<hex>;...`.
+/// The most different reactions one message holds.
+pub const KINDS_MAX: usize = 20;
+
+/// The longest reaction, in bytes: a family, or a flag with its tags.
+const EMOJI_BYTES: usize = 40;
+
+/// Whether `u` is a picture an emoji starts from (Unicode's pictographic
+/// blocks and the older symbols that show as emoji).
+fn pictographic(u: u32) -> bool {
+    matches!(
+        u,
+        0x00A9
+            | 0x00AE
+            | 0x203C
+            | 0x2049
+            | 0x2122
+            | 0x2139
+            | 0x2194..=0x2199
+            | 0x21A9..=0x21AA
+            | 0x231A..=0x231B
+            | 0x2328
+            | 0x23CF
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x24C2
+            | 0x25AA..=0x25AB
+            | 0x25B6
+            | 0x25C0
+            | 0x25FB..=0x25FE
+            | 0x2600..=0x27BF
+            | 0x2934..=0x2935
+            | 0x2B05..=0x2B07
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+            | 0x1F000..=0x1F3FA
+            | 0x1F400..=0x1FAFF
+    )
+}
+
+/// Whether `s` is one emoji: pictures joined by zero-width joiners, with
+/// the variation selector, skin tones and flag tags they take, a flag's
+/// two letters, or a keycap (`#`, `*` or a digit, then U+20E3). Never
+/// text, and never two emoji side by side.
 #[must_use]
-pub fn reactions_text(reactions: &[(u8, Vec<u128>)]) -> String {
+pub fn is_emoji(s: &str) -> bool {
+    if s.is_empty() || s.len() > EMOJI_BYTES {
+        return false;
+    }
+    let chars: Vec<char> = s.chars().collect();
+    // A keycap: its base, maybe the variation selector, then U+20E3.
+    if matches!(chars[0], '#' | '*' | '0'..='9') {
+        return matches!(chars[1..], ['\u{20E3}'] | ['\u{FE0F}', '\u{20E3}']);
+    }
+    let regional = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+    let mut pictures = 0;
+    let mut after_picture = false;
+    for (i, &c) in chars.iter().enumerate() {
+        let u = u32::from(c);
+        match u {
+            0x200D => {
+                if !after_picture || i + 1 == chars.len() {
+                    return false;
+                }
+                after_picture = false;
+            }
+            // Selectors, skin tones and tags follow a picture.
+            0xFE0F | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F => {
+                if i == 0 {
+                    return false;
+                }
+            }
+            _ if pictographic(u) => {
+                // One picture after another only across a joiner, or as a
+                // flag's pair of letters.
+                let pair = pictures == 1 && regional(c) && regional(chars[i - 1]);
+                if after_picture && !pair {
+                    return false;
+                }
+                pictures += 1;
+                after_picture = true;
+            }
+            _ => return false,
+        }
+    }
+    pictures > 0
+}
+
+/// Reactions as a store keeps them, `;` between them: one of [`REACTIONS`]
+/// as its place (`0:<hex>,<hex>`), which earlier builds read too, and any
+/// other as `e<its UTF-8 in hex>:<hex>,...`.
+#[must_use]
+pub fn reactions_text(reactions: &[(String, Vec<u128>)]) -> String {
     reactions
         .iter()
-        .map(|(i, who)| {
+        .map(|(emoji, who)| {
             let who: Vec<String> = who.iter().map(|a| hex(*a)).collect();
-            format!("{i}:{}", who.join(","))
+            let key = match REACTIONS.iter().position(|r| r == emoji) {
+                Some(i) => i.to_string(),
+                None => {
+                    let mut k = String::from("e");
+                    for b in emoji.bytes() {
+                        k.push_str(&format!("{b:02x}"));
+                    }
+                    k
+                }
+            };
+            format!("{key}:{}", who.join(","))
         })
         .collect::<Vec<_>>()
         .join(";")
 }
 
-/// Reactions as [`reactions_text`] wrote them; anything else is left out.
+/// One reaction's key as [`reactions_text`] wrote it.
+fn key_emoji(key: &str) -> Option<String> {
+    if let Some(h) = key.strip_prefix('e') {
+        if h.len() % 2 != 0 || h.len() > 2 * EMOJI_BYTES {
+            return None;
+        }
+        let bytes: Option<Vec<u8>> = (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(h.get(i..i + 2)?, 16).ok())
+            .collect();
+        let emoji = String::from_utf8(bytes?).ok()?;
+        return is_emoji(&emoji).then_some(emoji);
+    }
+    let i: usize = key.parse().ok()?;
+    REACTIONS.get(i).map(|e| (*e).to_owned())
+}
+
+/// Reactions as [`reactions_text`] wrote them, in their order; anything
+/// else is left out.
 #[must_use]
-pub fn reactions_from_text(text: &str) -> Vec<(u8, Vec<u128>)> {
-    let mut out: Vec<(u8, Vec<u128>)> = text
-        .split(';')
-        .filter_map(|part| {
-            let (i, who) = part.split_once(':')?;
-            let i: u8 = i.parse().ok()?;
-            if usize::from(i) >= REACTIONS.len() {
-                return None;
-            }
-            let mut who: Vec<u128> = who
-                .split(',')
-                .filter_map(|h| u128::from_str_radix(h, 16).ok())
-                .take(REACTION_MAX)
-                .collect();
-            who.sort_unstable();
-            who.dedup();
-            (!who.is_empty()).then_some((i, who))
-        })
-        .collect();
-    out.sort_by_key(|(i, _)| *i);
-    out.dedup_by_key(|(i, _)| *i);
+pub fn reactions_from_text(text: &str) -> Vec<(String, Vec<u128>)> {
+    let mut out: Vec<(String, Vec<u128>)> = Vec::new();
+    for part in text.split(';') {
+        if out.len() >= KINDS_MAX {
+            break;
+        }
+        let Some((key, who)) = part.split_once(':') else {
+            continue;
+        };
+        let Some(emoji) = key_emoji(key) else {
+            continue;
+        };
+        if out.iter().any(|(e, _)| *e == emoji) {
+            continue;
+        }
+        let mut who: Vec<u128> = who
+            .split(',')
+            .filter_map(|h| u128::from_str_radix(h, 16).ok())
+            .take(REACTION_MAX)
+            .collect();
+        who.sort_unstable();
+        who.dedup();
+        if !who.is_empty() {
+            out.push((emoji, who));
+        }
+    }
     out
 }
 
 /// Reactions as JSON: each emoji with its count, and `mine` when `reader`
 /// gave it.
-pub(super) fn json(reactions: &[(u8, Vec<u128>)], reader: Option<u128>) -> String {
-    list(reactions.iter().filter_map(|(i, who)| {
-        let emoji = REACTIONS.get(usize::from(*i))?;
+pub(super) fn json(reactions: &[(String, Vec<u128>)], reader: Option<u128>) -> String {
+    list(reactions.iter().map(|(emoji, who)| {
         let o = Obj::new()
             .str("emoji", emoji)
             .num("count", who.len() as u64);
-        Some(match reader {
+        match reader {
             Some(r) if who.binary_search(&r).is_ok() => o.raw("mine", "true").end(),
             _ => o.end(),
-        })
+        }
     }))
 }
 
@@ -89,13 +216,15 @@ impl ChatConn {
         let bad = || {
             error(
                 "chat.bad_reaction",
-                "`emoji` is one of the reactions, and `on` true or false.",
+                "`emoji` is one emoji, and `on` true or false.",
                 None,
             )
         };
-        let emoji = v.get("emoji").and_then(Value::as_str).ok_or_else(bad)?;
-        let index = REACTIONS.iter().position(|e| *e == emoji).ok_or_else(bad)?;
-        let index = u8::try_from(index).map_err(|_| bad())?;
+        let emoji = v
+            .get("emoji")
+            .and_then(Value::as_str)
+            .filter(|e| is_emoji(e))
+            .ok_or_else(bad)?;
         let on = v.get("on").and_then(Value::as_bool).ok_or_else(bad)?;
         let chat = &self.chat;
         let access = chat.access(&id, self.account, self.rank)?;
@@ -132,11 +261,18 @@ impl ChatConn {
             if m.deleted_by.is_some() {
                 return Err(super::edit::no_message());
             }
-            let at = m.reactions.iter().position(|(i, _)| *i == index);
+            let at = m.reactions.iter().position(|(e, _)| e == emoji);
             let has = at.is_some_and(|a| m.reactions[a].1.binary_search(&self.account).is_ok());
             // Nothing to change: nothing written, no one told.
             if has == on {
                 return Ok(answer);
+            }
+            if at.is_none() && m.reactions.len() >= KINDS_MAX {
+                return Err(error(
+                    "chat.reactions_full",
+                    "That message has as many different reactions as it can hold.",
+                    None,
+                ));
             }
             chat.charge(self.account, self.change_cost(&access, &id))
                 .map_err(room::slow_down)?;
@@ -156,11 +292,7 @@ impl ChatConn {
                     who.len()
                 }
                 (None, true) => {
-                    let p = m
-                        .reactions
-                        .binary_search_by_key(&index, |(i, _)| *i)
-                        .unwrap_or_else(|p| p);
-                    m.reactions.insert(p, (index, vec![self.account]));
+                    m.reactions.push((emoji.to_owned(), vec![self.account]));
                     1
                 }
                 (Some(a), false) => {
@@ -197,18 +329,112 @@ impl ChatConn {
 mod tests {
     use super::*;
 
+    fn r(emoji: &str, who: &[u128]) -> (String, Vec<u128>) {
+        (emoji.to_owned(), who.to_vec())
+    }
+
+    fn hex_of(s: &str) -> String {
+        s.bytes().map(|b| format!("{b:02x}")).collect()
+    }
+
     #[test]
-    fn reactions_keep_their_form_in_a_store() {
-        let r = vec![(0u8, vec![1u128, 2]), (5, vec![3])];
-        assert_eq!(reactions_from_text(&reactions_text(&r)), r);
+    fn reactions_keep_their_form_and_order_in_a_store() {
+        let fire = "\u{1F525}";
+        let given = vec![
+            r(fire, &[3]),
+            r(REACTIONS[0], &[1, 2]),
+            r(REACTIONS[5], &[3]),
+        ];
+        let text = reactions_text(&given);
+        // The first six as their place, which earlier builds read; any
+        // other as its bytes.
+        let keys: Vec<&str> = text
+            .split(';')
+            .filter_map(|p| p.split_once(':'))
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, ["ef09f94a5", "0", "5"]);
+        assert_eq!(reactions_from_text(&text), given);
         assert_eq!(reactions_from_text(""), Vec::new());
         // Anything not written by us is left out.
         assert_eq!(
-            reactions_from_text("9:01;x:02;1:zz;2:"),
-            Vec::<(u8, Vec<u128>)>::new()
+            reactions_from_text("9:01;x:02;1:zz;2:;e41:01;ef09f94a:01;e:01"),
+            Vec::<(String, Vec<u128>)>::new()
         );
-        let shown = json(&r, Some(2));
-        assert!(shown.contains("\"count\":2,\"mine\":true"), "{shown}");
-        assert!(!json(&r, Some(9)).contains("mine"));
+        // The same thumb both ways is one reaction.
+        assert_eq!(reactions_from_text("0:01;ef09f918d:02").len(), 1);
+        let many: Vec<String> = (0..30u32)
+            .map(|i| {
+                let e = char::from_u32(0x1F600 + i).expect("emoji").to_string();
+                format!("e{}:01", hex_of(&e))
+            })
+            .collect();
+        assert_eq!(reactions_from_text(&many.join(";")).len(), KINDS_MAX);
+        let shown = json(&given, Some(2));
+        assert!(shown.contains(r#""count":2,"mine":true"#), "{shown}");
+        assert!(
+            shown.starts_with(&format!(r#"[{{"emoji":"{fire}""#)),
+            "in the order given: {shown}"
+        );
+        assert!(!json(&given, Some(9)).contains("mine"));
+    }
+
+    #[test]
+    fn one_emoji_and_nothing_else() {
+        for ok in [
+            "\u{1F44D}",
+            "\u{1F44D}\u{1F3FD}",
+            "\u{2764}\u{FE0F}",
+            "\u{2764}",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+            "\u{1F1EF}\u{1F1F5}",
+            "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
+            "#\u{FE0F}\u{20E3}",
+            "7\u{20E3}",
+            "\u{00A9}\u{FE0F}",
+        ] {
+            assert!(is_emoji(ok), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "a",
+            "ok",
+            "7",
+            "77\u{20E3}",
+            "\u{1F44D}\u{1F44D}",
+            "\u{1F44D} ",
+            "\u{200D}\u{1F44D}",
+            "\u{1F44D}\u{200D}",
+            "\u{1F3FD}",
+            "\u{FE0F}",
+            "\u{1F1EF}\u{1F1F5}\u{1F1EF}",
+            "<b>",
+            "\u{1F44D}<",
+            "\u{202E}\u{1F44D}",
+        ] {
+            assert!(!is_emoji(bad), "{bad:?}");
+        }
+        // Too long to be one.
+        let long = "\u{1F468}\u{200D}".repeat(10) + "\u{1F468}";
+        assert!(!is_emoji(&long));
+    }
+
+    #[test]
+    fn every_emoji_the_picker_offers_is_taken() {
+        let picker = include_str!("../../../../themes/wchat/static/emoji.js");
+        let mut seen = 0;
+        for line in picker.lines().filter(|l| l.trim_start().starts_with('[')) {
+            for (at, _) in line.match_indices("', '") {
+                let rest = &line[at + 4..];
+                let emoji = &rest[..rest.find('\'').expect("end")];
+                assert!(is_emoji(emoji), "{emoji:?} in emoji.js");
+                seen += 1;
+            }
+        }
+        assert!(seen > 200, "read {seen}");
+        for e in REACTIONS {
+            assert!(is_emoji(e), "{e:?}");
+        }
     }
 }

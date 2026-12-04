@@ -62,7 +62,7 @@ use wasp_core::suite::config::Config;
 
 pub use group::{Group, GroupMember, GroupRole, GroupSettings, Invite};
 pub use polls::Poll;
-pub use reactions::{REACTIONS, reactions_from_text, reactions_text};
+pub use reactions::{KINDS_MAX, REACTIONS, is_emoji, reactions_from_text, reactions_text};
 pub use reports::Banned;
 pub use room::{Hold, Room, RoomAccess};
 pub use store::{ChatStore, ConvKind, Conversation, MemoryChat, Report, Status, Usage};
@@ -237,9 +237,9 @@ pub struct Message {
     /// Who deleted it, when it was: its author or a moderator. A deleted
     /// message keeps its place (and number) with no text.
     pub deleted_by: Option<u128>,
-    /// Its reactions: each one's place in [`REACTIONS`], with who gave it
-    /// (in order). Only reactions someone gave are there.
-    pub reactions: Vec<(u8, Vec<u128>)>,
+    /// Its reactions: each emoji with who gave it (in order), in the order
+    /// they were first given. Only reactions someone gave are there.
+    pub reactions: Vec<(String, Vec<u128>)>,
     /// The message it replies to, in a thread: that one's number.
     pub thread: Option<u64>,
     /// How many replies its thread holds; 0 for none.
@@ -4853,6 +4853,73 @@ mod tests {
             code(&eve.handle(&react_frame(&id, 1, up, true))),
             "chat.not_a_member"
         );
+    }
+
+    #[test]
+    fn any_emoji_reacts_up_to_the_most_kinds_a_message_holds() {
+        let chat = chat(ChatSettings {
+            burst: 100,
+            ..ChatSettings::default()
+        });
+        let ann = chat.connection(1, crate::site_nex::MEMBER);
+        let bob = chat.connection(2, crate::site_nex::MEMBER);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"news"}}]}}"#
+        ));
+        let emoji = |i: u32| char::from_u32(0x1F600 + i).expect("emoji").to_string();
+        // A family, joined: one emoji.
+        let family: String = [0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467]
+            .into_iter()
+            .filter_map(char::from_u32)
+            .collect();
+        assert_eq!(
+            op(&bob.handle(&react_frame(&id, 1, &family, true))),
+            "reacted"
+        );
+        for i in 1..u32::try_from(KINDS_MAX).expect("small") {
+            assert_eq!(
+                op(&ann.handle(&react_frame(&id, 1, &emoji(i), true))),
+                "reacted"
+            );
+        }
+        // One more kind is refused; one more of a kind already there is not.
+        assert_eq!(
+            code(&ann.handle(&react_frame(&id, 1, &emoji(40), true))),
+            "chat.reactions_full"
+        );
+        assert_eq!(
+            op(&ann.handle(&react_frame(&id, 1, &family, true))),
+            "reacted"
+        );
+        let page = bob.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        let r = field(&page, "messages")
+            .and_then(|m| m.as_arr().and_then(|a| a.first().cloned()))
+            .and_then(|m| m.get("reactions").cloned())
+            .expect("reactions");
+        let r = r.as_arr().expect("list");
+        assert_eq!(r.len(), KINDS_MAX, "{page}");
+        assert_eq!(
+            r[0].get("emoji").and_then(Value::as_str),
+            Some(family.as_str()),
+            "first given, first shown"
+        );
+        assert_eq!(r[0].get("count").and_then(Value::as_int), Some(2));
+        // Taking one off makes room again.
+        ann.handle(&react_frame(&id, 1, &emoji(1), false));
+        assert_eq!(
+            op(&ann.handle(&react_frame(&id, 1, &emoji(40), true))),
+            "reacted"
+        );
+        // Text, two emoji, or an emoji with text: refused.
+        let two = format!("{}{}", emoji(2), emoji(3));
+        for bad in ["ok", "a", two.as_str(), "<b>"] {
+            assert_eq!(
+                code(&ann.handle(&react_frame(&id, 1, bad, true))),
+                "chat.bad_reaction",
+                "{bad}"
+            );
+        }
     }
 
     #[test]

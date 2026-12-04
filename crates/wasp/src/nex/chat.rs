@@ -1960,7 +1960,7 @@ mod tests {
         let mut m = msg(id, 70, "edited");
         m.edited_ms = 9;
         m.deleted_by = Some(0xb0b);
-        m.reactions = vec![(2, vec![1, 2])];
+        m.reactions = vec![(crate::chat::REACTIONS[2].to_owned(), vec![1, 2])];
         m.thread = Some(3);
         m.replies = 4;
         m.reply_ms = 5;
@@ -2115,7 +2115,7 @@ mod tests {
             let mut m = msg(a, n, &format!("a{n}"));
             if n % 7 == 0 {
                 m.edited_ms = 3;
-                m.reactions = vec![(0, vec![9])];
+                m.reactions = vec![(crate::chat::REACTIONS[0].to_owned(), vec![9])];
             }
             if n == 20 {
                 m.deleted_by = Some(0xa11);

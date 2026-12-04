@@ -13,7 +13,7 @@ Private messages. Click a name in the Online list (on a phone, tap Chats at the 
 
 Mute and block. On someone's profile, Mute for me folds their messages in rooms away and stops their alerts, for you alone. They are not told and can still message you; click Muted. Show to read one. Block goes further: you no longer see what they write, and they cannot message you.
 
-Replies and reactions. Reply opens a thread under a message, so a side talk doesn't crowd the room. React puts a small emoji on a message; click it again to take it off.
+Replies and reactions. Reply opens a thread under a message, so a side talk doesn't crowd the room. React puts a small emoji on a message: one of the six it offers, or any other from **+**. Click it again to take it off.
 
 Saved messages and links. Save keeps a message on your own list, and Saved messages in the side panel opens it; click one to go back to it. Link copies a link to the message: anyone who can read it there opens it at that message.
 

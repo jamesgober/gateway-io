@@ -406,7 +406,7 @@
       li.querySelector('.text').after(row);
     }
     row.textContent = '';
-    have.sort(([a], [b]) => REACTIONS.indexOf(a) - REACTIONS.indexOf(b));
+    // In the order they were first given, as the server keeps them.
     for (const [emoji, r] of have) {
       const b = document.createElement('button');
       b.type = 'button';
@@ -450,17 +450,67 @@
     if (old) { old.remove(); return; }
     const pick = document.createElement('div');
     pick.className = 'pick';
-    for (const emoji of REACTIONS) {
+    pick.addEventListener('click', (e) => e.stopPropagation());
+    const choose = (emoji) => {
+      const mine = li.reacts && li.reacts.get(emoji);
+      react(li, emoji, !(mine && mine.mine));
+      pick.remove();
+    };
+    const offer = (emoji, into) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.textContent = emoji;
-      b.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const mine = li.reacts && li.reacts.get(emoji);
-        react(li, emoji, !(mine && mine.mine));
-        pick.remove();
+      b.addEventListener('click', () => choose(emoji));
+      into.appendChild(b);
+      return b;
+    };
+    for (const emoji of REACTIONS) offer(emoji, pick);
+    // Any other emoji: the message box's picker, its groups as tabs.
+    if (GROUPS.length) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'more';
+      more.textContent = '+';
+      more.title = 'More emoji';
+      more.setAttribute('aria-label', 'More emoji');
+      more.setAttribute('aria-expanded', 'false');
+      let all = null;
+      let group = 0;
+      const drawAll = () => {
+        all.textContent = '';
+        const tabs = document.createElement('div');
+        tabs.className = 'emoji-tabs';
+        tabs.role = 'tablist';
+        GROUPS.forEach(([name], i) => {
+          const t = document.createElement('button');
+          t.type = 'button';
+          t.role = 'tab';
+          t.textContent = name;
+          t.setAttribute('aria-selected', i === group ? 'true' : 'false');
+          t.addEventListener('click', () => { group = i; drawAll(); });
+          tabs.appendChild(t);
+        });
+        const grid = document.createElement('div');
+        grid.className = 'emoji-grid';
+        const seen = new Set();
+        for (const [code, e] of GROUPS[group][1]) {
+          if (seen.has(e)) continue;
+          seen.add(e);
+          const b = offer(e, grid);
+          b.title = ':' + code + ':';
+          b.setAttribute('aria-label', code.replace(/_/g, ' '));
+        }
+        all.append(tabs, grid);
+      };
+      more.addEventListener('click', () => {
+        if (all) { all.remove(); all = null; more.setAttribute('aria-expanded', 'false'); return; }
+        all = document.createElement('div');
+        all.className = 'pick-all';
+        drawAll();
+        pick.appendChild(all);
+        more.setAttribute('aria-expanded', 'true');
       });
-      pick.appendChild(b);
+      pick.appendChild(more);
     }
     acts.appendChild(pick);
   }

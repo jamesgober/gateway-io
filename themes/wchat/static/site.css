@@ -176,6 +176,14 @@ body.room { overflow: hidden; overscroll-behavior: none; }
 .acts button.del { color: var(--bad); }
 .acts .pick { display: flex; gap: 0.1rem; }
 .acts .pick button { font-size: 1.1rem; padding: 0 0.25rem; color: inherit; }
+.acts .pick { position: relative; }
+.acts .pick .more { color: var(--accent); font-weight: 600; }
+.pick-all {
+  position: absolute; right: 0; top: 100%; margin-top: 0.3rem; z-index: 5; width: min(20rem, 88vw);
+  padding: 0.4rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel, var(--bg));
+  box-shadow: 0 4px 16px rgb(0 0 0 / 15%);
+}
+.acts .pick-all .emoji-tabs button { font-size: 0.75rem; padding: 0.1rem 0.45rem; }
 .reacts { display: flex; flex-wrap: wrap; gap: 0.3rem; margin: 0.2rem 0 0.1rem; grid-column: 2 / -1; }
 .react {
   padding: 0.05rem 0.45rem; font-size: 0.8rem; border-radius: 999px; line-height: 1.5;
