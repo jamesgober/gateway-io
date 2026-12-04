@@ -286,6 +286,8 @@ To make an app, put its manifest head in `apps/<name>/app` (`name`, `version`, `
 deploy/app-bundle.sh ./wasp wchat maker.key dist
 ```
 
+A site runs the app it installed, not the theme in this repository, so a change to an app's folder or its theme reaches a site only as a new version. CI holds a pull request to that: `dev/ci/app-versions.sh` fails one that changes what an app carries without raising its `version`.
+
 Keep the key file to yourself: whoever holds it can make bundles every site that trusts it will install. App bundles are a cargo feature, `apps`. Their signatures are pure Rust, so the static musl build has them: `--no-default-features --features store-nex,mfa,apps`.
 
 ## Edit content
