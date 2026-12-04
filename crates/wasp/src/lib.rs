@@ -421,7 +421,8 @@ pub fn import(
 
 /// `wasp db upgrade [--stop]`: opens the nex-db database and closes it
 /// again, so what this build writes at its first open (nex-db 0.9.6 writes
-/// every published entity's listing rows) is done now, offline, rather than
+/// every published entity's listing rows, and 0.9.9 its unique values, its
+/// place under its parent and its schedules) is done now, offline, rather than
 /// in a start that a front end times. With `stop` (Unix), the wasp holding
 /// the database is asked to stop first. While it works, a wasp that starts
 /// waits for it (`nex.lock_wait`). Says what it did and how long it took.
