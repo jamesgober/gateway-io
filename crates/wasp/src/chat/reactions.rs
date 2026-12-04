@@ -7,8 +7,8 @@
 //! |---|---|
 //! | `{"op":"react","conversation":..,"number":n,"emoji":"👍","on":true}` | `{"op":"reacted","conversation":..,"number":n,"emoji":..,"on":true,"count":n}` |
 //!
-//! The answer goes to every connection of the account that reacted, so its
-//! other devices know which are theirs. The counts go to everyone who would
+//! The answer also goes to the other connections of the account that
+//! reacted, so its other devices know which are theirs. The counts go to everyone who would
 //! hear a new message there in batches, as a poll's do: `{"op":"reactions",
 //! "conversation":..,"number":n,"reactions":[{"emoji":..,"count":n}]}`, once
 //! however many reactions came in between. A message carries
@@ -391,7 +391,7 @@ impl ChatConn {
         let answer = answer(&emoji, count);
         // Its other devices learn it is theirs now; everyone else gets the
         // counts with the next batch.
-        chat.push(self.account, &answer);
+        chat.push_others(self.account, self.id, &answer);
         chat.reactions_changed(id, number);
         Ok(answer)
     }
