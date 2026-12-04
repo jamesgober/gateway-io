@@ -174,6 +174,160 @@ fn holder(dir: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// The process holding the database in `dir`, when one does: its lock file
+/// is locked now, and names the pid it was written by. A pid left in the
+/// file by a process that has ended is not a holder.
+#[must_use]
+pub fn holder_pid(dir: &Path) -> Option<u32> {
+    let file = std::fs::File::open(dir.join("LOCK")).ok()?;
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            None
+        }
+        Err(std::fs::TryLockError::WouldBlock) => std::fs::read_to_string(dir.join("LOCK"))
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok()),
+        Err(std::fs::TryLockError::Error(_)) => None,
+    }
+}
+
+/// The marker `wasp db upgrade` keeps in the database folder while it
+/// works: locked by it, and naming its pid.
+const UPGRADING: &str = "UPGRADING";
+
+/// The pid of the `wasp db upgrade` working on the database in `dir` now,
+/// when another process is. A marker left by one that ended is not locked,
+/// and is ignored.
+fn upgrading(dir: &Path) -> Option<u32> {
+    let path = dir.join(UPGRADING);
+    if held_here().contains(&path) {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    // Windows keeps a locked file from being read: then no pid to name.
+    let pid = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| t.trim().parse::<u32>().ok());
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            None
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Some(pid.unwrap_or(0)),
+        Err(std::fs::TryLockError::Error(_)) => None,
+    }
+}
+
+/// The markers this process holds: its own opens go ahead.
+fn held_here() -> std::sync::MutexGuard<'static, Vec<std::path::PathBuf>> {
+    static HELD: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+    HELD.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Held by `wasp db upgrade` while it works: a wasp that starts meanwhile
+/// waits for it (see [`NexDb::open_waiting`]) instead of opening the
+/// database first. Removed when dropped.
+#[derive(Debug)]
+pub struct Upgrading {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl Upgrading {
+    /// Puts the marker in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// When it can't be written, or another `wasp db upgrade` holds it.
+    pub fn begin(dir: &Path) -> Result<Upgrading, String> {
+        use std::io::Write as _;
+        let path = dir.join(UPGRADING);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "another `wasp db upgrade` is working on {}",
+                    dir.display()
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("{}: {e}", path.display()));
+            }
+        }
+        file.set_len(0)
+            .and_then(|()| write!(file, "{}", std::process::id()))
+            .and_then(|()| file.flush())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        held_here().push(path.clone());
+        Ok(Upgrading {
+            path,
+            file: Some(file),
+        })
+    }
+}
+
+impl Drop for Upgrading {
+    fn drop(&mut self) {
+        // Closed first: Windows removes no file that is open.
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+        held_here().retain(|p| *p != self.path);
+    }
+}
+
+/// Asks the wasp holding the database in `dir` to stop (SIGTERM, the clean
+/// stop) and waits at most `wait` for it to end. `None` when nothing holds
+/// it; the pid and how long it took to end otherwise. A holder that is not
+/// a wasp is left alone, and refused.
+///
+/// # Errors
+///
+/// When the holder is not a wasp, can't be signalled, or is still running
+/// after `wait`.
+#[cfg(unix)]
+pub fn stop_holder(dir: &Path, wait: Duration) -> Result<Option<(u32, Duration)>, String> {
+    let Some(pid) = holder_pid(dir) else {
+        return Ok(None);
+    };
+    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+    let name = std::fs::read_to_string(proc.join("comm")).unwrap_or_default();
+    if name.trim() != "wasp" {
+        return Err(format!(
+            "{} is held by pid {pid}, which is `{}`, not a wasp: not stopping it",
+            dir.display(),
+            name.trim()
+        ));
+    }
+    let started = std::time::Instant::now();
+    let sent = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("kill: {e}"))?;
+    if !sent.success() {
+        return Err(format!("could not signal wasp (pid {pid})"));
+    }
+    while holder_pid(dir) == Some(pid) {
+        if started.elapsed() >= wait {
+            return Err(format!(
+                "wasp (pid {pid}) still holds {} after {} s",
+                dir.display(),
+                wait.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(Some((pid, started.elapsed())))
+}
+
 /// Makes `dir` (and any missing parent) and keeps it to its owner: on Unix,
 /// mode 0700, tightened when it is open to the group or others.
 fn private_folder(dir: &Path) -> std::io::Result<()> {
@@ -316,6 +470,27 @@ impl NexDb {
         let until = std::time::Instant::now() + wait;
         let mut warned = false;
         let db = loop {
+            // `wasp db upgrade` has it, between stopping the old wasp and
+            // letting go: wait for it as for a lock.
+            if let Some(by) = upgrading(dir) {
+                if std::time::Instant::now() < until {
+                    if !warned {
+                        warned = true;
+                        crate::events::warn(format!(
+                            "{} is being upgraded by `wasp db upgrade` (pid {by}); waiting up to {} s for it to finish",
+                            dir.display(),
+                            wait.as_secs()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                return Err(StoreError::unavailable(format!(
+                    "the database {} is still being upgraded by `wasp db upgrade` (pid {by}) after {} s",
+                    dir.display(),
+                    wait.as_secs()
+                )));
+            }
             match nex_db::Database::builder(dir)
                 .observer(crate::events::StoreEvents)
                 .open()
@@ -1445,6 +1620,41 @@ impl NexAuth {
 #[cfg(test)]
 mod tests {
     use super::bearer;
+    use super::{NexDb, Upgrading, upgrading};
+    use std::time::Duration;
+
+    #[test]
+    fn a_start_waits_while_the_database_is_upgraded() {
+        let db = NexDb::open_temporary().expect("open");
+        let dir = db.temporary.as_ref().expect("temporary").0.clone();
+        // The folder outlives this handle while the test holds `keep`.
+        let keep = db.temporary.clone();
+        db.close(Duration::from_secs(5)).expect("close");
+        let marker = Upgrading::begin(&dir).expect("marker");
+        // This process wrote it: its own opens go ahead.
+        assert_eq!(upgrading(&dir), None);
+        assert!(
+            Upgrading::begin(&dir).is_err(),
+            "a second upgrader is refused"
+        );
+        drop(marker);
+        assert!(!dir.join("UPGRADING").exists());
+        // Another process's marker, still locked: a start waits for it and
+        // gives up after its wait.
+        std::fs::write(dir.join("UPGRADING"), "1").expect("write");
+        let other = std::fs::File::open(dir.join("UPGRADING")).expect("open");
+        other.lock().expect("lock");
+        let err = NexDb::open_waiting(&dir, Duration::from_millis(300)).expect_err("waits");
+        assert!(err.to_string().contains("being upgraded"), "{err}");
+        // It ended: the marker it left is ignored.
+        drop(other);
+        assert_eq!(upgrading(&dir), None);
+        NexDb::open_waiting(&dir, Duration::ZERO)
+            .expect("open after the upgrade")
+            .close(Duration::from_secs(5))
+            .expect("close");
+        drop(keep);
+    }
 
     #[test]
     fn a_bearer_field_gives_its_key_and_other_schemes_nothing() {

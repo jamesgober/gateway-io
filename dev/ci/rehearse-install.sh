@@ -167,6 +167,7 @@ case "$1" in
   is-active) pgrep -u wasp -x wasp >/dev/null;;
   enable) touch "$S/enabled"; [ "$2" = --now ] && start;;
   disable) rm -f "$S/enabled"; [ "$2" = --now ] && stop;;
+  stop) stop;;
   restart) stop; start;;
   *) exit 1;;
 esac
@@ -200,6 +201,7 @@ cp "$TARBALL" "$TARBALL.sha256" "$T/"
 ( cd "$T" && WASP_INSTALL_ROOT="$R" PATH="$S:$PATH" "$R/opt/wasp/wasp" upgrade "$T/$(basename "$TARBALL")" --dir "$R/opt/wasp" ); want 0 $?
 check "previous kept, root's" '[ "$(stat -c %U "$R/opt/wasp/previous/wasp")" = root ]'
 check "audit: upgraded" 'grep -q "\"action\":\"wasp_upgraded\"" "$R/var/lib/wasp/audit.log"'
+check "database upgraded before the restart" 'grep -q "database: opened the database in" "$R/opt/wasp/install.log" && grep -q "^systemctl stop wasp" "$S/calls.log"'
 check "serving after upgrade" '[ "$(curl -s -o /dev/null -w "%{http_code}" -H "Host: a.test" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" http://127.0.0.1:$PORT/ready)" = 200 ]'
 echo "== systemd: as root, the site refuses"
 ( cd "$R/opt/wasp" && WASP_CONFIG="$R/etc/wasp/wasp.conf" ./wasp 2>&1 | tail -1 )

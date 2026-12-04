@@ -405,6 +405,55 @@ pub fn import(
     Ok(report)
 }
 
+/// `wasp db upgrade [--stop]`: opens the nex-db database and closes it
+/// again, so what this build writes at its first open (nex-db 0.9.6 writes
+/// every published entity's listing rows) is done now, offline, rather than
+/// in a start that a front end times. With `stop` (Unix), the wasp holding
+/// the database is asked to stop first. While it works, a wasp that starts
+/// waits for it (`nex.lock_wait`). Says what it did and how long it took.
+///
+/// # Errors
+///
+/// When the database can't be opened, or the wasp holding it won't stop.
+#[cfg(feature = "store-nex")]
+pub fn upgrade_database(
+    config: &Config,
+    data_dir: &std::path::Path,
+    stop: bool,
+) -> Result<String, String> {
+    let path: Option<std::path::PathBuf> = config.get("nex.path").map_err(|e| e.to_string())?;
+    let dir = path.unwrap_or_else(|| data_dir.join("nex"));
+    let wait: std::time::Duration = config
+        .get_or("nex.lock_wait", nex::LOCK_WAIT)
+        .map_err(|e| e.to_string())?;
+    if !dir.join("LOCK").is_file() {
+        return Err(format!("no nex-db database in {}", dir.display()));
+    }
+    let marker = nex::Upgrading::begin(&dir)?;
+    let mut said = Vec::new();
+    #[cfg(unix)]
+    if stop && let Some((pid, took)) = nex::stop_holder(&dir, wait)? {
+        said.push(format!(
+            "stopped the running wasp (pid {pid}) in {:.1} s",
+            took.as_secs_f64()
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = stop;
+    let started = std::time::Instant::now();
+    let db = nex::NexDb::open_waiting(&dir, wait).map_err(|e| e.to_string())?;
+    let opened = started.elapsed();
+    db.close(std::time::Duration::from_secs(5))
+        .map_err(|n| format!("{n} handles to the database were still held"))?;
+    drop(marker);
+    said.push(format!(
+        "opened the database in {:.1} s and closed it in {:.1} s",
+        opened.as_secs_f64(),
+        (started.elapsed() - opened).as_secs_f64()
+    ));
+    Ok(said.join("; "))
+}
+
 /// `wasp password <account> [realm]`: sets an account's password in the
 /// nex-db database, for someone who has lost it. A running site does it
 /// through its admin socket (`admin_socket`, on Unix); this is the way for a
