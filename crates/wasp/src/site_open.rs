@@ -25,6 +25,7 @@ use web_net::post;
 
 use crate::site_account::{Accounts, CookieKeys, open, seal, store};
 use crate::site_nex::{NexCx, NexRoute};
+use crate::theme::Form;
 
 /// The token's AAD, before the realm's name.
 const OPEN_AAD: &[u8] = b"wasp open admin v1 ";
@@ -33,7 +34,8 @@ const OPEN_MS: u64 = 60_000;
 /// How far ahead of this clock a token's time may be (a clock stepped back).
 const SKEW_MS: u64 = 1_000;
 /// What a browser with a dead token is told.
-const DEAD: &str = "That link has expired or was already used. Sign in here, or open the admin again from your hosting panel.";
+const DEAD: &str =
+    "That link has expired or was already used. Open the admin again from your hosting panel.";
 
 /// When this process's sites were built (Unix milliseconds): a token made
 /// before it is refused.
@@ -96,6 +98,18 @@ fn read(
         .then_some((user, nonce))
 }
 
+/// A token that doesn't work: a 410 with a line saying so, and an audit
+/// line.
+fn dead(acc: &Accounts, cx: &mut NexCx<'_>, realm: &str, from: &str) -> web_net::Result {
+    crate::events::audit(realm, from, "admin_open_refused", "-");
+    cx.status(410);
+    let form = Form {
+        error: DEAD.to_owned(),
+        ..Form::default()
+    };
+    cx.render(&acc.pages.page("Open admin", None, "", Some(form)))
+}
+
 /// `POST /admin/open`.
 pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     let since = *STARTED.get_or_init(now_ms);
@@ -111,15 +125,11 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         let user = match found {
             Some((user, nonce)) if s.spent.spend(nonce) => user,
             _ => {
-                crate::events::audit(&realm, &from, "admin_open_refused", "-");
-                cx.status(410);
-                return (s.show)(cx, DEAD, "");
+                return dead(&s, cx, &realm, &from);
             }
         };
         if !s.auth.is_boot(user).map_err(store)? || !s.auth.may_sign_in(user).map_err(store)? {
-            crate::events::audit(&realm, &from, "admin_open_refused", "-");
-            cx.status(410);
-            return (s.show)(cx, DEAD, "");
+            return dead(&s, cx, &realm, &from);
         }
         s.finish(cx, user, false)?;
         crate::events::audit(&realm, &from, "admin_opened", &s.who(user));
@@ -127,7 +137,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     })
     .public()
     .csrf_exempt("the one-time token from the hosting panel is the credential")
-    .template("sign-in")
+    .template("reset")
     .name("admin-open");
     vec![open]
 }

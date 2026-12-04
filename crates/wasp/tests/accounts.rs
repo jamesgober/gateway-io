@@ -1776,5 +1776,6 @@ fn the_hosting_panel_opens_the_admin_with_a_one_time_token() {
             "{}",
             again.body
         );
+        assert!(!again.body.contains("<form"), "{}", again.body);
     }
 }
