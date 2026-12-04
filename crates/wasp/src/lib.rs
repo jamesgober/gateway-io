@@ -876,6 +876,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "name",
             "per_page",
             "picture_max_kb",
+            "picture_quota_mb",
             "service",
             "theme",
             "theme_poll",
@@ -1569,7 +1570,11 @@ fn wire_with(
                             blob_stores.push((dir, store.clone()));
                         }
                         picture_max = picture_max.max(s.picture_max_bytes);
-                        Some(site_media::Pictures::new(store, s.picture_max_bytes))
+                        Some(site_media::Pictures::new(
+                            store,
+                            s.picture_max_bytes,
+                            s.picture_quota_bytes,
+                        ))
                     }
                     _ => None,
                 };

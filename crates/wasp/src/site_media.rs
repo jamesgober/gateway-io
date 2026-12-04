@@ -16,8 +16,10 @@
 //! may be shown by several entries, and an address once published keeps
 //! working.
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use web_net::{Body, get};
 
@@ -33,11 +35,27 @@ pub fn save_body_max(max: u64) -> u64 {
     2 * max + 2 * 1024 * 1024
 }
 
-/// The site's picture store and its largest picture.
+/// Pictures one editor may add at once after a quiet spell.
+pub const PICTURE_BURST: u32 = 20;
+
+/// How often an editor's budget gains a picture back.
+pub const PICTURE_EVERY: Duration = Duration::from_secs(3);
+
+/// The budgets kept at most; past it the full ones are let go.
+const BUDGETS: usize = 4096;
+
+/// The site's picture store: its largest picture, all its pictures' bytes
+/// together, and each editor's budget.
 #[derive(Clone)]
 pub struct Pictures {
     store: Arc<dyn BlobStore>,
     max_bytes: u64,
+    quota_bytes: u64,
+    burst: u32,
+    every: Duration,
+    /// The bytes kept, read from the store the first time it is needed.
+    used: Arc<Mutex<Option<u64>>>,
+    budgets: Arc<Mutex<HashMap<u128, (f64, Instant)>>>,
 }
 
 /// Why a picture was not kept.
@@ -45,8 +63,12 @@ pub struct Pictures {
 pub enum Refused {
     /// Empty, or bigger than the site takes.
     Size(u64),
-    /// Not a PNG, JPEG, WebP or GIF.
+    /// Not a PNG, JPEG, WebP or GIF, or one whose parts don't add up.
     Type,
+    /// The site's pictures would pass its quota, in bytes.
+    Quota(u64),
+    /// The editor sent too many at once: how long to wait, in ms.
+    SlowDown(u64),
     /// The store failed.
     Store(String),
 }
@@ -61,16 +83,42 @@ impl Refused {
                 max / 1024
             ),
             Refused::Type => "That isn't a picture the site takes: PNG, JPEG, WebP or GIF.".into(),
+            Refused::Quota(quota) => format!(
+                "The site's pictures are at their limit of {} MB. An administrator can raise it.",
+                quota / (1024 * 1024)
+            ),
+            Refused::SlowDown(ms) => format!(
+                "Too many pictures at once. Try again in {} seconds.",
+                ms.div_ceil(1000).max(1)
+            ),
             Refused::Store(_) => "The picture could not be kept. Try again in a moment.".into(),
         }
     }
 }
 
 impl Pictures {
-    /// Pictures kept in `store`, each at most `max_bytes`.
+    /// Pictures kept in `store`, each at most `max_bytes`, all of them at
+    /// most `quota_bytes`.
     #[must_use]
-    pub fn new(store: Arc<dyn BlobStore>, max_bytes: u64) -> Pictures {
-        Pictures { store, max_bytes }
+    pub fn new(store: Arc<dyn BlobStore>, max_bytes: u64, quota_bytes: u64) -> Pictures {
+        Pictures {
+            store,
+            max_bytes,
+            quota_bytes,
+            burst: PICTURE_BURST,
+            every: PICTURE_EVERY,
+            used: Arc::new(Mutex::new(None)),
+            budgets: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// The same, with each editor's budget `burst` pictures, one back
+    /// every `every` (for tests).
+    #[must_use]
+    pub fn with_budget(mut self, burst: u32, every: Duration) -> Pictures {
+        self.burst = burst.max(1);
+        self.every = every;
+        self
     }
 
     /// The largest picture, in bytes.
@@ -79,25 +127,259 @@ impl Pictures {
         self.max_bytes
     }
 
-    /// Keeps `bytes` as a picture: its file name under `/media/`.
+    /// Keeps `bytes`, sent by `account`, as a picture: its file name under
+    /// `/media/`. A JPEG loses its camera details (EXIF, with where it was
+    /// taken, and other APP1 and APP13 segments), a PNG its `eXIf` chunk
+    /// and anything after its end, a WebP its `EXIF` and `XMP ` chunks; a
+    /// JPEG keeps which way up it goes.
     ///
     /// # Errors
     ///
-    /// Why it was refused.
-    pub fn keep(&self, bytes: &[u8]) -> Result<String, Refused> {
+    /// Why it was refused. A refused picture spends nothing.
+    pub fn keep(&self, account: u128, bytes: &[u8]) -> Result<String, Refused> {
         if bytes.is_empty() || bytes.len() as u64 > self.max_bytes {
             return Err(Refused::Size(self.max_bytes));
         }
         let ext = picture_kind(bytes).ok_or(Refused::Type)?.1;
-        let stored = self
-            .store
-            .put(&mut &bytes[..], self.max_bytes)
-            .map_err(|e| match e {
-                BlobError::TooBig => Refused::Size(self.max_bytes),
-                BlobError::Store(why) => Refused::Store(why),
-            })?;
-        Ok(format!("{}.{ext}", stored.id))
+        let clean = match ext {
+            "jpg" => strip_jpeg(bytes).ok_or(Refused::Type)?,
+            "png" => strip_png(bytes).ok_or(Refused::Type)?,
+            "webp" => strip_webp(bytes).ok_or(Refused::Type)?,
+            _ => bytes.to_vec(),
+        };
+        self.charge(account)?;
+        let store = |e| match e {
+            BlobError::TooBig => Refused::Size(self.max_bytes),
+            BlobError::Store(why) => Refused::Store(why),
+        };
+        let id = BlobId::of(&clean);
+        // The quota counts each kept set of bytes once.
+        let mut used = lock(&self.used);
+        let total = match *used {
+            Some(n) => n,
+            None => self.store.usage().map_err(store)?.bytes,
+        };
+        *used = Some(total);
+        if !self.store.exists(&id).map_err(store)? {
+            if total.saturating_add(clean.len() as u64) > self.quota_bytes {
+                return Err(Refused::Quota(self.quota_bytes));
+            }
+            let stored = self
+                .store
+                .put(&mut &clean[..], self.max_bytes)
+                .map_err(store)?;
+            *used = Some(total.saturating_add(stored.size));
+        }
+        Ok(format!("{id}.{ext}"))
     }
+
+    /// Takes one picture from `account`'s budget, or says how long to wait.
+    fn charge(&self, account: u128) -> Result<(), Refused> {
+        let now = Instant::now();
+        let burst = f64::from(self.burst);
+        let per = self.every.as_secs_f64().max(f64::MIN_POSITIVE);
+        let mut budgets = lock(&self.budgets);
+        if budgets.len() >= BUDGETS && !budgets.contains_key(&account) {
+            budgets.retain(|_, (tokens, at)| {
+                *tokens + now.duration_since(*at).as_secs_f64() / per < burst
+            });
+        }
+        let (tokens, at) = budgets.entry(account).or_insert((burst, now));
+        *tokens = (*tokens + now.duration_since(*at).as_secs_f64() / per).min(burst);
+        *at = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            Ok(())
+        } else {
+            let wait = (1.0 - *tokens) * per * 1000.0;
+            Err(Refused::SlowDown((wait.ceil() as u64).max(1)))
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A JPEG without its APP1 (EXIF and XMP) and APP13 (IPTC) segments, and
+/// with a small EXIF of its own when the old one turned the picture: read
+/// segment by segment up to the scan, which is kept as it is. `None` when
+/// the segments don't add up.
+fn strip_jpeg(b: &[u8]) -> Option<Vec<u8>> {
+    if b.len() < 4 || b[0] != 0xFF || b[1] != 0xD8 {
+        return None;
+    }
+    let mut kept = Vec::with_capacity(b.len());
+    let mut turn = None;
+    let mut i = 2;
+    loop {
+        if i >= b.len() || b[i] != 0xFF {
+            return None;
+        }
+        // Fill bytes before a marker.
+        let mut m = i + 1;
+        while m < b.len() && b[m] == 0xFF {
+            m += 1;
+        }
+        let marker = *b.get(m)?;
+        match marker {
+            0xD9 => {
+                kept.extend_from_slice(&[0xFF, 0xD9]);
+                break;
+            }
+            0x01 | 0xD0..=0xD7 => {
+                kept.extend_from_slice(&[0xFF, marker]);
+                i = m + 1;
+                continue;
+            }
+            _ => {}
+        }
+        let len = usize::from(u16::from_be_bytes([*b.get(m + 1)?, *b.get(m + 2)?]));
+        let end = (m + 1).checked_add(len)?;
+        if len < 2 || end > b.len() {
+            return None;
+        }
+        if marker == 0xDA {
+            // The scan and whatever follows, as they are.
+            kept.push(0xFF);
+            kept.extend_from_slice(&b[m..]);
+            break;
+        }
+        let segment = &b[m + 3..end];
+        if marker == 0xE1 {
+            turn = turn.or_else(|| orientation(segment));
+        } else if marker != 0xED {
+            kept.extend_from_slice(&[0xFF, marker]);
+            kept.extend_from_slice(&b[m + 1..end]);
+        }
+        i = end;
+    }
+    let mut out = Vec::with_capacity(kept.len() + 40);
+    out.extend_from_slice(&[0xFF, 0xD8]);
+    if let Some(o) = turn {
+        out.extend_from_slice(&exif_turned(o));
+    }
+    out.extend_from_slice(&kept);
+    Some(out)
+}
+
+/// The EXIF orientation (2 to 8) in an APP1 segment's data, when it turns
+/// the picture.
+fn orientation(app1: &[u8]) -> Option<u16> {
+    let tiff = app1.strip_prefix(&[b'E', b'x', b'i', b'f', 0, 0])?;
+    let big = match tiff.get(..2)? {
+        b"MM" => true,
+        b"II" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| -> Option<u16> {
+        let two = [*tiff.get(at)?, *tiff.get(at + 1)?];
+        Some(if big {
+            u16::from_be_bytes(two)
+        } else {
+            u16::from_le_bytes(two)
+        })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let four = [
+            *tiff.get(at)?,
+            *tiff.get(at + 1)?,
+            *tiff.get(at + 2)?,
+            *tiff.get(at + 3)?,
+        ];
+        Some(if big {
+            u32::from_be_bytes(four)
+        } else {
+            u32::from_le_bytes(four)
+        })
+    };
+    let ifd = usize::try_from(u32_at(4)?).ok()?;
+    let count = usize::from(u16_at(ifd)?).min(512);
+    (0..count).find_map(|n| {
+        let e = ifd + 2 + n * 12;
+        (u16_at(e)? == 0x0112 && u16_at(e + 2)? == 3)
+            .then(|| u16_at(e + 8))
+            .flatten()
+            .filter(|o| (2..=8).contains(o))
+    })
+}
+
+/// An APP1 segment holding only an orientation.
+fn exif_turned(o: u16) -> Vec<u8> {
+    let mut s = vec![
+        0xFF, 0xE1, 0, 34, b'E', b'x', b'i', b'f', 0, 0, b'M', b'M', 0, 42, 0, 0, 0, 8,
+    ];
+    s.extend_from_slice(&[0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1]);
+    s.extend_from_slice(&o.to_be_bytes());
+    s.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    s
+}
+
+/// A WebP without its `EXIF` and `XMP ` chunks, its size and its `VP8X`
+/// flags made to match; `None` when the chunks don't add up.
+fn strip_webp(b: &[u8]) -> Option<Vec<u8>> {
+    if b.get(..4)? != b"RIFF" || b.get(8..12)? != b"WEBP" {
+        return None;
+    }
+    let total = usize::try_from(u32::from_le_bytes(b.get(4..8)?.try_into().ok()?)).ok()?;
+    let body = b.get(12..total.checked_add(8)?)?;
+    let mut out = b"RIFF\0\0\0\0WEBP".to_vec();
+    let mut image = false;
+    let mut i = 0;
+    while i < body.len() {
+        let len =
+            usize::try_from(u32::from_le_bytes(body.get(i + 4..i + 8)?.try_into().ok()?)).ok()?;
+        let end = i.checked_add(8)?.checked_add(len)?.checked_add(len % 2)?;
+        let chunk = body.get(i..end.min(body.len()))?;
+        if chunk.len() < 8 + len {
+            return None;
+        }
+        image |= matches!(&chunk[..4], b"VP8 " | b"VP8L" | b"VP8X");
+        match &chunk[..4] {
+            b"EXIF" | b"XMP " => {}
+            b"VP8X" if len >= 1 => {
+                let at = out.len();
+                out.extend_from_slice(chunk);
+                // No metadata flags (EXIF 0x08, XMP 0x04) for chunks gone.
+                out[at + 8] &= !0x0C;
+            }
+            _ => out.extend_from_slice(chunk),
+        }
+        i = end;
+    }
+    // An image is still there.
+    if !image {
+        return None;
+    }
+    let size = u32::try_from(out.len() - 8).ok()?;
+    out[4..8].copy_from_slice(&size.to_le_bytes());
+    Some(out)
+}
+
+/// A PNG without its `eXIf` chunk, chunk by chunk; `None` when the chunks
+/// don't add up.
+fn strip_png(b: &[u8]) -> Option<Vec<u8>> {
+    let mut out = b.get(..8)?.to_vec();
+    if b.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    let mut i = 8;
+    let mut ended = false;
+    while i < b.len() {
+        let len = usize::try_from(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?)).ok()?;
+        let end = i.checked_add(12)?.checked_add(len)?;
+        let chunk = b.get(i..end)?;
+        let kind = &chunk[4..8];
+        if kind != b"eXIf" {
+            out.extend_from_slice(chunk);
+        }
+        i = end;
+        if kind == b"IEND" {
+            ended = true;
+            break;
+        }
+    }
+    ended.then_some(out)
 }
 
 /// The media type and file extension of a picture the site keeps, from its
@@ -172,44 +454,229 @@ pub(crate) fn routes(pictures: &Pictures) -> Vec<NexRoute> {
 mod tests {
     use super::*;
 
-    fn pictures(name: &str, max: u64) -> (Pictures, std::path::PathBuf) {
+    fn pictures(name: &str, max: u64, quota: u64) -> (Pictures, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("wasp-pictures-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = crate::blob::LocalBlobs::open(&dir).expect("store");
-        (Pictures::new(Arc::new(store), max), dir)
+        (Pictures::new(Arc::new(store), max, quota), dir)
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut c = u32::try_from(data.len())
+            .expect("len")
+            .to_be_bytes()
+            .to_vec();
+        c.extend_from_slice(kind);
+        c.extend_from_slice(data);
+        c.extend_from_slice(&[0, 0, 0, 0]);
+        c
+    }
+
+    /// A PNG with `extra` chunks between its header and its end.
+    fn png(extra: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10];
+        b.extend(png_chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
+        for c in extra {
+            b.extend_from_slice(c);
+        }
+        b.extend(png_chunk(b"IDAT", b"pixels"));
+        b.extend(png_chunk(b"IEND", b""));
+        b
+    }
+
+    fn segment(marker: u8, data: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(data.len() + 2).expect("len");
+        let mut s = vec![0xFF, marker];
+        s.extend_from_slice(&len.to_be_bytes());
+        s.extend_from_slice(data);
+        s
+    }
+
+    /// An EXIF APP1 with an orientation and a stand-in for GPS data.
+    fn exif(orientation: u16, little: bool) -> Vec<u8> {
+        let mut d = vec![b'E', b'x', b'i', b'f', 0, 0];
+        let u16b = |n: u16| {
+            if little {
+                n.to_le_bytes()
+            } else {
+                n.to_be_bytes()
+            }
+        };
+        let u32b = |n: u32| {
+            if little {
+                n.to_le_bytes()
+            } else {
+                n.to_be_bytes()
+            }
+        };
+        d.extend_from_slice(if little { b"II" } else { b"MM" });
+        d.extend_from_slice(&u16b(42));
+        d.extend_from_slice(&u32b(8));
+        d.extend_from_slice(&u16b(2));
+        d.extend_from_slice(&u16b(0x010F)); // the camera's make
+        d.extend_from_slice(&u16b(2));
+        d.extend_from_slice(&u32b(4));
+        d.extend_from_slice(b"Cam\0");
+        d.extend_from_slice(&u16b(0x0112));
+        d.extend_from_slice(&u16b(3));
+        d.extend_from_slice(&u32b(1));
+        d.extend_from_slice(&u16b(orientation));
+        d.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        d.extend_from_slice(b"GPS 51.5N 0.1W");
+        segment(0xE1, &d)
+    }
+
+    fn jpeg(app: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = vec![0xFF, 0xD8];
+        b.extend(segment(0xE0, b"JFIF\0\x01\x01"));
+        for s in app {
+            b.extend_from_slice(s);
+        }
+        b.extend(segment(0xDB, &[0; 65]));
+        b.extend(segment(0xDA, &[1, 1, 0, 0, 63, 0]));
+        b.extend_from_slice(&[0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56]);
+        b.extend_from_slice(&[0xFF, 0xD9]);
+        b
+    }
+
+    fn kept(dir: &std::path::Path, file: &str) -> Vec<u8> {
+        let id: BlobId = file.split('.').next().expect("id").parse().expect("hash");
+        let store = crate::blob::LocalBlobs::open(dir).expect("store");
+        crate::blob::read_all(&store, &id)
+            .expect("read")
+            .expect("there")
     }
 
     #[test]
     fn only_pictures_by_their_bytes_and_within_the_size_are_kept() {
-        let (p, dir) = pictures("keep", 64);
-        let png = b"\x89PNG\r\n\x1a\nrest of it";
-        let file = p.keep(png).expect("a PNG");
+        let (p, dir) = pictures("keep", 256, 1 << 20);
+        let png = png(&[]);
+        let file = p.keep(1, &png).expect("a PNG");
         assert!(crate::content::picture_file_ok(&file), "{file}");
         assert!(file.ends_with(".png"));
         assert_eq!(
-            p.keep(png).expect("again"),
+            p.keep(1, &png).expect("again"),
             file,
             "the same bytes, the same name"
         );
-        assert_eq!(
-            p.keep(&[0xFF, 0xD8, 0xFF, 0])
-                .expect("JPEG")
-                .rsplit('.')
-                .next(),
-            Some("jpg")
-        );
+        assert!(p.keep(1, &jpeg(&[])).expect("JPEG").ends_with(".jpg"));
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+        assert!(p.keep(1, gif).expect("GIF").ends_with(".gif"));
         for bad in [
-            &b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"[..],
+            &b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>"[..],
             b"%PDF-1.7",
             b"just text",
+            // Magic bytes with nothing that adds up behind them.
+            b"\x89PNG\r\n\x1a\nnot chunks",
+            &[0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xFF],
+            b"RIFF\x04\x00\x00\x00WEBP",
         ] {
-            assert_eq!(p.keep(bad), Err(Refused::Type));
+            assert_eq!(p.keep(1, bad), Err(Refused::Type), "{bad:?}");
         }
-        assert_eq!(p.keep(b""), Err(Refused::Size(64)));
-        let mut big = png.to_vec();
-        big.resize(65, 0);
-        assert_eq!(p.keep(&big), Err(Refused::Size(64)));
+        assert_eq!(p.keep(1, b""), Err(Refused::Size(256)));
+        let mut big = png.clone();
+        big.resize(257, 0);
+        assert_eq!(p.keep(1, &big), Err(Refused::Size(256)));
         assert!(Refused::Size(4096 * 1024).words().contains("4096 KB"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn camera_details_are_taken_out_and_the_way_up_is_kept() {
+        let (p, dir) = pictures("strip", 1 << 16, 1 << 20);
+        for little in [false, true] {
+            let photo = jpeg(&[exif(6, little), segment(0xED, b"Photoshop 3.0 IPTC")]);
+            let file = p.keep(1, &photo).expect("JPEG");
+            let got = kept(&dir, &file);
+            let has = |needle: &[u8]| got.windows(needle.len()).any(|w| w == needle);
+            assert!(!has(b"GPS 51.5N"), "the EXIF is gone");
+            assert!(!has(b"Cam"), "the camera's make is gone");
+            assert!(!has(b"Photoshop"), "APP13 is gone");
+            assert!(has(b"JFIF"), "other segments stay");
+            assert!(got.starts_with(&[0xFF, 0xD8]) && got.ends_with(&[0xFF, 0xD9]));
+            assert!(has(&exif_turned(6)), "the orientation stays");
+            assert_eq!(orientation(&exif_turned(6)[4..]), Some(6));
+            assert!(
+                has(&[
+                    0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56
+                ]),
+                "the scan is kept as it is"
+            );
+        }
+        // Upright: no EXIF of its own.
+        let file = p.keep(1, &jpeg(&[exif(1, false)])).expect("JPEG");
+        assert!(!kept(&dir, &file).windows(4).any(|w| w == b"Exif"));
+
+        // A PNG's eXIf chunk, and anything after its end.
+        let mut with = png(&[
+            png_chunk(b"eXIf", b"GPS 51.5N"),
+            png_chunk(b"tEXt", b"Title\0x"),
+        ]);
+        with.extend_from_slice(b"<script>after the end</script>");
+        let got = kept(&dir, &p.keep(1, &with).expect("PNG"));
+        assert_eq!(got, png(&[png_chunk(b"tEXt", b"Title\0x")]));
+
+        // A WebP's EXIF and XMP chunks, its size and flags to match.
+        let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
+        webp.extend_from_slice(b"VP8X\x0a\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        webp.extend_from_slice(b"VP8L\x05\x00\x00\x00\x2f\x00\x00\x00\x00\x00");
+        webp.extend_from_slice(b"EXIF\x09\x00\x00\x00GPS 51.5N\x00");
+        webp.extend_from_slice(b"XMP \x04\x00\x00\x00<x/>");
+        let size = u32::try_from(webp.len() - 8).expect("size");
+        webp[4..8].copy_from_slice(&size.to_le_bytes());
+        let got = kept(&dir, &p.keep(1, &webp).expect("WebP"));
+        assert!(
+            !got.windows(4).any(|w| w == b"EXIF" || w == b"XMP "),
+            "{got:?}"
+        );
+        assert_eq!(got[20], 0, "no metadata flags");
+        assert_eq!(
+            u32::from_le_bytes(got[4..8].try_into().expect("4")) as usize,
+            got.len() - 8
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_editor_has_a_budget_and_a_refused_picture_spends_nothing() {
+        let (p, dir) = pictures("budget", 1 << 16, 1 << 20);
+        let p = p.with_budget(2, Duration::from_secs(3600));
+        for _ in 0..5 {
+            assert_eq!(p.keep(7, b"not a picture"), Err(Refused::Type));
+        }
+        p.keep(7, &png(&[])).expect("one");
+        p.keep(7, &jpeg(&[])).expect("two");
+        match p.keep(7, &png(&[])) {
+            Err(Refused::SlowDown(ms)) => assert!(ms > 1000, "{ms}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(Refused::SlowDown(2500).words().contains("3 seconds"));
+        p.keep(8, &png(&[])).expect("another editor's own budget");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_site_quota_counts_each_kept_picture_once() {
+        let one = png(&[]);
+        let (p, dir) = pictures("quota", 1 << 16, one.len() as u64 + 10);
+        p.keep(1, &one).expect("fits");
+        p.keep(1, &one).expect("the same bytes again cost nothing");
+        assert_eq!(
+            p.keep(1, &jpeg(&[])),
+            Err(Refused::Quota(one.len() as u64 + 10))
+        );
+        assert!(
+            Refused::Quota(1024 * 1024 * 1024)
+                .words()
+                .contains("1024 MB")
+        );
+        // A store opened again counts what is there.
+        let again = Pictures::new(
+            Arc::new(crate::blob::LocalBlobs::open(&dir).expect("store")),
+            1 << 16,
+            one.len() as u64 + 10,
+        );
+        assert!(matches!(again.keep(1, &jpeg(&[])), Err(Refused::Quota(_))));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -84,6 +84,8 @@ fn open_cached(conf: &Config) -> (Door, SocketAddr, Arc<GuestPages>) {
         listen: "127.0.0.1:0".into(),
         workers: 2,
         passports: 8,
+        // The site's own budgets are what these tests check, not the door's.
+        exempt: vec![std::net::IpAddr::from([127, 0, 0, 1])],
         ..Settings::default()
     };
     let door = Door::open(wiring.core, &settings, UrgentLine::detached(), web).expect("opens");
@@ -1204,6 +1206,27 @@ custom_theme = true",
     let _ = door.close(Duration::from_secs(2));
 }
 
+/// A small PNG that holds `note` in a text chunk (the checksums are not
+/// checked on upload).
+fn tiny_png(note: &[u8]) -> Vec<u8> {
+    let chunk = |kind: &[u8; 4], data: &[u8]| {
+        let mut c = u32::try_from(data.len())
+            .expect("len")
+            .to_be_bytes()
+            .to_vec();
+        c.extend_from_slice(kind);
+        c.extend_from_slice(data);
+        c.extend_from_slice(&[0, 0, 0, 0]);
+        c
+    };
+    let mut b = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10];
+    b.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
+    b.extend(chunk(b"tEXt", note));
+    b.extend(chunk(b"IDAT", b"pixels"));
+    b.extend(chunk(b"IEND", b""));
+    b
+}
+
 /// The entry form as the editor sends it with a picture:
 /// `multipart/form-data`, the text fields, then `picture` (when given).
 fn save_with_picture(
@@ -1309,7 +1332,7 @@ fn a_picture_added_in_the_editor_shows_in_the_post_and_is_served_by_its_hash() {
     // Refused by its bytes, or its size, in words, with the form as typed.
     let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script/></svg>";
     let r = send_form(
-        as_ref(&form("Before.\n\n[picture]\n\nAfter.", "")),
+        as_ref(&form("Before.\n\n[picture]\n\nAfter.", "A picture")),
         Some(("a.png", svg)),
     );
     assert_eq!(r.status, 422, "{r:?}");
@@ -1323,9 +1346,11 @@ fn a_picture_added_in_the_editor_shows_in_the_post_and_is_served_by_its_hash() {
         "the body as typed: {}",
         r.body
     );
-    let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
-    big.resize(2048, b'x');
-    let r = send_form(as_ref(&form("Before.", "")), Some(("big.png", &big)));
+    let big = tiny_png(&[b'x'; 1500]);
+    let r = send_form(
+        as_ref(&form("Before.", "A big one")),
+        Some(("big.png", &big)),
+    );
     assert_eq!(r.status, 422, "{r:?}");
     assert!(r.body.contains("the largest is 1 KB"), "{}", r.body);
     assert!(
@@ -1333,9 +1358,33 @@ fn a_picture_added_in_the_editor_shows_in_the_post_and_is_served_by_its_hash() {
         "nothing was saved"
     );
 
+    // A description is needed.
+    let png = tiny_png(b"a small picture");
+    let r = send_form(
+        as_ref(&form("Before.\n\n[picture]\n\nAfter.", "")),
+        Some(("bike.png", &png)),
+    );
+    assert_eq!(r.status, 422, "{r:?}");
+    assert!(r.body.contains("Describe the picture"), "{}", r.body);
+    // Only an editor, with the form's token.
+    let member = sign_in(addr);
+    let owned = form("x", "A red bike");
+    let pairs: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let r = save_with_picture(addr, &member, &pairs, Some(("bike.png", &png)));
+    assert_eq!(r.status, 403, "a member: {r:?}");
+    let mut forged = pairs.clone();
+    forged[0].1 = "not-the-token";
+    let r = save_with_picture(addr, &ed, &forged, Some(("bike.png", &png)));
+    assert_eq!(r.status, 403, "no token: {r:?}");
+    // No listing: the folder sends you to /media, which is nothing.
+    let folder = get(addr, "/media/", &[]);
+    assert!(
+        folder.status == 404 || folder.field("location") == Some("/media"),
+        "{folder:?}"
+    );
+    assert_eq!(get(addr, "/media", &[]).status, 404, "no listing");
+
     // Kept, and put where the writer asked.
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    png.extend_from_slice(b"a small picture");
     let r = send_form(
         as_ref(&form("Before.\n\n[picture]\n\nAfter.", "A red bike")),
         Some(("bike.png", &png)),
@@ -1390,6 +1439,58 @@ fn a_picture_added_in_the_editor_shows_in_the_post_and_is_served_by_its_hash() {
     );
     assert_eq!(get(addr, "/media/bike.png", &[]).status, 404);
 
+    // Only decoration: no description, said so.
+    let r = send_form(
+        vec![
+            ("csrf_token", csrf.clone()),
+            ("kind", "post".into()),
+            ("slug", "wheels".into()),
+            ("was", String::new()),
+            ("title", "Wheels".into()),
+            ("summary", String::new()),
+            ("date", "2026-12-04".into()),
+            ("body", "Round.".into()),
+            ("picture_alt", String::new()),
+            ("picture_decorative", "true".into()),
+        ],
+        Some(("bike.png", &png)),
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    let post = get(addr, "/posts/wheels", &[]);
+    assert!(
+        post.body.contains(&format!("<img src=\"{src}\" alt=\"\"")),
+        "{}",
+        post.body
+    );
+
+    // A draft's picture: the preview stays out of search, the post stays
+    // off the site, and the picture's name is its hash.
+    let secret = tiny_png(b"a draft picture");
+    let r = send_form(
+        vec![
+            ("csrf_token", csrf.clone()),
+            ("kind", "post".into()),
+            ("slug", "plan".into()),
+            ("was", String::new()),
+            ("title", "Plan".into()),
+            ("summary", String::new()),
+            ("date", "2026-12-04".into()),
+            ("status", "draft".into()),
+            ("body", "Soon.".into()),
+            ("picture_alt", "A sketch".into()),
+        ],
+        Some(("sketch.png", &secret)),
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    assert_eq!(r.field("location"), Some("/admin/preview/posts/plan"));
+    assert_eq!(get(addr, "/posts/plan", &[]).status, 404);
+    let preview = get(addr, "/admin/preview/posts/plan", &[&ed]);
+    assert_eq!(preview.field("x-robots-tag"), Some("noindex"));
+    let at = preview.body.find("<img src=\"/media/").expect("a picture") + 10;
+    let draft_src = &preview.body[at..at + 7 + 64 + 4];
+    assert_ne!(draft_src, src);
+    assert_eq!(get(addr, draft_src, &[]).status, 200, "{draft_src}");
+
     // Without a picture the form saves as before, and with `[picture]`
     // left in the body it stays text.
     let r = send_form(
@@ -1412,5 +1513,33 @@ fn a_picture_added_in_the_editor_shows_in_the_post_and_is_served_by_its_hash() {
     let post = get(addr, "/posts/bikes", &[]);
     assert!(!post.body.contains("<img"), "{}", post.body);
     assert_eq!(get(addr, src, &[]).status, 200, "the picture stays");
+
+    // Each editor has a budget: past it, a 429 that says when to come back.
+    let mut slowed = None;
+    for n in 0..25 {
+        let r = send_form(
+            vec![
+                ("csrf_token", csrf.clone()),
+                ("kind", "post".into()),
+                ("slug", format!("burst-{n}")),
+                ("was", String::new()),
+                ("title", "Burst".into()),
+                ("summary", String::new()),
+                ("date", "2026-12-04".into()),
+                ("status", "draft".into()),
+                ("body", "Many.".into()),
+                ("picture_alt", "Again".into()),
+            ],
+            Some(("bike.png", &png)),
+        );
+        if r.status == 429 {
+            slowed = Some(r);
+            break;
+        }
+        assert_eq!(r.status, 303, "{r:?}");
+    }
+    let r = slowed.expect("the budget runs out");
+    assert!(r.field("retry-after").is_some(), "{r:?}");
+    assert!(r.body.contains("Too many pictures at once"), "{}", r.body);
     let _ = door.close(Duration::from_secs(2));
 }

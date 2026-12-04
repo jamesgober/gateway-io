@@ -30,7 +30,8 @@
 <legend>Add a picture</legend>
 <label>Picture <input type="file" name="picture" accept="image/png,image/jpeg,image/webp,image/gif"></label>
 <label>Describe it for people who can't see it <input name="picture_alt" maxlength="200"></label>
-<p class="muted">PNG, JPEG, WebP or GIF, up to {{ page.editor.picture_kb }} KB. It goes where you type [picture] in the body, or at the end, when you save. Move or remove the line it makes like any other text.</p>
+<label class="check"><input type="checkbox" name="picture_decorative" value="true"> It's only decoration (no description)</label>
+<p class="muted">PNG, JPEG, WebP or GIF, up to {{ page.editor.picture_kb }} KB. A description is needed unless it's only decoration. It goes where you type [picture] in the body, or at the end, when you save. Move or remove the line it makes like any other text. Camera details in a JPEG, PNG or WebP, such as where a photo was taken, are removed.</p>
 </fieldset>
 {%- endif %}
 {%- for f in page.editor.fields %}

@@ -146,6 +146,8 @@ struct EntryForm {
     /// A picture to add to the body (G-155), and its alt text.
     picture: Option<form_net::FileData>,
     picture_alt: String,
+    /// `true` when the picture is only decoration (no alt text).
+    picture_decorative: String,
 }
 
 /// The most custom fields one save carries.
@@ -184,6 +186,7 @@ impl form_net::FormBuilder for EntryFormBuilder {
             "status" => &mut f.status,
             "publish_at" => &mut f.publish_at,
             "picture_alt" => &mut f.picture_alt,
+            "picture_decorative" => &mut f.picture_decorative,
             other => {
                 if let Some(m) = f.meta.get_mut(other) {
                     m
@@ -272,6 +275,14 @@ form_net::form! {
         slug: String,
     }
     ignore = ["csrf_token"];
+}
+
+/// The signed-in editor's account (the editor's routes need a session).
+fn editor_of(cx: &NexCx<'_>) -> u128 {
+    match cx.identity().identity.subject() {
+        wasp_core::Subject::User(u) => u.0,
+        _ => 0,
+    }
 }
 
 /// The editor's view for this request: every entry, the form's addresses,
@@ -552,24 +563,35 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
         // writer asked, so a form refused for anything else comes back with
         // it in place.
         let mut refused = None;
+        let mut slow_down = None;
         if let Some(file) = form.picture.take() {
+            // Words for people who can't see it, unless it is only
+            // decoration, said so.
+            let decorative = form.picture_decorative == "true";
+            let alt = form.picture_alt.trim();
             match &pics {
-                Some(pics) => match pics.keep(file.bytes()) {
+                None => refused = Some("This site doesn't keep pictures.".to_owned()),
+                Some(_) if alt.is_empty() && !decorative => {
+                    refused = Some(
+                        "Describe the picture for people who can't see it, or tick that it is only decoration."
+                            .to_owned(),
+                    );
+                }
+                Some(pics) => match pics.keep(editor_of(cx), file.bytes()) {
                     Ok(name) => {
-                        let alt = match form.picture_alt.trim() {
-                            "" => file
-                                .filename()
-                                .map(|f| f.rsplit_once('.').map_or(f, |(stem, _)| stem))
-                                .unwrap_or_default(),
-                            alt => alt,
-                        };
+                        let alt = if decorative { "" } else { alt };
                         let markup = crate::content::picture_markup(alt, &name);
                         form.body = crate::content::place_picture(&form.body, &markup);
                         form.picture_alt.clear();
+                        form.picture_decorative.clear();
                     }
-                    Err(why) => refused = Some(why.words()),
+                    Err(why) => {
+                        if let crate::site_media::Refused::SlowDown(ms) = why {
+                            slow_down = Some(ms);
+                        }
+                        refused = Some(why.words());
+                    }
                 },
-                None => refused = Some("This site doesn't keep pictures.".to_owned()),
             }
         }
         let kind = match form.kind.as_str() {
@@ -622,7 +644,15 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
                     ..editor(cx, &p)?
                 };
                 let view = with_fields(view, &p, kind, &form.fields);
-                cx.status(422);
+                match slow_down {
+                    Some(ms) => {
+                        cx.status(429);
+                        cx.set_header("retry-after", ms.div_ceil(1000).max(1).to_string());
+                    }
+                    None => {
+                        cx.status(422);
+                    }
+                }
                 cx.render(&p.editor_page("Not saved", view))
             }
             Err(SaveError::Store(e)) => Err(store_failed(&e)),
