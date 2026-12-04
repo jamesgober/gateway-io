@@ -13,6 +13,9 @@ a { color: var(--accent); }
 .posts li { padding: 0.75rem 0; border-bottom: 1px solid var(--line); }
 .posts p, time, .reference { color: var(--muted); margin: 0.25rem 0 0; }
 time { font-size: 0.875rem; }
+.paging { display: flex; gap: 1rem; justify-content: space-between; align-items: center; margin: 1rem 0; }
+.paging a { margin: 0; }
+.paging span { color: var(--muted); font-size: 0.875rem; }
 footer { color: var(--muted); font-size: 0.875rem; border-top: 1px solid var(--line); }
 .error h1 { font-size: 2rem; }
 .stack { display: grid; gap: 0.75rem; max-width: 22rem; }

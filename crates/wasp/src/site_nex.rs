@@ -922,8 +922,17 @@ pub fn build(
     .allow(Rule::needs(3, SESSION))
     .name("sign-out");
 
-    let [home, post_page, about, page, search, feed, sitemap, robots] =
-        content_routes::<NexWho, Rule>(&pages);
+    let [
+        home,
+        older,
+        post_page,
+        about,
+        page,
+        search,
+        feed,
+        sitemap,
+        robots,
+    ] = content_routes::<NexWho, Rule>(&pages);
     let [list, new_entry, edit, save, delete] = editor_routes(&pages);
     let [preview_post, preview_page] = preview_routes(&pages);
     let mut builder = builder
@@ -932,6 +941,7 @@ pub fn build(
         .route(sitemap)
         .route(robots)
         .route(home)
+        .route(older)
         .route(post_page)
         .route(about)
         .route(page)

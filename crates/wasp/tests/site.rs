@@ -425,6 +425,72 @@ fn feed_sitemap_and_robots_over_the_wire() {
 }
 
 #[test]
+fn the_post_listing_in_pages_over_the_wire() {
+    // The sample's three posts, two to a page.
+    let (door, addr) =
+        open_site("[site]\nhosts = [\"example.com\"]\nbase = \"/blog\"\nper_page = 2\n");
+    let get = |path: &str| get_on(addr, "example.com", path).expect(path);
+    let home = get("/blog/");
+    assert_eq!(home.status, 200, "{}", home.head);
+    assert_eq!(home.body.matches("<time>").count(), 2, "{}", home.body);
+    assert!(
+        home.body
+            .contains("<a href=\"/blog/page/2\" rel=\"next\">Older posts</a>"),
+        "{}",
+        home.body
+    );
+    assert!(home.body.contains("Page 1 of 2") && !home.body.contains("Newer posts"));
+
+    let older = get("/blog/page/2");
+    assert_eq!(older.status, 200, "{}", older.head);
+    assert_eq!(older.body.matches("<time>").count(), 1, "{}", older.body);
+    assert!(
+        older
+            .body
+            .contains("<a href=\"/blog/\" rel=\"prev\">Newer posts</a>")
+            && older.body.contains("Page 2 of 2")
+            && !older.body.contains("Older posts"),
+        "{}",
+        older.body
+    );
+    assert!(
+        older
+            .body
+            .contains("<link rel=\"canonical\" href=\"https://example.com/blog/page/2\">"),
+        "{}",
+        older.body
+    );
+    // No post is on both pages.
+    let linked = |body: &str| {
+        body.match_indices("href=\"/blog/posts/")
+            .map(|(at, _)| body[at..].split('"').nth(1).unwrap_or_default().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let (first, second) = (linked(&home.body), linked(&older.body));
+    assert_eq!(first.len() + second.len(), 3);
+    assert!(
+        first.iter().all(|p| !second.contains(p)),
+        "{first:?} {second:?}"
+    );
+
+    // The first page lives at the root only; anything else is not a page.
+    let one = get("/blog/page/1");
+    assert_eq!(one.status, 301, "{}", one.head);
+    assert_eq!(one.field("location"), Some("/blog/"));
+    for path in [
+        "/blog/page/3",
+        "/blog/page/0",
+        "/blog/page/02",
+        "/blog/page/x",
+        "/blog/page/99999999999",
+    ] {
+        assert_eq!(get(path).status, 404, "{path}");
+    }
+    settle(&door);
+    let _ = door.close(Duration::from_secs(1));
+}
+
+#[test]
 fn a_domain_site_and_localhost() {
     let (door, addr) = open_site("[site]\nhosts = [\"example.com\"]\n");
     assert_eq!(

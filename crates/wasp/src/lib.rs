@@ -872,6 +872,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "development",
             "hosts",
             "name",
+            "per_page",
             "service",
             "theme",
             "theme_poll",

@@ -9,4 +9,9 @@
 <li>Nothing yet.</li>
 {%- endfor %}
 </ul>
-{% endblock %}
+{% if page.paging %}<nav class="paging" aria-label="More posts">
+{% if page.paging.newer %}<a href="{{ page.paging.newer }}" rel="prev">Newer posts</a>{% endif %}
+<span>Page {{ page.paging.number }} of {{ page.paging.pages }}</span>
+{% if page.paging.older %}<a href="{{ page.paging.older }}" rel="next">Older posts</a>{% endif %}
+</nav>
+{% endif %}{% endblock %}

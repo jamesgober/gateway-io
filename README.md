@@ -344,6 +344,12 @@ A name is lower case letters, digits and `_`, starting with a letter. Each kind 
 
 The editor shows the fields of the entry's kind. A theme reads them in `page.entry.fields`, each with `name`, `label`, `kind` and `value`, in the declared order. The default theme lists the filled ones under the body. Stores keep them as `f_<name>`, and an older record reads them as empty.
 
+### Older posts
+
+The home page lists the newest 10 posts (`site.per_page`, 1 to 100), and `/page/2`, `/page/3` and on list the older ones, with **Newer posts** and **Older posts** links between them. A page after the first has the home page's title but not its text, and its own canonical address. `/page/1` sends you to the home page, and a page past the last is 404. The pages are cached for guests like the home page and change as soon as a post is published or deleted.
+
+A theme reads one page of posts in `page.posts`, and `page.paging` when there is more than one page: `number`, `pages`, and the `newer` and `older` addresses, each empty at its end. Pages other than the listing get the first page of posts.
+
 ### Search
 
 Every page of the default theme has a search box, and `/search?q=` lists the posts and pages whose title, summary or text hold every word you typed, in any case. A word of two letters or more also finds the words it starts, so `pass` finds `passport`. A title match comes first, then a summary match, then one in the text; among equals the newest post comes first. A result shows its summary, or the words around the match when it has none. It shows at most 50 results and says when there are more.
@@ -862,6 +868,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `site.assets` | none | a folder served under `/static` |
 | `site.name` | `WASP` | the site's name, in every page title |
 | `site.theme` | `themes/default` | the theme folder (`pages/`, `errors/`, `static/`) |
+| `site.per_page` | `10` | posts on each page of the home listing, 1 to 100 |
 | `site.theme_poll` | `1s` | how often the theme folder is checked for changes (`0s` turns live reload off) |
 | `admin.theme` | `builtin` | the admin pages' theme: `builtin`, or a folder (`pages/`, `static/`) when `admin.custom_theme` allows it |
 | `admin.custom_theme` | false | whether `admin.theme` may name a folder; without it a folder refuses the boot |
