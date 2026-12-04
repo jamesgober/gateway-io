@@ -258,8 +258,12 @@ pub struct LocalBlobs {
     /// Called with the file set aside, between setting it aside and reading
     /// its time again (for tests).
     #[cfg(test)]
-    aside: std::sync::Mutex<Option<Box<dyn Fn(&Path) + Send + Sync>>>,
+    aside: std::sync::Mutex<Option<AsideHook>>,
 }
+
+/// What a test runs while a file is set aside.
+#[cfg(test)]
+type AsideHook = Box<dyn Fn(&Path) + Send + Sync>;
 
 impl fmt::Debug for LocalBlobs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
