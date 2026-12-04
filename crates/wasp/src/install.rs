@@ -771,19 +771,27 @@ pub(crate) mod unix {
         journal.line(&format!("{label} put in, previous files in previous/"));
         crate::outln!("put in    {label}");
 
-        // 6. Restarted and checked; back to the previous files if a site
-        // does not answer.
-        let restarted = restart(&dir, service.as_deref()).and_then(|how| {
-            let failing = check_sites(&names, listen.as_deref(), Duration::from_secs(90));
-            if failing.is_empty() {
-                Ok(how)
-            } else {
-                Err(format!(
-                    "not answering after the restart: {}",
-                    said(&failing)
-                ))
-            }
-        });
+        // 6. The database brought up to the new build with the site
+        // stopped (`wasp db upgrade`), then restarted and checked; back to
+        // the previous files if either fails or a site does not answer.
+        let upgraded = upgrade_database(&dir, &conf, service.as_deref());
+        if let Ok(said) = &upgraded {
+            journal.line(&format!("database: {said}"));
+            crate::outln!("database  {said}");
+        }
+        let restarted = upgraded
+            .and_then(|_| restart(&dir, service.as_deref()))
+            .and_then(|how| {
+                let failing = check_sites(&names, listen.as_deref(), Duration::from_secs(90));
+                if failing.is_empty() {
+                    Ok(how)
+                } else {
+                    Err(format!(
+                        "not answering after the restart: {}",
+                        said(&failing)
+                    ))
+                }
+            });
         match restarted {
             Ok(how) => {
                 journal.line(&format!(
@@ -818,6 +826,75 @@ pub(crate) mod unix {
                 }
             }
         }
+    }
+
+    /// Runs the new `wasp db upgrade --stop` as the account that owns the
+    /// data, in the install in `dir`: the running wasp stops (a systemd
+    /// unit is stopped first), and the new one opens the database and
+    /// closes it, so what it writes at its first open is not done inside a
+    /// start the application server times. What it said.
+    fn upgrade_database(dir: &Path, conf: &Path, service: Option<&str>) -> Result<String, String> {
+        let data = data_of(dir);
+        let uid = fs::metadata(&data)
+            .map_err(|e| format!("{}: {e}", data.display()))?
+            .uid();
+        let account = account_of_uid(uid).ok_or_else(|| format!("no account has uid {uid}"))?;
+        if let Some(unit) = service {
+            run("systemctl", &["stop", unit])?;
+        }
+        let mut cmd = Command::new("runuser");
+        cmd.args(["-u", &account, "--"])
+            .arg(dir.join("wasp"))
+            .args(["db", "upgrade", "--stop"])
+            .current_dir(if service.is_some() { &data } else { dir })
+            .stdin(Stdio::null());
+        for (key, value) in run_env(conf, service.is_some().then_some(data.as_path())) {
+            cmd.env(key, value);
+        }
+        let out = cmd.output().map_err(|e| format!("runuser: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "the new wasp could not upgrade the database: {}",
+                last_lines(&String::from_utf8_lossy(&out.stderr), 2)
+            ));
+        }
+        Ok(last_lines(&String::from_utf8_lossy(&out.stdout), 1))
+    }
+
+    /// The environment wasp runs with: its configuration, and for a systemd
+    /// install (`data` given) the folders the unit gives it.
+    fn run_env(config: &Path, data: Option<&Path>) -> Vec<(&'static str, PathBuf)> {
+        let mut env = vec![("WASP_CONFIG", config.to_path_buf())];
+        if let Some(data) = data {
+            env.extend([
+                ("WASP_DATA_DIR", data.to_path_buf()),
+                ("WASP_STATE_DIR", data.join("state")),
+                ("WASP_LOGS_DIR", sys("/var/log/wasp")),
+                ("WASP_CACHE_DIR", sys("/var/cache/wasp")),
+                ("WASP_TEMP_DIR", sys("/var/cache/wasp/tmp")),
+                ("WASP_RUNTIME_DIR", sys("/var/cache/wasp/run")),
+                ("WASP_CONFIG_DIR", sys("/etc/wasp")),
+            ]);
+        }
+        env
+    }
+
+    /// The name of the account with `uid` (`getent passwd`, else
+    /// `/etc/passwd`).
+    fn account_of_uid(uid: u32) -> Option<String> {
+        let parse = |line: &str| {
+            let f: Vec<&str> = line.trim().split(':').collect();
+            (f.len() >= 3 && f[2] == uid.to_string()).then(|| f[0].to_owned())
+        };
+        if let Ok(out) = run("getent", &["passwd", &uid.to_string()])
+            && let Some(found) = out.lines().find_map(parse)
+        {
+            return Some(found);
+        }
+        fs::read_to_string("/etc/passwd")
+            .ok()?
+            .lines()
+            .find_map(parse)
     }
 
     pub(crate) fn said(failing: &[(String, u16)]) -> String {
@@ -1048,19 +1125,7 @@ pub(crate) mod unix {
         /// What the service's unit gives wasp: the configuration and its
         /// folders (`deploy/systemd/wasp.service`).
         fn service_env(&self) -> Vec<(&'static str, PathBuf)> {
-            if !self.systemd() {
-                return vec![("WASP_CONFIG", self.config.clone())];
-            }
-            vec![
-                ("WASP_CONFIG", self.config.clone()),
-                ("WASP_DATA_DIR", self.data.clone()),
-                ("WASP_STATE_DIR", self.data.join("state")),
-                ("WASP_LOGS_DIR", sys("/var/log/wasp")),
-                ("WASP_CACHE_DIR", sys("/var/cache/wasp")),
-                ("WASP_TEMP_DIR", sys("/var/cache/wasp/tmp")),
-                ("WASP_RUNTIME_DIR", sys("/var/cache/wasp/run")),
-                ("WASP_CONFIG_DIR", sys("/etc/wasp")),
-            ]
+            run_env(&self.config, self.systemd().then_some(self.data.as_path()))
         }
     }
 

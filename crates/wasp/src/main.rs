@@ -160,7 +160,7 @@ fn main() -> ExitCode {
     if let Some(first) = args.first() {
         let mut commands = vec!["check", "import"];
         if cfg!(feature = "store-nex") {
-            commands.extend(["password", "account", "restore"]);
+            commands.extend(["password", "account", "restore", "db"]);
         }
         if cfg!(all(unix, feature = "store-nex")) {
             commands.extend(["install", "upgrade", "rollback", "uninstall"]);
@@ -191,6 +191,33 @@ fn main() -> ExitCode {
             return error.report();
         }
     };
+
+    // `wasp db upgrade [--stop]`: the database opened and closed by this
+    // build, offline (see `wasp::upgrade_database`); `wasp upgrade` runs it
+    // before the restart.
+    #[cfg(feature = "store-nex")]
+    if args.first().map(String::as_str) == Some("db") {
+        let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        let stop = match rest.as_slice() {
+            ["upgrade"] => false,
+            ["upgrade", "--stop"] => true,
+            _ => {
+                wasp::errln!("usage: wasp db upgrade [--stop]");
+                return ExitCode::from(64);
+            }
+        };
+        let data = boot.foundation().paths().data().to_path_buf();
+        return match wasp::upgrade_database(&boot.foundation().config(), &data, stop) {
+            Ok(said) => {
+                wasp::outln!("{said}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                wasp::errln!("database not upgraded: {why}");
+                ExitCode::from(REFUSED)
+            }
+        };
+    }
 
     // `wasp import <folder>`: content into the store, then exit.
     if args.first().map(String::as_str) == Some("import") {
