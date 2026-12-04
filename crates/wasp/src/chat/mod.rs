@@ -36,6 +36,7 @@ pub mod files;
 pub mod group;
 mod links;
 mod mentions;
+pub mod missed;
 pub mod pins;
 pub mod presence;
 mod reactions;
@@ -428,6 +429,10 @@ pub struct ChatSettings {
     pub delete_minutes: u64,
     /// Files (`[chat.files]`).
     pub files: files::FileSettings,
+    /// How long a message to someone away waits before they are mailed
+    /// about it, in minutes (`chat.mail_after_minutes`, 15; 0 for never, at
+    /// most 1,440: a day). Needs `[mail]`.
+    pub mail_after_minutes: u64,
 }
 
 /// The rooms' settings (`[chat.rooms]`).
@@ -485,6 +490,7 @@ impl Default for ChatSettings {
             edit_minutes: 15,
             delete_minutes: 0,
             files: files::FileSettings::default(),
+            mail_after_minutes: 15,
             member: Limits {
                 page: 50,
                 history: 1000,
@@ -516,6 +522,7 @@ pub const KEYS: &[&str] = &[
     "fanout",
     "files",
     "group",
+    "mail_after_minutes",
     "max_conversations",
     "max_length",
     "max_messages",
@@ -575,6 +582,7 @@ impl ChatSettings {
         let fanout = ranged("chat.fanout", u64::from(d.fanout), 0, 1_000_000)?;
         let edit_minutes = ranged("chat.edit_minutes", d.edit_minutes, 0, 10_080)?;
         let delete_minutes = ranged("chat.delete_minutes", d.delete_minutes, 0, 525_600)?;
+        let mail_after_minutes = ranged("chat.mail_after_minutes", d.mail_after_minutes, 0, 1440)?;
         if let Some(k) = config
             .keys("chat.group")
             .into_iter()
@@ -650,6 +658,7 @@ impl ChatSettings {
             edit_minutes,
             delete_minutes,
             files: files::FileSettings::from_config(config)?,
+            mail_after_minutes,
             member: limits("member", d.member)?,
             editor: limits("editor", d.editor)?,
             admin: limits("admin", d.admin)?,
@@ -898,6 +907,10 @@ pub struct Chat {
     everyone_at: Mutex<HashMap<ConvId, u64>>,
     /// Accounts seen to be confirmed: once confirmed, always.
     posting: Mutex<std::collections::HashSet<u128>>,
+    /// Who mails people about what they missed, when the site has mail.
+    mailer: std::sync::OnceLock<Arc<dyn missed::Mailer>>,
+    /// What waits to be mailed.
+    waiting: Mutex<missed::Waiting>,
 }
 
 impl std::fmt::Debug for Chat {
@@ -1026,6 +1039,8 @@ impl Chat {
             away: Mutex::new(std::collections::HashSet::new()),
             everyone_at: Mutex::new(HashMap::new()),
             posting: Mutex::new(std::collections::HashSet::new()),
+            mailer: std::sync::OnceLock::new(),
+            waiting: Mutex::new(missed::Waiting::default()),
             settings,
         })
     }
@@ -1986,6 +2001,15 @@ impl ChatConn {
         // mute it (nor, in a group, block the writer).
         chat.push(self.account, &push);
         let group = matches!(access, Access::Group(..));
+        // Whoever is away may be mailed about it later.
+        let kind = if group {
+            missed::Kind::Group
+        } else {
+            missed::Kind::Direct
+        };
+        for member in &recipients {
+            chat.missed(*member, &id, kind, message.number, self.account);
+        }
         for member in chat.online(recipients) {
             if chat.store.muted(&id, member).unwrap_or(false)
                 || (group && chat.blocks_of(member).contains(&self.account))
@@ -2165,6 +2189,7 @@ impl WebSocketService for ChatConn {
                 id: self.id,
                 sender: conn.sender(),
             });
+        self.chat.back(self.account);
         // Catching up: the first page of conversations, with what is unread,
         // then the rooms that mention this account.
         let summary = self

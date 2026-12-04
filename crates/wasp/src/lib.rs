@@ -32,6 +32,8 @@ pub mod mail_health;
 #[cfg(feature = "store-nex")]
 pub mod nex;
 #[cfg(feature = "store-nex")]
+mod site_chat_mail;
+#[cfg(feature = "store-nex")]
 mod site_confirm;
 #[cfg(feature = "store-nex")]
 mod site_contact;
@@ -890,6 +892,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "fanout",
             "files",
             "group",
+            "mail_after_minutes",
             "max_conversations",
             "max_length",
             "max_messages",
