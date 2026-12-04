@@ -404,12 +404,32 @@ pub struct DbMemory {
     pub sessions: u64,
     /// Stores open.
     pub stores: u64,
+    /// Heap the stores hold now: the four below together.
+    pub store_held_bytes: u64,
+    /// The stores' write buffers (each empties at a flush).
+    pub store_write_buffer_bytes: u64,
+    /// The stores' block caches.
+    pub store_cache_bytes: u64,
+    /// The stores' run indexes and filters (grows with the data).
+    pub store_index_bytes: u64,
+    /// A running compaction's buffers.
+    pub store_compaction_bytes: u64,
+    /// Runs (files) the stores read.
+    pub store_runs: u64,
+    /// Runs replaced but still held by a reader.
+    pub store_retired_runs: u64,
+    /// Recent commits kept for read replicas.
+    pub ship_buffer_bytes: u64,
+    /// Commits the change feed keeps.
+    pub feed_commits: u64,
+    /// Heap the change feed keeps.
+    pub feed_bytes: u64,
 }
 
 impl DbMemory {
     /// The report as `(name, value)` pairs, in the order of the fields.
     #[must_use]
-    pub fn fields(&self) -> [(&'static str, u64); 11] {
+    pub fn fields(&self) -> [(&'static str, u64); 21] {
         [
             ("routes_cached", self.routes_cached),
             ("entries_cached", self.entries_cached),
@@ -422,6 +442,16 @@ impl DbMemory {
             ("snapshot_bytes", self.snapshot_bytes),
             ("sessions", self.sessions),
             ("stores", self.stores),
+            ("store_held_bytes", self.store_held_bytes),
+            ("store_write_buffer_bytes", self.store_write_buffer_bytes),
+            ("store_cache_bytes", self.store_cache_bytes),
+            ("store_index_bytes", self.store_index_bytes),
+            ("store_compaction_bytes", self.store_compaction_bytes),
+            ("store_runs", self.store_runs),
+            ("store_retired_runs", self.store_retired_runs),
+            ("ship_buffer_bytes", self.ship_buffer_bytes),
+            ("feed_commits", self.feed_commits),
+            ("feed_bytes", self.feed_bytes),
         ]
     }
 
@@ -440,6 +470,16 @@ impl DbMemory {
             snapshot_bytes: n(m.snapshot_bytes()),
             sessions: n(m.sessions()),
             stores: n(m.stores()),
+            store_held_bytes: n(m.store_held_bytes()),
+            store_write_buffer_bytes: n(m.store_write_buffer_bytes()),
+            store_cache_bytes: n(m.store_cache_bytes()),
+            store_index_bytes: n(m.store_index_bytes()),
+            store_compaction_bytes: n(m.store_compaction_bytes()),
+            store_runs: n(m.store_runs()),
+            store_retired_runs: n(m.store_retired_runs()),
+            ship_buffer_bytes: n(m.ship_buffer_bytes()),
+            feed_commits: n(m.feed_commits()),
+            feed_bytes: n(m.feed_bytes()),
         }
     }
 }
