@@ -421,12 +421,20 @@ pub struct DbMemory {
     pub feed_commits: u64,
     /// Heap the change feed keeps.
     pub feed_bytes: u64,
+    /// The memory budget for the caches and write buffers.
+    pub budget_bytes: u64,
+    /// What the parts in the budget hold now.
+    pub budget_held_bytes: u64,
+    /// The spaces' entry caches.
+    pub entry_cache_bytes: u64,
+    /// The spaces' route caches.
+    pub route_cache_bytes: u64,
 }
 
 impl DbMemory {
     /// The report as `(name, value)` pairs, in the order of the fields.
     #[must_use]
-    pub fn fields(&self) -> [(&'static str, u64); 18] {
+    pub fn fields(&self) -> [(&'static str, u64); 22] {
         [
             ("routes_cached", self.routes_cached),
             ("entries_cached", self.entries_cached),
@@ -446,6 +454,10 @@ impl DbMemory {
             ("ship_buffer_bytes", self.ship_buffer_bytes),
             ("feed_commits", self.feed_commits),
             ("feed_bytes", self.feed_bytes),
+            ("budget_bytes", self.budget_bytes),
+            ("budget_held_bytes", self.budget_held_bytes),
+            ("entry_cache_bytes", self.entry_cache_bytes),
+            ("route_cache_bytes", self.route_cache_bytes),
         ]
     }
 
@@ -471,6 +483,10 @@ impl DbMemory {
             ship_buffer_bytes: n(m.ship_buffer_bytes()),
             feed_commits: n(m.feed_commits()),
             feed_bytes: n(m.feed_bytes()),
+            budget_bytes: n(m.budget_bytes()),
+            budget_held_bytes: n(m.budget_held_bytes()),
+            entry_cache_bytes: n(m.entry_cache_bytes()),
+            route_cache_bytes: n(m.route_cache_bytes()),
         }
     }
 }

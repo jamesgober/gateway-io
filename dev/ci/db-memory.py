@@ -30,6 +30,10 @@ FIELDS = [
     "ship_buffer_bytes",
     "feed_commits",
     "feed_bytes",
+    "budget_bytes",
+    "budget_held_bytes",
+    "entry_cache_bytes",
+    "route_cache_bytes",
 ]
 
 

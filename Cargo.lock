@@ -764,9 +764,9 @@ dependencies = [
 
 [[package]]
 name = "lsm-db"
-version = "1.9.0"
+version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6062e531ce38841866c8246e0684162d1f56ba7b9ec721430ab2c39e2bb3a511"
+checksum = "aab89c8dab482d35b91b241029c95586a3bc9f0e812356ed42cb07f69d252b3b"
 dependencies = [
  "error-forge",
 ]
@@ -809,8 +809,8 @@ checksum = "8bfe4a65fd91025b84c79bdcf60ef724789e32f7713f3f6fba54294d6f063f6c"
 
 [[package]]
 name = "nex-db"
-version = "0.9.10"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.10#9dc2717f47b52fc6fc9071ba221503f4dbd47a8a"
+version = "0.9.11"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.11#cef5bf10144390a013c722fa50e909db465b8dd8"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -826,7 +826,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
