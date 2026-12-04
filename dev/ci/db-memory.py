@@ -23,6 +23,16 @@ FIELDS = [
     "snapshot_bytes",
     "sessions",
     "stores",
+    "store_held_bytes",
+    "store_write_buffer_bytes",
+    "store_cache_bytes",
+    "store_index_bytes",
+    "store_compaction_bytes",
+    "store_runs",
+    "store_retired_runs",
+    "ship_buffer_bytes",
+    "feed_commits",
+    "feed_bytes",
 ]
 
 
