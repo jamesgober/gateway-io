@@ -1569,3 +1569,136 @@ fn a_backup_made_while_the_site_runs_restores_the_whole_site() {
     assert_eq!(texts(&page), ["before the backup", "after it"]);
     let _ = door.close(Duration::from_secs(2));
 }
+
+/// A mail program's one click: a plain POST, no cookie, no page.
+#[cfg(unix)]
+fn one_click(addr: SocketAddr, target: &str) -> Got {
+    let mut s = TcpStream::connect(addr).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let body = "List-Unsubscribe=One-Click";
+    s.write_all(
+        format!(
+            "POST {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .expect("write");
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text.get(9..12).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map_or("", |(_, b)| b)
+        .to_owned();
+    Got {
+        status,
+        fields: Vec::new(),
+        body,
+    }
+}
+
+/// Someone away gets one mail about a private message, with a one-click
+/// way to stop them that needs no sign-in and changes nothing on a look.
+/// (Unix: the stand-in `sendmail` is a shell script. It waits the
+/// shortest setting, a minute.)
+#[cfg(unix)]
+#[test]
+fn someone_away_is_mailed_once_and_one_click_stops_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let data = temp_dir("missed-mail");
+    let outbox = data.0.join("outbox");
+    std::fs::create_dir_all(&outbox).expect("outbox");
+    let script = data.0.join("sendmail");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncat > \"{0}/.m-$$\" && mv \"{0}/.m-$$\" \"{0}/m-$$\"\n",
+            outbox.display()
+        ),
+    )
+    .expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let more = format!(
+        "[chat]\nenabled = true\nmail_after_minutes = 1\n[mail]\nfrom = \"Test <no-reply@example.com>\"\nsendmail = \"{}\"\n[host.a]\nhosts = [\"localhost\"]\n",
+        script.display()
+    );
+    let (door, addr, auth) = open_auth(&data.0, &more);
+    let (ann_s, bob_s) = (sign_in(addr, ANN), sign_in(addr, BOB));
+    let (mut ann, _) = member(addr, &ann_s);
+    let (bob, bob_id) = member(addr, &bob_s);
+    drop(bob);
+    let bob_user = auth.known(BOB).expect("store").expect("bob");
+    let page = call(addr, "GET", "/account", &bob_s, "");
+    assert!(page.body.contains("Turn email alerts off"), "{}", page.body);
+    let opened = ann.ask(&format!(r#"{{"op":"open","with":"{bob_id}"}}"#));
+    let id = s(&opened, "id");
+    let sent = ann.ask(&format!(
+        r#"{{"op":"send","conversation":"{id}","body":[{{"text":"the secret plan"}}]}}"#
+    ));
+    assert_eq!(s(&sent, "op"), "sent");
+
+    let t = Instant::now();
+    let mail = loop {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(&outbox)
+            .expect("outbox")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("m-"))
+            })
+            .collect();
+        if let Some(f) = found.pop() {
+            break std::fs::read_to_string(f).expect("mail");
+        }
+        assert!(t.elapsed() < Duration::from_secs(150), "no mail");
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    let (head, body) = mail.split_once("\n\n").expect("head and body");
+    assert!(head.contains("To: bob@example.com"), "{mail}");
+    assert!(
+        head.contains("\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\n"),
+        "{mail}"
+    );
+    let start = "List-Unsubscribe: <http://localhost/chat-mail/off?t=";
+    let at = head.find(start).expect("List-Unsubscribe") + start.len();
+    let token = &head[at..at + head[at..].find('>').expect("end")];
+    assert!(
+        body.contains(&format!("/chat-mail/off?t={token}\n")),
+        "the same link in the body: {mail}"
+    );
+    assert!(body.contains("ann sent you a message"), "{mail}");
+    assert!(!mail.contains("secret plan"), "never the text: {mail}");
+    let target = format!("/chat-mail/off?t={token}");
+
+    // Opening the link only asks.
+    let look = call(addr, "GET", &target, "", "");
+    assert_eq!(look.status, 200, "{}", look.body);
+    assert!(look.body.contains("Turn off email alerts"), "{}", look.body);
+    assert!(auth.chat_mail_on(bob_user).expect("store"));
+    // A changed link does nothing.
+    let mut bad = token.to_owned().into_bytes();
+    bad[10] = if bad[10] == b'0' { b'1' } else { b'0' };
+    let bad = format!("/chat-mail/off?t={}", String::from_utf8(bad).expect("hex"));
+    assert_eq!(call(addr, "GET", &bad, "", "").status, 410);
+    assert_eq!(one_click(addr, &bad).status, 410);
+    assert!(auth.chat_mail_on(bob_user).expect("store"));
+    // The mail program's one click: no cookie, no form token.
+    let done = one_click(addr, &target);
+    assert_eq!(done.status, 200, "{}", done.body);
+    assert!(done.body.contains("Email alerts are off"), "{}", done.body);
+    assert!(!auth.chat_mail_on(bob_user).expect("store"));
+    let page = call(addr, "GET", "/account", &bob_s, "");
+    assert!(page.body.contains("Turn email alerts on"), "{}", page.body);
+    // Once, even after the wait again.
+    std::thread::sleep(Duration::from_secs(35));
+    assert_eq!(
+        std::fs::read_dir(&outbox).expect("outbox").count(),
+        1,
+        "one mail"
+    );
+    drop(door);
+}

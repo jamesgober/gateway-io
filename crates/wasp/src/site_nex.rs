@@ -643,6 +643,7 @@ pub fn build(
     pages.chat_mail = crate::site_chat_mail::offered(settings, chat.as_ref());
     crate::site_chat_mail::start(
         &auth,
+        &keys.cookies,
         settings,
         chat.as_ref(),
         if settings.chat.is_some() && chat_page {

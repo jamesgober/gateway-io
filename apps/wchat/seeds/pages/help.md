@@ -19,7 +19,7 @@ Saved messages and links. Save keeps a message on your own list, and Saved messa
 
 Alerts. Beside Leave, each conversation has its own alerts: all, mentions (rooms start here) or off. Under Alerts at the bottom of the side panel, Title counts new messages in the tab's title, Sound plays a short chime, and Desktop shows a notification while the tab is in the background. Search messages finds what you wrote before.
 
-Email alerts. If someone writes to you, or mentions you in a room, while you're away and you haven't read it after 15 minutes, you get one email saying who wrote and where, never what. There's no second one until you've been back. Turn them off or on under Email alerts on your account page. Nobody you muted or blocked sets one off.
+Email alerts. If someone writes to you, or mentions you in a room, while you're away and you haven't read it after 15 minutes, you get one email saying who wrote and where, never what. There's no second one until you've been back. Every one has a link to stop them in one click, and you can turn them off or on again under Email alerts on your account page. Nobody you muted or blocked sets one off.
 
 Files and photos. The paperclip button (Send a file) sends a file or a photo. Photos are made smaller before they go, and camera details are taken out.
 

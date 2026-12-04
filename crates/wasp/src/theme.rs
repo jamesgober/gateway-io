@@ -69,12 +69,16 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("reset", include_str!("../admin/pages/reset.html")),
     ("contact", include_str!("../admin/pages/contact.html")),
     ("inbox", include_str!("../admin/pages/inbox.html")),
+    (
+        "email-alerts",
+        include_str!("../admin/pages/email-alerts.html"),
+    ),
 ];
 
 /// Site pages the admin theme stands in for when a site theme has none:
-/// the set-password page, there whenever the site has mail, and the
-/// contact form.
-const ADMIN_FALLBACK: &[&str] = &["reset", "contact"];
+/// the set-password page, there whenever the site has mail, the contact
+/// form, and the page an email alerts off link opens.
+const ADMIN_FALLBACK: &[&str] = &["reset", "contact", "email-alerts"];
 
 /// The built-in admin theme's error page (`errors/error.html`).
 const ADMIN_ERRORS: &[(&str, &str)] = &[("error", include_str!("../admin/errors/error.html"))];
