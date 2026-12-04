@@ -12,7 +12,26 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// Every process this file starts is started under this lock. The tests
+/// run at once, and on macOS a pipe is made first and only then marked
+/// close-on-exec: a process another test starts in between keeps the
+/// pipe's write end, so the wasp reading the other end never sees its
+/// standard input close, and never stops.
+static STARTING: Mutex<()> = Mutex::new(());
+
+fn start<T>(go: impl FnOnce() -> T) -> T {
+    let _one = STARTING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    go()
+}
+
+fn spawn(c: &mut Command) -> Child {
+    start(|| c.spawn()).expect("spawn")
+}
 
 struct Folder(PathBuf);
 
@@ -80,7 +99,7 @@ fn tail(log: &Path) -> String {
 
 /// `/ready`'s status, through a front end that names the client.
 fn ready(socket: &Path) -> Option<u16> {
-    let mut s = UnixStream::connect(socket).ok()?;
+    let mut s = start(|| UnixStream::connect(socket)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     s.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
     s.write_all(
@@ -122,16 +141,20 @@ fn wait_exit(child: &mut Child, within: Duration) -> Option<std::process::ExitSt
 /// macOS, `/proc` elsewhere), so a failure says more than "it stops".
 fn stuck(pid: u32, log: &Path) -> String {
     let run = |cmd: &str, args: &[&str]| {
-        Command::new(cmd)
-            .args(args)
-            .stderr(Stdio::null())
-            .output()
+        start(|| Command::new(cmd).args(args).stderr(Stdio::null()).output())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_else(|e| format!("({cmd}: {e})"))
     };
     let first = |text: String, n: usize| text.lines().take(n).collect::<Vec<_>>().join("\n");
     let pid_s = pid.to_string();
     let files = first(run("lsof", &["-n", "-P", "-p", &pid_s]), 80);
+    // Who else is running: a process that kept the pipe would show here.
+    let processes = run("ps", &["-A", "-o", "pid,ppid,etime,command"])
+        .lines()
+        .filter(|l| l.contains("wasp") || l.contains(" sh "))
+        .take(40)
+        .collect::<Vec<_>>()
+        .join("\n");
     let threads = if cfg!(target_os = "macos") {
         first(run("sample", &[&pid_s, "1"]), 400)
     } else {
@@ -163,7 +186,7 @@ fn stuck(pid: u32, log: &Path) -> String {
         out
     };
     format!(
-        "log:\n{}\nopen files:\n{files}\nthreads:\n{threads}",
+        "log:\n{}\nopen files:\n{files}\nprocesses:\n{processes}\nthreads:\n{threads}",
         tail(log)
     )
 }
@@ -181,11 +204,13 @@ fn stops(child: &mut Child, log: &Path, what: &str) -> std::process::ExitStatus 
 }
 
 fn alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    start(|| {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+    })
+    .is_ok_and(|s| s.success())
 }
 
 /// The statuses, in order, of the answers on one connection.
@@ -206,7 +231,7 @@ fn statuses(reply: &[u8]) -> Vec<u16> {
 #[test]
 fn a_get_with_a_body_is_answered_and_its_body_never_read_as_a_request() {
     let dir = folder("get-body");
-    let mut child = wasp(&dir, 1).stdin(Stdio::piped()).spawn().expect("spawn");
+    let mut child = spawn(wasp(&dir, 1).stdin(Stdio::piped()));
     let sock = socket(&dir, 1);
     wait_ready(&sock, &mut child, &log_of(&dir, 1));
 
@@ -230,7 +255,7 @@ fn a_get_with_a_body_is_answered_and_its_body_never_read_as_a_request() {
         ),
     ];
     for (kind, first) in cases {
-        let mut s = UnixStream::connect(&sock).expect("connect");
+        let mut s = start(|| UnixStream::connect(&sock)).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
         let t = Instant::now();
@@ -259,13 +284,13 @@ fn a_get_with_a_body_is_answered_and_its_body_never_read_as_a_request() {
 #[test]
 fn closing_standard_input_stops_it_cleanly_and_a_restart_overlapping_the_drain_comes_up() {
     let dir = folder("stdin");
-    let mut old = wasp(&dir, 1).stdin(Stdio::piped()).spawn().expect("spawn");
+    let mut old = spawn(wasp(&dir, 1).stdin(Stdio::piped()));
     wait_ready(&socket(&dir, 1), &mut old, &log_of(&dir, 1));
 
     // The front end lets go; a new process starts at once on the same data
     // folder (and a socket of its own), while the old one is still stopping.
     drop(old.stdin.take());
-    let mut new = wasp(&dir, 2).stdin(Stdio::piped()).spawn().expect("spawn");
+    let mut new = spawn(wasp(&dir, 2).stdin(Stdio::piped()));
 
     let status = stops(&mut old, &log_of(&dir, 1), "the old process did not stop");
     assert!(
@@ -301,7 +326,7 @@ fn a_parent_that_dies_takes_it_down() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     own_folders(&mut sh, &dir);
-    let mut shell = sh.spawn().expect("spawn");
+    let mut shell = spawn(&mut sh);
     let mut line = String::new();
     let mut out = shell.stdout.take().expect("stdout");
     let mut byte = [0u8; 1];
@@ -332,7 +357,7 @@ fn a_parent_that_dies_takes_it_down() {
         std::thread::sleep(Duration::from_millis(50));
     }
     // The lock went with it: a new start on the same data folder comes up.
-    let mut next = wasp(&dir, 2).stdin(Stdio::piped()).spawn().expect("spawn");
+    let mut next = spawn(wasp(&dir, 2).stdin(Stdio::piped()));
     wait_ready(&socket(&dir, 2), &mut next, &log_of(&dir, 2));
     drop(next.stdin.take());
     stops(&mut next, &log_of(&dir, 2), "the next process did not stop");
