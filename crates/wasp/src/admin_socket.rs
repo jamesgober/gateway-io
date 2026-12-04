@@ -22,8 +22,9 @@
 //! | `open_admin` | `realm`? | a one-time token that signs the browser posting it to `/admin/open` in as the realm's boot account, for a minute (the cPanel page's **Open admin**) |
 //!
 //! The socket is net-io's: it reads who connected from the kernel at
-//! accept (`SO_PEERCRED` on Linux). The site's own account may send any
-//! request, root (the WHM page) only `ping` and `status`, and anyone else
+//! accept (`SO_PEERCRED` on Linux, `getpeereid` on macOS). The site's own
+//! account may send any request, root (the WHM page) only `ping` and
+//! `status`, and anyone else (or a caller the kernel says nothing about)
 //! nothing.
 //!
 //! The answer is `{"result":"ok"|"refused","message":"..."}`. Every change
@@ -202,7 +203,7 @@ impl Subsystem for AdminSocket {
                     match listener.accept_timeout(POLL) {
                         Ok(Some((mut conn, info))) => {
                             let who = caller(info.peer_credentials, owner);
-                            let _ = conn.set_limits(io_limits());
+                            conn.set_limits(io_limits());
                             serve(&realms, keys.as_ref(), who, &mut conn);
                         }
                         Ok(None) => {}
@@ -234,16 +235,14 @@ enum Caller {
     Other,
 }
 
-/// Who connected, from what the kernel said at accept, for a socket that
-/// belongs to `owner`. Where the system says nothing (not Linux), the
-/// folder's mode 700 is the check.
+/// Who connected, from what the kernel said at accept (`SO_PEERCRED` on
+/// Linux, `getpeereid` on macOS and the BSDs), for a socket that belongs to
+/// `owner`. A connection the kernel says nothing about is refused.
 fn caller(credentials: Option<PeerCredentials>, owner: u32) -> Caller {
     match credentials.and_then(|c| c.uid) {
         Some(uid) if uid == owner => Caller::Owner,
         Some(0) => Caller::Root,
-        Some(_) => Caller::Other,
-        None if cfg!(target_os = "linux") => Caller::Other,
-        None => Caller::Owner,
+        _ => Caller::Other,
     }
 }
 
@@ -758,14 +757,7 @@ mod tests {
         assert_eq!(who(Some(1000)), Caller::Owner);
         assert_eq!(who(Some(0)), Caller::Root);
         assert_eq!(who(Some(1001)), Caller::Other);
-        assert_eq!(
-            who(None),
-            if cfg!(target_os = "linux") {
-                Caller::Other
-            } else {
-                Caller::Owner
-            }
-        );
+        assert_eq!(who(None), Caller::Other);
     }
 
     #[test]
