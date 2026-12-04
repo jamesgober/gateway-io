@@ -267,9 +267,9 @@
 <button type="button" data-wrap="**" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
 <button type="button" data-wrap="_" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
 <button type="button" id="emoji-toggle" title="Emoji" aria-label="Emoji" aria-expanded="false" aria-controls="emoji">🙂</button>
-<button type="button" id="attach" title="Send a file" aria-label="Send a file" hidden>📎</button>
+<button type="button" id="attach" title="Send files (or drop them here)" aria-label="Send files" hidden>📎</button>
 <button type="button" id="poll-open" title="Ask a poll" aria-label="Ask a poll">📊</button>
-<input type="file" id="attach-file" hidden>
+<input type="file" id="attach-file" multiple hidden>
 <span class="tools-hint">**bold** _italic_ :emoji:</span>
 </div>
 <div id="emoji" class="emoji-panel" role="dialog" aria-label="Emoji" hidden>
@@ -277,10 +277,12 @@
 <div id="emoji-grid" class="emoji-grid"></div>
 </div>
 <ul id="suggest" class="suggest" role="listbox" aria-label="Emoji" hidden></ul>
+<ul id="sending" class="sending" aria-label="Files being sent" aria-live="polite" hidden></ul>
 <textarea id="text" rows="1" maxlength="4000" placeholder="Message the chatroom" aria-label="Message" enterkeyhint="send"></textarea>
 <button type="submit" id="send" class="send">Send</button>
 </form>
 </div>
+<div id="drop" class="drop" hidden><p id="drop-to">Drop to send</p></div>
 <script src="{{ page.site.home }}theme/emoji.js" defer></script>
 <script src="{{ page.site.home }}theme/chat.js" defer></script>
 </body>
