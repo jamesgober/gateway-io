@@ -3,7 +3,7 @@
 //!
 //! | Path | Who | What |
 //! |---|---|---|
-//! | `POST /chat/files` | a member, signed in | `conversation` and `file`: `{"id","name","type","size"}`, or `{"error":{"code","message"}}` |
+//! | `POST /chat/files` | a member, signed in | `conversation` and `file`: `{"id","name","type","size"}`, or `{"error":{"code","message"}}` (with `retry_ms` and `Retry-After` on a 429) |
 //! | `GET /chat/files/:id` | a member, signed in | the file, to whoever may read where it was sent |
 //!
 //! A script posts with the page's `X-CSRF-Token`.
@@ -42,16 +42,24 @@ fn user_of(cx: &NexCx<'_>) -> web_net::Result<u128> {
 
 fn refused(cx: &mut NexCx<'_>, chat: &Chat, why: &Refused) -> web_net::Result {
     cx.set_header("cache-control", "no-store");
-    let body = Obj::new()
-        .raw(
-            "error",
-            &Obj::new()
-                .str("code", why.code())
-                .str("message", &why.words(chat.file_settings()))
-                .end(),
-        )
-        .end();
+    let (body, retry_after) = refusal(why, &why.words(chat.file_settings()));
+    if let Some(secs) = retry_after {
+        cx.set_header("retry-after", &secs);
+    }
     cx.bytes(why.status(), "application/json", body.as_bytes())
+}
+
+/// A refusal's JSON, and for one that asks to wait, `Retry-After` in whole
+/// seconds: the wait is in the JSON too, as `retry_ms`, so a page sending
+/// several files waits just long enough.
+fn refusal(why: &Refused, words: &str) -> (String, Option<String>) {
+    let mut e = Obj::new().str("code", why.code()).str("message", words);
+    let mut retry_after = None;
+    if let Refused::SlowDown(ms) = why {
+        e = e.num("retry_ms", *ms);
+        retry_after = Some(ms.div_ceil(1000).max(1).to_string());
+    }
+    (Obj::new().raw("error", &e.end()).end(), retry_after)
 }
 
 /// `Content-Disposition` for a download named `name`: an ASCII name for
@@ -166,7 +174,24 @@ pub(crate) fn routes(chat: &Arc<Chat>) -> Vec<NexRoute> {
 
 #[cfg(test)]
 mod tests {
-    use super::attachment;
+    use super::{Refused, attachment, refusal};
+
+    #[test]
+    fn a_refusal_that_asks_to_wait_says_how_long() {
+        let (body, after) = refusal(&Refused::SlowDown(1500), "Too many at once.");
+        assert_eq!(
+            body,
+            r#"{"error":{"code":"chat.slow_down","message":"Too many at once.","retry_ms":1500}}"#
+        );
+        assert_eq!(after.as_deref(), Some("2"));
+        assert_eq!(refusal(&Refused::SlowDown(0), "x").1.as_deref(), Some("1"));
+        let (body, after) = refusal(&Refused::Size, "Too big.");
+        assert_eq!(
+            body,
+            r#"{"error":{"code":"chat.file_size","message":"Too big."}}"#
+        );
+        assert_eq!(after, None);
+    }
 
     #[test]
     fn a_download_names_the_file_safely() {

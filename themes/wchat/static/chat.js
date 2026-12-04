@@ -684,7 +684,7 @@
       if (!li.poll) button('Forward', () => openForward(view, n));
     }
     // A message with a file is deleted, never edited: an edit would drop it.
-    if (mine && !li.poll && !(li.body || []).some((s) => s.file)) button('Edit', () => startEdit(li));
+    if (mine && editable(li)) button('Edit', () => startEdit(li));
     if (!mine) button('Report', () => openReport(
       { conversation: view, number: Number(li.dataset.number) },
       'Report this message from ' + nameOf(li.dataset.author) + ' to the site’s admins.'));
@@ -700,6 +700,14 @@
       send({ op: 'delete', conversation: view, number: Number(li.dataset.number), nonce: 'x' + counter });
     });
     li.appendChild(acts);
+  }
+  // Your own message, still within the site's edit time, with no poll or
+  // file in it (a file is deleted, never edited: an edit would drop it).
+  let editMinutes = 15;
+  function editable(li) {
+    if (li.dataset.author !== me || li.poll || (li.body || []).some((s) => s.file)) return false;
+    const at = (li.last && li.last.at) || 0;
+    return editMinutes > 0 && (!at || Date.now() - at < editMinutes * 60000);
   }
   function startEdit(li) {
     if (li.classList.contains('editing')) return;
@@ -2710,10 +2718,12 @@
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); choose(picks[pick]); return; }
       if (e.key === 'Escape') { e.preventDefault(); hideSuggest(); return; }
     }
-    // Up in an empty box edits your last message here.
+    // Up in an empty box edits your last message here, if it can still be
+    // edited: never an older one, and never a file or a poll.
     if (e.key === 'ArrowUp' && !text.value && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
       const li = [...list.children].reverse().find((x) => x.dataset.author === me && Number(x.dataset.number) > 0
-        && !x.classList.contains('pending') && x.querySelector('.text') && !(x.body || []).some((s) => s.file));
+        && !x.classList.contains('pending') && !x.classList.contains('gone'));
+      if (li && (!editable(li) || !li.querySelector('.text'))) return;
       if (li) { e.preventDefault(); li.scrollIntoView({ block: 'nearest' }); startEdit(li); }
       return;
     }
@@ -2966,20 +2976,204 @@
   attach.hidden = !FILES;
   attach.addEventListener('click', () => attachFile.click());
   attachFile.addEventListener('change', () => {
-    const f = attachFile.files && attachFile.files[0];
+    const picked = [...(attachFile.files || [])];
     attachFile.value = '';
-    if (f) upload(f);
+    sendFiles(picked);
   });
   text.addEventListener('paste', (e) => {
-    const f = FILES && e.clipboardData && e.clipboardData.files && e.clipboardData.files[0];
-    if (!f) return;
+    const got = FILES && e.clipboardData && e.clipboardData.files;
+    if (!got || !got.length) return;
     e.preventDefault();
-    upload(f);
+    sendFiles([...got].map(pastedName));
   });
+  // A pasted picture comes as image.png, or with no name: it gets one with
+  // the time it was pasted, such as pasted-2026-12-04-1530-1.png.
+  let pastes = 0;
+  function pastedName(f) {
+    if (f.name && !/^image[.](png|jpe?g|gif|webp)$/i.test(f.name)) return f;
+    const ext = ((f.type || '').split('/')[1] || 'png').replace('jpeg', 'jpg').replace(/[^a-z0-9]/g, '') || 'png';
+    const d = new Date();
+    const two = (n) => String(n).padStart(2, '0');
+    pastes += 1;
+    const name = 'pasted-' + d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate())
+      + '-' + two(d.getHours()) + two(d.getMinutes()) + '-' + pastes + '.' + ext;
+    try { return new File([f], name, { type: f.type }); } catch (_) { return f; }
+  }
   function uploadFailed(why) {
     say(why, 'bad');
     setTimeout(() => { if (room) say('Live', 'ok'); }, 5000);
   }
+
+  // Files dropped anywhere on the page go to the conversation on screen.
+  // Without this the browser opens a dropped file itself and leaves the chat.
+  const drop = $('drop');
+  let dragDepth = 0;
+  const carriesFiles = (e) => !!e.dataTransfer && [...(e.dataTransfer.types || [])].includes('Files');
+  function dropShown(on) {
+    drop.hidden = !on;
+    if (on) {
+      const where = ($('room-name').textContent || '').trim();
+      $('drop-to').textContent = !FILES ? 'Files can’t be sent here'
+        : 'Drop to send to ' + (where || 'this conversation');
+    }
+  }
+  window.addEventListener('dragenter', (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    dragDepth += 1;
+    dropShown(!!view);
+  });
+  window.addEventListener('dragover', (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = FILES && view ? 'copy' : 'none';
+  });
+  window.addEventListener('dragleave', (e) => {
+    if (!carriesFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) dropShown(false);
+  });
+  window.addEventListener('drop', (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    dropShown(false);
+    if (FILES && view) sendFiles([...e.dataTransfer.files]);
+  });
+
+  // Several files at once go one after another, each with its line above
+  // the box: how far it is, and a button to stop it.
+  const MAX_AT_ONCE = 10;
+  const tray = $('sending');
+  const queue = [];
+  let uploading = false;
+  function sendFiles(files) {
+    const conv = view;
+    if (!files.length || !conv || !room) return;
+    if (!FILES) { uploadFailed('This site doesn’t take files in chat.'); return; }
+    if (files.length > MAX_AT_ONCE) {
+      uploadFailed('At most ' + MAX_AT_ONCE + ' files at once: the first ' + MAX_AT_ONCE + ' are going.');
+    }
+    for (const f of files.slice(0, MAX_AT_ONCE)) queue.push(trayLine(f, conv));
+    nextUpload();
+  }
+  function trayLine(f, conv) {
+    const li = document.createElement('li');
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = f.name || 'file';
+    const bar = document.createElement('progress');
+    bar.max = 1;
+    bar.value = 0;
+    const state = document.createElement('span');
+    state.className = 'state';
+    state.textContent = 'Waiting';
+    const stop = document.createElement('button');
+    stop.type = 'button';
+    stop.className = 'quiet';
+    stop.textContent = 'Cancel';
+    stop.setAttribute('aria-label', 'Don’t send ' + (f.name || 'this file'));
+    const job = { f, conv, li, bar, state, stop, xhr: null, stopped: false };
+    stop.addEventListener('click', () => {
+      job.stopped = true;
+      if (job.xhr) job.xhr.abort();
+      const at = queue.indexOf(job);
+      if (at >= 0) queue.splice(at, 1);
+      dropLine(job, 0);
+    });
+    li.append(name, bar, state, stop);
+    tray.appendChild(li);
+    tray.hidden = false;
+    return job;
+  }
+  function dropLine(job, after) {
+    setTimeout(() => {
+      job.li.remove();
+      if (!tray.children.length) tray.hidden = true;
+    }, after);
+  }
+  async function nextUpload() {
+    if (uploading) return;
+    const job = queue.shift();
+    if (!job) return;
+    uploading = true;
+    try {
+      await uploadOne(job);
+    } finally {
+      uploading = false;
+      nextUpload();
+    }
+  }
+  // One file: made smaller if it's a photo, sent with its progress shown,
+  // and once the server has it, a message with it in the conversation it
+  // was meant for, even if another one is on screen now.
+  async function uploadOne(job) {
+    job.state.textContent = 'Preparing';
+    const f = await fitted(job.f).catch(() => job.f);
+    for (let tries = 0; tries < 6 && !job.stopped; tries += 1) {
+      job.state.textContent = 'Sending';
+      const got = await sendForm(job, f);
+      if (job.stopped) return;
+      if (got.status === 429) {
+        const wait = Math.min(got.retry || 2000, 10000);
+        job.state.textContent = 'Waiting a moment';
+        await new Promise((r) => setTimeout(r, wait));
+        continue;
+      }
+      const a = got.answer;
+      if (got.status >= 200 && got.status < 300 && a && a.id) {
+        job.bar.value = 1;
+        job.state.textContent = 'Sent';
+        job.stop.hidden = true;
+        dropLine(job, 1500);
+        counter += 1;
+        const nonce = 'n' + Date.now().toString(36) + counter;
+        const body = [{ text: a.name, marks: ['file'], file: a.id }];
+        if (job.conv === view) post(a.name, nonce, body);
+        else send({ op: 'send', conversation: job.conv, body, nonce });
+        return;
+      }
+      failedLine(job, (a && a.error && a.error.message) || 'Not sent.');
+      return;
+    }
+    if (!job.stopped) failedLine(job, 'Too many at once. Try again in a moment.');
+  }
+  // A file that didn't go says why, until it is closed or a while passes.
+  function failedLine(job, why) {
+    job.li.classList.add('failed');
+    job.state.textContent = why;
+    job.stop.textContent = 'Close';
+    job.stop.setAttribute('aria-label', 'Close');
+    dropLine(job, 15000);
+  }
+  function sendForm(job, f) {
+    return new Promise((resolve) => {
+      const form = new FormData();
+      form.append('conversation', job.conv);
+      form.append('file', f, f.name || 'file');
+      const x = new XMLHttpRequest();
+      job.xhr = x;
+      x.open('POST', FILES);
+      x.withCredentials = true;
+      x.setRequestHeader('X-CSRF-Token', CSRF);
+      x.upload.addEventListener('progress', (e) => {
+        if (e.lengthComputable && e.total) job.bar.value = e.loaded / e.total;
+      });
+      const done = () => {
+        job.xhr = null;
+        let answer = null;
+        try { answer = JSON.parse(x.responseText); } catch (_) { /* not JSON */ }
+        const after = Number(x.getResponseHeader('Retry-After'));
+        const retry = (answer && answer.error && answer.error.retry_ms) || (after > 0 ? after * 1000 : 0);
+        resolve({ status: x.status, answer, retry });
+      };
+      x.addEventListener('load', done);
+      x.addEventListener('error', () => { job.xhr = null; resolve({ status: 0, answer: null, retry: 0 }); });
+      x.addEventListener('abort', () => { job.xhr = null; resolve({ status: 0, answer: null, retry: 0 }); });
+      x.send(form);
+    });
+  }
+
   // A photo is made smaller before it goes: at most 2048 pixels on its
   // long side. A JPEG (or a phone's HEIC, where the browser can read it) is
   // always written again as a JPEG, which leaves out what the camera kept
@@ -3018,32 +3212,6 @@
     const base = (name || 'picture').replace(/\.[^.]*$/, '') || 'picture';
     return new File([blob], base + '.' + ext, { type: blob.type });
   }
-  async function upload(f) {
-    const conv = view;
-    if (!conv || !room) return;
-    say('Sending ' + f.name + '…', 'wait');
-    f = await fitted(f).catch(() => f);
-    const form = new FormData();
-    form.append('conversation', conv);
-    form.append('file', f, f.name || 'file');
-    let answer = null;
-    try {
-      const r = await fetch(FILES, { method: 'POST', body: form, credentials: 'same-origin', headers: { 'X-CSRF-Token': CSRF } });
-      answer = await r.json().catch(() => null);
-      if (!r.ok || !answer || !answer.id) {
-        uploadFailed(answer && answer.error ? answer.error.message : 'The file could not be sent.');
-        return;
-      }
-    } catch (_) {
-      uploadFailed('The file could not be sent.');
-      return;
-    }
-    say('Live', 'ok');
-    if (conv !== view) return;
-    counter += 1;
-    post(answer.name, 'n' + Date.now().toString(36) + counter, [{ text: answer.name, marks: ['file'], file: answer.id }]);
-  }
-
   // The list of who is online folds into a drawer on a narrow screen.
   function drawer(open) {
     people.classList.toggle('open', open);
@@ -3334,6 +3502,7 @@
           for (const a of new Set([...was, ...hushed])) if (was.has(a) !== hushed.has(a)) refold(a);
         }
         if (typeof f.admin === 'boolean') siteAdmin = f.admin;
+        if (typeof f.edit_minutes === 'number') editMinutes = f.edit_minutes;
         // Waiting to be confirmed after sign-up: reads, and is told why it
         // can't post.
         if (Array.isArray(f.blocked)) {

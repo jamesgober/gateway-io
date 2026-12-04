@@ -1826,7 +1826,8 @@ impl ChatConn {
                     .null("after")
                     .strs("blocked", blocked.iter().map(String::as_str))
                     .strs("hushed", hushed.iter().map(String::as_str))
-                    .raw("admin", if self.rank >= 2 { "true" } else { "false" });
+                    .raw("admin", if self.rank >= 2 { "true" } else { "false" })
+                    .num("edit_minutes", chat.settings.edit_minutes);
                 if chat.may_post(self.account) {
                     o
                 } else {
