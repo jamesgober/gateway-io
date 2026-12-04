@@ -67,6 +67,7 @@ fn main() {
             chat_files: String::new(),
             chat_csrf: String::new(),
             search: None,
+            paging: None,
         });
     });
     let page = Page {
@@ -84,6 +85,7 @@ fn main() {
         chat_files: String::new(),
         chat_csrf: String::new(),
         search: None,
+        paging: None,
     };
     let post_cost = measure(|| {
         buf.clear();

@@ -256,6 +256,7 @@ fn error_pages_for_404_405_and_500() {
             chat_files: String::new(),
             chat_csrf: String::new(),
             search: None,
+            paging: None,
         })
     })
     .public()
