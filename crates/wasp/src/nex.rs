@@ -232,10 +232,6 @@ pub struct DbMemory {
     pub routes_cached: u64,
     /// Entities whose entries are held decoded (bounded).
     pub entries_cached: u64,
-    /// Entities in the listing indexes.
-    pub listed: u64,
-    /// Rows in the listing indexes.
-    pub listing_rows: u64,
     /// Values of unique fields held for their checks.
     pub unique_values: u64,
     /// Entities indexed for search.
@@ -259,12 +255,10 @@ pub struct DbMemory {
 impl DbMemory {
     /// The report as `(name, value)` pairs, in the order of the fields.
     #[must_use]
-    pub fn fields(&self) -> [(&'static str, u64); 13] {
+    pub fn fields(&self) -> [(&'static str, u64); 11] {
         [
             ("routes_cached", self.routes_cached),
             ("entries_cached", self.entries_cached),
-            ("listed", self.listed),
-            ("listing_rows", self.listing_rows),
             ("unique_values", self.unique_values),
             ("search_documents", self.search_documents),
             ("search_words", self.search_words),
@@ -283,8 +277,6 @@ impl DbMemory {
         DbMemory {
             routes_cached: n(m.routes_cached()),
             entries_cached: n(m.entries_cached()),
-            listed: n(m.listed()),
-            listing_rows: n(m.listing_rows()),
             unique_values: n(m.unique_values()),
             search_documents: n(m.search_documents()),
             search_words: n(m.search_words()),

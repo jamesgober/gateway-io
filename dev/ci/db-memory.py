@@ -14,8 +14,6 @@ import sys
 FIELDS = [
     "routes_cached",
     "entries_cached",
-    "listed",
-    "listing_rows",
     "unique_values",
     "search_documents",
     "search_words",

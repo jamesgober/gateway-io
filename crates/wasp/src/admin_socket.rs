@@ -11,7 +11,7 @@
 //! | `op` | fields | does |
 //! |---|---|---|
 //! | `ping` | | answers that the site runs |
-//! | `status` | | the running process's numbers: a JSON object in the message (`version`, `uptime_s`, `memory`, `peak`, `per_minute`, `total`, `p50_ms`, `p99_ms`, `last_start`; a number the system doesn't give is left out), and what the database holds in memory (`db_routes_cached`, `db_entries_cached`, `db_listed`, `db_listing_rows`, `db_unique_values`, `db_search_documents`, `db_search_words`, `db_children`, `db_scheduled`, `db_snapshot_keys`, `db_snapshot_bytes`, `db_sessions`, `db_stores`) |
+//! | `status` | | the running process's numbers: a JSON object in the message (`version`, `uptime_s`, `memory`, `peak`, `per_minute`, `total`, `p50_ms`, `p99_ms`, `last_start`; a number the system doesn't give is left out), and what the database holds in memory (`db_routes_cached`, `db_entries_cached`, `db_unique_values`, `db_search_documents`, `db_search_words`, `db_children`, `db_scheduled`, `db_snapshot_keys`, `db_snapshot_bytes`, `db_sessions`, `db_stores`) |
 //! | `password` | `account`, `password`, `realm`? | as `wasp password` |
 //! | `email` | `account`, `new`, `realm`? | gives the account a new email |
 //! | `account_add` | `account`, `password`, `name`?, `level`?, `realm`? | makes an account (`member` when no level is given) |
