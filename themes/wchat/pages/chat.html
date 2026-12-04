@@ -98,12 +98,14 @@
 <h2 id="profile-name"></h2>
 <button type="button" id="profile-close" class="quiet" aria-label="Close">Close</button>
 </div>
+<p id="profile-status" class="profile-status" hidden></p>
 <dl id="profile-fields" class="profile-fields"></dl>
 <p id="profile-empty" class="hint" hidden></p>
 <p class="actions">
 <button type="button" id="profile-talk">Send a private message</button>
 <button type="button" id="profile-invite" class="quiet" hidden>Invite</button>
 <a id="profile-edit" class="button" href="{{ page.site.account }}" hidden>Edit your profile</a>
+<button type="button" id="profile-status-set" class="quiet" hidden>Set a status</button>
 </p>
 <p id="profile-mod" class="actions" hidden>
 <button type="button" id="profile-mute" class="quiet">Mute 10 minutes</button>
@@ -153,6 +155,23 @@
 <p class="hint">Anyone signed in who opens a link goes on the list. A link shows only once, so copy it now. Take one back any time.</p>
 <ul id="link-list" class="invite-list"></ul>
 </dialog>
+<dialog id="status-panel" class="profile" aria-labelledby="status-title">
+<div class="profile-top">
+<h2 id="status-title">Your status</h2>
+<button type="button" id="status-close" class="quiet" aria-label="Close">Close</button>
+</div>
+<form id="status-form" autocomplete="off">
+<p class="hint">The people in your rooms see it beside your name.</p>
+<div class="status-row">
+<input id="status-emoji" class="status-emoji" maxlength="12" placeholder="🙂" aria-label="Emoji">
+<input id="status-text" maxlength="100" placeholder="What are you up to?" aria-label="Status">
+</div>
+<div id="status-picks" class="status-picks" role="group" aria-label="Quick picks"></div>
+<label>Clear after <select id="status-for"><option value="keep" hidden>As set</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="240">4 hours</option><option value="today" selected>Today</option><option value="week">This week</option><option value="0">Don’t clear</option></select></label>
+<p id="status-error" class="error" role="alert" hidden></p>
+<p class="actions"><button type="submit">Save</button> <button type="button" id="status-clear" class="quiet" hidden>Clear status</button></p>
+</form>
+</dialog>
 <dialog id="jumpto" class="profile jumpto" aria-labelledby="jumpto-title">
 <div class="profile-top">
 <h2 id="jumpto-title">Jump to</h2>
@@ -183,6 +202,7 @@
 <button type="button" id="find" class="browse">Search messages</button>
 <button type="button" id="saved-open" class="browse">Saved messages</button>
 <button type="button" id="jumpto-open" class="browse" title="Ctrl+K">Jump to a room or person</button>
+<button type="button" id="status-open" class="browse status-open">Set a status</button>
 <h2>Private messages</h2>
 <ul id="convs" class="convs"></ul>
 <p id="no-dms" class="hint">None yet.</p>

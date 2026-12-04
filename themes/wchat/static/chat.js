@@ -697,6 +697,42 @@
     return '';
   }
   const ROLE_ORDER = { owner: 0, admin: 1, moderator: 2, '': 3 };
+  // Statuses: a few words and an emoji someone shows for a while. Kept
+  // here until they end; the server sends none across a block.
+  const statuses = new Map(); // account -> { text, emoji, until }
+  function statusOf(a) {
+    const s = statuses.get(a);
+    if (s && s.until && s.until <= Date.now()) { statuses.delete(a); return null; }
+    return s || null;
+  }
+  function noteStatus(a, s) {
+    if (!a) return;
+    if (s && (s.text || s.emoji)) {
+      statuses.set(a, { text: s.text || '', emoji: s.emoji || '', until: Number(s.until) || 0 });
+    } else {
+      statuses.delete(a);
+    }
+  }
+  const statusLine = (s) => [s.emoji, s.text].filter(Boolean).join(' ');
+  function statusTag(a) {
+    const s = statusOf(a);
+    if (!s) return null;
+    const t = document.createElement('span');
+    t.className = 'status';
+    t.textContent = statusLine(s);
+    return t;
+  }
+  // When a status ends: the time today, the day and time this week, or
+  // the date.
+  function untilText(ms) {
+    const d = new Date(ms);
+    const now = new Date();
+    if (d.toDateString() === now.toDateString()) return clock(ms);
+    if (ms - now.getTime() < 6 * 86400000) {
+      return d.toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+    }
+    return d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+  }
   function drawPeople() {
     online.textContent = '';
     const at = shownRoom();
@@ -719,15 +755,19 @@
       const b = document.createElement('button');
       b.type = 'button';
       const role = roles.get(a);
+      const st = statusOf(a);
       b.title = (a === me ? 'Your profile' : 'Profile of ' + nameOf(a))
         + (role ? ' (' + (role === 'admin' ? 'site admin' : role === 'owner' ? 'room owner' : 'moderator') + ')' : '')
-        + (isAway ? ' (away)' : '');
+        + (isAway ? ' (away)' : '')
+        + (st ? ': ' + statusLine(st) : '');
       b.append(dot, n);
+      const tag = statusTag(a);
+      if (tag) b.append(tag);
       if (role) {
-        const tag = document.createElement('span');
-        tag.className = 'role role-' + role;
-        tag.textContent = ROLES[role];
-        b.append(tag);
+        const r = document.createElement('span');
+        r.className = 'role role-' + role;
+        r.textContent = ROLES[role];
+        b.append(r);
       }
       b.addEventListener('click', () => openCard(a));
       li.appendChild(b);
@@ -797,8 +837,11 @@
       when.textContent = s.online ? 'online' : s.at ? ago(s.at) : '';
       const b = document.createElement('button');
       b.type = 'button';
-      b.title = 'Profile of ' + nameOf(a);
+      const st = statusOf(a);
+      b.title = 'Profile of ' + nameOf(a) + (st ? ': ' + statusLine(st) : '');
       b.append(dot, n);
+      const tag = statusTag(a);
+      if (tag) b.append(tag);
       b.addEventListener('click', () => openCard(a));
       li.append(b, when);
       recentList.appendChild(li);
@@ -888,6 +931,15 @@
   const cardTalk = $('profile-talk');
   const cardEdit = $('profile-edit');
   const cardInviteButton = $('profile-invite');
+  const cardStatus = $('profile-status');
+  const cardStatusSet = $('profile-status-set');
+  function drawCardStatus() {
+    const s = cardFor ? statusOf(cardFor) : null;
+    cardStatus.hidden = !s;
+    if (s) cardStatus.textContent = statusLine(s) + (s.until ? ' · until ' + untilText(s.until) : '');
+    cardStatusSet.hidden = !me || cardFor !== me;
+    cardStatusSet.textContent = s ? 'Change your status' : 'Set a status';
+  }
   // On a private room you keep, the card can put the person on its list.
   function cardInvite() {
     const r = keeper(view);
@@ -911,6 +963,7 @@
     cardEmpty.hidden = true;
     cardTalk.hidden = a === me;
     cardEdit.hidden = a !== me;
+    drawCardStatus();
     cardInvite();
     cardModeration();
     if (!card.open) card.showModal();
@@ -920,6 +973,7 @@
     if (f.account !== cardFor) return;
     if (f.name) names.set(f.account, f.name);
     cardName.textContent = nameOf(f.account);
+    drawCardStatus();
     cardFields.textContent = '';
     for (const x of f.fields || []) {
       if (x.name === 'avatar' && x.type === 'media') {
@@ -952,6 +1006,130 @@
     const a = cardFor;
     card.close();
     if (a && a !== me) talkTo(a);
+  });
+
+  // Your status: set from the drawer or your own card. A quick pick
+  // fills the boxes; Save sends it, and the rooms you are in see it.
+  const statusPanel = $('status-panel');
+  const statusForm = $('status-form');
+  const statusEmoji = $('status-emoji');
+  const statusText = $('status-text');
+  const statusFor = $('status-for');
+  const statusKeep = statusFor.querySelector('option[value="keep"]');
+  const statusError = $('status-error');
+  const statusClear = $('status-clear');
+  const statusOpen = $('status-open');
+  let statusSaving = false;
+  const PRESETS = [
+    ['📅', 'In a meeting', '60'],
+    ['🚌', 'Commuting', '30'],
+    ['🎧', 'Focusing', '240'],
+    ['🤒', 'Out sick', 'today'],
+    ['🏠', 'Working from home', 'today'],
+    ['🌴', 'On holiday', '0'],
+  ];
+  for (const [emoji, text, lasts] of PRESETS) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'quiet';
+    b.textContent = emoji + ' ' + text;
+    b.addEventListener('click', () => {
+      statusEmoji.value = emoji;
+      statusText.value = text;
+      statusFor.value = lasts;
+      statusText.focus();
+    });
+    $('status-picks').appendChild(b);
+  }
+  // Minutes from now to the end of the choice: today ends at midnight,
+  // this week at the start of Monday.
+  function minutesFor(v) {
+    const now = new Date();
+    let end;
+    if (v === 'keep') {
+      const s = statusOf(me);
+      if (!s || !s.until) return 0;
+      end = new Date(s.until);
+    } else if (v === 'today' || v === 'week') {
+      end = new Date(now);
+      end.setHours(24, 0, 0, 0);
+      if (v === 'week') end.setDate(end.getDate() + ((8 - end.getDay()) % 7));
+    } else {
+      return Number(v) || 0;
+    }
+    return Math.min(43200, Math.max(1, Math.ceil((end - now) / 60000)));
+  }
+  function statusSays(t) {
+    statusError.textContent = t;
+    statusError.hidden = !t;
+  }
+  function openStatus() {
+    const s = me ? statusOf(me) : null;
+    statusEmoji.value = s ? s.emoji : '';
+    statusText.value = s ? s.text : '';
+    statusKeep.hidden = !(s && s.until);
+    if (s && s.until) statusKeep.textContent = 'As set (until ' + untilText(s.until) + ')';
+    statusFor.value = s ? (s.until ? 'keep' : '0') : 'today';
+    statusClear.hidden = !s;
+    statusSays('');
+    statusSaving = false;
+    if (card.open) card.close();
+    drawer(false);
+    if (!statusPanel.open) statusPanel.showModal();
+    statusText.focus();
+  }
+  function drawStatusButton() {
+    const s = me ? statusOf(me) : null;
+    statusOpen.textContent = s ? statusLine(s) : 'Set a status';
+    statusOpen.title = s ? 'Your status: change or clear it' : 'Show the people in your rooms what you are up to';
+  }
+  function statusChanged() {
+    drawPeople();
+    drawStatusButton();
+    if (card.open) drawCardStatus();
+  }
+  // Ended statuses go when they end.
+  setInterval(() => {
+    const now = Date.now();
+    let ended = false;
+    for (const [a, s] of statuses) if (s.until && s.until <= now) { statuses.delete(a); ended = true; }
+    if (ended) statusChanged();
+  }, 30000);
+  // Statuses of people who come into a room, asked together.
+  const statusWanted = new Set();
+  let statusTimer = 0;
+  function askStatus(accounts) {
+    for (const a of accounts) if (a && a !== me && a !== SITE) statusWanted.add(a);
+    clearTimeout(statusTimer);
+    if (!statusWanted.size) return;
+    statusTimer = setTimeout(() => {
+      const need = [...statusWanted].slice(0, 100);
+      need.forEach((a) => statusWanted.delete(a));
+      send({ op: 'seen', accounts: need });
+      if (statusWanted.size) askStatus([]);
+    }, 500);
+  }
+  statusOpen.addEventListener('click', openStatus);
+  cardStatusSet.addEventListener('click', openStatus);
+  $('status-close').addEventListener('click', () => statusPanel.close());
+  statusForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (statusSaving) return;
+    const text = statusText.value.trim();
+    const emoji = statusEmoji.value.trim();
+    if (!text && !emoji) { statusSays('Write a few words or pick an emoji.'); return; }
+    const f = { op: 'status', nonce: 'st1', minutes: minutesFor(statusFor.value) };
+    if (text) f.text = text;
+    if (emoji) f.emoji = emoji;
+    statusSays('');
+    statusSaving = send(f);
+    if (!statusSaving) statusSays('You are offline. Try again in a moment.');
+  });
+  statusClear.addEventListener('click', () => {
+    if (statusSaving) return;
+    statusSays('');
+    statusSaving = send({ op: 'status', clear: true, nonce: 'st1' });
+    if (!statusSaving) statusSays('You are offline. Try again in a moment.');
   });
   // Keeping the chat civil: anyone blocks or reports anyone; whoever keeps
   // the room you are in mutes, puts out or bans; a site admin bans from the
@@ -2795,6 +2973,7 @@
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
     say(retry ? 'Reconnecting…' : 'Connecting…', 'wait');
     ws = new WebSocket(url);
+    ws.addEventListener('open', () => send({ op: 'status' }));
     ws.addEventListener('message', (e) => {
       let f;
       try { f = JSON.parse(e.data); } catch (_) { return; }
@@ -3109,6 +3288,8 @@
         roomAdmins.set(f.room, new Set(f.admins || []));
         for (const a of set) if (a !== me) awayPeople.delete(a);
         for (const a of f.away || []) if (a !== me) awayPeople.add(a);
+        const shows = new Map((f.statuses || []).map((s) => [s.account, s]));
+        for (const a of set) noteStatus(a, shows.get(a));
         want([...set]);
         drawPeople();
         if (invitePanel.open) drawList();
@@ -3123,6 +3304,7 @@
           roomAdmins.get(f.room).add(f.account);
         }
         want([f.account]);
+        askStatus([f.account]);
         drawPeople();
         if (invitePanel.open) drawList();
         break;
@@ -3133,7 +3315,16 @@
         if (invitePanel.open) drawList();
         break;
       case 'profile':
+        noteStatus(f.account, f.status);
         drawCard(f);
+        break;
+      case 'status':
+        noteStatus(f.account, f);
+        if (f.account === me && statusSaving) {
+          statusSaving = false;
+          statusPanel.close();
+        }
+        statusChanged();
         break;
       case 'link_joined':
         invites.delete(f.room);
@@ -3171,8 +3362,10 @@
       case 'seen':
         (f.items || []).forEach((x) => {
           lastSeen.set(x.account, { online: !!x.online, at: Number(x.at) || 0, got: Date.now() });
+          noteStatus(x.account, x.status);
         });
-        drawRecent();
+        drawPeople();
+        drawStatusButton();
         break;
       case 'names':
         (f.items || []).forEach((x) => {
@@ -3182,6 +3375,11 @@
         rename();
         break;
       case 'error':
+        if (f.nonce === 'st1') {
+          statusSaving = false;
+          statusSays(f.code === 'chat.slow_down' ? 'Wait a moment, then try again.' : (f.message || 'The status was not saved.'));
+          break;
+        }
         if (f.nonce === 'j1') {
           say(f.message || 'That invite link does not work', 'wait');
           setTimeout(() => { if (room) say('Live', 'ok'); }, 6000);

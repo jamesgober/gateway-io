@@ -1288,6 +1288,14 @@ impl ChatConn {
             .filter(|a| self.chat.is_away(**a))
             .map(|a| hex(*a))
             .collect();
+        // Statuses of the people on this page the caller may see.
+        let now = super::now_ms();
+        let mut statuses = Vec::new();
+        for a in people.iter().skip(from).take(WHO_PAGE) {
+            if let Some(s) = self.chat.status_of(*a, self.account, now)? {
+                statuses.push(super::status::status_json(*a, &s));
+            }
+        }
         // The site's admins there, for the list's badges.
         let admins: Vec<String> = seated
             .iter()
@@ -1301,7 +1309,8 @@ impl ChatConn {
             .str("room", &id.to_string())
             .strs("items", page.iter().map(String::as_str))
             .strs("away", away.iter().map(String::as_str))
-            .strs("admins", admins.iter().map(String::as_str));
+            .strs("admins", admins.iter().map(String::as_str))
+            .raw("statuses", &super::list(statuses));
         Ok(if next < people.len() {
             o.num("more", next as u64).end()
         } else {

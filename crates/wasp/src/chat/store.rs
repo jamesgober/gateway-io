@@ -69,6 +69,27 @@ pub struct Usage {
     pub seen_ms: u64,
 }
 
+/// What an account says about itself for now (G-146): a line of text, an
+/// emoji, and when it ends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    /// Plain text, at most [`STATUS_TEXT_MAX`](super::status::STATUS_TEXT_MAX)
+    /// characters; may be empty when there is an emoji.
+    pub text: String,
+    /// One emoji, or empty.
+    pub emoji: String,
+    /// When it ends, in ms since the epoch; 0 for when it is cleared.
+    pub until_ms: u64,
+}
+
+impl Status {
+    /// Whether it still holds at `now_ms`.
+    #[must_use]
+    pub fn holds(&self, now_ms: u64) -> bool {
+        self.until_ms == 0 || self.until_ms > now_ms
+    }
+}
+
 /// The messenger's storage. Every call is one account's or one
 /// conversation's. Numbering is the caller's: `append` is told the number
 /// and keeps the message only while that number is free, so a number is
@@ -138,6 +159,10 @@ pub trait ChatStore: Send + Sync + 'static {
     /// What `account` saved: each conversation, message number, and when
     /// it was saved, in no set order (at most 1,000).
     fn saved_of(&self, account: u128) -> Result<Vec<(ConvId, u64, u64)>, StoreError>;
+    /// `account`'s status as it was kept, ended or not.
+    fn status(&self, account: u128) -> Result<Option<Status>, StoreError>;
+    /// Keeps `account`'s status, or clears it with `None`.
+    fn set_status(&self, account: u128, status: Option<&Status>) -> Result<(), StoreError>;
     /// What `account` has used of its quotas.
     fn usage(&self, account: u128) -> Result<Usage, StoreError>;
     /// Keeps what `account` has used.
@@ -323,6 +348,7 @@ struct Inner {
     blocked: BTreeSet<(u128, u128)>,
     hushed: BTreeSet<(u128, u128)>,
     saved: BTreeMap<(u128, ConvId, u64), u64>,
+    statuses: HashMap<u128, Status>,
     usage: HashMap<u128, Usage>,
     groups: HashMap<ConvId, Group>,
     invites: BTreeSet<(u128, ConvId)>,
@@ -556,6 +582,22 @@ impl ChatStore for MemoryChat {
                 .take(1000)
                 .collect()
         }))
+    }
+
+    fn status(&self, account: u128) -> Result<Option<Status>, StoreError> {
+        Ok(self.with(|i| i.statuses.get(&account).cloned()))
+    }
+
+    fn set_status(&self, account: u128, status: Option<&Status>) -> Result<(), StoreError> {
+        self.with(|i| match status {
+            Some(s) => {
+                i.statuses.insert(account, s.clone());
+            }
+            None => {
+                i.statuses.remove(&account);
+            }
+        });
+        Ok(())
     }
 
     fn usage(&self, account: u128) -> Result<Usage, StoreError> {

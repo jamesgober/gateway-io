@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::{NexDb, StoreError, nex};
 use crate::blob::BlobId;
-use crate::chat::store::{ChatFile, ChatStore, Conversation, Report, Thread, Usage};
+use crate::chat::store::{ChatFile, ChatStore, Conversation, Report, Status, Thread, Usage};
 use crate::chat::{ConvId, Group, Message, Room};
 
 const CONV_KIND: &str = "chat_conv";
@@ -50,6 +50,8 @@ const HUSH_KIND: &str = "chat_hush";
 /// A message an account saved for later
 /// (`/a/<account>/s/<conversation>/<number>`).
 const SAVE_KIND: &str = "chat_save";
+/// What an account says about itself for now (`/a/<account>/status`).
+const STATUS_KIND: &str = "chat_status";
 const USAGE_KIND: &str = "chat_usage";
 const GROUP_KIND: &str = "chat_group";
 const INVITE_KIND: &str = "chat_invite";
@@ -908,6 +910,33 @@ impl ChatStore for NexChat {
         Ok(out)
     }
 
+    fn status(&self, account: u128) -> Result<Option<Status>, StoreError> {
+        Ok(self
+            .entry(&format!("/a/{}/status", hex(account)))?
+            .map(|(_, e)| Status {
+                text: Self::text(&e, "text"),
+                emoji: Self::text(&e, "emoji"),
+                until_ms: Self::number(&e, "until"),
+            }))
+    }
+
+    fn set_status(&self, account: u128, status: Option<&Status>) -> Result<(), StoreError> {
+        let path = format!("/a/{}/status", hex(account));
+        match status {
+            None => self.remove(&path),
+            Some(s) => self.upsert(
+                STATUS_KIND,
+                &path,
+                Some(account),
+                &[
+                    ("text", s.text.clone()),
+                    ("emoji", s.emoji.clone()),
+                    ("until", s.until_ms.to_string()),
+                ],
+            ),
+        }
+    }
+
     fn usage(&self, account: u128) -> Result<Usage, StoreError> {
         Ok(self
             .entry(&format!("/q/{}", hex(account)))?
@@ -1658,6 +1687,31 @@ mod tests {
         chat.set_saved(1, &a, 8, 0, false).expect("never saved");
         assert_eq!(chat.saved_of(1).expect("list"), vec![(b, 12, 200)]);
         assert!(chat.saved_of(3).expect("list").is_empty());
+    }
+
+    #[test]
+    fn a_status_is_kept_replaced_and_cleared_per_account() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        assert_eq!(chat.status(1).expect("read"), None);
+        let first = Status {
+            text: "In a meeting".to_owned(),
+            emoji: "📅".to_owned(),
+            until_ms: 1_800_000_000_000,
+        };
+        chat.set_status(1, Some(&first)).expect("set");
+        assert_eq!(chat.status(1).expect("read"), Some(first));
+        let second = Status {
+            text: String::new(),
+            emoji: "🌴".to_owned(),
+            until_ms: 0,
+        };
+        chat.set_status(1, Some(&second)).expect("replace");
+        assert_eq!(chat.status(1).expect("read"), Some(second));
+        assert_eq!(chat.status(2).expect("someone else"), None);
+        chat.set_status(1, None).expect("clear");
+        chat.set_status(1, None).expect("clear again");
+        assert_eq!(chat.status(1).expect("read"), None);
     }
 
     #[test]
