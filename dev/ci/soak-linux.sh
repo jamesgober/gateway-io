@@ -146,7 +146,8 @@ sample &
 SAMPLER=$!
 
 driver_code=0
-SOAK_HOST="$HOST" SOAK_FORWARDED=1 SOAK_MEMBERS="$APP/members.txt" SOAK_SLOW_PATH=/theme/soak-large.txt \
+SOAK_HOST="$HOST" SOAK_FORWARDED=1 SOAK_MEMBERS="$APP/members.txt" \
+    SOAK_SLOW_PATH=/theme/soak-large.txt SOAK_SLOW_SOCKET="$APP/run/wasp.sock" \
     "$DRIVER" 127.0.0.1:3000 8 50 "$SECONDS_TO_RUN" >"$OUT/driver.log" 2>&1 || driver_code=$?
 echo "driver exited with $driver_code"
 maps "$WASP_PID" "$OUT/maps-wasp-end.txt"

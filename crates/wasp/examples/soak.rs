@@ -32,7 +32,9 @@
 //! ask for it, wait two seconds before reading, read it to the end, and ask
 //! again on the same connection. A reply cut short or a connection reset
 //! counts as a failure: a server must wait for a slow reader, within its
-//! limits, not give up while the reply is still queued.
+//! limits, not give up while the reply is still queued. `SOAK_SLOW_SOCKET`
+//! sends them straight to wasp's Unix socket: a front end on loopback would
+//! take the whole reply into its own buffers, and wasp would never wait.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -125,7 +127,7 @@ impl Front {
 /// goes past the door's budget of 20 requests a second.
 const VISITORS: usize = 64;
 
-fn read_reply(s: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(u16, bool)> {
+fn read_reply(s: &mut impl Read, buf: &mut Vec<u8>) -> Option<(u16, bool)> {
     buf.clear();
     let mut chunk = [0u8; 16 * 1024];
     // Once the head is in: the status, whether the server closes, and the
@@ -243,6 +245,23 @@ fn client(
     }
 }
 
+/// A connection a slow reader reads from.
+trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
+
+/// A slow reader's connection: straight to wasp's own socket when
+/// `SOAK_SLOW_SOCKET` names it (so no front end's buffers soak up the
+/// reply while the reader waits), else to `addr`.
+fn open_slow(addr: &str) -> Option<Box<dyn Stream>> {
+    #[cfg(unix)]
+    if let Ok(path) = std::env::var("SOAK_SLOW_SOCKET") {
+        let s = std::os::unix::net::UnixStream::connect(path).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+        return Some(Box::new(s));
+    }
+    connect(addr).map(|s| Box::new(s) as Box<dyn Stream>)
+}
+
 /// How long a slow reader waits before it reads a reply.
 const SLOW_PAUSE: Duration = Duration::from_secs(2);
 
@@ -262,11 +281,11 @@ fn slow_client(
     let fields = front.fields(60_000 + seed);
     let request =
         format!("GET {path} HTTP/1.1\r\n{fields}User-Agent: soak-slow\r\nAccept: */*\r\n\r\n");
-    let mut s: Option<TcpStream> = None;
+    let mut s: Option<Box<dyn Stream>> = None;
     let mut buf = Vec::with_capacity(4 << 20);
     while !stop.load(Ordering::Relaxed) {
         if s.is_none() {
-            s = connect(&addr);
+            s = open_slow(&addr);
         }
         let got = s.as_mut().and_then(|conn| {
             conn.write_all(request.as_bytes()).ok()?;
