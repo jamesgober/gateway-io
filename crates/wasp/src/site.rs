@@ -88,6 +88,10 @@ pub struct SiteSettings {
     /// Posts on each page of the home listing (`site.per_page`, 1 to 100,
     /// default 10).
     pub per_page: usize,
+    /// The largest picture an editor adds to an entry, in bytes
+    /// (`site.picture_max_kb`, 0 to 16,384, default 4,096); 0 turns pictures
+    /// off (G-155).
+    pub picture_max_bytes: u64,
     /// Send sign-in pages asked for over plain http to https: on behind an
     /// application server (`PORT` set), unless `site.development`.
     pub https_sign_in: bool,
@@ -209,6 +213,13 @@ pub const PER_PAGE: usize = 10;
 /// The most `site.per_page` may be: a page stays small to render and send.
 pub const MAX_PER_PAGE: usize = 100;
 
+/// The largest picture an editor adds to an entry unless
+/// `site.picture_max_kb` says otherwise (G-155): 4,096 KB.
+pub const PICTURE_KB: u64 = 4096;
+
+/// The most `site.picture_max_kb` may be: 16,384 KB.
+pub const MAX_PICTURE_KB: u64 = 16_384;
+
 impl Default for SiteSettings {
     fn default() -> SiteSettings {
         SiteSettings {
@@ -220,6 +231,7 @@ impl Default for SiteSettings {
             theme: PathBuf::from("themes/default"),
             theme_poll: Duration::from_secs(1),
             per_page: PER_PAGE,
+            picture_max_bytes: PICTURE_KB * 1024,
             https_sign_in: false,
             admin_theme: AdminSource::Builtin,
             api: crate::api::ApiSettings::default(),
@@ -325,6 +337,19 @@ impl SiteSettings {
                     }
                 }
             },
+            picture_max_bytes: {
+                let kb: i64 = config
+                    .get_or("site.picture_max_kb", PICTURE_KB as i64)
+                    .map_err(e)?;
+                match u64::try_from(kb) {
+                    Ok(kb @ 0..=MAX_PICTURE_KB) => kb * 1024,
+                    _ => {
+                        return Err(format!(
+                            "site.picture_max_kb must be 0 to {MAX_PICTURE_KB}, not {kb}"
+                        ));
+                    }
+                }
+            },
             https_sign_in: gateway_io::settings::behind_front_end()
                 && !config.get_or("site.development", false).map_err(e)?,
             admin_theme: admin_source(config)?,
@@ -366,6 +391,10 @@ pub(crate) struct Pages {
     feeds: Arc<crate::site_feeds::Feeds>,
     /// Posts on each page of the home listing (G-152).
     per_page: usize,
+    /// The largest picture the editor takes, in bytes; 0 when the site
+    /// keeps none (G-155).
+    #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+    pub(crate) picture_bytes: u64,
 }
 
 impl Pages {
@@ -408,6 +437,7 @@ impl Pages {
             searches: Arc::default(),
             feeds,
             per_page: settings.per_page.clamp(1, MAX_PER_PAGE),
+            picture_bytes: 0,
         }
     }
 

@@ -1358,6 +1358,17 @@ impl Manifest {
         let text = unix_newlines(draft.body);
         let mut body = String::with_capacity(text.len() + 32);
         for para in text.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
+            // A paragraph that is only a picture the site keeps (G-155).
+            if let Some((alt, file)) = picture_of(para) {
+                body.push_str("<figure><img src=\"");
+                body.push_str(&self.base);
+                body.push_str(PICTURES);
+                body.push_str(file);
+                body.push_str("\" alt=\"");
+                escape_into(&mut body, alt);
+                body.push_str("\" loading=\"lazy\" decoding=\"async\"></figure>");
+                continue;
+            }
             body.push_str("<p>");
             escape_into(&mut body, para);
             body.push_str("</p>");
@@ -1896,6 +1907,61 @@ fn sample_drafts() -> [Draft<'static>; 4] {
     ]
 }
 
+/// Where the site serves the pictures it keeps (G-155), under its base.
+pub(crate) const PICTURES: &str = "/media/";
+
+/// The kinds of picture the site keeps, by file extension.
+pub(crate) const PICTURE_EXTENSIONS: [&str; 4] = ["png", "jpg", "webp", "gif"];
+
+/// Whether `file` names a kept picture: 64 lowercase hex digits (the hash
+/// of its bytes), a dot, and one of [`PICTURE_EXTENSIONS`].
+pub(crate) fn picture_file_ok(file: &str) -> bool {
+    file.split_once('.').is_some_and(|(id, ext)| {
+        id.len() == 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && PICTURE_EXTENSIONS.contains(&ext)
+    })
+}
+
+/// The alt text and the file of a paragraph that is only a kept picture:
+/// `![alt text](/media/<hash>.<ext>)`. Anything else, an address elsewhere
+/// included, stays text.
+pub(crate) fn picture_of(para: &str) -> Option<(&str, &str)> {
+    let rest = para.strip_prefix("![")?.strip_suffix(')')?;
+    let (alt, file) = rest.split_once("](")?;
+    let file = file.strip_prefix(PICTURES)?;
+    (!alt.contains(['[', ']', '\n']) && picture_file_ok(file)).then_some((alt.trim(), file))
+}
+
+/// How a kept picture is written in a body: its own paragraph.
+#[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+pub(crate) fn picture_markup(alt: &str, file: &str) -> String {
+    let alt: String = alt
+        .chars()
+        .filter(|c| !matches!(c, '[' | ']') && !c.is_control())
+        .take(200)
+        .collect();
+    format!("![{}]({PICTURES}{file})", alt.trim())
+}
+
+/// `body` with `markup` where the first `[picture]` is, or at the end, as
+/// a paragraph of its own.
+#[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+pub(crate) fn place_picture(body: &str, markup: &str) -> String {
+    let (before, after) = body.split_once(PICTURE_HERE).unwrap_or((body, ""));
+    [before.trim_end(), markup, after.trim_start()]
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Where a writer wants the picture they are adding.
+#[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+pub(crate) const PICTURE_HERE: &str = "[picture]";
+
 /// `text` with every CRLF and lone CR as LF.
 fn unix_newlines(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains('\r') {
@@ -2144,6 +2210,58 @@ mod tests {
             !e.text.contains('\r'),
             "the text kept for editing has no CR"
         );
+    }
+
+    #[test]
+    fn a_kept_picture_on_its_own_is_a_figure_and_anything_else_is_text() {
+        let id = "ab".repeat(32);
+        let mut m = Manifest::with_base("/blog/");
+        let body = format!(
+            "Before.\n\n![A \"red\" <square>](/media/{id}.png)\n\n![x](https://elsewhere.test/{id}.png)\n\n\
+             ![x](/media/{id}.svg)\n\nText ![x](/media/{id}.png) inside.\n\n![x](/media/{id}.png) and more"
+        );
+        m.save(&Draft {
+            kind: Kind::Post,
+            slug: "pictures",
+            title: "Pictures",
+            summary: "",
+            body: &body,
+            date: "2026-12-04",
+            meta: Meta::default(),
+            fields: Vec::new(),
+            publish: Publish::default(),
+        })
+        .expect("save");
+        let e = m.get(Kind::Post, "pictures").expect("entry");
+        let figure = format!(
+            "<figure><img src=\"/blog/media/{id}.png\" alt=\"A &quot;red&quot; &lt;square&gt;\" loading=\"lazy\" decoding=\"async\"></figure>"
+        );
+        assert!(
+            e.body.starts_with(&format!("<p>Before.</p>{figure}<p>")),
+            "{}",
+            e.body
+        );
+        assert_eq!(e.body.matches("<img").count(), 1, "{}", e.body);
+        assert!(
+            e.body.contains("elsewhere.test"),
+            "an address elsewhere stays text"
+        );
+    }
+
+    #[test]
+    fn a_picture_goes_where_the_writer_asked_or_at_the_end() {
+        let id = "cd".repeat(32);
+        let mark = picture_markup(" A [bad]\nalt ", &format!("{id}.jpg"));
+        assert_eq!(mark, format!("![A badalt](/media/{id}.jpg)"));
+        assert_eq!(
+            place_picture("One.\r\n[picture]\r\nTwo.", &mark),
+            format!("One.\n\n{mark}\n\nTwo.")
+        );
+        assert_eq!(place_picture("One.\n\n", &mark), format!("One.\n\n{mark}"));
+        assert_eq!(place_picture("", &mark), mark);
+        assert!(picture_of(&mark).is_some());
+        assert!(!picture_file_ok(&format!("{}.png", "AB".repeat(32))));
+        assert!(!picture_file_ok(&format!("{id}.png.png")));
     }
 
     #[test]

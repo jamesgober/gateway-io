@@ -260,6 +260,9 @@ pub struct Editor {
     pub contact: bool,
     /// Where the home page's text is edited (or started).
     pub home: String,
+    /// The largest picture an editor may add, in KB, or empty when the site
+    /// keeps no pictures (G-155).
+    pub picture_kb: String,
 }
 
 /// One declared custom field in the editor (`page.editor.fields`).
@@ -334,6 +337,7 @@ luminess::view!(Editor as "editor" {
     chat: bool,
     contact: bool,
     home: text,
+    picture_kb: text,
 });
 
 luminess::view!(crate::content::Meta as "meta" {

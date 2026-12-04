@@ -1203,3 +1203,214 @@ custom_theme = true",
     assert_eq!(css.status, 200, "the custom theme's static folder: {css:?}");
     let _ = door.close(Duration::from_secs(2));
 }
+
+/// The entry form as the editor sends it with a picture:
+/// `multipart/form-data`, the text fields, then `picture` (when given).
+fn save_with_picture(
+    addr: SocketAddr,
+    cookie: &str,
+    fields: &[(&str, &str)],
+    picture: Option<(&str, &[u8])>,
+) -> Got {
+    let b = "wasptestboundary";
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!("--{b}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+                .as_bytes(),
+        );
+    }
+    if let Some((filename, bytes)) = picture {
+        body.extend_from_slice(
+            format!(
+                "--{b}\r\nContent-Disposition: form-data; name=\"picture\"; filename=\"{filename}\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{b}--\r\n").as_bytes());
+    let mut s = TcpStream::connect(addr).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let mut req = format!(
+        "POST /admin/save HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: multipart/form-data; boundary={b}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    s.write_all(&req).expect("write");
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.get(9..12))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let fields = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
+        .collect();
+    Got {
+        status,
+        fields,
+        body: body.to_owned(),
+    }
+}
+
+#[test]
+fn a_picture_added_in_the_editor_shows_in_the_post_and_is_served_by_its_hash() {
+    let data = temp_dir("pictures");
+    let mut text = String::new();
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    text.push_str(&format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\npicture_max_kb = 1\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n[blobs]\npath = \"{}\"\n",
+        slash(&theme),
+        slash(&data.0.join("nex")),
+        slash(&data.0.join("blobs")),
+    ));
+    let conf = Config::from_text(&text).expect("config");
+    let (door, addr) = open(&conf);
+    let ed = sign_in_as(addr, EDITOR);
+
+    // The form asks for a picture and says how big it may be.
+    let page = get(addr, "/admin/new/post", &[&ed]);
+    assert!(
+        page.body.contains("enctype=\"multipart/form-data\""),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("name=\"picture\""), "{}", page.body);
+    assert!(page.body.contains("up to 1 KB"), "{}", page.body);
+    let csrf = page.csrf();
+    let form = |body: &'static str, alt: &'static str| -> Vec<(&'static str, String)> {
+        vec![
+            ("csrf_token", csrf.clone()),
+            ("kind", "post".into()),
+            ("slug", "bikes".into()),
+            ("was", String::new()),
+            ("title", "Bikes".into()),
+            ("summary", String::new()),
+            ("date", "2026-12-04".into()),
+            ("body", body.into()),
+            ("picture_alt", alt.into()),
+        ]
+    };
+    let as_ref = |f: &[(&'static str, String)]| -> Vec<(&'static str, String)> { f.to_vec() };
+    let send_form = |f: Vec<(&'static str, String)>, pic: Option<(&str, &[u8])>| {
+        let pairs: Vec<(&str, &str)> = f.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        save_with_picture(addr, &ed, &pairs, pic)
+    };
+
+    // Refused by its bytes, or its size, in words, with the form as typed.
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script/></svg>";
+    let r = send_form(
+        as_ref(&form("Before.\n\n[picture]\n\nAfter.", "")),
+        Some(("a.png", svg)),
+    );
+    assert_eq!(r.status, 422, "{r:?}");
+    assert!(
+        r.body.contains("isn&#39;t a picture the site takes"),
+        "{}",
+        r.body
+    );
+    assert!(
+        r.body.contains("[picture]"),
+        "the body as typed: {}",
+        r.body
+    );
+    let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+    big.resize(2048, b'x');
+    let r = send_form(as_ref(&form("Before.", "")), Some(("big.png", &big)));
+    assert_eq!(r.status, 422, "{r:?}");
+    assert!(r.body.contains("the largest is 1 KB"), "{}", r.body);
+    assert!(
+        get(addr, "/posts/bikes", &[]).status == 404,
+        "nothing was saved"
+    );
+
+    // Kept, and put where the writer asked.
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(b"a small picture");
+    let r = send_form(
+        as_ref(&form("Before.\n\n[picture]\n\nAfter.", "A red bike")),
+        Some(("bike.png", &png)),
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    let post = get(addr, "/posts/bikes", &[]);
+    assert_eq!(post.status, 200, "{post:?}");
+    let at = post
+        .body
+        .find("<figure><img src=\"/media/")
+        .expect("a figure")
+        + 18;
+    let src = &post.body[at..at + post.body[at..].find('"').expect("end")];
+    assert!(src.len() == 7 + 64 + 4 && src.ends_with(".png"), "{src}");
+    assert!(post.body.contains("alt=\"A red bike\""), "{}", post.body);
+    let before = post.body.find("<p>Before.</p>").expect("before");
+    let after = post.body.find("<p>After.</p>").expect("after");
+    assert!(before < at && at < after, "{}", post.body);
+    // The editor shows the line the picture made.
+    let edit = get(addr, "/admin/edit/bikes", &[&ed]);
+    assert!(
+        edit.body.contains(&format!("![A red bike]({src})")),
+        "{}",
+        edit.body
+    );
+
+    // Served to anyone, typed from its bytes, kept for a year.
+    let pic = get(addr, src, &[]);
+    assert_eq!(pic.status, 200, "{pic:?}");
+    assert_eq!(pic.field("content-type"), Some("image/png"));
+    assert_eq!(pic.field("x-content-type-options"), Some("nosniff"));
+    assert!(
+        pic.field("cache-control")
+            .is_some_and(|c| c.contains("immutable")),
+        "{pic:?}"
+    );
+    assert!(pic.body.contains("a small picture"), "{pic:?}");
+    let tag = pic.field("etag").expect("etag").to_owned();
+    let again = send(
+        addr,
+        &format!(
+            "GET {src} HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {tag}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(again.status, 304, "{again:?}");
+    // Only what it keeps, under the name its bytes give.
+    let other = src.replace(".png", ".gif");
+    assert_eq!(get(addr, &other, &[]).status, 404);
+    assert_eq!(
+        get(addr, &format!("/media/{}.png", "0".repeat(64)), &[]).status,
+        404
+    );
+    assert_eq!(get(addr, "/media/bike.png", &[]).status, 404);
+
+    // Without a picture the form saves as before, and with `[picture]`
+    // left in the body it stays text.
+    let r = send_form(
+        vec![
+            ("csrf_token", csrf.clone()),
+            ("kind", "post".into()),
+            ("slug", "bikes".into()),
+            ("was", "bikes".into()),
+            ("title", "Bikes".into()),
+            ("summary", String::new()),
+            ("date", "2026-12-04".into()),
+            (
+                "body",
+                format!("Only text now.\n\n![x](https://elsewhere.test{src})"),
+            ),
+        ],
+        None,
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    let post = get(addr, "/posts/bikes", &[]);
+    assert!(!post.body.contains("<img"), "{}", post.body);
+    assert_eq!(get(addr, src, &[]).status, 200, "the picture stays");
+    let _ = door.close(Duration::from_secs(2));
+}

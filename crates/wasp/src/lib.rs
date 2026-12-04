@@ -74,6 +74,8 @@ mod site_feeds;
 #[cfg(feature = "store-nex")]
 mod site_files;
 #[cfg(feature = "store-nex")]
+pub mod site_media;
+#[cfg(feature = "store-nex")]
 pub mod site_nex;
 #[cfg(feature = "store-nex")]
 mod site_profile;
@@ -873,6 +875,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "hosts",
             "name",
             "per_page",
+            "picture_max_kb",
             "service",
             "theme",
             "theme_poll",
@@ -1396,6 +1399,9 @@ fn wire_with(
     };
     #[cfg(feature = "store-nex")]
     let mut blob_stores: backup::Blobs = Vec::new();
+    // The largest picture any site's editor takes (G-155).
+    #[cfg(feature = "store-nex")]
+    let mut picture_max = 0u64;
     let mut watchers = Vec::new();
     let mut renders = None;
     for (i, (s, label, own_errors, own_admin)) in plans.into_iter().enumerate() {
@@ -1543,6 +1549,30 @@ fn wire_with(
                     chat.keep_lobby(lobby)
                         .map_err(|e| format!("the lobby room `{lobby}`: {e}"))?;
                 }
+                // Pictures in entries (G-155): `<blobs>/<realm>.pictures`,
+                // beside the realm's chat files (a realm's name has no dot).
+                let pictures = match &blob_root {
+                    Some(root) if s.picture_max_bytes > 0 => {
+                        if !realm_name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                        {
+                            return Err(format!(
+                                "realm `{realm_name}` can't name a folder for its pictures"
+                            ));
+                        }
+                        let dir = format!("{realm_name}.pictures");
+                        let store = blob::LocalBlobs::open(&root.join(&dir))
+                            .map_err(|e| format!("the pictures of realm `{realm_name}`: {e}"))?;
+                        let store: Arc<dyn blob::BlobStore> = Arc::new(store);
+                        if !blob_stores.iter().any(|(n, _)| *n == dir) {
+                            blob_stores.push((dir, store.clone()));
+                        }
+                        picture_max = picture_max.max(s.picture_max_bytes);
+                        Some(site_media::Pictures::new(store, s.picture_max_bytes))
+                    }
+                    _ => None,
+                };
                 let boot = if own { own_admin } else { boot.clone() };
                 let app: Box<dyn gateway_io::WebService> = Box::new(site_nex::build(
                     realm.unwrap_or(a),
@@ -1552,6 +1582,7 @@ fn wire_with(
                     &s,
                     site_keys(config, secret_dir, boot)?,
                     chats.get(&realm_name).cloned(),
+                    pictures,
                     ready,
                 )?);
                 // Its WebSocket routes, when it declares any: the echo route,
@@ -1628,6 +1659,9 @@ fn wire_with(
             .max()
         {
             large_bodies.push(("/chat/files", site_files::body_max(max)));
+        }
+        if picture_max > 0 {
+            large_bodies.push(("/admin/save", site_media::save_body_max(picture_max)));
         }
     }
     Ok(Wiring {

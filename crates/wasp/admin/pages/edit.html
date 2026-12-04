@@ -4,7 +4,7 @@
 <h1>{{ page.title }}</h1>
 <p><a href="{{ page.site.admin }}">All content</a></p>
 {% if page.editor.error %}<p class="error" role="alert">{{ page.editor.error }}</p>{% endif %}
-<form class="stack wide" method="post" action="{{ page.editor.save }}">
+<form class="stack wide" method="post" action="{{ page.editor.save }}"{% if page.editor.picture_kb %} enctype="multipart/form-data"{% endif %}>
 <input type="hidden" name="csrf_token" value="{{ page.editor.csrf }}">
 <input type="hidden" name="was" value="{{ page.editor.was }}">
 <label>Kind <select name="kind">
@@ -25,6 +25,14 @@
 <label>Publish at (UTC) <input type="datetime-local" name="publish_at" value="{{ page.editor.publish_at }}"></label>
 <p class="muted">Left empty, a published entry is on the site when it is saved. A time to come keeps it off the site until then.</p>
 <label>Body <textarea name="body" rows="18">{{ page.editor.body }}</textarea></label>
+{%- if page.editor.picture_kb %}
+<fieldset class="stack wide">
+<legend>Add a picture</legend>
+<label>Picture <input type="file" name="picture" accept="image/png,image/jpeg,image/webp,image/gif"></label>
+<label>Describe it for people who can't see it <input name="picture_alt" maxlength="200"></label>
+<p class="muted">PNG, JPEG, WebP or GIF, up to {{ page.editor.picture_kb }} KB. It goes where you type [picture] in the body, or at the end, when you save. Move or remove the line it makes like any other text.</p>
+</fieldset>
+{%- endif %}
 {%- for f in page.editor.fields %}
 {%- if f.kind == "textarea" %}
 <label>{{ f.label }} <textarea name="{{ f.name }}" rows="6"{% if f.required %} required{% endif %}>{{ f.value }}</textarea></label>
