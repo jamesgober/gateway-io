@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 
-use bouncer_io::{Event, EventSink, Mode, SignalId};
+use bouncer_io::{Event, EventSink, Mode, Reason, SignalId, signals};
 use wasp_core::suite::Foundation;
 use wasp_core::suite::log;
 
@@ -30,6 +30,7 @@ struct DoorEvent {
     count: u32,
     observe: bool,
     source: Option<IpAddr>,
+    reason: Reason,
 }
 
 /// bouncer-io's event sink into the foundation's log. See the module docs.
@@ -69,6 +70,7 @@ impl EventSink for LogSink {
             count: e.count,
             observe: matches!(e.mode, Mode::Observe),
             source: e.subject.source,
+            reason: e.reason,
         };
         match self.tx.try_send(copy) {
             Ok(()) => {}
@@ -87,14 +89,16 @@ fn write_all(foundation: &Foundation, rx: &Receiver<DoorEvent>, dropped: &Atomic
         reported = lost;
         let signal = e.signal.to_string();
         let source = e.source.map(|a| a.to_string()).unwrap_or_default();
+        let reason = e.reason.to_string();
         let logger = foundation.log();
-        if e.severity >= 3.0 {
+        if e.severity >= 3.0 && !routine(&e) {
             log::warn!(
                 logger,
                 "door",
                 event = e.path,
                 signal = signal.as_str(),
                 source = source.as_str(),
+                reason = reason.as_str(),
                 count = u64::from(e.count),
                 observe = e.observe,
                 dropped = lost_since
@@ -106,10 +110,49 @@ fn write_all(foundation: &Foundation, rx: &Receiver<DoorEvent>, dropped: &Atomic
                 event = e.path,
                 signal = signal.as_str(),
                 source = source.as_str(),
+                reason = reason.as_str(),
                 count = u64::from(e.count),
                 observe = e.observe,
                 dropped = lost_since
             );
         }
+    }
+}
+
+/// A connection that closed while a request on it was still counted, which
+/// is how every WebSocket ends (its upgrade request lives as long as it
+/// does): bouncer-io reports it as a revocation, but nobody revoked
+/// anything, so it goes in the log at info.
+fn routine(e: &DoorEvent) -> bool {
+    e.signal == signals::REVOKE_APPLIED && e.reason == Reason::CONNECTION_CLOSED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(signal: SignalId, reason: Reason) -> DoorEvent {
+        DoorEvent {
+            signal,
+            path: "",
+            severity: 5.0,
+            count: 1,
+            observe: false,
+            source: None,
+            reason,
+        }
+    }
+
+    #[test]
+    fn a_closed_websocket_is_not_a_warning() {
+        assert!(routine(&event(
+            signals::REVOKE_APPLIED,
+            Reason::CONNECTION_CLOSED
+        )));
+        assert!(!routine(&event(signals::REVOKE_APPLIED, Reason::LOGOUT)));
+        assert!(!routine(&event(
+            signals::DOOR_REFUSED_BAN,
+            Reason::CONNECTION_CLOSED
+        )));
     }
 }
