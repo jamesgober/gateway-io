@@ -161,8 +161,9 @@ impl NexToken {
 const MAX_ENTRIES: usize = 100_000;
 
 /// How long a boot waits for another process to let go of the database
-/// (`nex.lock_wait`): a restart can overlap the old process's drain.
-pub const LOCK_WAIT: Duration = Duration::from_secs(15);
+/// (`nex.lock_wait`): a restart can overlap the old process's drain. Longer
+/// than the start shim gives a stop (20 s) before it ends wasp outright.
+pub const LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// ` (pid N)` when the database's lock file names the process holding it,
 /// else nothing.

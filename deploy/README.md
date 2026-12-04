@@ -52,7 +52,7 @@ cPanel runs the site as a Node app ("Setup Node.js App", or "Application Manager
 - passes every request through, adding the client to `X-Forwarded-For`;
 - stops wasp cleanly when Passenger stops the app (after its idle time, on **Restart**, on `touch tmp/restart.txt`), and waits for it to exit.
 
-wasp also stops by itself when its standard input closes (when it is a pipe) or its parent process goes away, so it is never left running on its own. A start that overlaps the previous process's stop waits up to 15 s for the database to be free.
+wasp also stops by itself when its standard input closes (when it is a pipe) or its parent process goes away, so it is never left running on its own. A start that overlaps the previous process's stop waits up to 30 s for the database to be free (`[nex] lock_wait`), longer than the 20 s the start shim gives a stop.
 
 On a server you manage yourself, Passenger can run wasp without the shim (a generic app whose start command is `./wasp`); Passenger closes its standard input to stop it. Passenger reaches a generic app on a loopback port only, so do that only on a server no other account can log in to. Without Passenger, let the service manager run it: `service/wasp.service` for systemd, `service/com.example.wasp.plist` for launchd (see "Start at boot" in the main README).
 
