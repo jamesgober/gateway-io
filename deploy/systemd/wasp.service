@@ -26,6 +26,9 @@ ExecStart=/opt/wasp/wasp
 ExecReload=/bin/kill -HUP $MAINPID
 
 Environment=WASP_CONFIG=/etc/wasp/wasp.conf
+# Two malloc pools: a glibc build's memory then stays flat (the musl build
+# ignores it).
+Environment=MALLOC_ARENA_MAX=2
 # Only for the first start: WASP_ADMIN_PASSWORD=... in this file (mode 600,
 # owned by root), removed once the boot account exists.
 EnvironmentFile=-/etc/wasp/wasp.env

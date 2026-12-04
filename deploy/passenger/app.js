@@ -124,6 +124,9 @@ async function main() {
   // for this shim, so wasp does not get it.
   const env = { ...process.env, WASP_SOCKET: socket, WASP_CONFIG: config };
   delete env.PORT;
+  // Two malloc pools, unless set already: a glibc build's memory then stays
+  // flat (the musl build ignores it).
+  if (!env.MALLOC_ARENA_MAX) env.MALLOC_ARENA_MAX = '2';
   const child = spawn(bin, [], {
     cwd: here,
     stdio: ['pipe', 'inherit', 'inherit'],
