@@ -112,7 +112,7 @@ curl -i http://127.0.0.1:8080/posts/hello-world
 curl -i http://127.0.0.1:8080/account
 ```
 
-The site: `/`, `/posts/:slug`, `/about` and every other page at `/:slug` (from the content store: in memory by default, or a bison-db file that survives restarts), `/account` (signed in only: guests get a 303 to `/sign-in?next=/account`), `/sign-in` (the form, and `POST` to sign in), `/sign-out` (`POST`), `/admin` (the content editor, below), `/health`, `/ready` (503 while a store cannot serve), `/theme/site.css`. Pages and error pages (404, 405, 500) are rendered by Luminess from `themes/default`; edit a template while the server runs and the next request has it (a template that does not compile is refused and the running theme stays).
+The site: `/`, `/posts/:slug`, `/about` and every other page at `/:slug` (from the content store: in memory by default, or a bison-db file that survives restarts), `/account` (signed in only: guests get a 303 to `/sign-in?next=/account`), `/sign-in` (the form, and `POST` to sign in), `/sign-out` (`POST`), `/search` (below), `/admin` (the content editor, below), `/health`, `/ready` (503 while a store cannot serve), `/theme/site.css`. Pages and error pages (404, 405, 500) are rendered by Luminess from `themes/default`; edit a template while the server runs and the next request has it (a template that does not compile is refused and the running theme stays).
 
 ### Install, upgrade, roll back
 
@@ -337,6 +337,12 @@ options = ["small", "large"]
 A name is lower case letters, digits and `_`, starting with a letter. Each kind (`post`, `page`) takes up to 32 fields. Every save and every load checks each value against its type, as for the built-in fields. A required field is checked only at save, so adding one to a site with content doesn't stop the boot. Declarations are read at start.
 
 The editor shows the fields of the entry's kind. A theme reads them in `page.entry.fields`, each with `name`, `label`, `kind` and `value`, in the declared order. The default theme lists the filled ones under the body. Stores keep them as `f_<name>`, and an older record reads them as empty.
+
+### Search
+
+Every page of the default theme has a search box, and `/search?q=` lists the posts and pages whose title, summary or text hold every word you typed, in any case. A title match comes first, then a summary match, then one in the text; among equals the newest post comes first. A result shows its summary, or the words around the match when it has none. It shows at most 50 results and says when there are more.
+
+Search leaves out the home page's text and any page or post whose robots field says `noindex`. The search page itself is marked `noindex` and is never kept in the guest cache, since every question is its own page. A theme without a `search` page gets the admin theme's.
 
 ## Accounts
 

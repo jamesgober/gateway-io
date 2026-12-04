@@ -43,6 +43,7 @@ fn main() {
         admin: "/admin".into(),
         css: "/theme/site.css".into(),
         icon: "/theme/favicon.svg".into(),
+        search: "/search".into(),
     });
     let post = theme.pages().template("post").expect("post");
     let home = theme.pages().template("home").expect("home");
@@ -64,6 +65,7 @@ fn main() {
             chat: String::new(),
             chat_files: String::new(),
             chat_csrf: String::new(),
+            search: None,
         });
     });
     let page = Page {
@@ -80,6 +82,7 @@ fn main() {
         chat: String::new(),
         chat_files: String::new(),
         chat_csrf: String::new(),
+        search: None,
     };
     let post_cost = measure(|| {
         buf.clear();

@@ -49,3 +49,12 @@ button.danger { background: var(--danger); border-color: var(--danger); margin-t
 /* The contact form: its thank-you, and the field people never see. */
 p.notice { color: var(--accent); }
 .hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
+/* Search: the box in the header, and the search page. */
+header { flex-wrap: wrap; gap: 0.5rem 1rem; }
+form.search { display: flex; gap: 0.25rem; }
+form.search input { width: 9rem; padding: 0.2rem 0.4rem; }
+form.search button { padding: 0.2rem 0.6rem; }
+form.search-page { display: flex; gap: 0.5rem; margin: 0 0 1rem; }
+form.search-page input { flex: 1; min-width: 0; }
+.search-count { color: var(--muted); }
+@media (max-width: 40rem) { form.search { width: 100%; } form.search input { flex: 1; width: auto; } }

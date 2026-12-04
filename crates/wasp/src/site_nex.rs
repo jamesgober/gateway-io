@@ -823,9 +823,10 @@ pub fn build(
     .allow(Rule::needs(3, SESSION))
     .name("sign-out");
 
-    let [home, post_page, about, page] = content_routes::<NexWho, Rule>(&pages);
+    let [home, post_page, about, page, search] = content_routes::<NexWho, Rule>(&pages);
     let [list, new_entry, edit, save, delete] = editor_routes(&pages);
     let mut builder = builder
+        .route(search)
         .route(home)
         .route(post_page)
         .route(about)

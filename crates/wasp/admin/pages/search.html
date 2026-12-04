@@ -1,0 +1,16 @@
+{% extends "base" %}
+{% block content %}
+<article>
+<h1>Search</h1>
+<form class="stack" method="get" action="{{ page.site.search }}" role="search">
+<label>Search the site <input type="search" name="q" value="{{ page.search.q }}" maxlength="100" autocomplete="off"></label>
+<button type="submit">Search</button>
+</form>
+{% if page.search.asked %}<p class="muted" role="status">{{ page.search.count }}</p>
+<ul>
+{%- for hit in page.search.results %}
+<li><a href="{{ hit.url }}">{{ hit.title }}</a>{% if hit.date %} <time>{{ hit.date }}</time>{% endif %}<p>{{ hit.summary }}</p></li>
+{%- endfor %}
+</ul>{% endif %}
+</article>
+{% endblock %}

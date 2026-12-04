@@ -32,7 +32,7 @@ use web_net::{Assets, CachePolicy, Context, Route, get};
 
 use crate::content::{Content, Entry, Kind};
 use crate::theme::{
-    ADMIN_CSS, AdminSource, Editor, Form, Head, Page, Security, SiteEngine, SiteInfo,
+    ADMIN_CSS, AdminSource, Editor, Form, Head, Page, SearchView, Security, SiteEngine, SiteInfo,
 };
 
 #[cfg(feature = "gatekeeper")]
@@ -334,6 +334,7 @@ impl Pages {
                 admin: format!("{base}/admin"),
                 css: format!("{base}/theme/site.css"),
                 icon: format!("{base}/theme/favicon.svg"),
+                search: format!("{base}/search"),
             }),
             origin: settings
                 .hosts
@@ -460,6 +461,42 @@ impl Pages {
             chat: String::new(),
             chat_files: String::new(),
             chat_csrf: String::new(),
+            search: None,
+        }
+    }
+
+    /// The search page for the question `q` (G-148): never indexed itself.
+    pub(crate) fn search_page(&self, q: &str) -> Page {
+        use crate::site_search;
+        let asked = site_search::asked(q);
+        let words = site_search::words(&asked);
+        let (hits, more) = site_search::search(&self.content.snapshot().all(), &words);
+        let count = match (words.is_empty(), hits.len()) {
+            (true, _) => String::new(),
+            (false, 0) => "Nothing matches.".to_owned(),
+            (false, 1) => "1 result".to_owned(),
+            (false, n) if more => format!("The first {n} results"),
+            (false, n) => format!("{n} results"),
+        };
+        let title = if asked.is_empty() {
+            "Search".to_owned()
+        } else {
+            format!("Search: {asked}")
+        };
+        let page = self.page(&title, None, "", None);
+        Page {
+            head: Arc::new(Head {
+                robots: "noindex".to_owned(),
+                ..(*page.head).clone()
+            }),
+            search: Some(Arc::new(SearchView {
+                asked: !words.is_empty(),
+                q: asked,
+                results: Arc::new(hits.into_iter().map(Arc::new).collect()),
+                count,
+                more,
+            })),
+            ..page
         }
     }
 
@@ -580,7 +617,7 @@ const GUEST_PAGES: CachePolicy = CachePolicy::Guests { max_age: 60 };
 
 pub(crate) fn content_routes<I: web_net::Identity, R: Send + Sync + 'static>(
     pages: &Pages,
-) -> [Route<I, R, SiteEngine>; 4] {
+) -> [Route<I, R, SiteEngine>; 5] {
     let p = pages.clone();
     let home = get("/", move |cx: &mut Context<'_, I, SiteEngine>| {
         cx.render(&p.home("Home"))
@@ -635,7 +672,18 @@ pub(crate) fn content_routes<I: web_net::Identity, R: Send + Sync + 'static>(
     .cache(GUEST_PAGES)
     .template("page")
     .name("page");
-    [home, post_page, about, page]
+
+    // Search (G-148): the same for everyone, so open to all. No guest cache
+    // policy: the cache never keeps a request with a query.
+    let p = pages.clone();
+    let search = get("/search", move |cx: &mut Context<'_, I, SiteEngine>| {
+        let q = cx.query("q")?.unwrap_or_default().into_owned();
+        cx.render(&p.search_page(&q))
+    })
+    .public()
+    .template("search")
+    .name("search");
+    [home, post_page, about, page, search]
 }
 
 /// The site behind the gatekeeper (accounts and sessions in memory).
@@ -835,8 +883,9 @@ mod gatekeeper_site {
         .csrf_exempt("the gatekeeper checks the session-bound token and the origin itself")
         .name("sign-out");
 
-        let [home, post_page, about, page] = content_routes::<Session, Rule>(&pages);
+        let [home, post_page, about, page, search] = content_routes::<Session, Rule>(&pages);
         builder
+            .route(search)
             .route(home)
             .route(post_page)
             .route(about)

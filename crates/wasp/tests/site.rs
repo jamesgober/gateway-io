@@ -205,6 +205,49 @@ fn pages_routes_methods_and_canonical_urls() {
 }
 
 #[test]
+fn search_finds_posts_and_pages_and_is_never_indexed() {
+    let (door, addr) = open_site("");
+    let home = get_path(addr, "/").expect("home");
+    assert!(
+        home.body.contains(r#"action="/search" role="search""#),
+        "a search box on every page: {}",
+        home.body
+    );
+    let found = get_path(addr, "/search?q=PASSPORT").expect("search");
+    assert_eq!(found.status, 200);
+    assert!(
+        found.body.contains(r#"href="/posts/the-passport""#),
+        "{}",
+        found.body
+    );
+    assert!(found.body.contains("1 result"), "{}", found.body);
+    assert!(
+        found
+            .body
+            .contains(r#"<meta name="robots" content="noindex">"#)
+    );
+    assert!(!found.body.contains("/posts/hello-world"), "{}", found.body);
+    assert!(
+        found
+            .field("cache-control")
+            .is_none_or(|c| !c.contains("public")),
+        "every question is its own page: {}",
+        found.head
+    );
+    let none = get_path(addr, "/search?q=nothing+like+this").expect("none");
+    assert!(none.body.contains("Nothing matches."), "{}", none.body);
+    // What was asked is shown as text, never as markup.
+    let script = get_path(addr, "/search?q=%3Cscript%3Ex").expect("script");
+    assert_eq!(script.status, 200);
+    assert!(!script.body.contains("<script>x"), "{}", script.body);
+    assert!(script.body.contains("&lt;script&gt;x"), "{}", script.body);
+    let empty = get_path(addr, "/search").expect("empty");
+    assert_eq!(empty.status, 200);
+    assert!(!empty.body.contains("Nothing matches."), "{}", empty.body);
+    let _ = door.close(Duration::from_secs(1));
+}
+
+#[test]
 fn authorization_is_the_cores_access_gate() {
     let (door, addr) = open_site("");
     // A guest: the account page's rule needs a signed-in account, so web-net

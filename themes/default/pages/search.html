@@ -1,0 +1,15 @@
+{% extends "base" %}
+{% block content %}
+<h1>Search</h1>
+<form class="search-page" method="get" action="{{ page.site.search }}" role="search">
+<input type="search" name="q" value="{{ page.search.q }}" maxlength="100" aria-label="Search the site" placeholder="Search posts and pages" autocomplete="off">
+<button type="submit">Search</button>
+</form>
+{% if page.search.asked %}<p class="search-count" role="status">{{ page.search.count }}</p>
+<ul class="posts results">
+{%- for hit in page.search.results %}
+<li><a href="{{ hit.url }}">{{ hit.title }}</a>{% if hit.date %} <time>{{ hit.date }}</time>{% endif %}<p>{{ hit.summary }}</p></li>
+{%- endfor %}
+</ul>
+{% if page.search.more %}<p class="search-count">Add a word to narrow it down.</p>{% endif %}{% else %}<p>Type a word or two to find posts and pages.</p>{% endif %}
+{% endblock %}

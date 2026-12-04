@@ -21,6 +21,7 @@
 <header>
 <a class="brand" href="{{ page.site.home }}">{{ page.site.name }}</a>
 <nav><a href="{{ page.site.home }}">Home</a> <a href="{{ page.site.about }}">About</a> <a href="{{ page.site.account }}">Account</a></nav>
+<form class="search" method="get" action="{{ page.site.search }}" role="search"><input type="search" name="q" maxlength="100" aria-label="Search the site" placeholder="Search"><button type="submit">Search</button></form>
 </header>
 <main>
 {% block content %}{% endblock %}
