@@ -153,6 +153,16 @@
 <p class="hint">Anyone signed in who opens a link goes on the list. A link shows only once, so copy it now. Take one back any time.</p>
 <ul id="link-list" class="invite-list"></ul>
 </dialog>
+<dialog id="jumpto" class="profile jumpto" aria-labelledby="jumpto-title">
+<div class="profile-top">
+<h2 id="jumpto-title">Jump to</h2>
+<button type="button" id="jumpto-close" class="quiet" aria-label="Close">Close</button>
+</div>
+<input id="jumpto-q" type="search" role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="jumpto-list" placeholder="A room or a name" aria-label="A room or a name" autocomplete="off" maxlength="80">
+<ul id="jumpto-list" class="jumpto-list" role="listbox" aria-label="Rooms and people"></ul>
+<p id="jumpto-none" class="hint" hidden>Nothing by that name here. Browse rooms finds others.</p>
+<p class="hint">Up and down to pick, Enter to open. Ctrl+K (Cmd+K on a Mac) opens this from anywhere.</p>
+</dialog>
 <dialog id="viewer" class="viewer" aria-label="Picture">
 <div class="viewer-bar">
 <span id="viewer-name" class="viewer-name"></span>
@@ -172,6 +182,7 @@
 <button type="button" id="browse" class="browse">Browse rooms</button>
 <button type="button" id="find" class="browse">Search messages</button>
 <button type="button" id="saved-open" class="browse">Saved messages</button>
+<button type="button" id="jumpto-open" class="browse" title="Ctrl+K">Jump to a room or person</button>
 <h2>Private messages</h2>
 <ul id="convs" class="convs"></ul>
 <p id="no-dms" class="hint">None yet.</p>

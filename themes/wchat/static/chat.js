@@ -1886,6 +1886,128 @@
     findNote.textContent = 'Searching…';
     send({ op: 'search', q });
   });
+  // Jump to: Ctrl+K (Cmd+K on a Mac) finds a room you're in, a private
+  // conversation or someone in your rooms by name, and opens it. Only what
+  // this page already knows; nothing goes to the server until you pick.
+  const jumper = $('jumpto');
+  const jumpQ = $('jumpto-q');
+  const jumpList = $('jumpto-list');
+  const jumpNone = $('jumpto-none');
+  const JUMP_MAX = 20;
+  let jumpPicks = [];
+  let jumpAt = 0;
+  function jumpChoices() {
+    const out = [];
+    const people = new Set([me]);
+    for (const [id, r] of rooms) out.push({ kind: 'room', id, name: r.name, unread: r.unread + threadsIn(id), at: 0 });
+    for (const [id, x] of atMe) if (!rooms.has(id)) out.push({ kind: 'enter', id, name: x.name, unread: x.count || 0, at: x.last || 0 });
+    for (const [id, d] of dms) {
+      people.add(d.other);
+      out.push({ kind: 'dm', id, account: d.other, name: nameOf(d.other), unread: d.unread + threadsIn(id), at: d.at });
+    }
+    for (const here of presence.values()) {
+      for (const a of here) {
+        if (people.has(a)) continue;
+        people.add(a);
+        out.push({ kind: 'person', account: a, name: nameOf(a), unread: 0, at: 0 });
+      }
+    }
+    return out;
+  }
+  // Names that begin with what you typed first, then a word in them that
+  // does, then any that hold it; unread before read, recent before older.
+  function jumpRank(name, q) {
+    const n = name.toLowerCase();
+    if (!q) return 0;
+    if (n.startsWith(q)) return 0;
+    if (n.split(/[\s._-]+/).some((w) => w.startsWith(q))) return 1;
+    return n.includes(q) ? 2 : -1;
+  }
+  function drawJumpTo() {
+    const q = jumpQ.value.trim().toLowerCase();
+    jumpPicks = jumpChoices()
+      .map((c) => ({ c, rank: jumpRank(c.name, q) }))
+      .filter((x) => x.rank >= 0 && (q || x.c.kind !== 'person'))
+      .sort((x, y) => x.rank - y.rank || (y.c.unread > 0) - (x.c.unread > 0) || y.c.at - x.c.at
+        || x.c.name.localeCompare(y.c.name))
+      .slice(0, JUMP_MAX)
+      .map((x) => x.c);
+    jumpAt = Math.min(jumpAt, Math.max(0, jumpPicks.length - 1));
+    jumpList.textContent = '';
+    jumpPicks.forEach((c, i) => {
+      const li = document.createElement('li');
+      li.id = 'jumpto-' + i;
+      li.setAttribute('role', 'option');
+      li.setAttribute('aria-selected', i === jumpAt ? 'true' : 'false');
+      const l = document.createElement('span');
+      l.className = 'label';
+      if (c.account) {
+        l.dataset.account = c.account;
+        paint(l, c.account);
+        l.textContent = '@ ' + c.name;
+      } else {
+        l.textContent = '# ' + c.name;
+      }
+      li.appendChild(l);
+      const what = document.createElement('span');
+      what.className = 'what';
+      what.textContent = c.kind === 'person' ? (awayPeople.has(c.account) ? 'away' : 'online')
+        : c.kind === 'dm' ? 'private' : c.kind === 'enter' ? 'mentioned you' : '';
+      if (c.unread) {
+        const n = document.createElement('span');
+        n.className = 'count unread';
+        n.textContent = c.unread > 99 ? '99+' : String(c.unread);
+        li.appendChild(n);
+      }
+      li.appendChild(what);
+      li.addEventListener('mousedown', (e) => e.preventDefault());
+      li.addEventListener('click', () => jumpTo(c));
+      jumpList.appendChild(li);
+    });
+    jumpQ.setAttribute('aria-activedescendant', jumpPicks.length ? 'jumpto-' + jumpAt : '');
+    jumpNone.hidden = jumpPicks.length > 0;
+    const on = jumpList.children[jumpAt];
+    if (on) on.scrollIntoView({ block: 'nearest' });
+  }
+  function openJumpTo() {
+    if (!jumper || typeof jumper.showModal !== 'function') return;
+    if (card.open) card.close();
+    drawer(false);
+    jumpQ.value = '';
+    jumpAt = 0;
+    drawJumpTo();
+    if (!jumper.open) jumper.showModal();
+    jumpQ.focus();
+  }
+  function jumpTo(c) {
+    jumper.close();
+    if (c.kind === 'person') { talkTo(c.account); return; }
+    if (c.kind === 'enter') { wantView = c.id; send({ op: 'enter', room: c.id }); return; }
+    show(c.id);
+  }
+  if (jumper) {
+    jumpQ.addEventListener('input', () => { jumpAt = 0; drawJumpTo(); });
+    jumpQ.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (!jumpPicks.length) return;
+        jumpAt = (jumpAt + (e.key === 'ArrowDown' ? 1 : jumpPicks.length - 1)) % jumpPicks.length;
+        drawJumpTo();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        if (jumpPicks[jumpAt]) jumpTo(jumpPicks[jumpAt]);
+      }
+    });
+    $('jumpto-close').addEventListener('click', () => jumper.close());
+    jumper.addEventListener('click', (e) => { if (e.target === jumper) jumper.close(); });
+    $('jumpto-open').addEventListener('click', openJumpTo);
+    document.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (jumper.open) jumper.close(); else openJumpTo();
+      }
+    });
+  }
   function drawFound(f) {
     if (listingSaved || f.q !== findQ.value.trim()) return;
     findList.textContent = '';
