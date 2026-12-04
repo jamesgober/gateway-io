@@ -411,11 +411,14 @@ impl Pages {
         }
     }
 
-    /// Page `number` (from 1) of the post listing, newest first, and how
-    /// many pages there are (one at least, for an empty listing). A number
-    /// past the last page gives no posts.
-    fn posts_page(&self, number: usize) -> (Arc<Vec<Arc<Entry>>>, usize) {
-        let all = self.content.snapshot().posts();
+    /// Page `number` (from 1) of the post listing `all`, newest first, and
+    /// how many pages there are (one at least, for an empty listing). A
+    /// number past the last page gives no posts.
+    fn posts_page(
+        &self,
+        all: Arc<Vec<Arc<Entry>>>,
+        number: usize,
+    ) -> (Arc<Vec<Arc<Entry>>>, usize) {
         let pages = all.len().div_ceil(self.per_page).max(1);
         if number == 1 && all.len() <= self.per_page {
             return (all, pages);
@@ -521,20 +524,16 @@ impl Pages {
     /// first, `/page/<n>` for the others, which carry the home page's title
     /// but not its text. `None` past the last page.
     pub(crate) fn listing(&self, title: &str, number: usize) -> Option<Page> {
-        let (posts, pages) = self.posts_page(number);
+        // One view of the content for the whole page.
+        let snapshot = self.content.snapshot();
+        let (posts, pages) = self.posts_page(snapshot.posts(), number);
         if number == 0 || number > pages {
             return None;
         }
-        let home = self
-            .content
-            .snapshot()
-            .get(Kind::Page, crate::content::HOME);
+        let home = snapshot.get(Kind::Page, crate::content::HOME);
         let title = home.as_ref().map_or(title, |e| e.title.as_str()).to_owned();
-        let mut page = if number == 1 {
-            self.page(&title, home, "", None)
-        } else {
-            self.page(&title, None, "", None)
-        };
+        let entry = if number == 1 { home } else { None };
+        let mut page = self.page_with(&title, entry, "", None, posts);
         let mut head = (*page.head).clone();
         if number == 1 {
             if page.entry.is_none() {
@@ -547,7 +546,6 @@ impl Pages {
             head.canonical = self.absolute(&self.listing_path(number));
         }
         page.head = Arc::new(head);
-        page.posts = posts;
         if pages > 1 {
             page.paging = Some(Arc::new(Paging {
                 number: number.to_string(),
@@ -586,13 +584,26 @@ impl Pages {
         message: &str,
         form: Option<Form>,
     ) -> Page {
+        // The first page of posts: a theme may list them anywhere.
+        let posts = self.posts_page(self.content.snapshot().posts(), 1).0;
+        self.page_with(title, entry, message, form, posts)
+    }
+
+    /// A page view listing `posts`.
+    fn page_with(
+        &self,
+        title: &str,
+        entry: Option<Arc<Entry>>,
+        message: &str,
+        form: Option<Form>,
+        posts: Arc<Vec<Arc<Entry>>>,
+    ) -> Page {
         Page {
             site: self.site.clone(),
             head: Arc::new(self.head(title, entry.as_deref())),
             title: title.to_owned(),
             entry,
-            // The first page of posts: a theme may list them anywhere.
-            posts: self.posts_page(1).0,
+            posts,
             paging: None,
             message: message.to_owned(),
             form: form.map(Arc::new),
