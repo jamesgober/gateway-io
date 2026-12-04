@@ -1185,6 +1185,18 @@ impl Chat {
         }
     }
 
+    /// Sends `text` to every open connection of `account` but `except`,
+    /// the one that asked and has its answer already.
+    fn push_others(&self, account: u128, except: u64, text: &str) {
+        let mut live = lock(&self.live);
+        if let Some(conns) = live.get_mut(&account) {
+            conns.retain(|c| c.id == except || deliver(c, text));
+            if conns.is_empty() {
+                live.remove(&account);
+            }
+        }
+    }
+
     /// How many accounts have a connection open now, and how many
     /// connections they have.
     #[must_use]

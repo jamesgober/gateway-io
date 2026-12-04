@@ -810,6 +810,54 @@ fn a_read_reaches_the_other_member_once_and_never_across_a_block() {
 }
 
 #[test]
+fn a_reaction_is_answered_once_and_its_counts_come_in_a_batch() {
+    let data = temp_dir("reactions");
+    let (door, addr) = open(&data.0);
+    let (ann_s, bob_s) = (sign_in(addr, ANN), sign_in(addr, BOB));
+    let (mut ann, _) = member(addr, &ann_s);
+    let (mut ann2, _) = member(addr, &ann_s);
+    let (mut bob, bob_id) = member(addr, &bob_s);
+    let id = s(
+        &ann.ask(&format!(r#"{{"op":"open","with":"{bob_id}"}}"#)),
+        "id",
+    );
+    ann.ask(&format!(
+        r#"{{"op":"send","conversation":"{id}","body":[{{"text":"news"}}]}}"#
+    ));
+    let drain = |c: &mut Client| {
+        c.frames_until_answer(r#"{"op":"conversations"}"#, "conversations");
+    };
+    drain(&mut ann2);
+    drain(&mut bob);
+
+    let react =
+        format!(r#"{{"op":"react","conversation":"{id}","number":1,"emoji":"🔥","on":true}}"#);
+    let answer = ann.frames_until_answer(&react, "reacted");
+    assert_eq!(n(answer.last().expect("answer"), "count"), 1);
+    // The connection that asked has its answer once.
+    let frames = ann.frames_until_answer(r#"{"op":"conversations"}"#, "conversations");
+    assert!(
+        !frames.iter().any(|f| s(f, "op") == "reacted"),
+        "answered once: {frames:?}"
+    );
+    // Ann's other connection learns the reaction is hers.
+    let mine = ann2.next_op("reacted");
+    assert_eq!((s(&mine, "emoji"), n(&mine, "count")), ("🔥".to_owned(), 1));
+    // Bob gets the counts with the next batch.
+    let counts = bob.next_op("reactions");
+    let list = counts
+        .get("reactions")
+        .and_then(Value::as_arr)
+        .expect("reactions");
+    assert_eq!(list.len(), 1, "{counts:?}");
+    assert_eq!(
+        (s(&list[0], "emoji"), n(&list[0], "count")),
+        ("🔥".to_owned(), 1)
+    );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
 fn only_members_can_be_written_to_and_changed_permissions_end_a_connection() {
     let data = temp_dir("perms");
     // Both rechecks every second: the session's (its roles read again) and
