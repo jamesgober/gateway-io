@@ -11,8 +11,12 @@
 //! whether each site answers `/ready`, its app bundles, and the last lines
 //! of its audit log, with links to each site and its admin. **Restart**
 //! touches Passenger's `tmp/restart.txt`, asks each site so Passenger sees
-//! it, and waits for a new process. cPanel's security token in every
-//! address guards the page, and a change is a POST.
+//! it, and waits for a new process. **Open admin** asks the running site
+//! for a one-time token for its realm's boot account and hands it to the
+//! browser in a form that posts it to the site's `/admin/open`, which signs
+//! the browser in: the account holder gets into the admin without its
+//! password, as `wasp password` would let them. cPanel's security token in
+//! every address guards the page, and a change is a POST.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -49,12 +53,20 @@ pub fn page() -> ExitCode {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/home/{user}")));
-    let notice = if std::env::var("REQUEST_METHOD").as_deref() == Ok("POST") {
-        Some(act(&home, &read_form()))
+    let (notice, open) = if std::env::var("REQUEST_METHOD").as_deref() == Ok("POST") {
+        let form = read_form();
+        if field(&form, "action").as_deref() == Some("open_admin") {
+            match open_admin(&home, &form) {
+                Ok(o) => (None, Some(o)),
+                Err(why) => (Some((false, why)), None),
+            }
+        } else {
+            (Some(act(&home, &form)), None)
+        }
     } else {
-        None
+        (None, None)
     };
-    let body = render(&home, notice.as_ref());
+    let body = render(&home, notice.as_ref(), open.as_ref());
     // cPanel's own header and footer. Read as two strings from the answer,
     // which is larger than wasp's JSON reader takes (its objects are capped).
     let dom = live
@@ -234,6 +246,8 @@ pub(crate) struct Install {
     pub(crate) dir: PathBuf,
     pub(crate) name: String,
     pub(crate) sites: Vec<String>,
+    /// Each site's realm, in the order of `sites`.
+    realms: Vec<String>,
     pub(crate) socket: Option<PathBuf>,
     audit: Option<PathBuf>,
     pub(crate) problem: Option<String>,
@@ -249,6 +263,7 @@ impl Install {
             dir: dir.to_path_buf(),
             name,
             sites: Vec::new(),
+            realms: Vec::new(),
             socket: None,
             audit: None,
             problem: None,
@@ -256,6 +271,7 @@ impl Install {
         match crate::install::unix::read_config(&dir.join("wasp.conf")) {
             Ok(config) => {
                 i.sites = crate::install::unix::site_names(&config);
+                i.realms = realms_of(&config, &i.sites);
                 i.socket = crate::admin_socket::path(&config)
                     .ok()
                     .flatten()
@@ -289,17 +305,71 @@ impl Install {
     }
 }
 
+/// The realm each of `sites` signs in to: its host profile's, the default
+/// realm for a profile that shares it or a host no profile names.
+fn realms_of(config: &wasp_core::suite::config::Config, sites: &[String]) -> Vec<String> {
+    let profiles = crate::hosts::HostProfiles::from_config(config)
+        .ok()
+        .flatten();
+    sites
+        .iter()
+        .map(|site| {
+            profiles
+                .as_ref()
+                .and_then(|p| p.profiles.get(p.pick(site)?))
+                .map(|p| p.realm.as_str())
+                .filter(|r| *r != "shared")
+                .unwrap_or(crate::nex::DEFAULT_REALM)
+                .to_owned()
+        })
+        .collect()
+}
+
+/// The install the form names.
+fn named(home: &Path, form: &str) -> Result<Install, String> {
+    let wanted = field(form, "install").unwrap_or_default();
+    installs(home)
+        .into_iter()
+        .find(|d| d.file_name().is_some_and(|n| n.to_string_lossy() == wanted))
+        .map(|d| Install::read(&d))
+        .ok_or_else(|| format!("No install named “{wanted}” here."))
+}
+
+/// A site to open and the one-time token that opens its admin.
+struct Open {
+    site: String,
+    token: String,
+}
+
+/// **Open admin**: a one-time token from the running site, for the boot
+/// account of the realm the form's site signs in to.
+fn open_admin(home: &Path, form: &str) -> Result<Open, String> {
+    let install = named(home, form)?;
+    let site = field(form, "site").unwrap_or_default();
+    let Some(at) = install.sites.iter().position(|s| *s == site) else {
+        return Err(format!("{} has no site “{site}”.", install.name));
+    };
+    let Some(socket) = &install.socket else {
+        return Err(format!("{} has no admin socket.", install.name));
+    };
+    let request = crate::admin_socket::open_admin_request(Some(&install.realms[at]));
+    match crate::admin_socket::ask(socket, &request) {
+        Some((true, token)) => Ok(Open { site, token }),
+        Some((false, why)) => Err(format!("{site} would not open its admin: {why}.")),
+        None => Err(format!(
+            "{} does not answer on its admin socket. Is it running?",
+            install.name
+        )),
+    }
+}
+
 /// What a POST asked for, done: whether it worked, and what to say.
 fn act(home: &Path, form: &str) -> (bool, String) {
     let action = field(form, "action").unwrap_or_default();
-    let wanted = field(form, "install").unwrap_or_default();
-    let Some(dir) = installs(home)
-        .into_iter()
-        .find(|d| d.file_name().is_some_and(|n| n.to_string_lossy() == wanted))
-    else {
-        return (false, format!("No install named “{wanted}” here."));
+    let install = match named(home, form) {
+        Ok(i) => i,
+        Err(why) => return (false, why),
     };
-    let install = Install::read(&dir);
     match action.as_str() {
         "restart" => restart(&install),
         _ => (false, "That is not something this page does.".to_owned()),
@@ -403,8 +473,16 @@ fn tail(path: &Path, n: usize) -> Vec<String> {
 }
 
 /// The page's own part, between cPanel's header and footer.
-fn render(home: &Path, notice: Option<&(bool, String)>) -> String {
+fn render(home: &Path, notice: Option<&(bool, String)>, open: Option<&Open>) -> String {
     let mut h = String::from("<div class=\"wasp-page\">\n");
+    if let Some(o) = open {
+        let _ = writeln!(
+            h,
+            "<div class=\"alert alert-info\" role=\"alert\"><form method=\"post\" action=\"https://{site}/admin/open\" target=\"_blank\" rel=\"noopener\" class=\"mb-0\"><input type=\"hidden\" name=\"token\" value=\"{token}\">Your way into {site}'s admin is ready. It works once, within a minute. <button class=\"btn btn-primary btn-sm\">Continue to {site}</button></form></div>",
+            site = esc(&o.site),
+            token = esc(&o.token)
+        );
+    }
     if let Some((ok, said)) = notice {
         let _ = writeln!(
             h,
@@ -488,8 +566,9 @@ fn install_part(h: &mut String, i: &Install) {
         let code = crate::install::unix::status(name, "/ready", &[]);
         let _ = write!(
             sites,
-            "<a href=\"https://{n}/\" target=\"_blank\" rel=\"noopener\">{n}</a> {state} &middot; <a href=\"https://{n}/admin\" target=\"_blank\" rel=\"noopener\">admin</a><br>",
+            "<form method=\"post\" class=\"mb-1\"><a href=\"https://{n}/\" target=\"_blank\" rel=\"noopener\">{n}</a> {state} &middot; <a href=\"https://{n}/admin\" target=\"_blank\" rel=\"noopener\">admin</a> <input type=\"hidden\" name=\"install\" value=\"{i}\"><input type=\"hidden\" name=\"site\" value=\"{n}\"><button class=\"btn btn-outline-secondary btn-sm\" name=\"action\" value=\"open_admin\">Open admin</button></form>",
             n = esc(name),
+            i = esc(&i.name),
             state = if code == 200 {
                 "answers".to_owned()
             } else {
@@ -598,7 +677,7 @@ mod tests {
         )
         .expect("audit");
         assert_eq!(installs(&home), vec![site.clone()]);
-        let page = render(&home, Some(&(true, "done <ok>".to_owned())));
+        let page = render(&home, Some(&(true, "done <ok>".to_owned())), None);
         assert!(
             page.contains("alert-success\" role=\"alert\">done &lt;ok&gt;"),
             "{page}"
@@ -610,6 +689,31 @@ mod tests {
         assert!(!ok && why.contains("No install"), "{why}");
         let (ok, why) = act(&home, "install=wasp&action=drop");
         assert!(!ok, "{why}");
+        assert!(page.contains("name=\"site\" value=\"a.test\"><button class=\"btn btn-outline-secondary btn-sm\" name=\"action\" value=\"open_admin\""), "{page}");
+        let why = open_admin(&home, "install=wasp&site=b.test&action=open_admin").err();
+        assert!(
+            why.as_deref().is_some_and(|w| w.contains("no site")),
+            "{why:?}"
+        );
+        let why = open_admin(&home, "install=wasp&site=a.test&action=open_admin").err();
+        assert!(
+            why.as_deref()
+                .is_some_and(|w| w.contains("does not answer")),
+            "{why:?}"
+        );
+        let open = Open {
+            site: "a.test".to_owned(),
+            token: "ab\"cd".to_owned(),
+        };
+        let page = render(&home, None, Some(&open));
+        assert!(
+            page.contains("action=\"https://a.test/admin/open\""),
+            "{page}"
+        );
+        assert!(
+            page.contains("name=\"token\" value=\"ab&quot;cd\""),
+            "{page}"
+        );
         let _ = fs::remove_dir_all(&home);
     }
 }

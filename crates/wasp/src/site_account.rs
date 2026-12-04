@@ -165,7 +165,7 @@ impl Spent {
 
     /// Spends `nonce`: `false` when it was spent already, or when the set
     /// is full of live steps.
-    fn spend(&self, nonce: Nonce) -> bool {
+    pub(crate) fn spend(&self, nonce: Nonce) -> bool {
         let mut map = self
             .0
             .lock()
@@ -698,7 +698,7 @@ impl Accounts {
     /// The end of a sign-in: the session, the half-done sign-in and the
     /// pre-session cookies cleared, the device remembered when asked, then
     /// `next`.
-    fn finish(
+    pub(crate) fn finish(
         &self,
         cx: &mut NexCx<'_>,
         user: UserId,
@@ -1846,6 +1846,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     all.extend(crate::site_forgot::routes(acc));
     all.extend(crate::site_email::routes(acc));
     all.extend(crate::site_confirm::routes(acc));
+    all.extend(crate::site_open::routes(acc));
     all.extend(crate::site_profile::routes(acc));
     all.extend(own_routes(acc));
     all.extend(admin_routes(acc));

@@ -19,6 +19,7 @@
 //! | `account_list` | `match`?, `realm`? | the realm's account emails, one a line (those holding `match` when given) |
 //! | `account_held` | `realm`? | the accounts waiting to be confirmed before they may post, one a line |
 //! | `account_approve` | `account`, `realm`? | lets a waiting account post, as **Approve** on the admin page does |
+//! | `open_admin` | `realm`? | a one-time token that signs the browser posting it to `/admin/open` in as the realm's boot account, for a minute (the cPanel page's **Open admin**) |
 //!
 //! The answer is `{"result":"ok"|"refused","message":"..."}`. Every change
 //! writes an audit line by `admin socket`. `realm` is the realm's name
@@ -39,6 +40,7 @@ use wasp_core::suite::log;
 use crate::api::Obj;
 use crate::json::{self, Value};
 use crate::nex::{Added, DEFAULT_REALM, LEVELS, MEMBER_ROLE, NexAuth};
+use crate::site_account::CookieKeys;
 
 /// Where the socket is when `admin.socket` is not set.
 pub const DEFAULT_PATH: &str = "run/admin.sock";
@@ -68,6 +70,8 @@ pub fn path(config: &Config) -> Result<Option<PathBuf>, String> {
 pub struct AdminSocket {
     path: PathBuf,
     realms: Arc<Vec<NexAuth>>,
+    /// The sites' sealed cookie keys, for `open_admin`.
+    keys: Option<CookieKeys>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// The socket file this process made (device, inode): removed at the
@@ -90,9 +94,28 @@ impl AdminSocket {
         AdminSocket {
             path,
             realms: Arc::new(realms),
+            keys: None,
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             made: None,
+        }
+    }
+
+    /// With the sites' sealed cookie keys, so `open_admin` can make a token
+    /// they open. Without them, `open_admin` is refused.
+    #[must_use]
+    pub fn with_keys(mut self, keys: CookieKeys) -> AdminSocket {
+        self.keys = Some(keys);
+        self
+    }
+
+    /// What a connection sending `request` (one line of JSON) is answered,
+    /// here, without the socket: whether it was done, and the message.
+    #[must_use]
+    pub fn answer_here(&self, request: &str) -> (bool, String) {
+        match json::parse(request.trim_end()) {
+            Ok(v) => answer(&self.realms, self.keys.as_ref(), &v),
+            Err(_) => (false, "the request is not JSON".to_owned()),
         }
     }
 
@@ -168,13 +191,13 @@ impl Subsystem for AdminSocket {
         };
         self.made = Some(made);
         log::info!(log, "admin socket open", path = shown.as_str());
-        let (realms, stop) = (self.realms.clone(), self.stop.clone());
+        let (realms, keys, stop) = (self.realms.clone(), self.keys.clone(), self.stop.clone());
         let thread = std::thread::Builder::new()
             .name("wasp-admin-socket".into())
             .spawn(move || {
                 while !stop.load(Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((stream, _)) => serve(&realms, stream),
+                        Ok((stream, _)) => serve(&realms, keys.as_ref(), stream),
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::park_timeout(POLL);
                         }
@@ -202,7 +225,7 @@ impl Subsystem for AdminSocket {
 }
 
 /// One connection: a request line in, an answer line out.
-fn serve(realms: &[NexAuth], stream: UnixStream) {
+fn serve(realms: &[NexAuth], keys: Option<&CookieKeys>, stream: UnixStream) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(IO_WAIT));
     let _ = stream.set_write_timeout(Some(IO_WAIT));
@@ -213,7 +236,7 @@ fn serve(realms: &[NexAuth], stream: UnixStream) {
     };
     let (ok, message) = match read {
         Ok(_) if line.ends_with('\n') => match json::parse(line.trim_end()) {
-            Ok(request) => answer(realms, &request),
+            Ok(request) => answer(realms, keys, &request),
             Err(_) => (false, "the request is not JSON".to_owned()),
         },
         Ok(_) => (false, "the request is too long or has no end".to_owned()),
@@ -230,7 +253,7 @@ fn serve(realms: &[NexAuth], stream: UnixStream) {
 
 /// What a request asks for, done: whether it was, and what to tell the
 /// operator.
-fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
+fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bool, String) {
     let text = |k: &str| request.get(k).and_then(Value::as_str);
     let op = text("op").unwrap_or_default();
     if op == "ping" {
@@ -248,6 +271,7 @@ fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
             | "account_list"
             | "account_held"
             | "account_approve"
+            | "open_admin"
     ) {
         return (false, format!("unknown op `{op}`"));
     }
@@ -258,6 +282,12 @@ fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
     if op == "account_list" {
         return match list(auth, text("match").unwrap_or_default()) {
             Ok(said) => (true, said),
+            Err(why) => (false, why),
+        };
+    }
+    if op == "open_admin" {
+        return match open_admin(auth, keys) {
+            Ok(token) => (true, token),
             Err(why) => (false, why),
         };
     }
@@ -522,6 +552,20 @@ pub fn add_request(
     }
 }
 
+/// A one-time token for `auth`'s boot account (the `open_admin` op).
+fn open_admin(auth: &NexAuth, keys: Option<&CookieKeys>) -> Result<String, String> {
+    let Some(keys) = keys else {
+        return Err("this site keeps no secret file, so it can't make a sign-in token".to_owned());
+    };
+    let Some((user, _)) = auth.boot_user().map_err(|e| e.to_string())? else {
+        return Err(format!("realm {} has no boot account", auth.realm()));
+    };
+    let token = crate::site_open::token(keys, auth.realm(), user)
+        .ok_or_else(|| "no token could be made".to_owned())?;
+    crate::events::audit(auth.realm(), BY, "admin_open_token", "boot account");
+    Ok(token)
+}
+
 /// The running process's numbers, as one JSON object (the `status` op),
 /// with what the database holds in memory (`db_` and nex-db's name) when
 /// the site has one.
@@ -551,6 +595,17 @@ fn status_line(realms: &[NexAuth]) -> String {
         o = o.num("p50_ms", ms(p50)).num("p99_ms", ms(p99));
     }
     o.str("last_start", &s.last_start).end()
+}
+
+/// The request for a one-time token that opens `realm`'s admin as its boot
+/// account.
+#[must_use]
+pub fn open_admin_request(realm: Option<&str>) -> String {
+    let o = Obj::new().str("op", "open_admin");
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
 }
 
 /// The request that asks the running site for its numbers.
@@ -625,19 +680,19 @@ mod tests {
     #[test]
     fn an_unknown_op_or_realm_is_refused() {
         let v = json::parse(r#"{"op":"drop"}"#).expect("json");
-        assert!(!answer(&[], &v).0);
+        assert!(!answer(&[], None, &v).0);
         let v = json::parse(r#"{"op":"ping"}"#).expect("json");
-        let (ok, said) = answer(&[], &json::parse(&status_request()).expect("json"));
+        let (ok, said) = answer(&[], None, &json::parse(&status_request()).expect("json"));
         assert!(ok);
         let numbers = json::parse(&said).expect("a JSON object");
         assert_eq!(
             numbers.get("version").and_then(Value::as_str),
             Some(env!("CARGO_PKG_VERSION"))
         );
-        assert!(answer(&[], &v).0);
+        assert!(answer(&[], None, &v).0);
         let v =
             json::parse(r#"{"op":"email","account":"a@b.test","new":"c@d.test"}"#).expect("json");
-        let (ok, why) = answer(&[], &v);
+        let (ok, why) = answer(&[], None, &v);
         assert!(!ok && why.contains("no realm"));
     }
 
@@ -646,14 +701,14 @@ mod tests {
         use crate::nex::NexDb;
         let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
         let request = json::parse(&status_request()).expect("json");
-        let (ok, said) = answer(std::slice::from_ref(&auth), &request);
+        let (ok, said) = answer(std::slice::from_ref(&auth), None, &request);
         assert!(ok);
         let numbers = json::parse(&said).expect("a JSON object");
         for (k, _) in auth.memory().fields() {
             let key = format!("db_{k}");
             assert!(numbers.get(&key).is_some(), "{key} missing from {said}");
         }
-        let (_, without) = answer(&[], &request);
+        let (_, without) = answer(&[], None, &request);
         assert!(!without.contains("db_"));
     }
 
@@ -668,7 +723,7 @@ mod tests {
         let bob = auth.known("bob@example.com").expect("known").expect("bob");
         auth.hold_new(bob).expect("hold");
         let realms = [auth.clone()];
-        let ask = |r: &str| answer(&realms, &json::parse(r).expect("json"));
+        let ask = |r: &str| answer(&realms, None, &json::parse(r).expect("json"));
         assert_eq!(
             ask(&held_request(None)),
             (
@@ -718,7 +773,7 @@ mod tests {
             while served < 9 {
                 match listener.accept() {
                     Ok((s, _)) => {
-                        serve(&realms, s);
+                        serve(&realms, None, s);
                         served += 1;
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),

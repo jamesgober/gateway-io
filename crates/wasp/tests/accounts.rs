@@ -57,6 +57,18 @@ fn open(conf: &Config) -> (Door, SocketAddr) {
 
 /// Opens the site, with a handle on its accounts.
 fn open_with_auth(conf: &Config) -> (Door, SocketAddr, NexAuth) {
+    let (door, addr, auth, _) = open_all(conf);
+    (door, addr, auth)
+}
+
+#[cfg(unix)]
+type Socket = Option<wasp::admin_socket::AdminSocket>;
+#[cfg(not(unix))]
+type Socket = ();
+
+/// Opens the site, with a handle on its accounts and its admin socket (not
+/// started).
+fn open_all(conf: &Config) -> (Door, SocketAddr, NexAuth, Socket) {
     let t = Instant::now();
     let wiring = loop {
         match wasp::wire(conf) {
@@ -75,6 +87,10 @@ fn open_with_auth(conf: &Config) -> (Door, SocketAddr, NexAuth) {
         .expect("member");
     auth.ensure_account(ADMIN, PASSWORD, &[MEMBER_ROLE, EDITOR_ROLE, ADMIN_ROLE])
         .expect("admin");
+    #[cfg(unix)]
+    let socket = wiring.admin_socket;
+    #[cfg(not(unix))]
+    let socket = ();
     let mut web = WebServices::new();
     web.attach(wiring.core.service_tag("web").expect("web"), wiring.site);
     let settings = Settings {
@@ -135,7 +151,7 @@ fn open_with_auth(conf: &Config) -> (Door, SocketAddr, NexAuth) {
     )
     .expect("opens");
     let addr = door.local_addr().expect("addr");
-    (door, addr, auth)
+    (door, addr, auth, socket)
 }
 
 #[derive(Debug)]
@@ -1710,4 +1726,55 @@ fn a_picture_is_uploaded_checked_by_its_bytes_and_served_to_members_only() {
         page.body
     );
     drop(door);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_hosting_panel_opens_the_admin_with_a_one_time_token() {
+    use wasp::admin_socket::open_admin_request;
+
+    let data = temp_dir("open-admin");
+    let (_door, addr, auth, socket) = open_all(&config(&data.0, ""));
+    let socket = socket.expect("admin socket");
+
+    // No boot account yet: nothing to open.
+    let (ok, why) = socket.answer_here(&open_admin_request(None));
+    assert!(!ok && why.contains("no boot account"), "{why}");
+    let root = auth.known(ADMIN).expect("known").expect("root");
+    auth.mark_boot(root, ADMIN).expect("boot");
+    let (ok, said) = socket.answer_here(&open_admin_request(Some("elsewhere")));
+    assert!(!ok && said.contains("no realm"), "{said}");
+    let (ok, token) = socket.answer_here(&open_admin_request(None));
+    assert!(ok, "{token}");
+
+    // The panel's form, posted from the panel's own address.
+    let from_panel = |token: &str| {
+        let body = format!("token={}", encode(token));
+        send(
+            addr,
+            format!(
+                "POST /admin/open HTTP/1.1\r\nHost: localhost\r\nOrigin: https://panel.example:2083\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    let opened = from_panel(&token);
+    assert_eq!(opened.status, 303, "{opened:?}");
+    assert_eq!(opened.field("location"), Some("/admin"), "{opened:?}");
+    let session = opened.cookie("__Host-nex").expect("session");
+    assert!(signed_in(addr, &session));
+    let admin = get(addr, "/admin", &[&session]);
+    assert_eq!(admin.status, 200, "{admin:?}");
+
+    // Once only, and nothing else opens.
+    for dead in [token.as_str(), "", "00ff"] {
+        let again = from_panel(dead);
+        assert_eq!(again.status, 410, "{again:?}");
+        assert!(again.cookie("__Host-nex").is_none(), "{again:?}");
+        assert!(
+            again.body.contains("expired or was already used"),
+            "{}",
+            again.body
+        );
+    }
 }

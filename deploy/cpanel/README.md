@@ -11,6 +11,8 @@ For each install (a folder in the account's home with a `wasp` and a `wasp.conf`
 
 **Restart** asks Passenger to start a new process (it touches the install's `tmp/restart.txt`) and waits until one answers.
 
+**Open admin**, beside each site, signs you in to that site's admin as its owner account without typing the password. The page asks the running site for a link that works once, within a minute, and **Continue** takes you there in a new tab. It works while the site runs, and only for the account the install made (`auth.admin`).
+
 The page is the `wasp` binary itself. cPanel runs it for each visit as the account, never as root, and it talks to cPanel through cPanel's LiveAPI for the page's own header and footer. It reads the account's own files and talks to the account's own sites, so one account never sees another's. cPanel's security token in the address guards every request, and a change is always a POST.
 
 ## Install
