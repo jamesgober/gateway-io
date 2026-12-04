@@ -8,7 +8,8 @@
 //! `Arc<Vec<Arc<Entry>>>`, so rendering a page copies no content.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
+use std::time::Duration;
 
 use wasp_core::suite::config::Config;
 use wasp_core::{Provider, ProviderError};
@@ -23,7 +24,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Kind::Page => "page",
             Kind::Post => "post",
@@ -57,6 +58,15 @@ pub struct Entry {
     /// The declared custom fields of the entry's kind, in declaration order,
     /// each with its checked value (empty when the entry has none).
     pub fields: Arc<Vec<FieldValue>>,
+    /// A draft: only editors see it, never the public site (G-151).
+    pub draft: bool,
+    /// When it goes live (`YYYY-MM-DDTHH:MM`, UTC), or empty for at once.
+    pub publish_at: String,
+    /// [`publish_at`](Self::publish_at) in seconds since 1970, or 0.
+    pub publish_secs: i64,
+    /// The editor's label for it: empty when it is live, `draft`, or
+    /// `scheduled`. Set only on the editor's own pages.
+    pub state: String,
 }
 
 /// One declared field's value on an entry (`page.entry.fields`).
@@ -608,6 +618,77 @@ pub struct Draft<'a> {
     pub meta: Meta,
     /// The custom fields' values by name, as typed.
     pub fields: Vec<(String, String)>,
+    /// Draft or live, and when (G-151).
+    pub publish: Publish,
+}
+
+/// Whether an entry is a draft, and when a live one goes up (G-151).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Publish {
+    /// A draft: editors see it, the public site never does.
+    pub draft: bool,
+    /// When it goes live, `YYYY-MM-DDTHH:MM` in UTC (seconds may follow and
+    /// are dropped); empty for at once.
+    pub at: String,
+}
+
+/// `at` (`YYYY-MM-DDTHH:MM`, optionally `:SS`, UTC) as seconds since 1970,
+/// with the form it is kept in (`YYYY-MM-DDTHH:MM`); `None` when it isn't
+/// one.
+pub(crate) fn publish_time(at: &str) -> Option<(i64, String)> {
+    let at = at.trim();
+    let (date, time) = at.split_once(['T', ' '])?;
+    if !date_ok(date) {
+        return None;
+    }
+    let hm = time.get(..5)?;
+    let rest = time.get(5..)?;
+    if !(rest.is_empty()
+        || (rest.len() == 3
+            && rest.starts_with(':')
+            && rest[1..].bytes().all(|b| b.is_ascii_digit())
+            && rest[1..] < *"60"))
+    {
+        return None;
+    }
+    let b = hm.as_bytes();
+    if b[2] != b':'
+        || !hm
+            .bytes()
+            .enumerate()
+            .all(|(i, c)| i == 2 || c.is_ascii_digit())
+    {
+        return None;
+    }
+    let h: i64 = hm[..2].parse().ok()?;
+    let m: i64 = hm[3..].parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    let y: i64 = date[..4].parse().ok()?;
+    let mo: i64 = date[5..7].parse().ok()?;
+    let d: i64 = date[8..].parse().ok()?;
+    let secs = days_from_civil(y, mo, d) * 86_400 + h * 3_600 + m * 60;
+    Some((secs, format!("{date}T{hm}")))
+}
+
+/// Days from 1970-01-01 to the civil date `y-m-d` (the inverse of
+/// `date_of`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Seconds since 1970 now.
+pub(crate) fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// Why a draft was refused (the editor sees it; nothing is saved).
@@ -654,8 +735,12 @@ pub struct Manifest {
     base: String,
     fields: Arc<Fields>,
     entries: BTreeMap<String, Arc<Entry>>,
+    /// The live posts, newest first.
     posts: Arc<Vec<Arc<Entry>>>,
     store: Option<Arc<dyn ContentStore>>,
+    /// The time (seconds since 1970) the public view is as of: an entry
+    /// scheduled after it is not live yet.
+    as_of: i64,
 }
 
 impl std::fmt::Debug for dyn ContentStore {
@@ -686,6 +771,8 @@ pub struct Stored {
     /// The custom fields' values by name (without the store's prefix); a
     /// field missing here is empty.
     pub fields: Vec<(String, String)>,
+    /// Draft or live, and when (missing in an older record: live at once).
+    pub publish: Publish,
 }
 
 /// What kind of failure a store reports, whatever the backend: a file, an
@@ -854,7 +941,7 @@ mod bison_store {
     use bison_db::{Db, DbOptions, Document, RecoveryMode, SyncPolicy, Value};
     use wasp_core::{Provider, ProviderError};
 
-    use super::{ContentStore, FIELD_PREFIX, Meta, StoreError, StoreErrorKind, Stored};
+    use super::{ContentStore, FIELD_PREFIX, Meta, Publish, StoreError, StoreErrorKind, Stored};
 
     /// Content in a bison-db file: one document per entry, keyed by slug. Every
     /// write is synced to disk (content is written rarely and must survive a
@@ -1028,6 +1115,10 @@ mod bison_store {
                     date: text("date"),
                     meta,
                     fields,
+                    publish: Publish {
+                        draft: text("status") == "draft",
+                        at: text("publish_at"),
+                    },
                 });
             }
             Ok(out)
@@ -1054,6 +1145,14 @@ mod bison_store {
             }
             for (name, value) in &entry.fields {
                 doc.set(format!("{FIELD_PREFIX}{name}").as_str(), value.as_str());
+            }
+            // Written only when set, so a live entry's record is the same
+            // as before drafts (G-151).
+            if entry.publish.draft {
+                doc.set("status", "draft");
+            }
+            if !entry.publish.at.is_empty() {
+                doc.set("publish_at", entry.publish.at.as_str());
             }
             self.failing((|| {
                 let mut db = self
@@ -1174,10 +1273,15 @@ impl Manifest {
                         .iter()
                         .map(|f| (f.name.clone(), f.value.clone()))
                         .collect(),
+                    publish: Publish {
+                        draft: entry.draft,
+                        at: entry.publish_at.clone(),
+                    },
                 })
                 .map_err(SaveError::Store)?;
         }
         self.entries.insert(entry.slug.clone(), entry);
+        self.as_of = self.as_of.max(now_secs());
         self.rebuild_posts();
         Ok(())
     }
@@ -1210,6 +1314,12 @@ impl Manifest {
             .meta
             .check()
             .map_err(|e| Invalid(format!("`{}`: {}", draft.slug, e.0)))?;
+        if !draft.publish.at.trim().is_empty() && publish_time(&draft.publish.at).is_none() {
+            return Err(Invalid(format!(
+                "`{}`: the publish time is a date and time, YYYY-MM-DDTHH:MM, in UTC",
+                draft.slug
+            )));
+        }
         let declared = self.fields.of(draft.kind);
         if !load
             && let Some((name, _)) = draft
@@ -1263,6 +1373,12 @@ impl Manifest {
             date: draft.date.to_owned(),
             text: text.into_owned(),
             meta: draft.meta.cleaned(),
+            draft: draft.publish.draft,
+            publish_at: publish_time(&draft.publish.at)
+                .map(|(_, at)| at)
+                .unwrap_or_default(),
+            publish_secs: publish_time(&draft.publish.at).map_or(0, |(secs, _)| secs),
+            state: String::new(),
             fields: Arc::new(
                 self.fields
                     .of(draft.kind)
@@ -1279,16 +1395,46 @@ impl Manifest {
         }
     }
 
-    /// Rebuilds the post listing, newest first.
+    /// Rebuilds the listing of live posts, newest first, as of
+    /// [`as_of`](Self::as_of).
     fn rebuild_posts(&mut self) {
         let mut posts: Vec<Arc<Entry>> = self
             .entries
             .values()
-            .filter(|e| e.kind == "post")
+            .filter(|e| e.kind == "post" && self.live(e))
             .cloned()
             .collect();
         posts.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.slug.cmp(&b.slug)));
         self.posts = Arc::new(posts);
+    }
+
+    /// Whether the public site shows `e`: not a draft, and its publish time
+    /// (if any) has come.
+    #[must_use]
+    pub fn live(&self, e: &Entry) -> bool {
+        !e.draft && e.publish_secs <= self.as_of
+    }
+
+    /// The time the public view is as of (seconds since 1970).
+    #[must_use]
+    pub fn as_of(&self) -> i64 {
+        self.as_of
+    }
+
+    /// The public view made again as of `now` (it never goes back).
+    pub(crate) fn at(&mut self, now: i64) {
+        self.as_of = self.as_of.max(now);
+        self.rebuild_posts();
+    }
+
+    /// The earliest publish time still to come, if any entry is scheduled.
+    #[must_use]
+    pub fn next_due(&self) -> Option<i64> {
+        self.entries
+            .values()
+            .filter(|e| !e.draft && e.publish_secs > self.as_of)
+            .map(|e| e.publish_secs)
+            .min()
     }
 
     /// The manifest of everything in `store`, for a site under `base`; saves
@@ -1335,6 +1481,7 @@ impl Manifest {
                 date: &s.date,
                 meta: s.meta.clone(),
                 fields: s.fields.clone(),
+                publish: s.publish.clone(),
             };
             m.validate(&draft, true)
                 .map_err(|e| StoreError::invalid(e.0))?;
@@ -1342,6 +1489,7 @@ impl Manifest {
             m.entries.insert(entry.slug.clone(), entry);
         }
         // One listing for everything loaded, not one per entry.
+        m.as_of = now_secs();
         m.rebuild_posts();
         m.store = Some(store);
         if stored.is_empty() && seed {
@@ -1361,6 +1509,7 @@ impl Manifest {
             store.remove(slug)?;
         }
         let gone = self.entries.remove(slug).is_some();
+        self.as_of = self.as_of.max(now_secs());
         if gone {
             let posts: Vec<Arc<Entry>> = self
                 .posts
@@ -1373,33 +1522,60 @@ impl Manifest {
         Ok(gone)
     }
 
-    /// The entry with this slug and kind.
+    /// The live entry with this slug and kind: what the public site shows.
     #[must_use]
     pub fn get(&self, kind: Kind, slug: &str) -> Option<Arc<Entry>> {
         self.entries
             .get(slug)
-            .filter(|e| e.kind == kind.as_str())
+            .filter(|e| e.kind == kind.as_str() && self.live(e))
             .cloned()
     }
 
-    /// The entry with this slug, of either kind.
+    /// The live entry with this slug, of either kind.
     #[must_use]
     pub fn find(&self, slug: &str) -> Option<Arc<Entry>> {
+        self.entries.get(slug).filter(|e| self.live(e)).cloned()
+    }
+
+    /// The entry with this slug, live, scheduled or a draft: the editor's.
+    #[must_use]
+    pub fn find_any(&self, slug: &str) -> Option<Arc<Entry>> {
         self.entries.get(slug).cloned()
     }
 
-    /// Whether an entry of either kind has this slug (one slug, one entry).
+    /// Whether an entry of either kind has this slug, live or not (one slug,
+    /// one entry).
     #[must_use]
     pub fn contains(&self, slug: &str) -> bool {
         self.entries.contains_key(slug)
     }
 
-    /// Every entry: posts newest first, then pages by slug.
+    /// Every live entry: posts newest first, then pages by slug.
     #[must_use]
     pub fn all(&self) -> Vec<Arc<Entry>> {
         let mut all: Vec<Arc<Entry>> = self.posts.iter().cloned().collect();
-        all.extend(self.entries.values().filter(|e| e.kind == "page").cloned());
+        all.extend(
+            self.entries
+                .values()
+                .filter(|e| e.kind == "page" && self.live(e))
+                .cloned(),
+        );
         all
+    }
+
+    /// Every entry, live, scheduled or a draft (the editor's list): posts
+    /// newest first, then pages by slug.
+    #[must_use]
+    pub fn all_any(&self) -> Vec<Arc<Entry>> {
+        let mut posts: Vec<Arc<Entry>> = self
+            .entries
+            .values()
+            .filter(|e| e.kind == "post")
+            .cloned()
+            .collect();
+        posts.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.slug.cmp(&b.slug)));
+        posts.extend(self.entries.values().filter(|e| e.kind == "page").cloned());
+        posts
     }
 
     /// The posts, newest first (shared, not copied).
@@ -1424,6 +1600,29 @@ impl Manifest {
             let _ = m.save(d);
         }
         m
+    }
+}
+
+/// The schedule thread: sleeps until the next entry is due (at most
+/// [`SCHEDULE_NAP`], so a changed clock is noticed), takes it live, and ends
+/// when the content is gone.
+fn schedule_loop(me: &Weak<Content>) {
+    loop {
+        let nap = {
+            let Some(content) = me.upgrade() else {
+                return;
+            };
+            content.refresh();
+            let now = (content.clock)();
+            match content.snapshot().next_due() {
+                Some(due) => {
+                    Duration::from_secs(u64::try_from(due.saturating_sub(now)).unwrap_or(0).max(1))
+                        .min(SCHEDULE_NAP)
+                }
+                None => SCHEDULE_NAP,
+            }
+        };
+        std::thread::park_timeout(nap);
     }
 }
 
@@ -1468,7 +1667,19 @@ pub struct Content {
     /// feed and sitemap again, G-150).
     built: Vec<OnPublish>,
     changed: Vec<Box<dyn Fn() + Send + Sync>>,
+    /// The clock scheduled entries are judged by (seconds since 1970).
+    clock: Clock,
+    /// This content, for the thread that takes scheduled entries live.
+    me: OnceLock<Weak<Content>>,
+    /// That thread, started at the first scheduled entry.
+    timer: OnceLock<std::thread::Thread>,
 }
+
+/// A clock in seconds since 1970.
+type Clock = Box<dyn Fn() -> i64 + Send + Sync>;
+
+/// The longest the schedule thread sleeps before it looks again.
+const SCHEDULE_NAP: Duration = Duration::from_secs(60);
 
 impl std::fmt::Debug for Content {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1490,6 +1701,9 @@ impl Content {
             writer: Mutex::new(()),
             built: Vec::new(),
             changed: Vec::new(),
+            clock: Box::new(now_secs),
+            me: OnceLock::new(),
+            timer: OnceLock::new(),
         }
     }
 
@@ -1509,6 +1723,57 @@ impl Content {
         self
     }
 
+    /// The same content, judging publish times by `clock` (tests).
+    #[must_use]
+    pub(crate) fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Content {
+        self.clock = Box::new(clock);
+        let mut next = (*self.snapshot()).clone();
+        next.as_of = 0;
+        next.at((self.clock)());
+        let index = crate::site_search::Index::build(&next.all());
+        *self.live.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+        *self.index.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(index);
+        self
+    }
+
+    /// Takes scheduled entries live at their time: a thread, started when
+    /// the first one is saved (or loaded), sleeps until the next is due and
+    /// makes the public view again then, as a save does (G-151).
+    pub fn schedule(self: &Arc<Content>) {
+        let _ = self.me.set(Arc::downgrade(self));
+        self.wake();
+    }
+
+    /// Wakes the schedule thread (or starts it) when an entry is waiting.
+    pub(crate) fn wake(&self) {
+        if self.snapshot().next_due().is_none() {
+            return;
+        }
+        if let Some(t) = self.timer.get() {
+            t.unpark();
+            return;
+        }
+        let Some(me) = self.me.get().cloned() else {
+            return;
+        };
+        let started = std::thread::Builder::new()
+            .name("wasp-content-schedule".into())
+            .spawn(move || schedule_loop(&me));
+        if let Ok(handle) = started {
+            let _ = self.timer.set(handle.thread().clone());
+        }
+    }
+
+    /// Makes the public view again as of now, when an entry has come due.
+    pub(crate) fn refresh(&self) {
+        let _one = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = (self.clock)();
+        let current = self.snapshot();
+        if current.next_due().is_some_and(|due| due <= now) {
+            self.publish((*current).clone());
+        }
+    }
+
     /// The content as it is now.
     #[must_use]
     pub fn snapshot(&self) -> Arc<Manifest> {
@@ -1526,7 +1791,8 @@ impl Content {
             .clone()
     }
 
-    fn publish(&self, next: Manifest) {
+    fn publish(&self, mut next: Manifest) {
+        next.at((self.clock)());
         // The index first, built before either is swapped, so a search
         // never reads an index older than the pages it links to for long.
         let index = Arc::new(crate::site_search::Index::build(&next.all()));
@@ -1538,6 +1804,7 @@ impl Content {
         for f in &self.changed {
             f();
         }
+        self.wake();
     }
 
     /// Saves `draft`. `replaces` is the slug the editor opened (`None` for
@@ -1587,6 +1854,7 @@ fn sample_drafts() -> [Draft<'static>; 4] {
             date: "2026-11-08",
             meta: Meta::default(),
             fields: Vec::new(),
+            publish: Publish::default(),
         },
         Draft {
             kind: Kind::Post,
@@ -1597,6 +1865,7 @@ fn sample_drafts() -> [Draft<'static>; 4] {
             date: "2026-11-09",
             meta: Meta::default(),
             fields: Vec::new(),
+            publish: Publish::default(),
         },
         Draft {
             kind: Kind::Post,
@@ -1607,6 +1876,7 @@ fn sample_drafts() -> [Draft<'static>; 4] {
             date: "2026-11-10",
             meta: Meta::default(),
             fields: Vec::new(),
+            publish: Publish::default(),
         },
         Draft {
             kind: Kind::Page,
@@ -1617,6 +1887,7 @@ fn sample_drafts() -> [Draft<'static>; 4] {
             date: "",
             meta: Meta::default(),
             fields: Vec::new(),
+            publish: Publish::default(),
         },
     ]
 }
@@ -1752,6 +2023,7 @@ mod tests {
             date: "2026-11-20",
             meta: Meta::default(),
             fields,
+            publish: Publish::default(),
         };
         let mut m = Manifest::new().with_fields(declared.clone());
         let e = m.save(&draft(Vec::new())).expect_err("required");
@@ -1778,6 +2050,7 @@ mod tests {
             date: "2026-11-20".into(),
             meta: Meta::default(),
             fields: vec![("price".into(), value.into())],
+            publish: Publish::default(),
         };
         store.put(&stored("")).expect("put");
         Manifest::open_with(store.clone(), "", false, declared.clone())
@@ -1855,6 +2128,7 @@ mod tests {
             date: "2026-11-19",
             meta: Meta::default(),
             fields: Vec::new(),
+            publish: Publish::default(),
         })
         .expect("save");
         let e = m.get(Kind::Post, "crlf").expect("entry");
@@ -1900,6 +2174,7 @@ mod tests {
                 date: "2026-11-11",
                 meta: Meta::default(),
                 fields: Vec::new(),
+                publish: Publish::default(),
             })
             .expect("save");
             assert!(m.remove("hello-world").expect("remove"));
@@ -1951,6 +2226,7 @@ mod tests {
             date: "",
             meta: Meta::default(),
             fields: Vec::new(),
+            publish: Publish::default(),
         };
         content.save(&draft, None).expect("new");
         assert!(before.find("contact").is_none(), "a snapshot never changes");
@@ -1992,6 +2268,7 @@ mod tests {
             date: "2026-11-10",
             meta: Meta::default(),
             fields: Vec::new(),
+            publish: Publish::default(),
         };
         assert!(m.save(&bad).is_err());
         assert!(
@@ -2029,6 +2306,7 @@ mod tests {
                     date: "2026-11-11".into(),
                     meta: Meta::default(),
                     fields: Vec::new(),
+                    publish: Publish::default(),
                 })
                 .expect("put");
         };

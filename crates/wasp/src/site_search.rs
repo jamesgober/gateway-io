@@ -503,6 +503,7 @@ mod tests {
                 ..Meta::default()
             },
             fields: Vec::new(),
+            publish: crate::content::Publish::default(),
         };
         content
             .save(&post("Zebra crossings", "stripes everywhere", ""), None)

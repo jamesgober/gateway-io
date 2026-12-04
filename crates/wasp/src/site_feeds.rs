@@ -345,6 +345,7 @@ mod tests {
             body: "Some words.",
             meta: Meta::default(),
             fields: Vec::new(),
+            publish: crate::content::Publish::default(),
         }
     }
 

@@ -102,6 +102,9 @@ luminess::view!(Entry as "entry" {
     body: html,
     date: text,
     fields: list(object(crate::content::FieldValue)),
+    draft: bool,
+    publish_at: text,
+    state: text,
 });
 
 /// Site-wide values every page reads (`page.site`).
@@ -223,6 +226,10 @@ pub struct Editor {
     pub summary: String,
     /// The date (`YYYY-MM-DD`).
     pub date: String,
+    /// Saved as a draft (G-151).
+    pub draft: bool,
+    /// When it goes live (`YYYY-MM-DDTHH:MM`, UTC), or empty.
+    pub publish_at: String,
     /// The body as the author writes it.
     pub body: String,
     /// The search and sharing fields, as typed.
@@ -302,6 +309,8 @@ luminess::view!(Editor as "editor" {
     title: text,
     summary: text,
     date: text,
+    draft: bool,
+    publish_at: text,
     body: text,
     meta: object(crate::content::Meta),
     fields: list(object(FieldInput)),

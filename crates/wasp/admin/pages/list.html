@@ -5,12 +5,12 @@
 <p><a href="{{ page.editor.new_post }}">New post</a> <a href="{{ page.editor.new_page }}">New page</a> <a href="{{ page.editor.home }}">Home page</a></p>
 <p class="muted">The page with the slug <code>home</code> is the home page: its title and text are shown above the posts.</p>
 <table class="entries">
-<thead><tr><th>Title</th><th>Kind</th><th>Date</th><th></th></tr></thead>
+<thead><tr><th>Title</th><th>Kind</th><th>Date</th><th>Status</th><th></th></tr></thead>
 <tbody>
 {%- for e in page.editor.entries %}
-<tr><td><a href="{{ page.site.admin }}/edit/{{ e.slug }}">{{ e.title }}</a></td><td>{{ e.kind }}</td><td>{{ e.date }}</td><td><a href="{{ e.url }}">View</a></td></tr>
+<tr><td><a href="{{ page.site.admin }}/edit/{{ e.slug }}">{{ e.title }}</a></td><td>{{ e.kind }}</td><td>{{ e.date }}</td><td>{% if e.state == "draft" %}Draft{% elif e.state == "scheduled" %}Scheduled for {{ e.publish_at }} UTC{% else %}Published{% endif %}</td><td>{% if e.state %}<a href="{{ page.site.admin }}/preview/{% if e.kind == "post" %}posts/{% endif %}{{ e.slug }}">Preview</a>{% else %}<a href="{{ e.url }}">View</a>{% endif %}</td></tr>
 {%- else %}
-<tr><td colspan="4">Nothing yet.</td></tr>
+<tr><td colspan="5">Nothing yet.</td></tr>
 {%- endfor %}
 </tbody>
 </table>

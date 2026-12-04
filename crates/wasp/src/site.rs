@@ -370,7 +370,11 @@ impl Pages {
                 feed: feeds.feed_path(),
             }),
             origin,
-            content: Arc::new(content),
+            content: {
+                let content = Arc::new(content);
+                content.schedule();
+                content
+            },
             chat: cfg!(feature = "store-nex") && settings.chat.is_some(),
             contact: cfg!(feature = "store-nex") && settings.contact,
             chat_mail: false,
@@ -468,6 +472,17 @@ impl Pages {
             ..(*page.head).clone()
         });
         page
+    }
+
+    /// The editor's preview of `entry` (a draft or a scheduled entry
+    /// included): its page as the site would show it, marked `noindex`.
+    #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+    pub(crate) fn preview(&self, entry: &Arc<Entry>) -> Page {
+        let mut view = self.page(&entry.title, Some(entry.clone()), "", None);
+        let mut head = (*view.head).clone();
+        "noindex".clone_into(&mut head.robots);
+        view.head = Arc::new(head);
+        view
     }
 
     /// A page view.
@@ -1025,6 +1040,7 @@ mod tests {
                 date: "",
                 meta,
                 fields: Vec::new(),
+                publish: crate::content::Publish::default(),
             })
             .expect("save");
         let entry = manifest.get(Kind::Page, "about").expect("entry");
@@ -1046,6 +1062,7 @@ mod tests {
             date: "2030-01-01",
             meta: Meta::default(),
             fields: Vec::new(),
+            publish: crate::content::Publish::default(),
         };
         p.content.save(&draft, None).expect("save");
         let after = p.feeds.docs();
