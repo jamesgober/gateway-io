@@ -44,6 +44,7 @@ pub mod reports;
 pub mod room;
 pub mod saved;
 mod search;
+pub mod status;
 pub mod store;
 mod threads;
 
@@ -60,7 +61,7 @@ pub use group::{Group, GroupMember, GroupRole, GroupSettings, Invite};
 pub use reactions::{REACTIONS, reactions_from_text, reactions_text};
 pub use reports::Banned;
 pub use room::{Hold, Room, RoomAccess};
-pub use store::{ChatStore, ConvKind, Conversation, MemoryChat, Report, Usage};
+pub use store::{ChatStore, ConvKind, Conversation, MemoryChat, Report, Status, Usage};
 
 use crate::api::{Obj, list};
 use crate::json::{self, Value};
@@ -903,6 +904,9 @@ pub struct Chat {
     typing: Mutex<HashMap<(u128, ConvId), u64>>,
     /// Who said they are away, until they are back or gone.
     away: Mutex<std::collections::HashSet<u128>>,
+    /// Each account's status as read from the store (`None` for none),
+    /// kept as it changes here.
+    statuses: Mutex<HashMap<u128, Option<Status>>>,
     /// When each room last had an `@room` or `@here`.
     everyone_at: Mutex<HashMap<ConvId, u64>>,
     /// Accounts seen to be confirmed: once confirmed, always.
@@ -1037,6 +1041,7 @@ impl Chat {
             reporting: Mutex::new(()),
             typing: Mutex::new(HashMap::new()),
             away: Mutex::new(std::collections::HashSet::new()),
+            statuses: Mutex::new(HashMap::new()),
             everyone_at: Mutex::new(HashMap::new()),
             posting: Mutex::new(std::collections::HashSet::new()),
             mailer: std::sync::OnceLock::new(),
@@ -1487,6 +1492,7 @@ impl ChatConn {
             Some("report") => self.report(&v),
             Some("typing") => self.typing(&v),
             Some("away") => self.away(&v),
+            Some("status") => self.status(&v),
             Some("names") => self.names(&v),
             Some("seen") => self.seen(&v),
             Some("profile") => self.profile(&v),
@@ -1537,6 +1543,7 @@ impl ChatConn {
             .collect();
         let online: std::collections::HashSet<u128> =
             self.chat.online(ids.iter().copied()).into_iter().collect();
+        let now = now_ms();
         let mut items = Vec::with_capacity(ids.len());
         for account in ids {
             if self.chat.directory.name_of(account).is_none()
@@ -1545,6 +1552,10 @@ impl ChatConn {
                 continue;
             }
             let o = Obj::new().str("account", &hex(account));
+            let o = match self.chat.status_of(account, self.account, now)? {
+                Some(s) => o.raw("status", &status::status_json(account, &s)),
+                None => o,
+            };
             if online.contains(&account) {
                 items.push(o.raw("online", "true").end());
                 continue;
@@ -1637,12 +1648,18 @@ impl ChatConn {
                     .end()
             })
             .collect::<Vec<_>>();
-        Ok(Obj::new()
+        let o = Obj::new()
             .str("op", "profile")
             .str("account", &hex(account))
             .str("name", &name)
-            .raw("fields", &list(items))
-            .end())
+            .raw("fields", &list(items));
+        Ok(
+            match self.chat.status_of(account, self.account, now_ms())? {
+                Some(s) => o.raw("status", &status::status_json(account, &s)),
+                None => o,
+            }
+            .end(),
+        )
     }
 
     /// One page of the caller's conversations, the most recent first.
@@ -3713,6 +3730,90 @@ mod tests {
         assert_eq!(ann.handle(r#"{"op":"away","on":false}"#), "");
         let who = bob.handle(&format!(r#"{{"op":"who","room":"{id}"}}"#));
         assert!(who.contains(r#""away":[]"#), "{who}");
+    }
+
+    #[test]
+    fn a_status_is_kept_shown_in_who_and_hidden_across_a_block() {
+        let store = Arc::new(MemoryChat::new());
+        let chat = Chat::new(store.clone(), Arc::new(Everyone), "users", room_settings());
+        let ed = editor(&chat, 1);
+        let ann = member(&chat, 2);
+        let bob = member(&chat, 3);
+        let id = id_of(&ed.handle(r#"{"op":"create_room","name":"Lobby"}"#));
+        for c in [&ed, &ann, &bob] {
+            c.handle(&format!(r#"{{"op":"enter","room":"{id}"}}"#));
+        }
+        assert_eq!(
+            ann.handle(r#"{"op":"status"}"#),
+            format!(r#"{{"op":"status","account":"{:032x}"}}"#, 2)
+        );
+        let turned = char::from_u32(0x202E).expect("a char");
+        for bad in [
+            r#"{"op":"status","text":""}"#.to_owned(),
+            r#"{"op":"status","text":"  "}"#.to_owned(),
+            r#"{"op":"status","text":"one\ntwo"}"#.to_owned(),
+            format!(r#"{{"op":"status","text":"x{turned}y"}}"#),
+            format!(r#"{{"op":"status","text":"{}"}}"#, "x".repeat(101)),
+            r#"{"op":"status","emoji":"ab"}"#.to_owned(),
+            r#"{"op":"status","text":"Away","minutes":43201}"#.to_owned(),
+            r#"{"op":"status","text":"Away","minutes":-1}"#.to_owned(),
+            r#"{"op":"status","clear":"yes"}"#.to_owned(),
+        ] {
+            assert_eq!(code(&ann.handle(&bad)), "chat.bad_status", "{bad}");
+        }
+        assert_eq!(
+            code(&ann.handle(r#"{"op":"status","text":"darn meetings"}"#)),
+            "chat.filtered"
+        );
+        assert!(store.status(2).expect("read").is_none(), "nothing kept");
+        let set = ann.handle(r#"{"op":"status","text":" On holiday ","emoji":"🌴","minutes":60}"#);
+        assert!(
+            set.contains(r#""text":"On holiday","emoji":"🌴","until":"#),
+            "{set}"
+        );
+        let kept = store.status(2).expect("read").expect("kept");
+        assert!(kept.until_ms > now_ms() + 59 * 60_000, "{kept:?}");
+        // An emoji alone, held until it is cleared, is fine too.
+        let alone = bob.handle(r#"{"op":"status","emoji":"🎧"}"#);
+        assert!(
+            alone.contains(r#""text":"","emoji":"🎧","until":0"#),
+            "{alone}"
+        );
+        let who = bob.handle(&format!(r#"{{"op":"who","room":"{id}"}}"#));
+        assert!(who.contains("On holiday"), "{who}");
+        // A block either way hides it.
+        bob.handle(&format!(
+            r#"{{"op":"block","account":"{:032x}","on":true}}"#,
+            2
+        ));
+        let who = bob.handle(&format!(r#"{{"op":"who","room":"{id}"}}"#));
+        assert!(!who.contains("On holiday"), "{who}");
+        let who = ann.handle(&format!(r#"{{"op":"who","room":"{id}"}}"#));
+        assert!(!who.contains("🎧"), "{who}");
+        let who = ed.handle(&format!(r#"{{"op":"who","room":"{id}"}}"#));
+        assert!(who.contains("On holiday") && who.contains("🎧"), "{who}");
+        // One that ended is never shown, even read fresh from the store.
+        store
+            .set_status(
+                2,
+                Some(&Status {
+                    text: "Gone".to_owned(),
+                    emoji: String::new(),
+                    until_ms: 1,
+                }),
+            )
+            .expect("set");
+        lock(&chat.statuses).clear();
+        assert!(!ann.handle(r#"{"op":"status"}"#).contains("Gone"));
+        assert!(
+            !ed.handle(&format!(r#"{{"op":"who","room":"{id}"}}"#))
+                .contains("Gone")
+        );
+        assert_eq!(
+            ann.handle(r#"{"op":"status","clear":true}"#),
+            format!(r#"{{"op":"status","account":"{:032x}"}}"#, 2)
+        );
+        assert!(store.status(2).expect("read").is_none());
     }
 
     // The security read of groups and rooms: one test per finding.

@@ -19,6 +19,8 @@ Saved messages and links. Save keeps a message on your own list, and Saved messa
 
 Jump to. Press Ctrl+K (Cmd+K on a Mac), or Jump to a room or person in the side panel, and type a few letters of a room or a name. Up and down pick one, Enter opens it. It finds the rooms you're in, your private messages and the people in your rooms. Someone you blocked shows greyed and opens their profile instead.
 
+Your status. Set a status in the side panel, or on your own profile, shows a few words and an emoji beside your name, like In a meeting or On holiday, to everyone in your rooms. Pick one of the quick choices or write your own, and choose when it clears: after 30 minutes, an hour, four hours, today, this week, or only when you clear it. Nobody you blocked, or who blocked you, sees it.
+
 Alerts. Beside Leave, each conversation has its own alerts: all, mentions (rooms start here) or off. Under Alerts at the bottom of the side panel, Title counts new messages in the tab's title, Sound plays a short chime, and Desktop shows a notification while the tab is in the background. Search messages finds what you wrote before.
 
 Email alerts. If this site sends email alerts, you'll get one when someone writes to you, or mentions you in a room, while you're away and it's still unread a little later. It says who wrote and where, never what. There's no second one until you've been back, and nobody you muted or blocked sets one off. Every one has a link to stop them in one click, and you can turn them off or on again on your account page.
