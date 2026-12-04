@@ -78,7 +78,7 @@ fn status_emoji(v: &Value) -> Result<String, String> {
             .chars()
             .any(|c| c.is_ascii() || c.is_whitespace() || c.is_alphanumeric() || hidden(c))
     {
-        return Err(bad_status("`emoji` is one emoji."));
+        return Err(bad_status("Use one emoji, or none."));
     }
     Ok(emoji.to_owned())
 }
