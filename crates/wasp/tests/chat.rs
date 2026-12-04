@@ -1752,3 +1752,107 @@ fn someone_away_is_mailed_once_and_one_click_stops_it() {
     );
     drop(door);
 }
+
+/// A file sent the way the chat page sends one: `multipart/form-data` with
+/// the conversation and the file, and the page's token in `X-CSRF-Token`.
+fn send_file(addr: SocketAddr, cookie: &str, csrf: &str, conversation: &str, file: &[u8]) -> Got {
+    let b = "wasptestboundary";
+    let mut body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"conversation\"\r\n\r\n{conversation}\r\n--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(file);
+    body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    let mut s = TcpStream::connect(addr).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let mut req = format!(
+        "POST /chat/files HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nX-CSRF-Token: {csrf}\r\nContent-Type: multipart/form-data; boundary={b}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    s.write_all(&req).expect("write");
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.get(9..12))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let fields = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
+        .collect();
+    Got {
+        status,
+        fields,
+        body: body.to_owned(),
+    }
+}
+
+#[test]
+fn a_batch_of_files_past_the_send_budget_is_refused_by_the_server() {
+    // The page sends a dropped batch one file at a time and waits when
+    // told to, but nothing it does is trusted: the server holds every file
+    // to the same budget as messages, one by one.
+    let data = temp_dir("file-batch");
+    let (door, addr) = open_with(
+        &data.0,
+        "[api]\nenabled = true\n[chat]\nenabled = true\nrate = 1\nburst = 3\nedit_minutes = 7\n",
+    );
+    let (ann_s, bob_s) = (sign_in(addr, ANN), sign_in(addr, BOB));
+    let (mut ann, _) = member(addr, &ann_s);
+    let (_bob, bob_id) = member(addr, &bob_s);
+    let hello = Client::connect(addr, &format!("Cookie: {ann_s}\r\n"))
+        .expect("101")
+        .next_op("conversations");
+    // The page learns the edit window from the first frame.
+    assert_eq!(n(&hello, "edit_minutes"), 7, "{hello:?}");
+    let id = s(
+        &ann.ask(&format!(r#"{{"op":"open","with":"{bob_id}"}}"#)),
+        "id",
+    );
+    let csrf = call(addr, "GET", "/account/security", &ann_s, "").csrf();
+
+    // A refused file says why and spends nothing; the next one still goes.
+    let bad = send_file(addr, &ann_s, &csrf, &id, &[0, 1, 2, 3]);
+    assert_eq!(bad.status, 415, "{}", bad.body);
+    assert!(bad.body.contains("\"chat.file_type\""), "{}", bad.body);
+
+    // The batch: in until the budget runs out, then a 429 that says how
+    // long to wait, in the body and in `Retry-After`.
+    let mut sent = 0;
+    let refused = loop {
+        let r = send_file(addr, &ann_s, &csrf, &id, b"one of many\n");
+        if r.status != 201 {
+            break r;
+        }
+        sent += 1;
+        // Three in the budget, and at most one more refilled meanwhile.
+        assert!(sent <= 4, "more files than the budget allows");
+    };
+    assert!(sent >= 1, "none went before the budget ran out");
+    assert_eq!(refused.status, 429, "{}", refused.body);
+    let v = json::parse(&refused.body).expect("json");
+    let e = v.get("error").expect("error");
+    assert_eq!(s(e, "code"), "chat.slow_down");
+    let wait = n(e, "retry_ms");
+    assert!(wait > 0 && wait <= 1000, "{}", refused.body);
+    let after = refused
+        .fields
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        .map(|(_, v)| v.clone())
+        .expect("Retry-After");
+    assert_eq!(after, "1", "{}", refused.body);
+
+    // After the wait it goes again.
+    std::thread::sleep(Duration::from_millis(wait as u64 + 50));
+    let again = send_file(addr, &ann_s, &csrf, &id, b"after the wait\n");
+    assert_eq!(again.status, 201, "{}", again.body);
+    drop(door);
+}

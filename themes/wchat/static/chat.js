@@ -684,7 +684,7 @@
       if (!li.poll) button('Forward', () => openForward(view, n));
     }
     // A message with a file is deleted, never edited: an edit would drop it.
-    if (mine && !li.poll && !(li.body || []).some((s) => s.file)) button('Edit', () => startEdit(li));
+    if (mine && editable(li)) button('Edit', () => startEdit(li));
     if (!mine) button('Report', () => openReport(
       { conversation: view, number: Number(li.dataset.number) },
       'Report this message from ' + nameOf(li.dataset.author) + ' to the site’s admins.'));
@@ -700,6 +700,14 @@
       send({ op: 'delete', conversation: view, number: Number(li.dataset.number), nonce: 'x' + counter });
     });
     li.appendChild(acts);
+  }
+  // Your own message, still within the site's edit time, with no poll or
+  // file in it (a file is deleted, never edited: an edit would drop it).
+  let editMinutes = 15;
+  function editable(li) {
+    if (li.dataset.author !== me || li.poll || (li.body || []).some((s) => s.file)) return false;
+    const at = (li.last && li.last.at) || 0;
+    return editMinutes > 0 && (!at || Date.now() - at < editMinutes * 60000);
   }
   function startEdit(li) {
     if (li.classList.contains('editing')) return;
@@ -2710,10 +2718,12 @@
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); choose(picks[pick]); return; }
       if (e.key === 'Escape') { e.preventDefault(); hideSuggest(); return; }
     }
-    // Up in an empty box edits your last message here.
+    // Up in an empty box edits your last message here, if it can still be
+    // edited: never an older one, and never a file or a poll.
     if (e.key === 'ArrowUp' && !text.value && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
       const li = [...list.children].reverse().find((x) => x.dataset.author === me && Number(x.dataset.number) > 0
-        && !x.classList.contains('pending') && x.querySelector('.text') && !(x.body || []).some((s) => s.file));
+        && !x.classList.contains('pending') && !x.classList.contains('gone'));
+      if (li && (!editable(li) || !li.querySelector('.text'))) return;
       if (li) { e.preventDefault(); li.scrollIntoView({ block: 'nearest' }); startEdit(li); }
       return;
     }
@@ -2974,8 +2984,21 @@
     const got = FILES && e.clipboardData && e.clipboardData.files;
     if (!got || !got.length) return;
     e.preventDefault();
-    sendFiles([...got]);
+    sendFiles([...got].map(pastedName));
   });
+  // A pasted picture comes as image.png, or with no name: it gets one with
+  // the time it was pasted, such as pasted-2026-12-04-1530-1.png.
+  let pastes = 0;
+  function pastedName(f) {
+    if (f.name && !/^image[.](png|jpe?g|gif|webp)$/i.test(f.name)) return f;
+    const ext = ((f.type || '').split('/')[1] || 'png').replace('jpeg', 'jpg').replace(/[^a-z0-9]/g, '') || 'png';
+    const d = new Date();
+    const two = (n) => String(n).padStart(2, '0');
+    pastes += 1;
+    const name = 'pasted-' + d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate())
+      + '-' + two(d.getHours()) + two(d.getMinutes()) + '-' + pastes + '.' + ext;
+    try { return new File([f], name, { type: f.type }); } catch (_) { return f; }
+  }
   function uploadFailed(why) {
     say(why, 'bad');
     setTimeout(() => { if (room) say('Live', 'ok'); }, 5000);
@@ -3479,6 +3502,7 @@
           for (const a of new Set([...was, ...hushed])) if (was.has(a) !== hushed.has(a)) refold(a);
         }
         if (typeof f.admin === 'boolean') siteAdmin = f.admin;
+        if (typeof f.edit_minutes === 'number') editMinutes = f.edit_minutes;
         // Waiting to be confirmed after sign-up: reads, and is told why it
         // can't post.
         if (Array.isArray(f.blocked)) {
