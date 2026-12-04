@@ -1845,6 +1845,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     all.extend(crate::site_contact::routes(acc));
     all.extend(crate::site_forgot::routes(acc));
     all.extend(crate::site_email::routes(acc));
+    all.extend(crate::site_chat_mail::routes(acc));
     all.extend(crate::site_confirm::routes(acc));
     all.extend(crate::site_open::routes(acc));
     all.extend(crate::site_profile::routes(acc));

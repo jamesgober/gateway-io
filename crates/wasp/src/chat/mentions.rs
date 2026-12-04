@@ -98,6 +98,7 @@ impl Chat {
         if r.persistent {
             for a in &told {
                 let _ = self.store.add_mention(*a, id, m.number);
+                self.missed(*a, id, super::missed::Kind::Mention, m.number, m.author);
             }
         }
         if !self.take_deliveries(m.author, self.connections(&told)) {

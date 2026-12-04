@@ -64,6 +64,18 @@
 <button type="submit">Save</button>
 </form>
 </section>
+{% if page.profile.chat_mail %}
+<section aria-labelledby="mail-title">
+<h2 id="mail-title">Email alerts</h2>
+{% if page.profile.chat_mail == "on" %}
+<p>When someone writes to you, or mentions you in a room, while you're away, you get one email after a while saying who wrote and where. Never what they said.</p>
+<form method="post" action="{{ page.profile.chat_mail_action }}"><input type="hidden" name="csrf_token" value="{{ page.profile.csrf }}"><input type="hidden" name="on" value="0"><button type="submit" class="quiet">Turn email alerts off</button></form>
+{% else %}
+<p>Email alerts are off. Turn them on to get an email when someone writes to you, or mentions you in a room, while you're away.</p>
+<form method="post" action="{{ page.profile.chat_mail_action }}"><input type="hidden" name="csrf_token" value="{{ page.profile.csrf }}"><input type="hidden" name="on" value="1"><button type="submit">Turn email alerts on</button></form>
+{% endif %}
+</section>
+{% endif %}
 {% endif %}
 <form method="post" action="{{ page.form.action }}">
 <input type="hidden" name="csrf_token" value="{{ page.form.csrf }}">

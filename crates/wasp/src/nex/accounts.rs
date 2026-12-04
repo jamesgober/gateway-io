@@ -332,6 +332,17 @@ impl NexAuth {
         Ok(self.field(user, "totp")?.as_deref() == Some("on"))
     }
 
+    /// Whether `user` gets mail about chat messages it missed: on unless it
+    /// turned it off.
+    pub fn chat_mail_on(&self, user: UserId) -> Result<bool, StoreError> {
+        Ok(self.field(user, "chat_mail")?.as_deref() != Some("off"))
+    }
+
+    /// Turns mail about missed chat messages on or off for `user`.
+    pub fn set_chat_mail(&self, user: UserId, on: bool) -> Result<(), StoreError> {
+        self.set_field(user, "chat_mail", if on { "" } else { "off" })
+    }
+
     /// Whether a device remembered for `user` at `set_at` (Unix
     /// milliseconds) still skips the code under `rules`.
     pub fn remembered(&self, user: UserId, set_at: u64, rules: &Rules) -> Result<bool, StoreError> {

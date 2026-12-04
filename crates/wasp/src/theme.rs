@@ -798,6 +798,11 @@ pub struct ProfileView {
     pub confirm: String,
     /// Where a new confirm link is asked for.
     pub confirm_send: String,
+    /// Mail about missed chat messages: `on` or `off`, or empty when the
+    /// site sends none.
+    pub chat_mail: String,
+    /// Where the mail switch posts.
+    pub chat_mail_action: String,
 }
 
 luminess::view!(ProfileView as "profile" {
@@ -814,6 +819,8 @@ luminess::view!(ProfileView as "profile" {
     picture_max_kb: int,
     confirm: text,
     confirm_send: text,
+    chat_mail: text,
+    chat_mail_action: text,
 });
 
 /// What a page's `<head>` says to search engines and when it is shared

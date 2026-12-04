@@ -639,7 +639,18 @@ pub fn build(
     let boot = keys.boot;
     // A theme without the messenger's page still serves the socket.
     let chat_page = web_net::Render::template(&engine, "chat").is_some();
-    let pages = Pages::new(settings, content);
+    let mut pages = Pages::new(settings, content);
+    pages.chat_mail = crate::site_chat_mail::offered(settings, chat.as_ref());
+    crate::site_chat_mail::start(
+        &auth,
+        settings,
+        chat.as_ref(),
+        if settings.chat.is_some() && chat_page {
+            "/chat"
+        } else {
+            "/"
+        },
+    );
     // The key outlives a restart (`crate::secret`): a form opened before it
     // still posts after it.
     let csrf = web_net::csrf_sec::Csrf::new(*csrf_key).map_err(|e| format!("csrf: {e}"))?;
@@ -657,6 +668,12 @@ pub fn build(
             "Your profile is saved."
         } else if cx.query("confirmed")?.is_some() {
             "Your email is confirmed. You can post now."
+        } else if let Some(m) = cx.query("mail")? {
+            if m == "0" {
+                "You won't get mail about messages you miss."
+            } else {
+                "You'll get mail about messages you miss while away."
+            }
         } else if cx.query("sent")?.is_some() {
             "A new link is on its way to your email. It works for two days."
         } else if let Some(p) = cx.query("picture")? {

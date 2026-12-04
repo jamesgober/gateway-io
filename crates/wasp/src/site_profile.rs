@@ -196,6 +196,14 @@ pub(crate) fn account_page(
             String::new()
         },
         confirm_send: cx.url("/account/confirm/send")?,
+        chat_mail: if !pages.chat_mail {
+            String::new()
+        } else if auth.chat_mail_on(user).map_err(store)? {
+            "on".to_owned()
+        } else {
+            "off".to_owned()
+        },
+        chat_mail_action: cx.url("/account/chat-mail")?,
     };
     let mut page = pages.page("Account", None, "", Some(form));
     page.profile = Some(Arc::new(profile));

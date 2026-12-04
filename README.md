@@ -631,6 +631,8 @@ The chat page shows how many new messages wait beside each room and private conv
 
 Beside **Leave**, each conversation has its own alerts: **All**, **Mentions** (a room's default: only what names you) or **Off**; a private conversation starts on **All**. Opening a conversation with new messages puts a **New** line above the first one, and while that line is above the screen a button jumps up to it, fetching older pages when needed. What you started to write stays in the box per conversation, through a switch or a reload of the tab. In an empty box the up arrow edits your last message.
 
+With `[mail]` set up and a host to link to, people also get email about what they miss. A private message or a group message to someone with no chat connection open, or their name in a room that keeps its messages, waits `chat.mail_after_minutes` (15). If they still haven't read it by then and still aren't back, one short email goes out saying who wrote and where, never what, with a link to the chat. There's no second email until they've been back, and never two within an hour. A conversation they muted (the `mute` op), someone they blocked or muted, and an account that turned **Email alerts** off on its account page (`POST /account/chat-mail`, `on=1` or `on=0`) send none. It's on for every account until they turn it off. What waits is kept in memory: a restart forgets it, and they still see it all in the chat. Each email sent is an audit line, `chat_mail_sent`, and each switch `chat_mail_changed`.
+
 Under **Online**, **Recently here** lists who wrote in the room lately but isn't in it now, with when they were last on the site. wchat also brings a **Help** page (`/help`), linked from the chat, that an admin can change in the editor like any page.
 
 While you write, the others in the conversation see `Ann is typing…` above the box: the page says so at most every few seconds, and the line goes after six quiet seconds or with the message. After five minutes with no key, click or touch on the page, or with the tab hidden that long, the people in your rooms see you as away (a hollow dot beside your name) until you're back.
@@ -645,6 +647,7 @@ rate = 5               # sends a second, per account
 fanout = 2000          # deliveries a second, per account
 edit_minutes = 15      # how long its author may edit a message; 0 for never
 delete_minutes = 0     # how long its author may delete one; 0 for any time
+mail_after_minutes = 15  # mail someone away about what they missed; 0 for never
 
 [chat.files]
 max_kb = 4096          # the largest file; 0 turns files off
@@ -865,6 +868,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `chat.fanout` | 2000 | deliveries a second for one account (a message costs one per other member); `0` for no budget |
 | `chat.edit_minutes` | 15 | how long after sending its author may edit a message; `0` for never, at most 10080 (a week) |
 | `chat.delete_minutes` | 0 | how long after sending its author may delete a message; `0` for any time. Moderators delete any time |
+| `chat.mail_after_minutes` | 15 | how long a message to someone away waits before they're mailed about it; `0` for never, at most 1440 (a day). Needs `[mail]` and a host |
 | `chat.files.max_kb` | 4096 | the largest file sent in chat, at most 16384; `0` turns files off |
 | `chat.files.quota_mb` | 100 | the files one account keeps, 1 to 10240 |
 | `chat.files.types` | all four | the kinds of file chat takes: `image` (PNG, JPEG, WebP, GIF), `pdf`, `zip` (office documents too) and `text` (plain UTF-8) |

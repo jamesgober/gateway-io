@@ -1857,3 +1857,77 @@ fn the_hosting_panel_opens_the_admin_with_a_one_time_token() {
         assert!(!again.body.contains("<form"), "{}", again.body);
     }
 }
+
+/// A site with hosts, the messenger and mail (never sent here).
+fn chat_mail_config(data: &Path, more: &str) -> Config {
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    Config::from_text(&format!(
+        "[site]\nhosts = [\"localhost\"]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n[chat]\nenabled = true\n{more}\n[mail]\nfrom = \"Test <no-reply@example.com>\"\nsendmail = \"{}\"\n",
+        slash(&theme),
+        slash(&data.join("nex")),
+        slash(&data.join("no-sendmail"))
+    ))
+    .expect("config")
+}
+
+#[test]
+fn an_account_turns_mail_about_missed_messages_off_and_on() {
+    let data = temp_dir("chat-mail");
+    let (door, addr, auth) = open_with_auth(&chat_mail_config(&data.0, ""));
+    let ann = sign_in(addr, MEMBER, PASSWORD);
+    let ann_id = auth.known(MEMBER).expect("store").expect("ann");
+    let page = get(addr, "/account", &[&ann]);
+    assert_eq!(page.status, 200, "{page:?}");
+    for want in [
+        "Email alerts",
+        "action=\"/account/chat-mail\"",
+        "Turn email alerts off",
+    ] {
+        assert!(page.body.contains(want), "{want}: {}", page.body);
+    }
+    assert!(
+        auth.chat_mail_on(ann_id).expect("store"),
+        "on unless turned off"
+    );
+    let switch = |on: &str, with_csrf: bool| {
+        let csrf = get(addr, "/account", &[&ann]).csrf();
+        let body = if with_csrf {
+            format!("on={on}&csrf_token={}", encode(&csrf))
+        } else {
+            format!("on={on}")
+        };
+        post(addr, "/account/chat-mail", &[&ann], &body)
+    };
+    let refused = switch("0", false);
+    assert_ne!(refused.status, 303, "no token, no change: {refused:?}");
+    assert!(auth.chat_mail_on(ann_id).expect("store"));
+
+    let off = switch("0", true);
+    assert_eq!(off.status, 303, "{off:?}");
+    assert_eq!(off.field("location"), Some("/account?mail=0"));
+    assert!(!auth.chat_mail_on(ann_id).expect("store"));
+    let page = get(addr, "/account?mail=0", &[&ann]);
+    assert!(page.body.contains("Turn email alerts on"), "{}", page.body);
+    assert!(
+        page.body.contains("You won&#39;t get mail") || page.body.contains("You won't get mail"),
+        "{}",
+        page.body
+    );
+
+    let on = switch("1", true);
+    assert_eq!(on.status, 303, "{on:?}");
+    assert!(auth.chat_mail_on(ann_id).expect("store"));
+    // Signed out: no switch.
+    let anon = post(addr, "/account/chat-mail", &[], "on=0");
+    assert_ne!(anon.status, 303, "{anon:?}");
+    drop(door);
+
+    // A site with no mail has no switch.
+    let data = temp_dir("chat-no-mail");
+    let (door, addr) = open(&config(&data.0, "[chat]\nenabled = true\n"));
+    let ann = sign_in(addr, MEMBER, PASSWORD);
+    let page = get(addr, "/account", &[&ann]);
+    assert_eq!(page.status, 200, "{page:?}");
+    assert!(!page.body.contains("Email alerts"), "{}", page.body);
+    drop(door);
+}

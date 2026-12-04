@@ -316,6 +316,10 @@ pub(crate) struct Pages {
     /// The site has a contact form (a link to its messages).
     #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
     pub(crate) contact: bool,
+    /// The site mails people about chat messages they missed: the account
+    /// page has the switch.
+    #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+    pub(crate) chat_mail: bool,
 }
 
 impl Pages {
@@ -339,6 +343,7 @@ impl Pages {
             content: Arc::new(content),
             chat: cfg!(feature = "store-nex") && settings.chat.is_some(),
             contact: cfg!(feature = "store-nex") && settings.contact,
+            chat_mail: false,
         }
     }
 
