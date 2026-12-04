@@ -27,8 +27,9 @@
 //! a connection, each with its own address) and `X-Forwarded-Proto: https`,
 //! as a proxy would.
 //!
-//! Slow readers: with `SOAK_SLOW_PATH` naming a large file (a few MB, more
-//! than the socket buffers hold), `SOAK_SLOW_CLIENTS` connections (2) each
+//! Slow readers: with `SOAK_SLOW_PATH` naming a large file (more than the
+//! socket buffers hold, but sent in one piece: web-net sends a file up to
+//! 1 MiB whole), `SOAK_SLOW_CLIENTS` connections (2) each
 //! ask for it, wait two seconds before reading, read it to the end, and ask
 //! again on the same connection. A reply cut short or a connection reset
 //! counts as a failure: a server must wait for a slow reader, within its
@@ -294,7 +295,7 @@ fn slow_client(
         });
         let mut w = lock(&window);
         match got {
-            Some((200, close)) if buf.len() > 1 << 20 => {
+            Some((200, close)) if buf.len() > 512 << 10 => {
                 w.slow_read += 1;
                 if close {
                     s = None;
