@@ -18,6 +18,9 @@ on:
         type: choice
         options: [musl, gnu]
         default: musl
+      malloc_arena_max:
+        description: MALLOC_ARENA_MAX for a glibc build (empty to leave it unset)
+        default: ""
 
 env:
   CARGO_TERM_COLOR: always
@@ -44,11 +47,13 @@ jobs:
       - name: Build the soak driver
         run: cargo build --release --locked -p wasp --no-default-features --features store-nex --example soak
       - name: Soak
+        env:
+          SOAK_MALLOC_ARENA_MAX: ${{ inputs.malloc_arena_max }}
         run: bash dev/ci/soak-linux.sh dist target/release/examples/soak "${{ inputs.seconds }}" soak-out
       - name: Summary
         if: always()
         run: |
-          echo "Built for $TARGET." >> "$GITHUB_STEP_SUMMARY"
+          echo "Built for $TARGET${{ inputs.malloc_arena_max && format(', MALLOC_ARENA_MAX={0}', inputs.malloc_arena_max) || '' }}." >> "$GITHUB_STEP_SUMMARY"
           cat soak-out/summary.md >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4
         if: always()
