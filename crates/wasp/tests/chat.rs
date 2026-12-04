@@ -856,6 +856,7 @@ fn a_taken_number_is_never_written_over() {
             href: None,
             mention: None,
             file: None,
+            from: None,
         }],
         edited_ms: 0,
         deleted_by: None,

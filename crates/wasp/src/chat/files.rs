@@ -340,7 +340,7 @@ fn rank(perms: PermSet) -> u8 {
 }
 
 /// The file span `body` names, each once.
-fn files_in(body: &[Span]) -> Vec<u128> {
+pub(super) fn files_in(body: &[Span]) -> Vec<u128> {
     let mut out: Vec<u128> = Vec::new();
     for f in body.iter().filter_map(|s| s.file) {
         if !out.contains(&f) {

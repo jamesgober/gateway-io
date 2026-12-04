@@ -17,6 +17,8 @@ Replies and reactions. Reply opens a thread under a message, so a side talk does
 
 Saved messages and links. Save keeps a message on your own list, and Saved messages in the side panel opens it; click one to go back to it. Link copies a link to the message: anyone who can read it there opens it at that message.
 
+Forwarding. Forward under a message's menu sends a copy to another room you're in or to one of your private messages. It shows who wrote it first, and nobody mentioned in it is called again. A message with a file can't be forwarded; send the file again instead.
+
 Jump to. Press Ctrl+K (Cmd+K on a Mac), or Jump to a room or person in the side panel, and type a few letters of a room or a name. Up and down pick one, Enter opens it. It finds the rooms you're in, your private messages and the people in your rooms. Someone you blocked shows greyed and opens their profile instead.
 
 Your status. Set a status in the side panel, or on your own profile, shows a few words and an emoji beside your name, like In a meeting or On holiday, to everyone in your rooms. Pick one of the quick choices or write your own, and choose when it clears: after 30 minutes, an hour, four hours, today, this week, or only when you clear it. Nobody you blocked, or who blocked you, sees it.

@@ -201,6 +201,19 @@
   // Spans: what a message is made of.
   function span(s) {
     const marks = s.marks || [];
+    // A forwarded message starts with who wrote the original.
+    if (marks.includes('forward') && typeof s.account === 'string') {
+      const el = document.createElement('div');
+      el.className = 'forwarded';
+      el.append('Forwarded from ');
+      const who = document.createElement('span');
+      who.dataset.account = s.account;
+      who.textContent = nameOf(s.account);
+      paint(who, s.account);
+      el.appendChild(who);
+      want([s.account]);
+      return el;
+    }
     if (marks.includes('file') && typeof s.file === 'string' && /^[0-9a-f]{32}$/.test(s.file)) return fileSpan(s);
     if (marks.includes('mention') && typeof s.account === 'string') {
       const el = document.createElement('span');
@@ -453,6 +466,7 @@
   function asTyped(body) {
     return body.map((s) => {
       const marks = s.marks || [];
+      if (marks.includes('forward')) return '';
       if (marks.includes('mention') && s.account) { drafted.set(s.text, s.account); return s.text; }
       if (marks.includes('link') && s.href) return s.href;
       let t = s.text;
@@ -487,6 +501,8 @@
       const on = !keptForLater.has(view + '.' + n);
       button(on ? 'Save' : 'Saved', () => saveIt(view, n, on));
       button('Link', () => copyLink(n));
+      // A file belongs to where it was sent, so it isn't forwarded.
+      if (!(li.body || []).some((s) => s.file)) button('Forward', () => openForward(view, n));
     }
     // A message with a file is deleted, never edited: an edit would drop it.
     if (mine && !(li.body || []).some((s) => s.file)) button('Edit', () => startEdit(li));
@@ -2297,6 +2313,79 @@
     if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(url).then(done, () => window.prompt('Link to this message', url));
     else window.prompt('Link to this message', url);
   }
+  // Forward: a copy of a message to another room or private conversation
+  // you can write to. The server makes the copy, naming who wrote it.
+  const fwdPanel = $('forward-panel');
+  const fwdQ = $('forward-q');
+  const fwdList = $('forward-list');
+  const fwdError = $('forward-error');
+  let fwdOf = null; // { conversation, number }
+  let fwdTo = '';
+  let fwdSending = false;
+  function fwdSays(t) {
+    fwdError.textContent = t;
+    fwdError.hidden = !t;
+  }
+  function forwardChoices() {
+    const out = [];
+    for (const [id, r] of rooms) {
+      if (id !== fwdOf.conversation) out.push({ id, name: r.name, at: 0 });
+    }
+    for (const [id, d] of dms) {
+      if (id !== fwdOf.conversation && !blocked.has(d.other)) {
+        out.push({ id, account: d.other, name: nameOf(d.other), at: d.at || 0 });
+      }
+    }
+    return out;
+  }
+  function drawForward() {
+    const q = fwdQ.value.trim().toLowerCase();
+    const picks = forwardChoices()
+      .map((c) => ({ c, rank: jumpRank(c.name, q) }))
+      .filter((x) => x.rank >= 0)
+      .sort((x, y) => x.rank - y.rank || y.c.at - x.c.at || x.c.name.localeCompare(y.c.name))
+      .slice(0, 30);
+    fwdList.textContent = '';
+    for (const { c } of picks) {
+      const li = document.createElement('li');
+      const b = document.createElement('button');
+      b.type = 'button';
+      const l = document.createElement('span');
+      l.className = 'label';
+      if (c.account) paint(l, c.account);
+      l.textContent = (c.account ? '@ ' : '# ') + c.name;
+      const what = document.createElement('span');
+      what.className = 'what';
+      what.textContent = c.account ? 'private' : 'room';
+      b.append(l, what);
+      b.addEventListener('click', () => forwardTo(c.id, l.textContent));
+      li.appendChild(b);
+      fwdList.appendChild(li);
+    }
+    $('forward-none').hidden = picks.length > 0;
+  }
+  function openForward(conversation, number) {
+    if (!fwdPanel || typeof fwdPanel.showModal !== 'function') return;
+    fwdOf = { conversation, number };
+    fwdSending = false;
+    fwdQ.value = '';
+    fwdSays('');
+    drawForward();
+    fwdPanel.showModal();
+    if (!touch) fwdQ.focus();
+  }
+  function forwardTo(to, label) {
+    if (!fwdOf || fwdSending) return;
+    fwdSays('');
+    fwdTo = label;
+    fwdSending = send({ op: 'forward', conversation: fwdOf.conversation, number: fwdOf.number, to, nonce: 'fw1' });
+    if (!fwdSending) fwdSays('You are offline. Try again in a moment.');
+  }
+  if (fwdPanel) {
+    fwdQ.addEventListener('input', drawForward);
+    $('forward-close').addEventListener('click', () => fwdPanel.close());
+  }
+
   // Opens where a match is, and points at it once it's on the page.
   function go(x) {
     const id = x.conversation;
@@ -3178,6 +3267,12 @@
       case 'sent':
         confirmed(f.nonce, f.number);
         break;
+      case 'forwarded':
+        fwdSending = false;
+        if (fwdPanel.open) fwdPanel.close();
+        say('Forwarded to ' + fwdTo, 'ok');
+        setTimeout(() => { if (room) say('Live', 'ok'); }, 3000);
+        break;
       case 'edited':
         if (f.message) changed(f.message);
         break;
@@ -3375,6 +3470,13 @@
         rename();
         break;
       case 'error':
+        if (f.nonce === 'fw1') {
+          fwdSending = false;
+          fwdSays(f.code === 'chat.slow_down' ? 'Wait a moment, then try again.'
+            : f.code === 'chat.not_in_room' ? 'Go into that room first, then try again.'
+            : (f.message || 'It was not forwarded.'));
+          break;
+        }
         if (f.nonce === 'st1') {
           statusSaving = false;
           statusSays(f.code === 'chat.slow_down' ? 'Wait a moment, then try again.' : (f.message || 'The status was not saved.'));

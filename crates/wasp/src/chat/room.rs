@@ -12,8 +12,8 @@ use crate::json::Value;
 use wasp_core::suite::config::Config;
 
 use super::{
-    Access, ChatConn, ConvId, ConvKind, Conversation, Message, RoomRight, cannot_write, error, hex,
-    lock, now_ms, number_of, read_spans, stripe, unavailable,
+    Access, ChatConn, ConvId, ConvKind, Conversation, Message, RoomRight, Span, cannot_write,
+    error, hex, lock, now_ms, number_of, read_spans, stripe, unavailable,
 };
 
 /// The longest room name, in characters.
@@ -1327,6 +1327,7 @@ impl ChatConn {
         access: &Access,
         v: &Value,
         nonce: Option<&str>,
+        given: Option<Vec<Span>>,
     ) -> Result<String, String> {
         let chat = &self.chat;
         if !self.present(id) {
@@ -1360,11 +1361,17 @@ impl ChatConn {
                     .end());
             }
         }
-        let body = v
-            .get("body")
-            .ok_or_else(|| error("chat.bad_body", "`body` is a list of spans.", None))?;
-        let body = read_spans(body, self.advanced && r.advanced, chat.settings.max_length)
-            .map_err(|why| error("chat.bad_body", why, None))?;
+        let advanced = self.advanced && r.advanced;
+        let body = match given {
+            Some(body) => super::forward::allowed(body, advanced),
+            None => {
+                let body = v
+                    .get("body")
+                    .ok_or_else(|| error("chat.bad_body", "`body` is a list of spans.", None))?;
+                read_spans(body, advanced, chat.settings.max_length)
+                    .map_err(|why| error("chat.bad_body", why, None))?
+            }
+        };
         chat.check_files(self.account, id, &body)?;
         let thread = self.reply_to(access, id, v)?;
         // The budgets first: a refused message costs a send like any other.

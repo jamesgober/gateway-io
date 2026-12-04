@@ -1650,6 +1650,7 @@ mod tests {
                 href: None,
                 mention: None,
                 file: None,
+                from: None,
             }]
         };
         assert!(chat.edits(&id, 3).expect("none").is_empty());

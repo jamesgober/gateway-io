@@ -236,7 +236,13 @@ impl ChatConn {
                     .add_edit(&id, number, since, &m.body)
                     .map_err(|_| unavailable())?;
             }
-            m.body = body;
+            // A forwarded message stays one: its forward line is kept.
+            let line = m
+                .body
+                .iter()
+                .find(|s| s.marks & super::FORWARD != 0)
+                .cloned();
+            m.body = line.into_iter().chain(body).collect();
             m.edited_ms = now.max(m.at_ms + 1);
             if !chat.store.replace(&m).map_err(|_| unavailable())? {
                 return Err(no_message());
