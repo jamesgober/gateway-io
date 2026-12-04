@@ -3810,6 +3810,11 @@
           setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
           break;
         }
+        if (f.code === 'chat.reactions_full' || f.code === 'chat.reactions_mine_full') {
+          say(f.message || 'No more reactions fit on that message', 'wait');
+          setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
+          break;
+        }
         if (f.code === 'chat.cannot_write' && !f.nonce) {
           say('You can’t message them', 'wait');
           setTimeout(() => { if (room) say('Live', 'ok'); }, 3000);
