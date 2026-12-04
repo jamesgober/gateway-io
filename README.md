@@ -308,6 +308,12 @@ Each entry also has optional search and sharing fields, under "Search and sharin
 
 A site path is under the site's base, and becomes absolute (`https://` and the first of `site.hosts`) in the page. The search title, the two descriptions and the sharing title are the text a reader sees, so they will be translated with the title and summary when translations arrive; the others stay the same in every language.
 
+### Drafts and scheduled posts
+
+Each entry has a **Status** and a **Publish at** time in the editor. A draft is seen only in the editor: the site answers 404 for it, and it isn't on the home page, in search, in the feed, in the sitemap or in the API. A published entry with a publish time still to come stays off the site the same way until that time, then goes up by itself, with no save, and search, the feed, the sitemap and the cached pages follow. Times are in UTC, to the minute. Left empty, a published entry is on the site as soon as it is saved.
+
+The editor's list says which entries are drafts and which are scheduled, and when. **Preview** shows such an entry as the site would show it, to editors only, never cached and marked `noindex`. Saving a draft or a scheduled entry opens its preview, and saving a live one opens its page. A draft still holds its slug, so no other entry can take it. Both survive a restart, and an entry saved before drafts existed is live as it was.
+
 ### Custom fields
 
 A site can give posts and pages fields of its own, declared in the configuration:
@@ -588,7 +594,7 @@ With nex-db accounts, a site can have a JSON API under `/api/v1`. It is off unti
 | Request | Who | Answer |
 |---|---|---|
 | `GET /api/v1/me` | signed in; a key needs `account:read` | the account: `id`, `email`, `roles`, `signed_in_with` (`session` or `key`), and a key's `scopes` |
-| `GET /api/v1/posts` | anyone | the posts, newest first: `posts`, `total`, `limit` (1 to 100, default 20) and `offset` |
+| `GET /api/v1/posts` | anyone | the live posts, newest first (never a draft or a post scheduled for later): `posts`, `total`, `limit` (1 to 100, default 20) and `offset` |
 | `GET /api/v1/posts/<slug>` | anyone | a post: title, summary, date, address, the body as HTML and as written, the search and sharing fields, the custom fields |
 | `GET /api/v1/pages/<slug>` | anyone | a page, the same way |
 

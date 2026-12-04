@@ -1281,7 +1281,11 @@ impl Manifest {
                 .map_err(SaveError::Store)?;
         }
         self.entries.insert(entry.slug.clone(), entry);
-        self.as_of = self.as_of.max(now_secs());
+        // A manifest of its own takes the time at its first change; inside
+        // `Content`, its clock keeps the time (G-151).
+        if self.as_of == 0 {
+            self.as_of = now_secs();
+        }
         self.rebuild_posts();
         Ok(())
     }
@@ -1509,7 +1513,6 @@ impl Manifest {
             store.remove(slug)?;
         }
         let gone = self.entries.remove(slug).is_some();
-        self.as_of = self.as_of.max(now_secs());
         if gone {
             let posts: Vec<Arc<Entry>> = self
                 .posts
@@ -1724,6 +1727,7 @@ impl Content {
     }
 
     /// The same content, judging publish times by `clock` (tests).
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Content {
         self.clock = Box::new(clock);
@@ -2332,5 +2336,220 @@ mod tests {
             Manifest::open(store.clone(), "", false).is_err(),
             "unknown kind at load"
         );
+    }
+
+    fn entry<'a>(kind: Kind, slug: &'a str, draft: bool, at: &str) -> Draft<'a> {
+        Draft {
+            kind,
+            slug,
+            title: slug,
+            summary: "",
+            body: "Words about it.",
+            date: "2026-12-01",
+            meta: Meta::default(),
+            fields: Vec::new(),
+            publish: Publish {
+                draft,
+                at: at.to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn publish_times_are_utc_minutes() {
+        assert_eq!(
+            publish_time("2026-12-04T13:54"),
+            Some((1_796_392_440, "2026-12-04T13:54".to_owned()))
+        );
+        assert_eq!(
+            publish_time("2026-12-04 13:54:59"),
+            Some((1_796_392_440, "2026-12-04T13:54".to_owned())),
+            "seconds are dropped, a space is taken for the T"
+        );
+        assert_eq!(
+            publish_time("2000-02-29T00:00").map(|t| t.0),
+            Some(951_782_400)
+        );
+        assert_eq!(publish_time("1970-01-01T00:01").map(|t| t.0), Some(60));
+        for bad in [
+            "",
+            "tomorrow",
+            "2026-12-04",
+            "2026-12-04T24:00",
+            "2026-12-04T12:60",
+            "2026-02-30T10:00",
+            "2026-12-04T1:00",
+            "2026-12-04T10:00:61",
+            "2026-12-04T10:00Z",
+            "2026-12-04T10:0a",
+        ] {
+            assert_eq!(publish_time(bad), None, "{bad}");
+        }
+        let mut m = Manifest::new();
+        let e = m
+            .save(&entry(Kind::Post, "p", false, "next tuesday"))
+            .expect_err("refused");
+        assert!(e.to_string().contains("YYYY-MM-DDTHH:MM"), "{e}");
+    }
+
+    #[test]
+    fn drafts_and_scheduled_entries_are_not_on_the_public_view() {
+        let mut m = Manifest::new();
+        m.save(&entry(Kind::Post, "live", false, "")).expect("live");
+        m.save(&entry(Kind::Post, "draft", true, ""))
+            .expect("draft");
+        m.save(&entry(Kind::Post, "later", false, "2099-01-01T09:30"))
+            .expect("later");
+        m.save(&entry(Kind::Post, "past", false, "2020-01-01T00:00"))
+            .expect("past");
+        m.save(&entry(Kind::Page, "hidden-page", true, ""))
+            .expect("page");
+        m.save(&entry(Kind::Page, HOME, true, "")).expect("home");
+
+        let public: Vec<String> = m.all().iter().map(|e| e.slug.clone()).collect();
+        assert_eq!(public, ["live", "past"], "only what is live");
+        let posts: Vec<String> = m.posts().iter().map(|e| e.slug.clone()).collect();
+        assert_eq!(posts, ["live", "past"]);
+        for slug in ["draft", "later"] {
+            assert!(m.get(Kind::Post, slug).is_none(), "{slug}");
+            assert!(m.find(slug).is_none(), "{slug}");
+            assert!(m.find_any(slug).is_some(), "the editor sees {slug}");
+            assert!(m.contains(slug), "{slug} still holds its slug");
+        }
+        assert!(m.get(Kind::Page, "hidden-page").is_none());
+        assert!(
+            m.get(Kind::Page, HOME).is_none(),
+            "a draft home page isn't shown"
+        );
+        assert_eq!(m.all_any().len(), 6);
+        let later = m.find_any("later").expect("later");
+        assert_eq!(later.publish_at, "2099-01-01T09:30");
+        assert!(!later.draft && m.find_any("draft").is_some_and(|e| e.draft));
+
+        // A slug a draft holds is taken for a new entry too.
+        assert_eq!(
+            m.next_due(),
+            Some(later.publish_secs),
+            "drafts are never due"
+        );
+        m.at(later.publish_secs - 1);
+        assert!(m.find("later").is_none(), "a second early");
+        m.at(later.publish_secs);
+        assert!(m.find("later").is_some(), "live at its time");
+        assert_eq!(m.posts().first().map(|e| e.slug.as_str()), Some("later"));
+        assert_eq!(m.next_due(), None);
+        m.at(0);
+        assert!(m.find("later").is_some(), "the view never goes back");
+    }
+
+    #[test]
+    fn a_scheduled_entry_goes_live_on_its_own() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let clock = Arc::new(AtomicI64::new(1_796_392_440));
+        let c = clock.clone();
+        let changes = Arc::new(AtomicI64::new(0));
+        let seen = changes.clone();
+        let built = Arc::new(AtomicI64::new(0));
+        let b = built.clone();
+        let content = Arc::new(
+            Content::new(Manifest::new())
+                .on_change(move || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                })
+                .on_publish(move |_| {
+                    b.fetch_add(1, Ordering::SeqCst);
+                })
+                .with_clock(move || c.load(Ordering::SeqCst)),
+        );
+        content.schedule();
+        content
+            .save(&entry(Kind::Post, "soon", false, "2026-12-04T13:56"), None)
+            .expect("save");
+        assert!(content.snapshot().find("soon").is_none());
+        assert!(
+            content
+                .search_index()
+                .search(&["soon".to_owned()])
+                .0
+                .is_empty()
+        );
+        let before = (changes.load(Ordering::SeqCst), built.load(Ordering::SeqCst));
+        // Nothing is due yet: a wake changes nothing.
+        content.wake();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(content.snapshot().find("soon").is_none());
+        // Its time comes: the thread takes it live without a save, and the
+        // index, the feeds and the cached pages follow.
+        clock.store(1_796_392_440 + 120, Ordering::SeqCst);
+        content.wake();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while content.snapshot().find("soon").is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            content.snapshot().find("soon").is_some(),
+            "live at its time"
+        );
+        assert!(
+            !content
+                .search_index()
+                .search(&["soon".to_owned()])
+                .0
+                .is_empty(),
+            "searchable"
+        );
+        assert!(
+            changes.load(Ordering::SeqCst) > before.0,
+            "cached pages dropped"
+        );
+        assert!(built.load(Ordering::SeqCst) > before.1, "feeds made again");
+        assert_eq!(content.snapshot().next_due(), None);
+    }
+
+    #[test]
+    fn drafts_and_publish_times_survive_a_restart_in_bison_db() {
+        let dir = std::env::temp_dir().join(format!("wasp-content-drafts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("content.bison");
+        {
+            let store: Arc<dyn ContentStore> = Arc::new(BisonStore::open(&path).expect("open"));
+            let mut m = Manifest::open(store.clone(), "", false).expect("manifest");
+            m.save(&entry(Kind::Post, "draft", true, ""))
+                .expect("draft");
+            m.save(&entry(Kind::Post, "later", false, "2099-01-01T09:30"))
+                .expect("later");
+            m.save(&entry(Kind::Post, "live", false, "")).expect("live");
+            store.flush().expect("flush");
+        }
+        let store: Arc<dyn ContentStore> = Arc::new(BisonStore::open(&path).expect("reopen"));
+        let stored = store.load().expect("load");
+        let of = |slug: &str| {
+            stored
+                .iter()
+                .find(|s| s.slug == slug)
+                .map(|s| s.publish.clone())
+                .expect("stored")
+        };
+        assert_eq!(
+            of("draft"),
+            Publish {
+                draft: true,
+                at: String::new()
+            }
+        );
+        assert_eq!(
+            of("later"),
+            Publish {
+                draft: false,
+                at: "2099-01-01T09:30".into()
+            }
+        );
+        assert_eq!(of("live"), Publish::default(), "a live record is as before");
+        let m = Manifest::open(store, "", false).expect("manifest");
+        assert!(m.find("draft").is_none() && m.find_any("draft").is_some_and(|e| e.draft));
+        assert!(m.find("later").is_none());
+        assert_eq!(m.next_due(), publish_time("2099-01-01T09:30").map(|t| t.0));
+        assert!(m.find("live").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

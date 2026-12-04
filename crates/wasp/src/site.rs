@@ -1084,6 +1084,77 @@ mod tests {
     }
 
     #[test]
+    fn drafts_and_scheduled_entries_stay_out_of_search_and_feeds_until_live() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let config = wasp_core::suite::config::Config::from_text(
+            "[site]\nhosts = [\"example.com\"]\nbase = \"/blog\"\n",
+        )
+        .expect("config");
+        let settings = SiteSettings::from_config(&config).expect("settings");
+        let clock = Arc::new(AtomicI64::new(1_796_392_440));
+        let c = clock.clone();
+        let content =
+            Content::new(Manifest::with_base("/blog")).with_clock(move || c.load(Ordering::SeqCst));
+        let p = Pages::new(&settings, content);
+        let save = |slug: &'static str, draft: bool, at: &str| {
+            p.content
+                .save(
+                    &Draft {
+                        kind: Kind::Post,
+                        slug,
+                        title: slug,
+                        summary: "",
+                        body: "Zebra words.",
+                        date: "2026-12-04",
+                        meta: Meta::default(),
+                        fields: Vec::new(),
+                        publish: crate::content::Publish {
+                            draft,
+                            at: at.to_owned(),
+                        },
+                    },
+                    None,
+                )
+                .expect("save");
+        };
+        save("unfinished", true, "");
+        save("tomorrow", false, "2026-12-05T08:00");
+        let feeds = p.feeds.docs();
+        let words = ["zebra".to_owned()];
+        for slug in ["unfinished", "tomorrow"] {
+            for doc in [&feeds.feed, &feeds.sitemap] {
+                assert!(!doc.as_ref().expect("doc").body.contains(slug), "{slug}");
+            }
+        }
+        assert!(p.content.search_index().search(&words).0.is_empty());
+        assert!(
+            p.content.snapshot().posts().is_empty(),
+            "not on the home page"
+        );
+
+        // Its time comes: in the feed, the sitemap and search; the draft
+        // still in none of them.
+        clock.store(publish_time_of("2026-12-05T08:00"), Ordering::SeqCst);
+        p.content.refresh();
+        let feeds = p.feeds.docs();
+        for doc in [&feeds.feed, &feeds.sitemap] {
+            let body = &doc.as_ref().expect("doc").body;
+            assert!(
+                body.contains("https://example.com/blog/posts/tomorrow"),
+                "{body}"
+            );
+            assert!(!body.contains("unfinished"), "{body}");
+        }
+        let (hits, _) = p.content.search_index().search(&words);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(p.content.snapshot().posts().len(), 1);
+    }
+
+    fn publish_time_of(at: &str) -> i64 {
+        crate::content::publish_time(at).expect("time").0
+    }
+
+    #[test]
     fn addresses_in_the_head_are_absolute_under_the_base() {
         let (p, entry) = pages(Meta::default());
         let head = p.page("About", Some(entry), "", None).head;
