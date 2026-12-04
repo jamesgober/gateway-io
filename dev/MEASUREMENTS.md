@@ -232,3 +232,15 @@ The release `wasp` binary in WSL2 (Linux, rustc 1.99, load average 2.4 to 3.5 fr
 | stop | SIGINT, drained, exit 0 |
 
 Memory settles in the first 30 seconds (the guest cache and the connections' buffers) and then holds: 256 KB over the remaining nine and a half minutes.
+
+## Site search (2026-12-04, G-148)
+
+`cargo test --release -p wasp --lib search_timings -- --ignored --nocapture` on Windows, the machine busy with other builds. Each entry's text is about 1,500 characters; each figure is 2,000 searches of the index, not the whole request. The live site has 4 searchable entries (3 posts and About).
+
+| entries | index built | one word, every entry matches | two words, every entry | a prefix (`pass`) | one entry matches | nothing matches |
+|---|---|---|---|---|---|---|
+| 4 (live) | 0.12 ms | p50 0.7 us, p99 0.9 us | p50 0.8 us, p99 1.1 us | p50 0.6 us, p99 0.8 us | p50 0.1 us, p99 0.1 us | p50 0.1 us, p99 0.1 us |
+| 1,000 | 17 ms | p50 40 us, p99 62 us | p50 81 us, p99 140 us | p50 39 us, p99 50 us | p50 11 us, p99 14 us | p50 0.1 us, p99 0.1 us |
+| 10,000 | 171 ms | p50 344 us, p99 426 us | p50 710 us, p99 1.16 ms | p50 345 us, p99 524 us | p50 14 us, p99 25 us | p50 0.1 us, p99 0.2 us |
+
+What grows with the content is the number of matches, not the number of posts: a word in every entry costs the merge of every entry's score, and only the 50 shown are put in order. The index is rebuilt on every save, which is the "index built" column.

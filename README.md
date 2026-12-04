@@ -340,9 +340,9 @@ The editor shows the fields of the entry's kind. A theme reads them in `page.ent
 
 ### Search
 
-Every page of the default theme has a search box, and `/search?q=` lists the posts and pages whose title, summary or text hold every word you typed, in any case. A title match comes first, then a summary match, then one in the text; among equals the newest post comes first. A result shows its summary, or the words around the match when it has none. It shows at most 50 results and says when there are more.
+Every page of the default theme has a search box, and `/search?q=` lists the posts and pages whose title, summary or text hold every word you typed, in any case. A word of two letters or more also finds the words it starts, so `pass` finds `passport`. A title match comes first, then a summary match, then one in the text; among equals the newest post comes first. A result shows its summary, or the words around the match when it has none. It shows at most 50 results and says when there are more.
 
-Search leaves out the home page's text and any page or post whose robots field says `noindex`. The search page itself is marked `noindex` and is never kept in the guest cache, since every question is its own page. A theme without a `search` page gets the admin theme's.
+Search reads a word index the site keeps beside its content and updates whenever a post or page is saved, edited or deleted, so a search costs about the same however many posts there are. The index leaves out the home page's text and any page or post whose robots field says `noindex`. One address may search 60 times a minute. The search page itself is marked `noindex` and is never kept in the guest cache, since every question is its own page. A theme without a `search` page gets the admin theme's.
 
 ## Accounts
 

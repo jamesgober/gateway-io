@@ -244,6 +244,39 @@ fn search_finds_posts_and_pages_and_is_never_indexed() {
     let empty = get_path(addr, "/search").expect("empty");
     assert_eq!(empty.status, 200);
     assert!(!empty.body.contains("Nothing matches."), "{}", empty.body);
+    // A title with markup in it is found and shown as text.
+    let tom = get_path(addr, "/search?q=jerry").expect("tom");
+    assert!(
+        tom.body.contains("Tom &amp; Jerry &lt;script&gt;"),
+        "{}",
+        tom.body
+    );
+    assert!(!tom.body.contains("<script>alert"), "{}", tom.body);
+    // One address is held to its limit, then told when to come back. Paced
+    // under the door's own budget per address, so the search limit is what
+    // answers.
+    let mut refused = None;
+    for i in 0..70 {
+        thread::sleep(Duration::from_millis(80));
+        let Some(g) = get_path(addr, "/search?q=passport") else {
+            panic!("no answer at {i}");
+        };
+        if g.status == 429 {
+            refused = Some(g);
+            break;
+        }
+    }
+    let refused = refused.expect("a limit per address");
+    assert!(refused.field("retry-after").is_some(), "{}", refused.head);
+    assert!(
+        refused.body.contains("Too many searches"),
+        "{}",
+        refused.body
+    );
+    assert!(
+        !refused.body.contains("/posts/the-passport"),
+        "no results when refused"
+    );
     let _ = door.close(Duration::from_secs(1));
 }
 

@@ -38,6 +38,20 @@ use crate::theme::{
 #[cfg(feature = "gatekeeper")]
 pub use gatekeeper_site::{SiteApp, SiteCx, SiteRoute, build};
 
+/// The key a client address is counted by: an IPv4 address itself (an
+/// IPv4 address mapped into IPv6 too), an IPv6 address by its /64.
+pub(crate) fn address_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V4(_) => ip,
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                u128::from(v6) & !u128::from(u64::MAX),
+            )),
+        },
+    }
+}
+
 /// `s` as a query value: everything but unreserved characters and `/`
 /// percent-encoded.
 pub(crate) fn query_value(s: &str) -> String {
@@ -320,6 +334,8 @@ pub(crate) struct Pages {
     /// page has the switch.
     #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
     pub(crate) chat_mail: bool,
+    /// Searches per client address (G-148).
+    searches: Arc<crate::site_search::Limiter>,
 }
 
 impl Pages {
@@ -345,6 +361,7 @@ impl Pages {
             chat: cfg!(feature = "store-nex") && settings.chat.is_some(),
             contact: cfg!(feature = "store-nex") && settings.contact,
             chat_mail: false,
+            searches: Arc::default(),
         }
     }
 
@@ -466,12 +483,19 @@ impl Pages {
     }
 
     /// The search page for the question `q` (G-148): never indexed itself.
-    pub(crate) fn search_page(&self, q: &str) -> Page {
+    /// `refused` is why the search was not made (too many from one
+    /// address), shown in place of the results.
+    pub(crate) fn search_page(&self, q: &str, refused: Option<&str>) -> Page {
         use crate::site_search;
         let asked = site_search::asked(q);
-        let words = site_search::words(&asked);
-        let (hits, more) = site_search::search(&self.content.snapshot().all(), &words);
+        let words = if refused.is_some() {
+            Vec::new()
+        } else {
+            site_search::words(&asked)
+        };
+        let (hits, more) = self.content.search_index().search(&words);
         let count = match (words.is_empty(), hits.len()) {
+            (true, _) if refused.is_some() => refused.unwrap_or_default().to_owned(),
             (true, _) => String::new(),
             (false, 0) => "Nothing matches.".to_owned(),
             (false, 1) => "1 result".to_owned(),
@@ -490,7 +514,7 @@ impl Pages {
                 ..(*page.head).clone()
             }),
             search: Some(Arc::new(SearchView {
-                asked: !words.is_empty(),
+                asked: !words.is_empty() || refused.is_some(),
                 q: asked,
                 results: Arc::new(hits.into_iter().map(Arc::new).collect()),
                 count,
@@ -673,12 +697,24 @@ pub(crate) fn content_routes<I: web_net::Identity, R: Send + Sync + 'static>(
     .template("page")
     .name("page");
 
-    // Search (G-148): the same for everyone, so open to all. No guest cache
-    // policy: the cache never keeps a request with a query.
+    // Search (G-148): the same for everyone, so open to all, each client
+    // address held to its own limit. No guest cache policy: the cache never
+    // keeps a request with a query.
     let p = pages.clone();
     let search = get("/search", move |cx: &mut Context<'_, I, SiteEngine>| {
         let q = cx.query("q")?.unwrap_or_default().into_owned();
-        cx.render(&p.search_page(&q))
+        let client = cx.request().client().addr();
+        if let Some(c) = client.map(address_key)
+            && let Err(wait) = p.searches.admit(c, std::time::Instant::now())
+        {
+            cx.status(429);
+            cx.set_header("retry-after", wait.as_secs().max(1).to_string());
+            return cx.render(&p.search_page(
+                &q,
+                Some("Too many searches from your address. Please wait a minute."),
+            ));
+        }
+        cx.render(&p.search_page(&q, None))
     })
     .public()
     .template("search")
