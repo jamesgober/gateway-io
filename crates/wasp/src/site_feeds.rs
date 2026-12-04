@@ -181,7 +181,11 @@ impl Feeds {
                 tag(&mut out, "    ", "summary", &e.summary);
             }
             out.push_str("    <content type=\"html\">");
-            escape_into(&mut out, &e.body);
+            // A picture's address, absolute like every other (G-155).
+            let body = e
+                .body
+                .replace("<img src=\"/", &format!("<img src=\"{}/", self.origin));
+            escape_into(&mut out, &body);
             out.push_str("</content>\n");
             out.push_str("  </entry>\n");
         }

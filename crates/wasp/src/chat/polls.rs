@@ -454,16 +454,23 @@ impl Chat {
         poll.votes.len() != before
     }
 
-    /// Message `m` as `reader` sees it, its poll counting no removed
-    /// account's vote.
+    /// Message `m` as `reader` sees it, its poll and its reactions counting
+    /// no removed account's.
     pub(super) fn reader_json(&self, m: &Message, reader: u128) -> String {
-        if let Some(p) = &m.poll
-            && p.votes.iter().any(|(a, _)| self.directory.gone(*a))
-        {
+        let gone_voted = m
+            .poll
+            .as_ref()
+            .is_some_and(|p| p.votes.iter().any(|(a, _)| self.directory.gone(*a)));
+        let gone_reacted = m
+            .reactions
+            .iter()
+            .any(|(_, who)| who.iter().any(|a| self.directory.gone(*a)));
+        if gone_voted || gone_reacted {
             let mut shown = m.clone();
             if let Some(p) = shown.poll.as_mut() {
                 self.prune_gone(p);
             }
+            super::reactions::prune_gone(self, &mut shown.reactions);
             return super::message_json_for(&shown, Some(reader));
         }
         super::message_json_for(m, Some(reader))
@@ -473,11 +480,17 @@ impl Chat {
     /// with the next batch, once however many votes came in between.
     pub(super) fn poll_changed(self: &Arc<Chat>, id: ConvId, number: u64) {
         lock(&self.polls_due).insert((id, number));
-        self.polls_sender.get_or_init(|| {
+        self.start_counts();
+    }
+
+    /// Starts the thread that sends the batches of poll and reaction
+    /// counts, once.
+    pub(super) fn start_counts(self: &Arc<Chat>) {
+        self.counts_sender.get_or_init(|| {
             let chat = Arc::downgrade(self);
             let every = Duration::from_millis(self.settings.poll_push_ms.max(10));
             let spawned = std::thread::Builder::new()
-                .name("wasp-chat-polls".to_owned())
+                .name("wasp-chat-counts".to_owned())
                 .spawn(move || {
                     loop {
                         std::thread::sleep(every);
@@ -485,10 +498,11 @@ impl Chat {
                             return;
                         };
                         chat.push_polls();
+                        chat.push_reactions();
                     }
                 });
             if let Err(e) = spawned {
-                crate::events::warn(format!("chat polls: no thread for the counts: {e}"));
+                crate::events::warn(format!("chat: no thread for the counts: {e}"));
             }
         });
     }
@@ -513,41 +527,49 @@ impl Chat {
             }
             self.prune_gone(&mut poll);
             let text = push(&id.to_string(), &m, &poll, now);
-            let Ok(Some(c)) = self.store.conversation(&id) else {
-                continue;
-            };
-            match c.kind {
-                ConvKind::Direct => {
-                    for member in self.online(c.members.iter().copied()) {
-                        if self.store.muted(&id, member).unwrap_or(false)
-                            || (member != m.author
-                                && self.blocked_between(m.author, member).unwrap_or(true))
-                        {
-                            continue;
-                        }
-                        self.push(member, &text);
-                    }
-                }
-                ConvKind::Group => {
-                    let Ok(Some(g)) = self.group(&id) else {
-                        continue;
-                    };
-                    for member in self.online(g.members.iter().map(|x| x.account)) {
-                        if self.store.muted(&id, member).unwrap_or(false)
-                            || self.blocks_of(member).contains(&m.author)
-                        {
-                            continue;
-                        }
-                        self.push(member, &text);
-                    }
-                }
-                ConvKind::Room => {
-                    self.push_room(&id, &text, Some(m.author), None, false);
-                }
+            if self.push_about(&id, m.author, &text) {
+                sent += 1;
             }
-            sent += 1;
         }
         sent
+    }
+
+    /// Sends `text`, about a message by `author` in `id`, to whoever would
+    /// hear a change to it: whether the conversation is still there.
+    pub(super) fn push_about(&self, id: &ConvId, author: u128, text: &str) -> bool {
+        let Ok(Some(c)) = self.store.conversation(id) else {
+            return false;
+        };
+        match c.kind {
+            ConvKind::Direct => {
+                for member in self.online(c.members.iter().copied()) {
+                    if self.store.muted(id, member).unwrap_or(false)
+                        || (member != author
+                            && self.blocked_between(author, member).unwrap_or(true))
+                    {
+                        continue;
+                    }
+                    self.push(member, text);
+                }
+            }
+            ConvKind::Group => {
+                let Ok(Some(g)) = self.group(id) else {
+                    return false;
+                };
+                for member in self.online(g.members.iter().map(|x| x.account)) {
+                    if self.store.muted(id, member).unwrap_or(false)
+                        || self.blocks_of(member).contains(&author)
+                    {
+                        continue;
+                    }
+                    self.push(member, text);
+                }
+            }
+            ConvKind::Room => {
+                self.push_room(id, text, Some(author), None, false);
+            }
+        }
+        true
     }
 
     /// How many polls wait for the next batch.

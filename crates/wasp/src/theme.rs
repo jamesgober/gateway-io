@@ -167,6 +167,22 @@ pub struct SearchView {
 
 luminess::view!(SearchView as "search" { q: text, asked: bool, results: list(object(SearchHit)), count: text, more: bool });
 
+/// The pages of the post listing (`page.paging`, G-152), on a listing of
+/// more than one page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Paging {
+    /// This page's number, from 1.
+    pub number: String,
+    /// How many pages there are.
+    pub pages: String,
+    /// The page of newer posts, or empty on the first.
+    pub newer: String,
+    /// The page of older posts, or empty on the last.
+    pub older: String,
+}
+
+luminess::view!(Paging as "paging" { number: text, pages: text, newer: text, older: text });
+
 /// A form on a page (`page.form`): the sign-in form, the sign-out button.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Form {
@@ -244,6 +260,9 @@ pub struct Editor {
     pub contact: bool,
     /// Where the home page's text is edited (or started).
     pub home: String,
+    /// The largest picture an editor may add, in KB, or empty when the site
+    /// keeps no pictures (G-155).
+    pub picture_kb: String,
 }
 
 /// One declared custom field in the editor (`page.editor.fields`).
@@ -318,6 +337,7 @@ luminess::view!(Editor as "editor" {
     chat: bool,
     contact: bool,
     home: text,
+    picture_kb: text,
 });
 
 luminess::view!(crate::content::Meta as "meta" {
@@ -927,8 +947,11 @@ pub struct Page {
     pub head: Arc<Head>,
     /// The entry the route shows, if any.
     pub entry: Option<Arc<Entry>>,
-    /// The post listing, newest first.
+    /// One page of the post listing, newest first: the page asked for on
+    /// the home page and `/page/<n>`, the first elsewhere.
     pub posts: Arc<Vec<Arc<Entry>>>,
+    /// Where the listing goes on, on a listing of more than one page.
+    pub paging: Option<Arc<Paging>>,
     /// A short message, for pages without an entry.
     pub message: String,
     /// The page's form, if it has one.
@@ -955,6 +978,7 @@ luminess::view!(Page as "page" {
     head: object(Head),
     entry: object(Entry),
     posts: list(object(Entry)),
+    paging: object(Paging),
     message: text,
     form: object(Form),
     editor: object(Editor),

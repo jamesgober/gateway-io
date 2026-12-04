@@ -13,7 +13,7 @@ Private messages. Click a name in the Online list (on a phone, tap Chats at the 
 
 Mute and block. On someone's profile, Mute for me folds their messages in rooms away and stops their alerts, for you alone. They are not told and can still message you; click Muted. Show to read one. Block goes further: you no longer see what they write, and they cannot message you.
 
-Replies and reactions. Reply opens a thread under a message, so a side talk doesn't crowd the room. React puts a small emoji on a message; click it again to take it off.
+Replies and reactions. Reply opens a thread under a message, so a side talk doesn't crowd the room. React puts a small emoji on a message: one of the six it offers, or any other from **+**, up to five on one message. Click it again to take it off.
 
 Saved messages and links. Save keeps a message on your own list, and Saved messages in the side panel opens it; click one to go back to it. Link copies a link to the message: anyone who can read it there opens it at that message.
 
@@ -29,6 +29,6 @@ Alerts. Beside Leave, each conversation has its own alerts: all, mentions (rooms
 
 Email alerts. If this site sends email alerts, you'll get one when someone writes to you, or mentions you in a room, while you're away and it's still unread a little later. It says who wrote and where, never what. There's no second one until you've been back, and nobody you muted or blocked sets one off. Every one has a link to stop them in one click, and you can turn them off or on again on your account page.
 
-Files and photos. The paperclip button (Send a file) sends a file or a photo. Photos are made smaller before they go, and camera details are taken out.
+Files and photos. The paperclip button sends files or photos, or drop them anywhere on the chat, or paste a picture into the box. Up to ten go at once, one after another, each with a line above the box showing how far it is and a Cancel button. They go to the conversation you sent them from, even if you open another one meanwhile. Photos are made smaller before they go, and camera details are taken out.
 
 Trouble. If something is wrong with a message or a person, use Report under the message and the moderators will look. If you can't post yet, your account is waiting to be confirmed: look for the email (and in your spam folder), or ask the site's admins to approve you.

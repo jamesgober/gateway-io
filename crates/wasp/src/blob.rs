@@ -122,6 +122,17 @@ pub trait BlobStore: Send + Sync {
     /// The store's.
     fn exists(&self, id: &BlobId) -> Result<bool, BlobError>;
 
+    /// Blob `id`'s size in bytes, when the store can tell without reading
+    /// it; `None` when it can't or the blob is not here.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn size(&self, id: &BlobId) -> Result<Option<u64>, BlobError> {
+        let _ = id;
+        Ok(None)
+    }
+
     /// Deletes blob `id`; nothing when it is not here.
     ///
     /// # Errors
@@ -317,6 +328,16 @@ impl BlobStore for LocalBlobs {
 
     fn exists(&self, id: &BlobId) -> Result<bool, BlobError> {
         Ok(self.path(id).is_file())
+    }
+
+    fn size(&self, id: &BlobId) -> Result<Option<u64>, BlobError> {
+        let path = self.path(id);
+        match fs::metadata(&path) {
+            Ok(m) if m.is_file() => Ok(Some(m.len())),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Self::fail(&path, &e)),
+        }
     }
 
     fn delete(&self, id: &BlobId) -> Result<(), BlobError> {

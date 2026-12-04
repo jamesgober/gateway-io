@@ -32,7 +32,8 @@ use web_net::{Assets, CachePolicy, Context, Route, get};
 
 use crate::content::{Content, Entry, Kind};
 use crate::theme::{
-    ADMIN_CSS, AdminSource, Editor, Form, Head, Page, SearchView, Security, SiteEngine, SiteInfo,
+    ADMIN_CSS, AdminSource, Editor, Form, Head, Page, Paging, SearchView, Security, SiteEngine,
+    SiteInfo,
 };
 
 #[cfg(feature = "gatekeeper")]
@@ -84,6 +85,16 @@ pub struct SiteSettings {
     pub theme: PathBuf,
     /// How often the theme watcher looks for changes; zero turns it off.
     pub theme_poll: Duration,
+    /// Posts on each page of the home listing (`site.per_page`, 1 to 100,
+    /// default 10).
+    pub per_page: usize,
+    /// The largest picture an editor adds to an entry, in bytes
+    /// (`site.picture_max_kb`, 0 to 16,384, default 4,096); 0 turns pictures
+    /// off (G-155).
+    pub picture_max_bytes: u64,
+    /// All the site's pictures together, in bytes
+    /// (`site.picture_quota_mb`, 1 to 1,048,576, default 1,024).
+    pub picture_quota_bytes: u64,
     /// Send sign-in pages asked for over plain http to https: on behind an
     /// application server (`PORT` set), unless `site.development`.
     pub https_sign_in: bool,
@@ -198,6 +209,27 @@ fn mail(config: &Config) -> Result<Option<Mail>, String> {
     }))
 }
 
+/// Posts on each page of the home listing unless `site.per_page` says
+/// otherwise (G-152).
+pub const PER_PAGE: usize = 10;
+
+/// The most `site.per_page` may be: a page stays small to render and send.
+pub const MAX_PER_PAGE: usize = 100;
+
+/// The largest picture an editor adds to an entry unless
+/// `site.picture_max_kb` says otherwise (G-155): 4,096 KB.
+pub const PICTURE_KB: u64 = 4096;
+
+/// The most `site.picture_max_kb` may be: 16,384 KB.
+pub const MAX_PICTURE_KB: u64 = 16_384;
+
+/// All of a site's pictures together unless `site.picture_quota_mb` says
+/// otherwise: 1,024 MB.
+pub const PICTURE_QUOTA_MB: u64 = 1024;
+
+/// The most `site.picture_quota_mb` may be: 1,048,576 MB (1 TB).
+pub const MAX_PICTURE_QUOTA_MB: u64 = 1_048_576;
+
 impl Default for SiteSettings {
     fn default() -> SiteSettings {
         SiteSettings {
@@ -208,6 +240,9 @@ impl Default for SiteSettings {
             assets: None,
             theme: PathBuf::from("themes/default"),
             theme_poll: Duration::from_secs(1),
+            per_page: PER_PAGE,
+            picture_max_bytes: PICTURE_KB * 1024,
+            picture_quota_bytes: PICTURE_QUOTA_MB * 1024 * 1024,
             https_sign_in: false,
             admin_theme: AdminSource::Builtin,
             api: crate::api::ApiSettings::default(),
@@ -300,6 +335,45 @@ impl SiteSettings {
             assets: config.get("site.assets").map_err(e)?,
             theme: config.get_or("site.theme", d.theme).map_err(e)?,
             theme_poll: config.get_or("site.theme_poll", d.theme_poll).map_err(e)?,
+            per_page: {
+                let n: i64 = config
+                    .get_or("site.per_page", d.per_page as i64)
+                    .map_err(e)?;
+                match usize::try_from(n) {
+                    Ok(n @ 1..=MAX_PER_PAGE) => n,
+                    _ => {
+                        return Err(format!(
+                            "site.per_page must be 1 to {MAX_PER_PAGE}, not {n}"
+                        ));
+                    }
+                }
+            },
+            picture_max_bytes: {
+                let kb: i64 = config
+                    .get_or("site.picture_max_kb", PICTURE_KB as i64)
+                    .map_err(e)?;
+                match u64::try_from(kb) {
+                    Ok(kb @ 0..=MAX_PICTURE_KB) => kb * 1024,
+                    _ => {
+                        return Err(format!(
+                            "site.picture_max_kb must be 0 to {MAX_PICTURE_KB}, not {kb}"
+                        ));
+                    }
+                }
+            },
+            picture_quota_bytes: {
+                let mb: i64 = config
+                    .get_or("site.picture_quota_mb", PICTURE_QUOTA_MB as i64)
+                    .map_err(e)?;
+                match u64::try_from(mb) {
+                    Ok(mb @ 1..=MAX_PICTURE_QUOTA_MB) => mb * 1024 * 1024,
+                    _ => {
+                        return Err(format!(
+                            "site.picture_quota_mb must be 1 to {MAX_PICTURE_QUOTA_MB}, not {mb}"
+                        ));
+                    }
+                }
+            },
             https_sign_in: gateway_io::settings::behind_front_end()
                 && !config.get_or("site.development", false).map_err(e)?,
             admin_theme: admin_source(config)?,
@@ -339,6 +413,12 @@ pub(crate) struct Pages {
     /// The feed, sitemap and robots file, made again with each change
     /// (G-150).
     feeds: Arc<crate::site_feeds::Feeds>,
+    /// Posts on each page of the home listing (G-152).
+    per_page: usize,
+    /// The largest picture the editor takes, in bytes; 0 when the site
+    /// keeps none (G-155).
+    #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+    pub(crate) picture_bytes: u64,
 }
 
 impl Pages {
@@ -380,6 +460,38 @@ impl Pages {
             chat_mail: false,
             searches: Arc::default(),
             feeds,
+            per_page: settings.per_page.clamp(1, MAX_PER_PAGE),
+            picture_bytes: 0,
+        }
+    }
+
+    /// Page `number` (from 1) of the post listing `all`, newest first, and
+    /// how many pages there are (one at least, for an empty listing). A
+    /// number past the last page gives no posts.
+    fn posts_page(
+        &self,
+        all: Arc<Vec<Arc<Entry>>>,
+        number: usize,
+    ) -> (Arc<Vec<Arc<Entry>>>, usize) {
+        let pages = all.len().div_ceil(self.per_page).max(1);
+        if number == 1 && all.len() <= self.per_page {
+            return (all, pages);
+        }
+        let start = number.saturating_sub(1).saturating_mul(self.per_page);
+        let shown = all
+            .get(start..all.len().min(start.saturating_add(self.per_page)))
+            .unwrap_or_default()
+            .to_vec();
+        (Arc::new(shown), pages)
+    }
+
+    /// The address of page `number` of the listing: the home page for the
+    /// first.
+    fn listing_path(&self, number: usize) -> String {
+        if number <= 1 {
+            self.site.home.clone()
+        } else {
+            format!("{}page/{number}", self.site.home)
         }
     }
 
@@ -458,20 +570,53 @@ impl Pages {
     /// one (its title, and its text above the posts), else a page titled
     /// `title`. Its canonical address is the site's root either way.
     pub(crate) fn home(&self, title: &str) -> Page {
-        if let Some(entry) = self
-            .content
-            .snapshot()
-            .get(Kind::Page, crate::content::HOME)
-        {
-            let title = entry.title.clone();
-            return self.page(&title, Some(entry), "", None);
+        self.listing(title, 1)
+            .unwrap_or_else(|| self.page(title, None, "", None))
+    }
+
+    /// Page `number` of the post listing (G-152): the home page for the
+    /// first, `/page/<n>` for the others, which carry the home page's title
+    /// but not its text. `None` past the last page.
+    pub(crate) fn listing(&self, title: &str, number: usize) -> Option<Page> {
+        // One view of the content for the whole page.
+        let snapshot = self.content.snapshot();
+        let (posts, pages) = self.posts_page(snapshot.posts(), number);
+        if number == 0 || number > pages {
+            return None;
         }
-        let mut page = self.page(title, None, "", None);
-        page.head = Arc::new(Head {
-            canonical: self.absolute(&self.site.home),
-            ..(*page.head).clone()
-        });
-        page
+        let home = snapshot.get(Kind::Page, crate::content::HOME);
+        let title = home.as_ref().map_or(title, |e| e.title.as_str()).to_owned();
+        let entry = if number == 1 { home } else { None };
+        let mut page = self.page_with(&title, entry, "", None, posts);
+        let mut head = (*page.head).clone();
+        if number == 1 {
+            if page.entry.is_none() {
+                head.canonical = self.absolute(&self.site.home);
+            }
+        } else {
+            let named = format!("{title}, page {number}");
+            head.title.clone_from(&named);
+            head.og_title = named;
+            head.canonical = self.absolute(&self.listing_path(number));
+        }
+        page.head = Arc::new(head);
+        if pages > 1 {
+            page.paging = Some(Arc::new(Paging {
+                number: number.to_string(),
+                pages: pages.to_string(),
+                newer: if number > 1 {
+                    self.listing_path(number - 1)
+                } else {
+                    String::new()
+                },
+                older: if number < pages {
+                    self.listing_path(number + 1)
+                } else {
+                    String::new()
+                },
+            }));
+        }
+        Some(page)
     }
 
     /// The editor's preview of `entry` (a draft or a scheduled entry
@@ -493,12 +638,27 @@ impl Pages {
         message: &str,
         form: Option<Form>,
     ) -> Page {
+        // The first page of posts: a theme may list them anywhere.
+        let posts = self.posts_page(self.content.snapshot().posts(), 1).0;
+        self.page_with(title, entry, message, form, posts)
+    }
+
+    /// A page view listing `posts`.
+    fn page_with(
+        &self,
+        title: &str,
+        entry: Option<Arc<Entry>>,
+        message: &str,
+        form: Option<Form>,
+        posts: Arc<Vec<Arc<Entry>>>,
+    ) -> Page {
         Page {
             site: self.site.clone(),
             head: Arc::new(self.head(title, entry.as_deref())),
             title: title.to_owned(),
             entry,
-            posts: self.content.snapshot().posts(),
+            posts,
+            paging: None,
             message: message.to_owned(),
             form: form.map(Arc::new),
             editor: None,
@@ -670,7 +830,7 @@ const GUEST_PAGES: CachePolicy = CachePolicy::Guests { max_age: 60 };
 
 pub(crate) fn content_routes<I: web_net::Identity, R: Send + Sync + 'static>(
     pages: &Pages,
-) -> [Route<I, R, SiteEngine>; 8] {
+) -> [Route<I, R, SiteEngine>; 9] {
     let p = pages.clone();
     let home = get("/", move |cx: &mut Context<'_, I, SiteEngine>| {
         cx.render(&p.home("Home"))
@@ -679,6 +839,31 @@ pub(crate) fn content_routes<I: web_net::Identity, R: Send + Sync + 'static>(
     .cache(GUEST_PAGES)
     .template("home")
     .name("home");
+
+    // The older pages of the listing (G-152). A path, not a query, so the
+    // guest cache keeps them like the home page; the first page lives at
+    // the root only.
+    let p = pages.clone();
+    let older = get("/page/:n", move |cx: &mut Context<'_, I, SiteEngine>| {
+        let n = cx.param("n")?;
+        let number = if n.is_empty() || n.len() > 9 || n.starts_with('0') {
+            None
+        } else {
+            n.parse::<usize>().ok()
+        };
+        match number {
+            Some(1) => cx.redirect(301, "/"),
+            Some(number) => match p.listing("Home", number) {
+                Some(view) => cx.render(&view),
+                None => Err(web_net::Error::not_found("listing.past_end")),
+            },
+            None => Err(web_net::Error::not_found("listing.number")),
+        }
+    })
+    .public()
+    .cache(GUEST_PAGES)
+    .template("home")
+    .name("listing");
 
     let p = pages.clone();
     let post_page = get(
@@ -784,7 +969,9 @@ pub(crate) fn content_routes<I: web_net::Identity, R: Send + Sync + 'static>(
     })
     .public()
     .name("robots");
-    [home, post_page, about, page, search, feed, sitemap, robots]
+    [
+        home, older, post_page, about, page, search, feed, sitemap, robots,
+    ]
 }
 
 /// A finished document with its tag; `304` when the client has it already.
@@ -998,14 +1185,24 @@ mod gatekeeper_site {
         .csrf_exempt("the gatekeeper checks the session-bound token and the origin itself")
         .name("sign-out");
 
-        let [home, post_page, about, page, search, feed, sitemap, robots] =
-            content_routes::<Session, Rule>(&pages);
+        let [
+            home,
+            older,
+            post_page,
+            about,
+            page,
+            search,
+            feed,
+            sitemap,
+            robots,
+        ] = content_routes::<Session, Rule>(&pages);
         builder
             .route(search)
             .route(feed)
             .route(sitemap)
             .route(robots)
             .route(home)
+            .route(older)
             .route(post_page)
             .route(about)
             .route(page)
@@ -1172,5 +1369,135 @@ mod tests {
         assert_eq!(head.canonical, "https://example.com/blog/team");
         assert_eq!(head.og_image, "https://cdn.example.net/card.png");
         assert_eq!(head.twitter_card, "summary_large_image");
+    }
+
+    /// A site of `posts` posts (dated a day apart, `post-1` the oldest),
+    /// `per_page` to a page.
+    fn listed(posts: usize, per_page: usize) -> Pages {
+        let config = wasp_core::suite::config::Config::from_text(&format!(
+            "[site]\nhosts = [\"example.com\"]\nbase = \"/blog\"\nper_page = {per_page}\n"
+        ))
+        .expect("config");
+        let settings = SiteSettings::from_config(&config).expect("settings");
+        let mut manifest = Manifest::with_base("/blog");
+        for i in 1..=posts {
+            let slug = format!("post-{i}");
+            let date = format!("2026-01-{i:02}");
+            manifest
+                .save(&Draft {
+                    kind: Kind::Post,
+                    slug: &slug,
+                    title: &slug,
+                    summary: "",
+                    body: "Text.",
+                    date: &date,
+                    meta: Meta::default(),
+                    fields: Vec::new(),
+                    publish: crate::content::Publish::default(),
+                })
+                .expect("save");
+        }
+        Pages::new(&settings, Content::new(manifest))
+    }
+
+    fn slugs(page: &Page) -> Vec<&str> {
+        page.posts.iter().map(|e| e.slug.as_str()).collect()
+    }
+
+    #[test]
+    fn the_listing_comes_in_pages() {
+        let p = listed(5, 2);
+        let first = p.home("Home");
+        assert_eq!(slugs(&first), ["post-5", "post-4"], "newest first");
+        let paging = first.paging.as_deref().expect("paging");
+        assert_eq!((paging.number.as_str(), paging.pages.as_str()), ("1", "3"));
+        assert_eq!(
+            (paging.newer.as_str(), paging.older.as_str()),
+            ("", "/blog/page/2")
+        );
+        assert_eq!(first.head.canonical, "https://example.com/blog/");
+
+        let second = p.listing("Home", 2).expect("page 2");
+        assert_eq!(slugs(&second), ["post-3", "post-2"]);
+        let paging = second.paging.as_deref().expect("paging");
+        assert_eq!(
+            (paging.newer.as_str(), paging.older.as_str()),
+            ("/blog/", "/blog/page/3")
+        );
+        assert_eq!(second.head.title, "Home, page 2");
+        assert_eq!(second.head.canonical, "https://example.com/blog/page/2");
+
+        let last = p.listing("Home", 3).expect("page 3");
+        assert_eq!(slugs(&last), ["post-1"]);
+        let paging = last.paging.as_deref().expect("paging");
+        assert_eq!(
+            (paging.newer.as_str(), paging.older.as_str()),
+            ("/blog/page/2", "")
+        );
+        assert!(p.listing("Home", 4).is_none(), "past the last page");
+        assert!(p.listing("Home", 0).is_none());
+        assert!(p.listing("Home", usize::MAX).is_none());
+
+        // Every other page carries the first page only.
+        assert_eq!(
+            slugs(&p.page("About", None, "", None)),
+            ["post-5", "post-4"]
+        );
+
+        // One page: no paging at all, and an empty site has its one page.
+        assert!(listed(2, 2).home("Home").paging.is_none());
+        let empty = listed(0, 2);
+        assert!(empty.home("Home").posts.is_empty());
+        assert!(empty.listing("Home", 2).is_none());
+    }
+
+    #[test]
+    fn the_home_page_text_is_on_the_first_page_only() {
+        let p = listed(3, 2);
+        p.content
+            .save(
+                &Draft {
+                    kind: Kind::Page,
+                    slug: crate::content::HOME,
+                    title: "Welcome",
+                    summary: "",
+                    body: "Hello.",
+                    date: "",
+                    meta: Meta::default(),
+                    fields: Vec::new(),
+                    publish: crate::content::Publish::default(),
+                },
+                None,
+            )
+            .expect("save");
+        let first = p.home("Home");
+        assert_eq!(first.title, "Welcome");
+        assert!(first.entry.is_some());
+        let second = p.listing("Home", 2).expect("page 2");
+        assert_eq!(second.title, "Welcome");
+        assert!(second.entry.is_none(), "the text is not repeated");
+        assert_eq!(second.head.title, "Welcome, page 2");
+        // A post going away takes its page with it.
+        p.content.remove("post-1").expect("remove");
+        assert!(p.listing("Home", 2).is_none());
+        assert!(p.home("Home").paging.is_none());
+    }
+
+    #[test]
+    fn per_page_is_checked() {
+        let read = |text: &str| {
+            SiteSettings::from_config(
+                &wasp_core::suite::config::Config::from_text(text).expect("config"),
+            )
+        };
+        assert_eq!(read("[site]\n").expect("default").per_page, PER_PAGE);
+        assert_eq!(
+            read("[site]\nper_page = 100\n").expect("most").per_page,
+            100
+        );
+        for bad in ["0", "-1", "101"] {
+            let err = read(&format!("[site]\nper_page = {bad}\n")).expect_err(bad);
+            assert!(err.contains("site.per_page"), "{err}");
+        }
     }
 }

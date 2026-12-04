@@ -27,7 +27,7 @@ use wasp_core::{Access, Decision, Identity, PermSet, Rule};
 use web_net::form_net;
 use web_net::{App, Context, Denial, Gate, Request, Route, get, post};
 
-use crate::content::{Content, Draft, Entry, Kind, Meta, SaveError, StoreError};
+use crate::content::{Content, Draft, Entry, Invalid, Kind, Meta, SaveError, StoreError};
 use crate::nex::{NexAuth, NexToken, PRE_COOKIE, SESSION, SESSION_COOKIE, Via, cookie};
 use crate::site::{Pages, SiteSettings, configure, content_routes, query_value};
 use crate::site_account::{Accounts, CookieKeys};
@@ -143,6 +143,11 @@ struct EntryForm {
     publish_at: String,
     meta: Meta,
     fields: Vec<(String, String)>,
+    /// A picture to add to the body (G-155), and its alt text.
+    picture: Option<form_net::FileData>,
+    picture_alt: String,
+    /// `true` when the picture is only decoration (no alt text).
+    picture_decorative: String,
 }
 
 /// The most custom fields one save carries.
@@ -180,6 +185,8 @@ impl form_net::FormBuilder for EntryFormBuilder {
             "body" => &mut f.body,
             "status" => &mut f.status,
             "publish_at" => &mut f.publish_at,
+            "picture_alt" => &mut f.picture_alt,
+            "picture_decorative" => &mut f.picture_decorative,
             other => {
                 if let Some(m) = f.meta.get_mut(other) {
                     m
@@ -200,13 +207,29 @@ impl form_net::FormBuilder for EntryFormBuilder {
 
     fn file(
         &mut self,
-        _name: &str,
-        _file: form_net::FileValue<'_>,
+        name: &str,
+        file: form_net::FileValue<'_>,
     ) -> Result<(), form_net::FormError> {
-        Err(form_net::FormError::Extract {
-            reason: form_net::ExtractError::WrongKind,
-            field: None,
-        })
+        use form_net::{ExtractError, FormError, FromField, ValueError};
+        // One picture, the only file the form has.
+        if name != "picture" {
+            return Err(FormError::Extract {
+                reason: ExtractError::WrongKind,
+                field: None,
+            });
+        }
+        let mut slot = (self.form.picture.is_some(), None);
+        form_net::FileData::accept_file(&mut slot, file).map_err(|e| FormError::Extract {
+            reason: match e {
+                ValueError::Duplicate => ExtractError::Duplicate,
+                _ => ExtractError::Invalid("the picture could not be read"),
+            },
+            field: Some("picture"),
+        })?;
+        if slot.1.is_some() {
+            self.form.picture = slot.1;
+        }
+        Ok(())
     }
 
     fn finish(self) -> Result<EntryForm, form_net::FormError> {
@@ -252,6 +275,14 @@ form_net::form! {
         slug: String,
     }
     ignore = ["csrf_token"];
+}
+
+/// The signed-in editor's account (the editor's routes need a session).
+fn editor_of(cx: &NexCx<'_>) -> u128 {
+    match cx.identity().identity.subject() {
+        wasp_core::Subject::User(u) => u.0,
+        _ => 0,
+    }
 }
 
 /// The editor's view for this request: every entry, the form's addresses,
@@ -304,6 +335,11 @@ fn editor(cx: &mut NexCx<'_>, pages: &Pages) -> Result<Editor, web_net::Error> {
         },
         chat: pages.chat,
         contact: pages.contact,
+        picture_kb: if pages.picture_bytes > 0 {
+            (pages.picture_bytes / 1024).to_string()
+        } else {
+            String::new()
+        },
         ..Editor::default()
     })
 }
@@ -431,7 +467,7 @@ fn preview_routes(pages: &Pages) -> [NexRoute; 2] {
 }
 
 /// The content editor's routes.
-fn editor_routes(pages: &Pages) -> [NexRoute; 5] {
+fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -> [NexRoute; 5] {
     let p = pages.clone();
     let list: NexRoute = get("/admin", move |cx: &mut NexCx<'_>| {
         let view = editor(cx, &p)?;
@@ -511,8 +547,53 @@ fn editor_routes(pages: &Pages) -> [NexRoute; 5] {
     .name("admin-edit");
 
     let p = pages.clone();
+    let pics = pictures.clone();
+    // A picture comes with the form: room for one a little over the largest
+    // (it is told so in words), and the text.
+    let limits = pictures.as_ref().map(|pics| {
+        let max = pics.max_bytes();
+        form_net::Limits::DEFAULT
+            .with_max_files(1)
+            .with_max_file_bytes(2 * max)
+            .with_max_body_bytes(crate::site_media::save_body_max(max))
+    });
     let save: NexRoute = post("/admin/save", move |cx: &mut NexCx<'_>| {
-        let form: EntryForm = cx.form()?;
+        let mut form: EntryForm = cx.form()?;
+        // A picture first (G-155): kept, then named in the body where the
+        // writer asked, so a form refused for anything else comes back with
+        // it in place.
+        let mut refused = None;
+        let mut slow_down = None;
+        if let Some(file) = form.picture.take() {
+            // Words for people who can't see it, unless it is only
+            // decoration, said so.
+            let decorative = form.picture_decorative == "true";
+            let alt = form.picture_alt.trim();
+            match &pics {
+                None => refused = Some("This site doesn't keep pictures.".to_owned()),
+                Some(_) if alt.is_empty() && !decorative => {
+                    refused = Some(
+                        "Describe the picture for people who can't see it, or tick that it is only decoration."
+                            .to_owned(),
+                    );
+                }
+                Some(pics) => match pics.keep(editor_of(cx), file.bytes()) {
+                    Ok(name) => {
+                        let alt = if decorative { "" } else { alt };
+                        let markup = crate::content::picture_markup(alt, &name);
+                        form.body = crate::content::place_picture(&form.body, &markup);
+                        form.picture_alt.clear();
+                        form.picture_decorative.clear();
+                    }
+                    Err(why) => {
+                        if let crate::site_media::Refused::SlowDown(ms) = why {
+                            slow_down = Some(ms);
+                        }
+                        refused = Some(why.words());
+                    }
+                },
+            }
+        }
         let kind = match form.kind.as_str() {
             "post" => Kind::Post,
             "page" => Kind::Page,
@@ -530,7 +611,11 @@ fn editor_routes(pages: &Pages) -> [NexRoute; 5] {
             publish: form.publish(),
         };
         let was = form.was.trim();
-        match p.content.save(&draft, (!was.is_empty()).then_some(was)) {
+        let saved = match refused {
+            Some(why) => Err(SaveError::Invalid(Invalid(why))),
+            None => p.content.save(&draft, (!was.is_empty()).then_some(was)),
+        };
+        match saved {
             // A draft or a scheduled entry isn't on the site yet: its
             // preview instead.
             Ok(()) => {
@@ -559,7 +644,15 @@ fn editor_routes(pages: &Pages) -> [NexRoute; 5] {
                     ..editor(cx, &p)?
                 };
                 let view = with_fields(view, &p, kind, &form.fields);
-                cx.status(422);
+                match slow_down {
+                    Some(ms) => {
+                        cx.status(429);
+                        cx.set_header("retry-after", ms.div_ceil(1000).max(1).to_string());
+                    }
+                    None => {
+                        cx.status(422);
+                    }
+                }
                 cx.render(&p.editor_page("Not saved", view))
             }
             Err(SaveError::Store(e)) => Err(store_failed(&e)),
@@ -568,6 +661,10 @@ fn editor_routes(pages: &Pages) -> [NexRoute; 5] {
     .allow(EDITING)
     .template("admin/edit")
     .name("admin-save");
+    let save = match limits {
+        Some(limits) => save.form_limits(limits),
+        None => save,
+    };
 
     let p = pages.clone();
     let delete: NexRoute = post("/admin/delete", move |cx: &mut NexCx<'_>| {
@@ -732,6 +829,7 @@ pub fn build(
     settings: &SiteSettings,
     keys: SiteKeys,
     chat: Option<Arc<crate::chat::Chat>>,
+    pictures: Option<crate::site_media::Pictures>,
     ready: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<NexApp, String> {
     let csrf_key = keys.csrf;
@@ -739,6 +837,9 @@ pub fn build(
     // A theme without the messenger's page still serves the socket.
     let chat_page = web_net::Render::template(&engine, "chat").is_some();
     let mut pages = Pages::new(settings, content);
+    pages.picture_bytes = pictures
+        .as_ref()
+        .map_or(0, crate::site_media::Pictures::max_bytes);
     pages.chat_mail = crate::site_chat_mail::offered(settings, chat.as_ref());
     crate::site_chat_mail::start(
         &auth,
@@ -922,9 +1023,18 @@ pub fn build(
     .allow(Rule::needs(3, SESSION))
     .name("sign-out");
 
-    let [home, post_page, about, page, search, feed, sitemap, robots] =
-        content_routes::<NexWho, Rule>(&pages);
-    let [list, new_entry, edit, save, delete] = editor_routes(&pages);
+    let [
+        home,
+        older,
+        post_page,
+        about,
+        page,
+        search,
+        feed,
+        sitemap,
+        robots,
+    ] = content_routes::<NexWho, Rule>(&pages);
+    let [list, new_entry, edit, save, delete] = editor_routes(&pages, pictures.clone());
     let [preview_post, preview_page] = preview_routes(&pages);
     let mut builder = builder
         .route(search)
@@ -932,6 +1042,7 @@ pub fn build(
         .route(sitemap)
         .route(robots)
         .route(home)
+        .route(older)
         .route(post_page)
         .route(about)
         .route(page)
@@ -983,6 +1094,12 @@ pub fn build(
             for route in crate::site_files::routes(chat) {
                 builder = builder.route(route);
             }
+        }
+    }
+    // The pictures entries show (G-155).
+    if let Some(pictures) = &pictures {
+        for route in crate::site_media::routes(pictures) {
+            builder = builder.route(route);
         }
     }
     builder.build().map_err(|e| format!("site: {e}"))
