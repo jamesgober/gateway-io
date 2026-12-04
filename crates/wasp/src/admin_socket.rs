@@ -809,7 +809,7 @@ mod tests {
         assert!(!may_ask(None, 1000));
         // A refused caller gets an answer and nothing is done.
         let mut talk = std::io::Cursor::new(b"{\"op\":\"ping\"}\n".to_vec());
-        serve(&[], None, false, &mut talk);
+        serve(&[], None, &PictureSweeps::default(), false, &mut talk);
         let said = String::from_utf8(talk.into_inner()).expect("utf-8");
         assert!(
             said.contains("\"refused\"") && said.contains("may not use"),
@@ -920,7 +920,7 @@ mod tests {
                     // the owner's.
                     let may = may_ask(info.peer_credentials, owner);
                     assert!(may);
-                    serve(&realms, None, may, &mut conn);
+                    serve(&realms, None, &PictureSweeps::default(), may, &mut conn);
                     served += 1;
                 }
             }
