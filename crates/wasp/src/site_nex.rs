@@ -1096,8 +1096,9 @@ pub fn build(
             }
         }
     }
-    // The pictures entries show (G-155).
+    // The pictures entries show (G-155), swept of those none shows.
     if let Some(pictures) = &pictures {
+        pictures.sweeper().watch(&pages.content);
         for route in crate::site_media::routes(pictures) {
             builder = builder.route(route);
         }

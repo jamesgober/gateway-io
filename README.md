@@ -366,7 +366,13 @@ Its address is the hash of its bytes: it never changes what it shows, browsers a
 
 Pictures are at most 4,096 KB each (`site.picture_max_kb`, up to 16,384; `0` turns the box off), and all of a site's pictures together at most 1,024 MB (`site.picture_quota_mb`). The same picture saved twice is kept once and counted once. Each editor may add 20 pictures at once, then one every 3 seconds; past that the form comes back as typed and says how long to wait. Pictures are kept beside chat files, in `<realm>.pictures` under `blobs.path`. Backups copy them with the rest.
 
-A picture stays when the post that shows it changes or goes, since another post may show it and its address may be linked from elsewhere. Clearing out pictures no post shows is planned.
+A picture no post or page shows any more (live, scheduled or a draft) is removed once it has gone a day without being shown. The day gives time to save a form a picture was just added in, or to put back a post removed by mistake. A picture several posts show stays until none of them does. The site looks once an hour, and the day counts from the first look that finds the picture unshown (a restart starts the count again). To look now, on a running site:
+
+```bash
+./wasp pictures sweep [realm]
+```
+
+It goes through the admin socket, removes what has waited its day, says how many pictures it removed, how many are shown and how many are waiting, and writes a `pictures_swept` audit line when it removed any. A removed picture's address stops working, including where it was linked from outside the site.
 
 ### Search
 
@@ -893,7 +899,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `admin.theme` | `builtin` | the admin pages' theme: `builtin`, or a folder (`pages/`, `static/`) when `admin.custom_theme` allows it |
 | `admin.custom_theme` | false | whether `admin.theme` may name a folder; without it a folder refuses the boot |
 | `apps.keys` | none | (feature `apps`) the public keys, in hex, whose app bundles this site installs |
-| `admin.socket` | `run/admin.sock` | (Unix, nex-db) the socket `wasp password` and `wasp account` use on a running site; its folder must be mode 700. `""` turns it off |
+| `admin.socket` | `run/admin.sock` | (Unix, nex-db) the socket `wasp password`, `wasp account` and `wasp pictures sweep` use on a running site; its folder must be mode 700. `""` turns it off |
 | `content.store` | `memory` | where content is kept: `memory` (lost at exit), `bison` (a bison-db file), or `nex` (a nex-db database, feature `store-nex`: one entity per entry, published at its route); the durable stores allow one process at a time (a second instance refuses to boot); an empty store is given the sample content |
 | `content.recovery` | `strict` | a bison-db file damaged before its end refuses to boot and is left as it was; after backing it up, start once with `salvage` to keep every record that still verifies (bison-db keeps a copy as `<path>.damaged`) |
 | `content.path` | `<data folder>/content.bison` | the bison-db file |

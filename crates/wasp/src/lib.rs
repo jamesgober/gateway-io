@@ -1280,6 +1280,9 @@ fn wire_with(
             ));
         }
     };
+    // The picture stores of the realms, filled as the sites are made: their
+    // sweeps, for the admin socket.
+    let picture_sweeps = site_media::PictureSweeps::default();
     // The admin socket changes accounts in every realm the site has.
     #[cfg(all(unix, feature = "store-nex"))]
     let admin_socket = match (&gates, admin_socket::path(config)?) {
@@ -1289,7 +1292,8 @@ fn wire_with(
                 std::iter::once(a.clone())
                     .chain(nex_realms.iter().cloned())
                     .collect(),
-            );
+            )
+            .with_pictures(picture_sweeps.clone());
             // The sites' keys, when they are kept in a file: a run without
             // one makes fresh keys for each site, and a token made with
             // another set would not open.
@@ -1562,19 +1566,43 @@ fn wire_with(
                                 "realm `{realm_name}` can't name a folder for its pictures"
                             ));
                         }
-                        let dir = format!("{realm_name}.pictures");
-                        let store = blob::LocalBlobs::open(&root.join(&dir))
-                            .map_err(|e| format!("the pictures of realm `{realm_name}`: {e}"))?;
-                        let store: Arc<dyn blob::BlobStore> = Arc::new(store);
-                        if !blob_stores.iter().any(|(n, _)| *n == dir) {
-                            blob_stores.push((dir, store.clone()));
-                        }
                         picture_max = picture_max.max(s.picture_max_bytes);
-                        Some(site_media::Pictures::new(
-                            store,
-                            s.picture_max_bytes,
-                            s.picture_quota_bytes,
-                        ))
+                        // Sites of one realm share its store and its sweep,
+                        // so one site's sweep never takes what another's
+                        // entries show.
+                        let known = picture_sweeps
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .iter()
+                            .find(|(r, _)| *r == realm_name)
+                            .map(|(_, sweep)| sweep.clone());
+                        Some(match known {
+                            Some(sweep) => site_media::Pictures::new(
+                                sweep.store(),
+                                s.picture_max_bytes,
+                                s.picture_quota_bytes,
+                            )
+                            .sharing(&sweep),
+                            None => {
+                                let dir = format!("{realm_name}.pictures");
+                                let store =
+                                    blob::LocalBlobs::open(&root.join(&dir)).map_err(|e| {
+                                        format!("the pictures of realm `{realm_name}`: {e}")
+                                    })?;
+                                let store: Arc<dyn blob::BlobStore> = Arc::new(store);
+                                blob_stores.push((dir, store.clone()));
+                                let pictures = site_media::Pictures::new(
+                                    store,
+                                    s.picture_max_bytes,
+                                    s.picture_quota_bytes,
+                                );
+                                picture_sweeps
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .push((realm_name.clone(), pictures.sweeper().clone()));
+                                pictures
+                            }
+                        })
                     }
                     _ => None,
                 };
