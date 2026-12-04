@@ -17,7 +17,7 @@ Replies and reactions. Reply opens a thread under a message, so a side talk does
 
 Saved messages and links. Save keeps a message on your own list, and Saved messages in the side panel opens it; click one to go back to it. Link copies a link to the message: anyone who can read it there opens it at that message.
 
-Forwarding. Forward under a message's menu sends a copy to another room you're in or to one of your private messages. It shows who wrote it first, and nobody mentioned in it is called again. A message with a file can't be forwarded; send the file again instead.
+Forwarding. Forward under a message's menu sends a copy to another room you're in or to one of your private messages. It shows who wrote it first, never where it came from, and nobody mentioned in it is called again. A file in it goes along, and counts toward your files as if you had sent it. Changing or deleting the original later doesn't change the copy.
 
 Jump to. Press Ctrl+K (Cmd+K on a Mac), or Jump to a room or person in the side panel, and type a few letters of a room or a name. Up and down pick one, Enter opens it. It finds the rooms you're in, your private messages and the people in your rooms. Someone you blocked shows greyed and opens their profile instead.
 

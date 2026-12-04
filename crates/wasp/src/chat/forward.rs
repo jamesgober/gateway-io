@@ -12,11 +12,18 @@
 //! empty span marked `forward` whose `account` is who wrote the original,
 //! and a forward of a forward names the first author. Mentions become
 //! plain text, so nobody is called again, and marks the new place doesn't
-//! allow are dropped. A message with a file is not forwarded: a file
-//! belongs to the conversation it was sent in.
+//! allow are dropped.
+//!
+//! The copy never says where the original was, so a private room's name or
+//! who a private conversation was with is never shown to the new readers:
+//! only who wrote it. A file in it is shared, not copied: a new record of
+//! the caller's in the new place points at the same bytes, so it is read
+//! by that place's rules, counts against the caller's quota as an upload
+//! does, and stays when the original is edited or deleted. Editing or
+//! deleting the original never changes a forward of it.
 
 use super::{
-    ChatConn, ConvId, FORWARD, MARKS, MENTION, Obj, Span, Value, conv_of, error, files, number_of,
+    ChatConn, ConvId, FORWARD, MARKS, MENTION, Obj, Span, Value, conv_of, error, number_of,
 };
 
 fn bad_forward(message: &str) -> String {
@@ -80,14 +87,19 @@ impl ChatConn {
         let Some((m, _)) = self.readable_message(&from, number)? else {
             return Err(super::edit::no_message());
         };
-        if !files::files_in(&m.body).is_empty() {
-            return Err(bad_forward(
-                "A message with a file can't be forwarded. Send the file again.",
-            ));
-        }
-        let body = forwarded(&m.body, m.author);
+        // Somewhere the caller may write, before any file is shared there.
+        self.chat.access(&to, self.account, self.rank)?;
+        let (body, copies) =
+            self.chat
+                .share_files(self.account, &to, forwarded(&m.body, m.author))?;
         // The answer to a send, named for what it was.
-        let sent = self.send_to(&to, &Value::Null, nonce, Some(body))?;
+        let sent = match self.send_to(&to, &Value::Null, nonce, Some(body)) {
+            Ok(sent) => sent,
+            Err(e) => {
+                self.chat.unshare(&copies);
+                return Err(e);
+            }
+        };
         let n = super::json::parse(&sent)
             .ok()
             .and_then(|f| number_of(&f, "number"))

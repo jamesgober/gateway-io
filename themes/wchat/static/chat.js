@@ -501,8 +501,7 @@
       const on = !keptForLater.has(view + '.' + n);
       button(on ? 'Save' : 'Saved', () => saveIt(view, n, on));
       button('Link', () => copyLink(n));
-      // A file belongs to where it was sent, so it isn't forwarded.
-      if (!(li.body || []).some((s) => s.file)) button('Forward', () => openForward(view, n));
+      button('Forward', () => openForward(view, n));
     }
     // A message with a file is deleted, never edited: an edit would drop it.
     if (mine && !(li.body || []).some((s) => s.file)) button('Edit', () => startEdit(li));
