@@ -21,9 +21,10 @@
 //! | `account_approve` | `account`, `realm`? | lets a waiting account post, as **Approve** on the admin page does |
 //! | `open_admin` | `realm`? | a one-time token that signs the browser posting it to `/admin/open` in as the realm's boot account, for a minute (the cPanel page's **Open admin**) |
 //!
-//! On Linux the socket also asks the kernel who connected (`SO_PEERCRED`):
-//! the site's own account may send any request, root (the WHM page) only
-//! `ping` and `status`, and anyone else nothing.
+//! The socket is net-io's: it reads who connected from the kernel at
+//! accept (`SO_PEERCRED` on Linux). The site's own account may send any
+//! request, root (the WHM page) only `ping` and `status`, and anyone else
+//! nothing.
 //!
 //! The answer is `{"result":"ok"|"refused","message":"..."}`. Every change
 //! writes an audit line by `admin socket`. `realm` is the realm's name
@@ -31,12 +32,12 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use net_io::{Limits, LocalOptions, PeerCredentials, UnixListener};
 use wasp_core::suite::config::Config;
 use wasp_core::suite::lifecycle::{Deadline, Failure, Link, Subsystem};
 use wasp_core::suite::log;
@@ -77,10 +78,10 @@ pub struct AdminSocket {
     /// The sites' sealed cookie keys, for `open_admin`.
     keys: Option<CookieKeys>,
     stop: Arc<AtomicBool>,
+    /// The thread that holds the listener: its socket file goes when the
+    /// listener does, and only while it is still this one, not a newer
+    /// process's.
     thread: Option<std::thread::JoinHandle<()>>,
-    /// The socket file this process made (device, inode): removed at the
-    /// stop only when it is still this one, not a newer process's.
-    made: Option<(u64, u64)>,
 }
 
 impl std::fmt::Debug for AdminSocket {
@@ -101,7 +102,6 @@ impl AdminSocket {
             keys: None,
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
-            made: None,
         }
     }
 
@@ -123,8 +123,9 @@ impl AdminSocket {
         }
     }
 
-    /// Opens the socket, once its folder is checked.
-    fn bind(&self) -> Result<(UnixListener, (u64, u64)), String> {
+    /// Opens the socket, once its folder is checked: the listener, and the
+    /// account it belongs to (the account this process runs as).
+    fn bind(&self) -> Result<(UnixListener, u32), String> {
         let dir = match self.path.parent() {
             Some(d) if !d.as_os_str().is_empty() => d,
             _ => Path::new("."),
@@ -156,19 +157,17 @@ impl AdminSocket {
             }
             Err(_) => {}
         }
-        let listener =
-            UnixListener::bind(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let listener = UnixListener::bind_with(&self.path, LocalOptions::new().mode(0o600))
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
         let file = std::fs::metadata(&self.path).map_err(|e| e.to_string())?;
         // The socket is this process's: its folder must be this account's.
         if file.uid() != folder.uid() {
-            let _ = std::fs::remove_file(&self.path);
             return Err(format!(
                 "{} belongs to another account than this process",
                 dir.display()
             ));
         }
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        Ok((listener, (file.dev(), file.ino())))
+        Ok((listener, file.uid()))
     }
 }
 
@@ -181,7 +180,7 @@ impl Subsystem for AdminSocket {
         let log = link.foundation().log();
         let shown = self.path.display().to_string();
         // A site without its admin socket still serves: say why and go on.
-        let (listener, made) = match self.bind() {
+        let (listener, owner) = match self.bind() {
             Ok(x) => x,
             Err(reason) => {
                 log::warn!(
@@ -193,19 +192,20 @@ impl Subsystem for AdminSocket {
                 return Ok(());
             }
         };
-        self.made = Some(made);
         log::info!(log, "admin socket open", path = shown.as_str());
         let (realms, keys, stop) = (self.realms.clone(), self.keys.clone(), self.stop.clone());
         let thread = std::thread::Builder::new()
             .name("wasp-admin-socket".into())
             .spawn(move || {
                 while !stop.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((stream, _)) => serve(&realms, keys.as_ref(), stream),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::park_timeout(POLL);
+                    match listener.accept_timeout(POLL) {
+                        Ok(Some((mut conn, info))) => {
+                            let who = caller(info.peer_credentials, owner);
+                            let _ = conn.set_limits(io_limits());
+                            serve(&realms, keys.as_ref(), who, &mut conn);
                         }
-                        Err(_) => std::thread::park_timeout(POLL),
+                        Ok(None) => {}
+                        Err(_) => std::thread::sleep(POLL),
                     }
                 }
             })?;
@@ -216,13 +216,7 @@ impl Subsystem for AdminSocket {
     fn stop(&mut self, _deadline: Deadline) -> Result<(), Failure> {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
-            t.thread().unpark();
             let _ = t.join();
-        }
-        if let Some((dev, ino)) = self.made.take()
-            && std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.dev() == dev && m.ino() == ino)
-        {
-            let _ = std::fs::remove_file(&self.path);
         }
         Ok(())
     }
@@ -239,20 +233,27 @@ enum Caller {
     Other,
 }
 
-/// Who connected, as the kernel says. Off Linux, the folder's mode 700
-/// is the check.
-#[cfg(target_os = "linux")]
-fn caller(stream: &UnixStream) -> Caller {
-    match rustix::net::sockopt::socket_peercred(stream) {
-        Ok(c) if c.uid == rustix::process::geteuid() => Caller::Owner,
-        Ok(c) if c.uid.is_root() => Caller::Root,
-        _ => Caller::Other,
+/// Who connected, from what the kernel said at accept, for a socket that
+/// belongs to `owner`. Where the system says nothing (not Linux), the
+/// folder's mode 700 is the check.
+fn caller(credentials: Option<PeerCredentials>, owner: u32) -> Caller {
+    match credentials.and_then(|c| c.uid) {
+        Some(uid) if uid == owner => Caller::Owner,
+        Some(0) => Caller::Root,
+        Some(_) => Caller::Other,
+        None if cfg!(target_os = "linux") => Caller::Other,
+        None => Caller::Owner,
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn caller(_: &UnixStream) -> Caller {
-    Caller::Owner
+/// How long one connection may take to send its request and read the
+/// answer.
+fn io_limits() -> Limits {
+    Limits::builder()
+        .read_timeout(IO_WAIT)
+        .write_timeout(IO_WAIT)
+        .build()
+        .unwrap_or_default()
 }
 
 /// Whether `who` may send `op`: the owner anything, root only what reads
@@ -265,17 +266,15 @@ fn allowed(who: Caller, op: &str) -> bool {
     }
 }
 
-/// One connection: a request line in, an answer line out.
-fn serve(realms: &[NexAuth], keys: Option<&CookieKeys>, stream: UnixStream) {
-    let who = caller(&stream);
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(IO_WAIT));
-    let _ = stream.set_write_timeout(Some(IO_WAIT));
+/// One connection from `who`: a request line in, an answer line out.
+fn serve<S: Read + Write>(
+    realms: &[NexAuth],
+    keys: Option<&CookieKeys>,
+    who: Caller,
+    stream: &mut S,
+) {
     let mut line = String::new();
-    let read = match stream.try_clone() {
-        Ok(s) => BufReader::new(s.take(MAX_REQUEST)).read_line(&mut line),
-        Err(e) => Err(e),
-    };
+    let read = BufReader::new((&mut *stream).take(MAX_REQUEST)).read_line(&mut line);
     let (ok, message) = match read {
         Ok(_) if line.ends_with('\n') => match json::parse(line.trim_end()) {
             Ok(request) => {
@@ -298,9 +297,9 @@ fn serve(realms: &[NexAuth], keys: Option<&CookieKeys>, stream: UnixStream) {
         .str("result", if ok { "ok" } else { "refused" })
         .str("message", &message)
         .end();
-    let mut stream = stream;
     let _ = stream.write_all(reply.as_bytes());
     let _ = stream.write_all(b"\n");
+    let _ = stream.flush();
 }
 
 /// What a request asks for, done: whether it was, and what to tell the
@@ -745,9 +744,27 @@ mod tests {
             assert!(!allowed(Caller::Root, op), "{op}");
         }
         assert!(!allowed(Caller::Other, "ping"));
-        // A connection from this process is its owner.
-        let (a, _b) = UnixStream::pair().expect("pair");
-        assert_eq!(caller(&a), Caller::Owner);
+        let who = |uid| {
+            caller(
+                Some(PeerCredentials {
+                    pid: Some(1),
+                    uid,
+                    gid: None,
+                }),
+                1000,
+            )
+        };
+        assert_eq!(who(Some(1000)), Caller::Owner);
+        assert_eq!(who(Some(0)), Caller::Root);
+        assert_eq!(who(Some(1001)), Caller::Other);
+        assert_eq!(
+            who(None),
+            if cfg!(target_os = "linux") {
+                Caller::Other
+            } else {
+                Caller::Owner
+            }
+        );
     }
 
     #[test]
@@ -837,19 +854,24 @@ mod tests {
         assert!(ask(&path, &password_request("ann@example.com", None, "x")).is_none());
 
         let socket = AdminSocket::new(path.clone(), vec![auth.clone()]);
-        let (listener, _) = socket.bind().expect("bind");
+        let (listener, owner) = socket.bind().expect("bind");
         let folder = std::fs::metadata(dir.join("run")).expect("run");
         assert_eq!(folder.mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&path).expect("socket").mode() & 0o777,
+            0o600
+        );
         let realms = socket.realms.clone();
         let server = std::thread::spawn(move || {
             let mut served = 0;
             while served < 9 {
-                match listener.accept() {
-                    Ok((s, _)) => {
-                        serve(&realms, None, s);
-                        served += 1;
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                if let Ok(Some((mut conn, info))) = listener.accept_timeout(POLL) {
+                    // This test's own connections: the kernel says they are
+                    // the owner's.
+                    let who = caller(info.peer_credentials, owner);
+                    assert_eq!(who, Caller::Owner);
+                    serve(&realms, None, who, &mut conn);
+                    served += 1;
                 }
             }
         });

@@ -31,10 +31,9 @@ luminess = { workspace = true }
 # The first durable content store (embedded, first-party).
 bison-db = { workspace = true }
 
-# Who is on the other end of the admin socket (`SO_PEERCRED`), without
-# unsafe code of our own.
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "net", "process"], optional = true }
+# The admin socket's listener: it reads who connected (`SO_PEERCRED`).
+[target.'cfg(unix)'.dependencies]
+net-io = { workspace = true, optional = true }
 
 [features]
 default = ["gatekeeper", "tls"]
@@ -53,7 +52,7 @@ tls = ["gateway-io/tls"]
 # nex-db as a store: `content.store = "nex"` and `auth.store = "nex"`.
 # Optional: no part of the process outside its adapter depends on it.
 store-nex = [
-    "dep:nex-db", "dep:rustix",
+    "dep:nex-db", "dep:net-io",
     "crypt-io/std", "crypt-io/zeroize", "crypt-io/aead-chacha20", "crypt-io/aead-aes-gcm",
     "crypt-io/hash-blake3", "crypt-io/hash-sha2", "crypt-io/mac-hmac", "crypt-io/mac-blake3",
     "crypt-io/kdf-hkdf", "crypt-io/kdf-argon2", "crypt-io/stream",
