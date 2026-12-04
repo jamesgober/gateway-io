@@ -164,6 +164,23 @@ pub trait BlobStore: Send + Sync {
     /// The store's.
     fn delete(&self, id: &BlobId) -> Result<(), BlobError>;
 
+    /// Deletes blob `id` only when the store last had it put at or before
+    /// `cutoff`, as one step against every server sharing the store: a put
+    /// or [`touch`](Self::touch) of it that lands while it is being
+    /// removed keeps it. `true` when it is gone. A store that can't promise
+    /// that removes nothing (the default); a remote store keeps it with a
+    /// delete conditional on the object's last-modified time.
+    /// [`LocalBlobs`] is the reference: it renames the file aside, reads its
+    /// time again, and puts it back when it was touched.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn remove_untouched(&self, id: &BlobId, cutoff: SystemTime) -> Result<bool, BlobError> {
+        let _ = (id, cutoff);
+        Ok(false)
+    }
+
     /// Every blob here, in no order (for backups).
     ///
     /// # Errors
@@ -236,10 +253,24 @@ pub fn mirror(from: &dyn BlobStore, to: &dyn BlobStore) -> Result<usize, BlobErr
 }
 
 /// Blobs as files under one folder on this machine.
-#[derive(Debug)]
 pub struct LocalBlobs {
     root: PathBuf,
+    /// Called with the file set aside, between setting it aside and reading
+    /// its time again (for tests).
+    #[cfg(test)]
+    aside: std::sync::Mutex<Option<Box<dyn Fn(&Path) + Send + Sync>>>,
 }
+
+impl fmt::Debug for LocalBlobs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalBlobs")
+            .field("root", &self.root)
+            .finish()
+    }
+}
+
+/// The ending of a blob's file while it is being removed.
+const ASIDE: &str = "sweeping";
 
 impl LocalBlobs {
     /// The store in `root`, made (owner-only) when it is not there.
@@ -260,9 +291,48 @@ impl LocalBlobs {
                 let _ = fs::remove_file(f.path());
             }
         }
-        Ok(LocalBlobs {
+        let store = LocalBlobs {
             root: root.to_path_buf(),
-        })
+            #[cfg(test)]
+            aside: std::sync::Mutex::new(None),
+        };
+        store.restore_aside();
+        Ok(store)
+    }
+
+    /// Puts back the files a removal cut short left set aside: a sweep
+    /// that still wants one gone takes it again later. One whose blob was
+    /// put again meanwhile just goes.
+    fn restore_aside(&self) {
+        let Ok(top) = fs::read_dir(&self.root) else {
+            return;
+        };
+        for a in top.flatten().filter(|a| a.path().is_dir()) {
+            for b in fs::read_dir(a.path()).into_iter().flatten().flatten() {
+                for f in fs::read_dir(b.path()).into_iter().flatten().flatten() {
+                    let aside = f.path();
+                    if aside.extension().and_then(|e| e.to_str()) != Some(ASIDE) {
+                        continue;
+                    }
+                    let back = aside.with_extension("");
+                    if back.exists() {
+                        let _ = fs::remove_file(&aside);
+                    } else {
+                        let _ = fs::rename(&aside, &back);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Calls `f` with the file set aside during each removal, before its
+    /// time is read again.
+    #[cfg(test)]
+    fn on_aside(&self, f: impl Fn(&Path) + Send + Sync + 'static) {
+        *self
+            .aside
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
     }
 
     fn path(&self, id: &BlobId) -> PathBuf {
@@ -378,10 +448,53 @@ impl BlobStore for LocalBlobs {
     fn touch(&self, id: &BlobId) -> Result<bool, BlobError> {
         let path = self.path(id);
         match touch_file(&path) {
-            Ok(()) => Ok(true),
+            // Still under its name after the touch: a removal that set it
+            // aside meanwhile reads the new time or finds it gone, and then
+            // the caller puts it again.
+            Ok(()) => Ok(path.is_file()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(Self::fail(&path, &e)),
         }
+    }
+
+    fn remove_untouched(&self, id: &BlobId, cutoff: SystemTime) -> Result<bool, BlobError> {
+        let path = self.path(id);
+        let aside = path.with_extension(ASIDE);
+        // Set aside in one step: a put from here on finds no file and
+        // writes a new one, and a touch finds none and says so.
+        match fs::rename(&path, &aside) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(Self::fail(&path, &e)),
+        }
+        #[cfg(test)]
+        if let Some(f) = self
+            .aside
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            f(&aside);
+        }
+        let at = match fs::metadata(&aside).and_then(|m| m.modified()) {
+            Ok(at) => at,
+            // Put back by a store opening meanwhile.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(Self::fail(&aside, &e)),
+        };
+        if at <= cutoff {
+            fs::remove_file(&aside).map_err(|e| Self::fail(&aside, &e))?;
+            // A put since it was set aside wrote it again.
+            return Ok(!path.exists());
+        }
+        // Touched just before it was set aside: back under its name, unless
+        // a put has written it there again.
+        if path.exists() {
+            let _ = fs::remove_file(&aside);
+        } else {
+            fs::rename(&aside, &path).map_err(|e| Self::fail(&path, &e))?;
+        }
+        Ok(false)
     }
 
     fn delete(&self, id: &BlobId) -> Result<(), BlobError> {
@@ -474,6 +587,7 @@ fn touch_file(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("wasp-blob-{name}-{}", std::process::id()));
@@ -511,6 +625,115 @@ mod tests {
         let missing = BlobId::of(b"never put");
         assert!(!s.touch(&missing).expect("touch"));
         assert_eq!(s.touched(&missing).expect("time"), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// `id`'s file in `s`, put an hour ago.
+    fn an_hour_old(s: &LocalBlobs, id: &BlobId) {
+        OpenOptions::new()
+            .write(true)
+            .open(s.path(id))
+            .expect("open")
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(3_600))
+            .expect("back-dated");
+    }
+
+    fn half_an_hour_ago() -> SystemTime {
+        SystemTime::now() - std::time::Duration::from_secs(1_800)
+    }
+
+    #[test]
+    fn an_untouched_blob_is_removed_and_a_recent_one_stays() {
+        let dir = temp("untouched");
+        let s = LocalBlobs::open(&dir).expect("open");
+        let old = s.put(&mut &b"old"[..], 64).expect("put").id;
+        let new = s.put(&mut &b"new"[..], 64).expect("put").id;
+        an_hour_old(&s, &old);
+        assert!(
+            s.remove_untouched(&old, half_an_hour_ago())
+                .expect("removed")
+        );
+        assert!(!s.exists(&old).expect("exists"));
+        assert!(!s.remove_untouched(&new, half_an_hour_ago()).expect("kept"));
+        assert!(s.exists(&new).expect("exists"));
+        assert!(!s.remove_untouched(&old, half_an_hour_ago()).expect("gone"));
+        assert_eq!(s.list().expect("list"), vec![new]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_put_or_touch_on_another_server_during_a_removal_keeps_the_blob() {
+        let dir = temp("aside");
+        let s = LocalBlobs::open(&dir).expect("open");
+        let other = Arc::new(LocalBlobs::open(&dir).expect("open"));
+        let id = s.put(&mut &b"a picture"[..], 64).expect("put").id;
+
+        // Put again by the other server after it was set aside: a new file.
+        an_hour_old(&s, &id);
+        let o = other.clone();
+        s.on_aside(move |_| {
+            assert_eq!(o.put(&mut &b"a picture"[..], 64).expect("put").id, id);
+        });
+        assert!(!s.remove_untouched(&id, half_an_hour_ago()).expect("kept"));
+        assert_eq!(
+            read_all(&s, &id).expect("read").as_deref(),
+            Some(&b"a picture"[..])
+        );
+
+        // Touched there after it was set aside: the touch says it is not
+        // there, so that server puts it again.
+        an_hour_old(&s, &id);
+        let o = other.clone();
+        s.on_aside(move |_| {
+            assert!(!o.touch(&id).expect("touch"), "not under its name");
+            o.put(&mut &b"a picture"[..], 64).expect("put");
+        });
+        assert!(!s.remove_untouched(&id, half_an_hour_ago()).expect("kept"));
+        assert!(s.exists(&id).expect("exists"));
+
+        // Touched just before it was set aside (the time lands on the file
+        // set aside): put back under its name.
+        an_hour_old(&s, &id);
+        s.on_aside(|aside| {
+            OpenOptions::new()
+                .write(true)
+                .open(aside)
+                .expect("open")
+                .set_modified(SystemTime::now())
+                .expect("touched");
+        });
+        assert!(!s.remove_untouched(&id, half_an_hour_ago()).expect("kept"));
+        assert!(s.exists(&id).expect("exists"));
+        assert_eq!(s.list().expect("list"), vec![id]);
+
+        // Nothing comes along: removed.
+        an_hour_old(&s, &id);
+        s.on_aside(|_| {});
+        assert!(
+            s.remove_untouched(&id, half_an_hour_ago())
+                .expect("removed")
+        );
+        assert!(!s.exists(&id).expect("exists"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_blob_left_aside_is_put_back_when_the_store_opens() {
+        let dir = temp("left-aside");
+        let s = LocalBlobs::open(&dir).expect("open");
+        let left = s.put(&mut &b"left"[..], 64).expect("put").id;
+        let both = s.put(&mut &b"both"[..], 64).expect("put").id;
+        fs::rename(s.path(&left), s.path(&left).with_extension(ASIDE)).expect("aside");
+        fs::copy(s.path(&both), s.path(&both).with_extension(ASIDE)).expect("copy");
+        assert_eq!(s.list().expect("list"), vec![both]);
+        let again = LocalBlobs::open(&dir).expect("open");
+        let mut listed = again.list().expect("list");
+        listed.sort();
+        let mut want = vec![left, both];
+        want.sort();
+        assert_eq!(listed, want);
+        assert!(!s.path(&left).with_extension(ASIDE).exists());
+        assert!(!s.path(&both).with_extension(ASIDE).exists());
         let _ = fs::remove_dir_all(dir);
     }
 
