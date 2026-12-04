@@ -66,6 +66,11 @@ pub mod site;
 pub mod site_account;
 #[cfg(feature = "store-nex")]
 mod site_admin;
+#[cfg_attr(
+    not(any(feature = "gatekeeper", feature = "store-nex")),
+    allow(dead_code)
+)]
+mod site_feeds;
 #[cfg(feature = "store-nex")]
 mod site_files;
 #[cfg(feature = "store-nex")]

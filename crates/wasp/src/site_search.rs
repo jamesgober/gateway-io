@@ -85,7 +85,7 @@ pub(crate) fn words(q: &str) -> Vec<String> {
 
 /// Whether search leaves `e` out: the home page's text, and anything its
 /// author asked search engines not to index.
-fn left_out(e: &Entry) -> bool {
+pub(crate) fn left_out(e: &Entry) -> bool {
     (e.kind == "page" && e.slug == HOME) || e.meta.robots.to_lowercase().contains("noindex")
 }
 
