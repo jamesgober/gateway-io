@@ -167,8 +167,13 @@ async function main() {
   server = http.createServer((req, res) => {
     const headers = forwarded(req);
     // A request with no body can be sent again: one refused while wasp is
-    // restarting its listener is retried for up to two seconds.
-    const resend = req.method === 'GET' || req.method === 'HEAD';
+    // restarting its listener is retried for up to two seconds. A GET that
+    // carries a body (rare, but allowed) has its body passed on like any
+    // other, since its fields already promise it to wasp.
+    const bodyless =
+      req.headers['transfer-encoding'] === undefined &&
+      (req.headers['content-length'] === undefined || req.headers['content-length'] === '0');
+    const resend = (req.method === 'GET' || req.method === 'HEAD') && bodyless;
     const until = Date.now() + 2000;
     const send = () => {
       const upstream = http.request(

@@ -125,6 +125,74 @@ fn alive(pid: u32) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// The statuses, in order, of the answers on one connection.
+fn statuses(reply: &[u8]) -> Vec<u16> {
+    reply
+        .windows(9)
+        .enumerate()
+        .filter(|(_, w)| *w == b"HTTP/1.1 ")
+        .filter_map(|(i, _)| {
+            std::str::from_utf8(reply.get(i + 9..i + 12)?)
+                .ok()?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+#[test]
+fn a_get_with_a_body_is_answered_and_its_body_never_read_as_a_request() {
+    let dir = folder("get-body");
+    let mut child = wasp(&dir, 1).stdin(Stdio::piped()).spawn().expect("spawn");
+    let sock = socket(&dir, 1);
+    wait_ready(&sock, &mut child, &log_of(&dir, 1));
+
+    let fields = "Host: localhost\r\nX-Forwarded-For: 192.0.2.10\r\n";
+    // The body is a request of its own: taken for one, it would be answered
+    // with a 404.
+    let inner = format!("GET /get-body-smuggled HTTP/1.1\r\n{fields}\r\n");
+    let second = format!("GET /ready HTTP/1.1\r\n{fields}Connection: close\r\n\r\n");
+    let head = format!("GET /ready HTTP/1.1\r\n{fields}Content-Type: text/plain\r\n");
+    let cases = [
+        (
+            "Content-Length",
+            format!("{head}Content-Length: {}\r\n\r\n{inner}", inner.len()),
+        ),
+        (
+            "chunked",
+            format!(
+                "{head}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{inner}\r\n0\r\n\r\n",
+                inner.len()
+            ),
+        ),
+    ];
+    for (kind, first) in cases {
+        let mut s = UnixStream::connect(&sock).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let t = Instant::now();
+        s.write_all(format!("{first}{second}").as_bytes())
+            .expect("send");
+        let mut reply = Vec::new();
+        let _ = s.read_to_end(&mut reply);
+        assert_eq!(
+            statuses(&reply),
+            [200, 200],
+            "a GET with a {kind} body, then a GET: {}",
+            String::from_utf8_lossy(&reply[..reply.len().min(600)])
+        );
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "{kind}: took {:?}",
+            t.elapsed()
+        );
+    }
+
+    drop(child.stdin.take());
+    let status = wait_exit(&mut child, Duration::from_secs(20)).expect("it stops");
+    assert!(status.success(), "{status}");
+}
+
 #[test]
 fn closing_standard_input_stops_it_cleanly_and_a_restart_overlapping_the_drain_comes_up() {
     let dir = folder("stdin");

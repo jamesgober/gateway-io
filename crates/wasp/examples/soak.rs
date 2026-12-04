@@ -10,7 +10,8 @@
 //! cached), missing pages, the sign-in form, the health check. Every 30
 //! seconds it prints the requests, the statuses, and the latency; at the end
 //! the totals. It exits with an error if any request got no answer or a
-//! status other than the expected ones.
+//! status other than the expected ones. One guest request in 50 is a GET
+//! that carries a body, which must be answered like any other.
 //!
 //! Members too, for a site with nex-db accounts and chat on: with
 //! `SOAK_MEMBERS` naming a file of `email password` lines, each account signs
@@ -128,6 +129,28 @@ impl Front {
 /// goes past the door's budget of 20 requests a second.
 const VISITORS: usize = 64;
 
+/// One guest request in this many carries a body, by turns with
+/// Content-Length and chunked: a GET may, and every hop must pass it on or
+/// read it away. The body is itself a request (for a missing page), so a hop
+/// that took it for one would answer it too, and that stray 404 would be read
+/// as the next request's answer: an unexpected status.
+const BODY_EVERY: usize = 50;
+
+fn with_body(path: &str, fields: &str, chunked: bool) -> String {
+    let inner = format!("GET /soak-smuggled HTTP/1.1\r\n{fields}\r\n");
+    let head = format!(
+        "GET {path} HTTP/1.1\r\n{fields}User-Agent: soak\r\nAccept: text/html\r\nContent-Type: text/plain\r\n"
+    );
+    if chunked {
+        format!(
+            "{head}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{inner}\r\n0\r\n\r\n",
+            inner.len()
+        )
+    } else {
+        format!("{head}Content-Length: {}\r\n\r\n{inner}", inner.len())
+    }
+}
+
 fn read_reply(s: &mut impl Read, buf: &mut Vec<u8>) -> Option<(u16, bool)> {
     buf.clear();
     let mut chunk = [0u8; 16 * 1024];
@@ -202,8 +225,13 @@ fn client(
         i += 7;
         let fields = &visitors[turn % VISITORS];
         turn += 1;
-        let request =
-            format!("GET {path} HTTP/1.1\r\n{fields}User-Agent: soak\r\nAccept: text/html\r\n\r\n");
+        let request = match turn % BODY_EVERY {
+            0 => with_body(path, fields, false),
+            n if n == BODY_EVERY / 2 => with_body(path, fields, true),
+            _ => format!(
+                "GET {path} HTTP/1.1\r\n{fields}User-Agent: soak\r\nAccept: text/html\r\n\r\n"
+            ),
+        };
         let t = Instant::now();
         let mut got = None;
         for _ in 0..2 {
