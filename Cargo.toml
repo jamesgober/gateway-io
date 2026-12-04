@@ -18,7 +18,7 @@ serve-net = { version = "0.10.1", default-features = false, features = ["http1",
 # The WebSocket protocol under serve-net's `ws` feature: its limits and origin policy.
 ws-net = { version = "0.9", default-features = false }
 net-io = "0.7.3"
-bouncer-io = { version = "0.12", features = ["net-io"] }
+bouncer-io = { version = "0.12.1", features = ["net-io"] }
 system-suite = { version = "0.9.5", default-features = false, features = ["kernel", "sys", "signals", "config", "log"] }
 web-net = { version = "0.13", default-features = false }
 luminess = { version = "0.10.3", features = ["web-net"] }

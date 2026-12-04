@@ -201,9 +201,9 @@ dependencies = [
 
 [[package]]
 name = "bouncer-io"
-version = "0.12.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f2ce717275859c3ebcd25aad54806428c3514afb23f50e97af15e43671ff148"
+checksum = "6ab2bf61247555f8905c6cab2968233ad9528274f521c46fa3d22ba6a787056f"
 dependencies = [
  "better-bucket",
  "clock-lib",
@@ -826,7 +826,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
