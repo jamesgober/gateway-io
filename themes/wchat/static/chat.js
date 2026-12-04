@@ -482,6 +482,12 @@
     };
     button('React', () => picker(li, acts));
     if (!li.inPanel && threadsHere()) button('Reply', () => openThread(Number(li.dataset.thread || li.dataset.number)));
+    if (!li.inPanel && threadsHere()) {
+      const n = Number(li.dataset.number);
+      const on = !keptForLater.has(view + '.' + n);
+      button(on ? 'Save' : 'Saved', () => saveIt(view, n, on));
+      button('Link', () => copyLink(n));
+    }
     // A message with a file is deleted, never edited: an edit would drop it.
     if (mine && !(li.body || []).some((s) => s.file)) button('Edit', () => startEdit(li));
     if (!mine) button('Report', () => openReport(
@@ -1712,6 +1718,13 @@
   // Opened from an invite link (?join=<room>.<token>): read once, then
   // taken off the address so it stays out of the history.
   let joinLink = null;
+  let openLink = null; // ?m=<conversation>.<number>
+  {
+    const l = new URLSearchParams(location.search).get('m');
+    const k = l && /^([0-9a-f]{32})\.([0-9]{1,15})$/.exec(l);
+    if (l) history.replaceState(null, '', location.pathname + location.hash);
+    if (k) openLink = { conversation: k[1], number: Number(k[2]) };
+  }
   {
     const j = new URLSearchParams(location.search).get('join');
     const m = j && /^([0-9a-f]{32})\.([0-9a-f]{32})$/.exec(j);
@@ -1842,16 +1855,28 @@
   const findList = $('find-list');
   const findNote = $('find-note');
   let flash = null; // { id, number } to point at once its page is on screen
-  function openFinder() {
+  // The panel searches, or lists what you saved.
+  let listingSaved = false;
+  function openFinder(mine) {
     drawer(false);
     closeDirectory();
     closeRoomPanel();
+    listingSaved = mine;
+    $('find-title').textContent = mine ? 'Saved messages' : 'Search messages';
+    $('find-hint').textContent = mine
+      ? 'What you saved, the latest first. Only you see this list.'
+      : 'Your private messages and the rooms you can read, newest first.';
+    $('find-form').hidden = mine;
+    findList.textContent = '';
+    findNote.textContent = mine ? 'Loading…' : '';
     finder.hidden = false;
+    if (mine) { send({ op: 'saves' }); return; }
     findQ.focus();
     findQ.select();
   }
   function closeFinder() { finder.hidden = true; }
-  $('find').addEventListener('click', openFinder);
+  $('find').addEventListener('click', () => openFinder(false));
+  $('saved-open').addEventListener('click', () => openFinder(true));
   $('find-close').addEventListener('click', closeFinder);
   $('find-form').addEventListener('submit', (e) => {
     e.preventDefault();
@@ -1862,12 +1887,18 @@
     send({ op: 'search', q });
   });
   function drawFound(f) {
-    if (f.q !== findQ.value.trim()) return;
+    if (listingSaved || f.q !== findQ.value.trim()) return;
     findList.textContent = '';
     const items = f.items || [];
     want(items.map((x) => x.message.author));
     const needle = f.q.toLowerCase();
-    for (const x of items) {
+    for (const x of items) findList.appendChild(foundItem(x, needle));
+    findNote.textContent = !items.length ? 'Nothing found.'
+      : (f.complete ? '' : 'These are the newest matches; older messages were not all searched.');
+  }
+  // One message in the panel, with where it is; a click opens it there.
+  function foundItem(x, needle) {
+    {
       const m = x.message;
       const li = document.createElement('li');
       const b = document.createElement('button');
@@ -1887,7 +1918,7 @@
       const said = document.createElement('span');
       said.className = 'said';
       const t = (m.body || []).map((sp) => sp.text).join('');
-      const at = t.toLowerCase().indexOf(needle);
+      const at = needle ? t.toLowerCase().indexOf(needle) : -1;
       if (at >= 0) {
         const from = Math.max(0, at - 60);
         said.append((from > 0 ? '…' : '') + t.slice(from, at));
@@ -1900,10 +1931,48 @@
       b.append(where, who, said);
       b.addEventListener('click', () => go(x));
       li.appendChild(b);
+      return li;
+    }
+  }
+  // Saved messages: which are, and the list when the panel shows it.
+  const keptForLater = new Set(); // saved: '<conversation>.<number>'
+  function drawSaved(f) {
+    keptForLater.clear();
+    const items = f.items || [];
+    for (const x of items) keptForLater.add(x.conversation + '.' + x.message.number);
+    for (const li of shown.values()) actions(li);
+    if (finder.hidden || !listingSaved) return;
+    findList.textContent = '';
+    want(items.map((x) => x.message.author));
+    for (const x of items) {
+      const li = foundItem(x, '');
+      const off = document.createElement('button');
+      off.type = 'button';
+      off.className = 'unsave';
+      off.textContent = 'Remove';
+      off.setAttribute('aria-label', 'Remove from saved messages');
+      off.addEventListener('click', () => saveIt(x.conversation, x.message.number, false));
+      li.appendChild(off);
       findList.appendChild(li);
     }
-    findNote.textContent = !items.length ? 'Nothing found.'
-      : (f.complete ? '' : 'These are the newest matches; older messages were not all searched.');
+    findNote.textContent = items.length ? '' : 'Nothing saved yet. Save a message from its buttons to find it here.';
+  }
+  function saveIt(conversation, number, on) {
+    counter += 1;
+    send({ op: 'save', conversation, number, on, nonce: 'sv' + counter });
+  }
+  function wasSaved(f) {
+    const k = f.conversation + '.' + f.number;
+    if (f.on) keptForLater.add(k); else keptForLater.delete(k);
+    if (f.conversation === view) { const li = shown.get(f.number); if (li) actions(li); }
+    if (!finder.hidden && listingSaved) send({ op: 'saves' });
+  }
+  // A link that opens one message: /chat?m=<conversation>.<number>.
+  function copyLink(number) {
+    const url = location.origin + location.pathname + '?m=' + view + '.' + number;
+    const done = () => { say('Link copied', 'ok'); setTimeout(() => { if (room) say('Live', 'ok'); }, 2500); };
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(url).then(done, () => window.prompt('Link to this message', url));
+    else window.prompt('Link to this message', url);
   }
   // Opens where a match is, and points at it once it's on the page.
   function go(x) {
@@ -2685,6 +2754,11 @@
             send({ op: 'join_link', room: joinLink.room, token: joinLink.token, nonce: 'j1' });
             joinLink = null;
           }
+          if (openLink) {
+            send({ op: 'locate', conversation: openLink.conversation, number: openLink.number, nonce: 'l1' });
+            openLink = null;
+          }
+          send({ op: 'saves' });
           if (!view || (!rooms.has(view) && !dms.has(view))) view = room;
           heading();
           if (!text.value) takeDraft(view);
@@ -2823,6 +2897,15 @@
       case 'found':
         drawFound(f);
         break;
+      case 'saves':
+        drawSaved(f);
+        break;
+      case 'save':
+        wasSaved(f);
+        break;
+      case 'located':
+        go(f);
+        break;
       case 'pinned':
         pinned(f);
         break;
@@ -2956,6 +3039,11 @@
       case 'error':
         if (f.nonce === 'j1') {
           say(f.message || 'That invite link does not work', 'wait');
+          setTimeout(() => { if (room) say('Live', 'ok'); }, 6000);
+          break;
+        }
+        if (f.nonce === 'l1' || (f.nonce && /^sv\d+$/.test(f.nonce))) {
+          say(f.nonce === 'l1' ? 'That message is gone, or not yours to read' : (f.message || 'Not saved'), 'wait');
           setTimeout(() => { if (room) say('Live', 'ok'); }, 6000);
           break;
         }

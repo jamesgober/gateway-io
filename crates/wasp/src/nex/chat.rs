@@ -47,6 +47,9 @@ const MUTE_KIND: &str = "chat_mute";
 const BLOCK_KIND: &str = "chat_block";
 /// Someone an account muted (`/h/<who>/<whom>`).
 const HUSH_KIND: &str = "chat_hush";
+/// A message an account saved for later
+/// (`/a/<account>/s/<conversation>/<number>`).
+const SAVE_KIND: &str = "chat_save";
 const USAGE_KIND: &str = "chat_usage";
 const GROUP_KIND: &str = "chat_group";
 const INVITE_KIND: &str = "chat_invite";
@@ -848,6 +851,63 @@ impl ChatStore for NexChat {
         self.pairs_of(HUSH_KIND, "h", who)
     }
 
+    fn set_saved(
+        &self,
+        account: u128,
+        id: &ConvId,
+        number: u64,
+        at_ms: u64,
+        on: bool,
+    ) -> Result<(), StoreError> {
+        let path = format!("/a/{}/s/{id}/{number:020}", hex(account));
+        if !on {
+            return self.remove(&path);
+        }
+        // Saved again: it keeps the time it was first saved.
+        if self.entry(&path)?.is_some() {
+            return Ok(());
+        }
+        self.upsert(
+            SAVE_KIND,
+            &path,
+            Some(account),
+            &[("at", at_ms.to_string())],
+        )
+    }
+
+    fn saved_of(&self, account: u128) -> Result<Vec<(ConvId, u64, u64)>, StoreError> {
+        let content = self.content();
+        let page = content
+            .list(
+                &nex_db::Listing::latest(SAVE_KIND)
+                    .site(self.site.as_ref())
+                    .by_author(account_id(account))
+                    .limit(1000),
+            )
+            .map_err(nex)?;
+        let prefix = format!("/a/{}/s/", hex(account));
+        let mut out = Vec::new();
+        for item in page.items() {
+            let Some(path) = item
+                .route()
+                .filter(|(site, _)| *site == &*self.site)
+                .map(|(_, p)| p.to_owned())
+            else {
+                continue;
+            };
+            let Some((id, number)) = path.strip_prefix(&prefix).and_then(|rest| {
+                let (id, n) = rest.split_once('/')?;
+                Some((id.parse::<ConvId>().ok()?, n.parse::<u64>().ok()?))
+            }) else {
+                continue;
+            };
+            if let Some((_, e)) = self.entry(&path)? {
+                out.push((id, number, Self::number(&e, "at")));
+            }
+        }
+        Ok(out)
+    }
+
     fn usage(&self, account: u128) -> Result<Usage, StoreError> {
         Ok(self
             .entry(&format!("/q/{}", hex(account)))?
@@ -1577,6 +1637,27 @@ mod tests {
         assert!(chat.edits(&id, 4).expect("gone").is_empty());
         chat.delete_messages(&id, 1, 3).expect("delete");
         assert!(chat.edits(&id, 3).expect("gone").is_empty());
+    }
+
+    #[test]
+    fn saved_messages_keep_their_first_time_and_stay_per_account() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        let a = ConvId([1; 16]);
+        let b = ConvId([2; 16]);
+        chat.set_saved(1, &a, 7, 100, true).expect("save");
+        chat.set_saved(1, &a, 7, 900, true)
+            .expect("again keeps the first time");
+        chat.set_saved(1, &b, 12, 200, true).expect("save");
+        chat.set_saved(2, &a, 7, 300, true).expect("someone else's");
+        let mut mine = chat.saved_of(1).expect("list");
+        mine.sort();
+        assert_eq!(mine, vec![(a, 7, 100), (b, 12, 200)]);
+        assert_eq!(chat.saved_of(2).expect("list"), vec![(a, 7, 300)]);
+        chat.set_saved(1, &a, 7, 0, false).expect("off");
+        chat.set_saved(1, &a, 8, 0, false).expect("never saved");
+        assert_eq!(chat.saved_of(1).expect("list"), vec![(b, 12, 200)]);
+        assert!(chat.saved_of(3).expect("list").is_empty());
     }
 
     #[test]

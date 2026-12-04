@@ -125,6 +125,19 @@ pub trait ChatStore: Send + Sync + 'static {
     fn set_hushed(&self, who: u128, whom: u128, on: bool) -> Result<(), StoreError>;
     /// Everyone `who` muted (at most 10,000).
     fn hushed_of(&self, who: u128) -> Result<Vec<u128>, StoreError>;
+    /// `account` saves message `number` of conversation `id` for later,
+    /// at `at_ms`, or takes it off its saved list.
+    fn set_saved(
+        &self,
+        account: u128,
+        id: &ConvId,
+        number: u64,
+        at_ms: u64,
+        on: bool,
+    ) -> Result<(), StoreError>;
+    /// What `account` saved: each conversation, message number, and when
+    /// it was saved, in no set order (at most 1,000).
+    fn saved_of(&self, account: u128) -> Result<Vec<(ConvId, u64, u64)>, StoreError>;
     /// What `account` has used of its quotas.
     fn usage(&self, account: u128) -> Result<Usage, StoreError>;
     /// Keeps what `account` has used.
@@ -309,6 +322,7 @@ struct Inner {
     muted: BTreeSet<(ConvId, u128)>,
     blocked: BTreeSet<(u128, u128)>,
     hushed: BTreeSet<(u128, u128)>,
+    saved: BTreeMap<(u128, ConvId, u64), u64>,
     usage: HashMap<u128, Usage>,
     groups: HashMap<ConvId, Group>,
     invites: BTreeSet<(u128, ConvId)>,
@@ -512,6 +526,34 @@ impl ChatStore for MemoryChat {
                 .range((who, 0)..=(who, u128::MAX))
                 .map(|(_, b)| *b)
                 .take(10_000)
+                .collect()
+        }))
+    }
+
+    fn set_saved(
+        &self,
+        account: u128,
+        id: &ConvId,
+        number: u64,
+        at_ms: u64,
+        on: bool,
+    ) -> Result<(), StoreError> {
+        self.with(|i| {
+            if on {
+                i.saved.insert((account, *id, number), at_ms);
+            } else {
+                i.saved.remove(&(account, *id, number));
+            }
+        });
+        Ok(())
+    }
+
+    fn saved_of(&self, account: u128) -> Result<Vec<(ConvId, u64, u64)>, StoreError> {
+        Ok(self.with(|i| {
+            i.saved
+                .range((account, ConvId([0; 16]), 0)..=(account, ConvId([0xff; 16]), u64::MAX))
+                .map(|((_, id, n), at)| (*id, *n, *at))
+                .take(1000)
                 .collect()
         }))
     }
