@@ -1783,13 +1783,18 @@ mod unix {
             fs::rename(&previous, &folder).map_err(|e| e.to_string())
         })?;
         // The site's pages from the app: which followed it, which were kept.
-        let seeded = host::data_of(&s.dir)
-            .join("apps")
-            .join(format!("{profile}.seed-report"));
-        if fs::metadata(&seeded)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t >= restarted)
-        {
+        // The site writes this in its own data folder, which a site under
+        // an application server finds as its user does (path-lib's rules).
+        let report = format!("{profile}.seed-report");
+        let seeded = data_folders(&s.dir)
+            .into_iter()
+            .map(|d| d.join("apps").join(&report))
+            .find(|p| {
+                fs::metadata(p)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t >= restarted)
+            });
+        if let Some(seeded) = seeded {
             for line in fs::read_to_string(&seeded).unwrap_or_default().lines() {
                 match line.split_once(' ') {
                     Some(("updated", slug)) => {
@@ -1810,6 +1815,31 @@ mod unix {
             b.manifest.version,
             names.join(", ")
         ))
+    }
+
+    /// Where a site of this install may keep its data: `WASP_DATA_DIR`, the
+    /// user's data folder (`$XDG_DATA_HOME/wasp`, `~/.local/share/wasp`),
+    /// then the install's own.
+    fn data_folders(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let set = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        if let Some(d) = set("WASP_DATA_DIR") {
+            out.push(d);
+        }
+        match set("XDG_DATA_HOME") {
+            Some(x) => out.push(x.join("wasp")),
+            None => {
+                if let Some(home) = set("HOME") {
+                    out.push(home.join(".local/share/wasp"));
+                }
+            }
+        }
+        out.push(host::data_of(dir));
+        out
     }
 
     /// Puts a profile written by hand under an app: its tables become the
