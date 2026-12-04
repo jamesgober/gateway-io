@@ -72,7 +72,13 @@ pub struct Made {
     /// The backup that could not be added to and was put aside, when one
     /// was.
     pub set_aside: Option<PathBuf>,
+    /// How long nex-db's backup took, in milliseconds: writes wait that
+    /// long (reads go on). A base takes longer than an append.
+    pub held_ms: u64,
 }
+
+/// A backup that holds writes longer than this is a warning.
+const HELD_WARN_MS: u64 = 1000;
 
 /// Makes one backup of `db` into `to`, with the master secret at `secret`
 /// copied beside it. A backup the database can no longer add to (its log
@@ -86,6 +92,7 @@ pub fn make(db: &NexDb, to: &Path, secret: Option<&Path>) -> Result<Made, String
     private(to);
     let into = to.join("nex");
     let mut set_aside = None;
+    let began = std::time::Instant::now();
     let incremental = match db.backup(&into) {
         Ok(incremental) => incremental,
         Err(e) if e.kind() == crate::content::StoreErrorKind::Invalid && into.exists() => {
@@ -101,6 +108,7 @@ pub fn make(db: &NexDb, to: &Path, secret: Option<&Path>) -> Result<Made, String
         }
         Err(e) => return Err(e.to_string()),
     };
+    let held_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let secret = match secret.filter(|s| s.exists()) {
         Some(s) => {
             crate::secret::copy(s, &to.join("gate.key"))?;
@@ -112,6 +120,7 @@ pub fn make(db: &NexDb, to: &Path, secret: Option<&Path>) -> Result<Made, String
         incremental,
         secret,
         set_aside,
+        held_ms,
     })
 }
 
@@ -348,8 +357,19 @@ impl Backups {
                     when = when,
                     path = shown.as_str(),
                     incremental = made.incremental,
-                    master_key_copied = made.secret
+                    master_key_copied = made.secret,
+                    ms = made.held_ms
                 );
+                if made.held_ms > HELD_WARN_MS {
+                    log::warn!(
+                        log,
+                        "backup held writes",
+                        when = when,
+                        path = shown.as_str(),
+                        incremental = made.incremental,
+                        ms = made.held_ms
+                    );
+                }
             }
             Err(reason) => {
                 log::warn!(

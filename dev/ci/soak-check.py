@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Reads a soak's output folder (samples.csv, driver.log, wasp.log), writes
 summary.md, and exits non-zero on growth, an error line, a driver failure or
-an unclean stop.
+an unclean stop, or a backup that slows requests.
 
 Growth is judged after a warm-up: the median of the samples in minutes 10
 to 30 against the median of the last 30 minutes. A process's own memory
 (RssAnon) may grow by at most 10% and 8 MiB together; open files and
 threads by at most 8. Mapped file pages (RssFile), shared memory and the
 total are shown but not judged.
+
+Backups made while the driver ran are matched to the driver's 30 s
+windows (driver-start.txt and the "backup made" log lines, which say how
+long writes waited): a backup's worst window p99 may be at most three
+times the other windows' 95th percentile, and never fails under 20 ms.
 
     soak-check.py <output folder> <driver exit code> <stop exit code>
 """
@@ -20,6 +25,71 @@ from pathlib import Path
 
 def median(rows, key):
     return statistics.median(int(r[key]) for r in rows) if rows else 0
+
+
+# A backup's windows may be no worse than this many times the 95th
+# percentile of the other windows' p99, and never fail under this.
+BACKUP_TIMES = 3
+BACKUP_FLOOR_US = 20_000
+
+
+def backups_under_load(out, driver, log):
+    """The lines for the backups made while the driver ran, and a problem
+    when a backup's windows stand out from the rest."""
+    start = out / "driver-start.txt"
+    if not start.exists():
+        return [], None
+    t0 = int(start.read_text().split()[0])
+    # Each driver window covers the 30 s before the second it is named by.
+    windows = [
+        (int(s), int(p99), int(mx))
+        for s, p99, mx in re.findall(r"^\s*(\d+) s: \d+ answered.*p99 (\d+) us max (\d+) us", driver, re.M)
+    ]
+    if not windows:
+        return [], None
+    end = windows[-1][0]
+    made = []
+    for l in log:
+        if '"message":"backup made"' not in l:
+            continue
+        ts = re.search(r'"timestamp":(\d+)', l)
+        ms = re.search(r'"ms":(\d+)', l)
+        if not ts or not ms:
+            continue
+        done = (int(ts.group(1)) - t0) / 1e9
+        began = done - int(ms.group(1)) / 1000
+        if 0 <= began <= end:
+            made.append((began, done, int(ms.group(1)), '"incremental":true' in l))
+    if not made:
+        return ["", "No backup was made while the driver ran."], None
+    near = set()
+    for began, done, _, _ in made:
+        for s, _, _ in windows:
+            if s > began and s - 30 <= done + 30:
+                near.add(s)
+    rest = sorted(p for s, p, _ in windows if s not in near)
+    if not rest:
+        return [], None
+    p95 = rest[min(len(rest) - 1, int(len(rest) * 0.95))]
+    limit = max(BACKUP_FLOOR_US, BACKUP_TIMES * p95)
+    lines = [
+        "",
+        f"Backups under load: the windows during each against the other windows "
+        f"(p99 95th percentile {p95} us; a backup's may reach {limit} us):",
+        "",
+        "| began (s) | kind | writes waited | worst window p99 | worst max |",
+        "|---|---|---|---|---|",
+    ]
+    problem = None
+    for began, done, ms, incremental in made:
+        mine = [(p, mx) for s, p, mx in windows if s > began and s - 30 <= done + 30]
+        worst = max((p for p, _ in mine), default=0)
+        worst_max = max((mx for _, mx in mine), default=0)
+        kind = "append" if incremental else "base"
+        lines.append(f"| {began:.0f} | {kind} | {ms} ms | {worst} us | {worst_max} us |")
+        if worst > limit and problem is None:
+            problem = f"the backup at {began:.0f} s slowed requests: window p99 {worst} us over {limit} us"
+    return lines, problem
 
 
 def main():
@@ -121,6 +191,19 @@ def main():
         problems.append(f"wasp's stop exited with {stop_code}")
 
     log = (out / "wasp.log").read_text(errors="replace").splitlines()
+    backup_lines, backup_problem = backups_under_load(out, driver, log)
+    lines += backup_lines
+    if backup_problem:
+        problems.append(backup_problem)
+    rows_cpu = [r for r in rows if r.get("cpu_steal_pct") not in (None, "")]
+    if rows_cpu:
+        steal = [int(r["cpu_steal_pct"]) for r in rows_cpu]
+        busy = [int(r["cpu_busy_pct"]) for r in rows_cpu]
+        lines += [
+            "",
+            f"The runner: CPU busy median {statistics.median(busy)}%, worst {max(busy)}%;"
+            f" steal median {statistics.median(steal)}%, worst {max(steal)}%.",
+        ]
     errors = [l for l in log if '"level":"error"' in l]
     warns = [l for l in log if '"level":"warn"' in l]
     lines += ["", f"Log: {len(errors)} error lines, {len(warns)} warnings."]

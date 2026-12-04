@@ -18,7 +18,7 @@ wasp then backs up:
 - every `every` while it runs;
 - once more when it stops cleanly (SIGTERM, or the start shim letting go).
 
-The first backup writes a full copy, called a base. Writes wait while it's written and reads go on, which takes a fraction of a second for a small site. Every later backup only appends what changed since. Each one goes to the log as `backup made`, and a failure goes to the log as `backup failed` with the reason.
+The first backup writes a full copy, called a base. Writes wait while it's written and reads go on, which takes a fraction of a second for a small site. Every later backup only appends what changed since. Each one goes to the log as `backup made`, with `ms`, how long writes waited. One that held writes for more than a second is also a warning, `backup held writes`, and a failure goes to the log as `backup failed` with the reason. If the database's log moved past the last backup (a lot was written since), the next one starts a new base and says `backup begun again`. A shorter `backup.every` keeps a busy site on quick appends.
 
 The folder looks like this:
 

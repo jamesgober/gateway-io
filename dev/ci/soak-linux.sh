@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A long soak of the static bundle with the first site's settings (nex-db
-# accounts and content, the messenger on, backups every hour), run as on the
+# accounts and content, the messenger on, backups every 15 minutes), run as on the
 # host: the start shim on PORT, wasp behind it on its Unix socket. The soak
 # driver sends guest traffic from many visitors and keeps members signed in
 # and chatting, and two slow readers ask for a large file and wait before
@@ -16,6 +16,12 @@
 # mappings of both processes are kept at minute 15 and at the end
 # (maps-*.txt). What the database holds in memory, by structure, comes
 # from wasp's admin socket every minute (db-memory.csv).
+#
+# Backups run every 15 minutes under the load, and wasp logs at info so
+# each "backup made" line (with how long writes waited) is there:
+# soak-check.py compares the driver's windows during a backup with the
+# rest. The samples also hold the runner's CPU busy and steal share and its
+# load, to tell a noisy runner from a slow site.
 #
 # Usage: dev/ci/soak-linux.sh <bundle folder> <soak driver binary> <seconds> <output folder>
 set -euo pipefail
@@ -37,7 +43,8 @@ tar -xzf "$BUNDLE"/*.tar.gz
 mv wasp-*-x86_64-linux-musl wasp
 cd "$APP"
 cp wasp.conf.example wasp.conf
-sed -i "s|^hosts = .*|hosts = [\"$HOST\"]|; s|^admin = .*|admin = \"admin@$HOST\"|" wasp.conf
+sed -i "s|^hosts = .*|hosts = [\"$HOST\"]|; s|^admin = .*|admin = \"admin@$HOST\"|; s|^level = \"warn\"|level = \"info\"|" wasp.conf
+grep -q '^level = "info"' wasp.conf || { echo "the example's log level line moved" >&2; exit 1; }
 cat >>wasp.conf <<EOF
 
 [chat]
@@ -45,7 +52,7 @@ enabled = true
 
 [backup]
 path = "$WORK/backups"
-every = "1h"
+every = "15m"
 EOF
 chmod 600 wasp.conf
 for i in 1 2 3 4; do echo "soak-$i@$HOST $(secret)"; done >members.txt
@@ -116,13 +123,34 @@ maps() {
             sort -rn | head -25 || true
     } >"$file"
 }
+# The runner's CPU since the last call into CPU_SHARE, as "busy,steal" in
+# percent of all CPU time (/proc/stat: user nice system idle iowait irq
+# softirq steal). Called in the sampler itself, not in $( ), so CPU_LAST
+# keeps.
+CPU_LAST=
+CPU_SHARE="0,0"
+cpu() {
+    local now total idle steal
+    now="$(awk '/^cpu / {print $2+$3+$4+$5+$6+$7+$8+$9, $5+$6, $9; exit}' /proc/stat)"
+    if [ -n "$CPU_LAST" ]; then
+        # shellcheck disable=SC2086
+        set -- $now $CPU_LAST
+        total=$(($1 - $4))
+        idle=$(($2 - $5))
+        steal=$(($3 - $6))
+        [ "$total" -gt 0 ] || total=1
+        CPU_SHARE="$((100 * (total - idle) / total)),$((100 * steal / total))"
+    fi
+    CPU_LAST="$now"
+}
 sample() {
     local t0 now taken=
     t0="$(date +%s)"
-    echo "seconds,wasp_rss_kb,wasp_anon_kb,wasp_file_kb,wasp_shmem_kb,wasp_fds,wasp_threads,shim_rss_kb,shim_anon_kb,shim_file_kb,shim_shmem_kb,shim_fds,data_kb" >"$OUT/samples.csv"
+    echo "seconds,wasp_rss_kb,wasp_anon_kb,wasp_file_kb,wasp_shmem_kb,wasp_fds,wasp_threads,shim_rss_kb,shim_anon_kb,shim_file_kb,shim_shmem_kb,shim_fds,data_kb,cpu_busy_pct,cpu_steal_pct,load1" >"$OUT/samples.csv"
     while kill -0 "$WASP_PID" 2>/dev/null; do
         now="$(date +%s)"
-        printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+        cpu
+        printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
             "$((now - t0))" \
             "$(field "$WASP_PID" VmRSS)" \
             "$(field "$WASP_PID" RssAnon)" \
@@ -135,7 +163,9 @@ sample() {
             "$(field "$PID" RssFile)" \
             "$(field "$PID" RssShmem)" \
             "$(ls "/proc/$PID/fd" 2>/dev/null | wc -l)" \
-            "$(du -sk "$APP/data" 2>/dev/null | cut -f1)" >>"$OUT/samples.csv"
+            "$(du -sk "$APP/data" 2>/dev/null | cut -f1)" \
+            "$CPU_SHARE" \
+            "$(cut -d' ' -f1 /proc/loadavg)" >>"$OUT/samples.csv"
         python3 "$here/db-memory.py" "$APP/run/admin.sock" "$((now - t0))" "$OUT/db-memory.csv" || true
         if [ -z "$taken" ] && [ "$((now - t0))" -ge 900 ]; then
             maps "$WASP_PID" "$OUT/maps-wasp-15min.txt"
@@ -149,6 +179,8 @@ sample &
 SAMPLER=$!
 
 driver_code=0
+# When the driver began (ns since 1970): its windows count from here.
+date +%s%N >"$OUT/driver-start.txt"
 SOAK_HOST="$HOST" SOAK_FORWARDED=1 SOAK_MEMBERS="$APP/members.txt" \
     SOAK_SLOW_PATH=/theme/soak-large.txt SOAK_SLOW_SOCKET="$APP/run/wasp.sock" \
     "$DRIVER" 127.0.0.1:3000 8 50 "$SECONDS_TO_RUN" >"$OUT/driver.log" 2>&1 || driver_code=$?
