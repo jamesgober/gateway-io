@@ -6,8 +6,13 @@ which would come back as a 404). Once with Content-Length, once chunked.
 
     get-body.py <host:port> <Host field> [--tls] [--forwarded]
 
+SITE_SOURCE, as for site.py, is the loopback address to connect from: one
+that is not the trusted front end's, since a request whose only hops are
+trusted has no client and is refused.
+
 Exits non-zero, saying why, when anything is off.
 """
+import os
 import re
 import socket
 import ssl
@@ -19,7 +24,8 @@ WAIT = 5.0
 
 def answers(addr, use_tls, host, payload):
     name, port = addr.rsplit(":", 1)
-    s = socket.create_connection((name, int(port)), timeout=WAIT)
+    source = os.environ.get("SITE_SOURCE")
+    s = socket.create_connection((name, int(port)), timeout=WAIT, source_address=(source, 0) if source else None)
     if use_tls:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
