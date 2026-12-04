@@ -3,7 +3,8 @@
 # accounts and content, the messenger on, backups every hour), run as on the
 # host: the start shim on PORT, wasp behind it on its Unix socket. The soak
 # driver sends guest traffic from many visitors and keeps members signed in
-# and chatting. Every minute it records wasp's and the shim's memory, open
+# and chatting, and two slow readers ask for a large file and wait before
+# reading it. Every minute it records wasp's and the shim's memory, open
 # files and threads; at the end soak-check.py fails the run on growth, an
 # error line, or a request that went wrong.
 #
@@ -48,8 +49,20 @@ every = "1h"
 EOF
 chmod 600 wasp.conf
 for i in 1 2 3 4; do echo "soak-$i@$HOST $(secret)"; done >members.txt
+# A file for the slow readers, 250,000 bytes: more than the socket buffers
+# hold, so part of a reply is still queued in wasp while they wait, but
+# less than the buffers plus wasp's output queue (256 KiB), so all of it is
+# handed over at once. A reply that size is the one a server's idle timer
+# can cut short while the reader waits.
+head -c 187500 /dev/urandom | base64 -w0 >themes/default/static/soak-large.txt
+LARGE_BYTES="$(wc -c <themes/default/static/soak-large.txt)"
 
 PID=
+# SOAK_MALLOC_ARENA_MAX, when set, caps glibc's malloc arenas in wasp (the
+# shim passes its environment on), to tell allocator retention apart.
+if [ -n "${SOAK_MALLOC_ARENA_MAX:-}" ]; then
+    export MALLOC_ARENA_MAX="$SOAK_MALLOC_ARENA_MAX"
+fi
 start() {
     # NODE_OPTIONS as `wasp install` registers it on cPanel.
     (cd "$APP" && exec env PORT=3000 NODE_OPTIONS="--max-old-space-size=64 --max-semi-space-size=8" SOAK_SHIM_MEMORY="$OUT/shim-memory.csv" "$@" \
@@ -82,6 +95,8 @@ stop
 start
 WASP_PID="$(pgrep -P "$PID" -x wasp)"
 echo "shim $PID, wasp $WASP_PID"
+got="$(curl -s -o /dev/null -w '%{http_code} %{size_download}' -H "Host: $HOST" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" http://127.0.0.1:3000/theme/soak-large.txt)"
+[ "$got" = "200 $LARGE_BYTES" ] || { echo "the large file is not served whole: $got, $LARGE_BYTES bytes on disk" >&2; exit 1; }
 
 # A field of /proc/<pid>/status in KiB (or a count), 0 when it is gone.
 field() {
@@ -135,6 +150,7 @@ SAMPLER=$!
 
 driver_code=0
 SOAK_HOST="$HOST" SOAK_FORWARDED=1 SOAK_MEMBERS="$APP/members.txt" \
+    SOAK_SLOW_PATH=/theme/soak-large.txt SOAK_SLOW_SOCKET="$APP/run/wasp.sock" \
     "$DRIVER" 127.0.0.1:3000 8 50 "$SECONDS_TO_RUN" >"$OUT/driver.log" 2>&1 || driver_code=$?
 echo "driver exited with $driver_code"
 maps "$WASP_PID" "$OUT/maps-wasp-end.txt"

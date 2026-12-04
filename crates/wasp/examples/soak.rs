@@ -26,6 +26,16 @@
 //! (`localhost`), and `SOAK_FORWARDED=1` adds `X-Forwarded-For` (64 visitors
 //! a connection, each with its own address) and `X-Forwarded-Proto: https`,
 //! as a proxy would.
+//!
+//! Slow readers: with `SOAK_SLOW_PATH` naming a large file (more than the
+//! socket buffers hold, but sent in one piece: web-net sends a file up to
+//! 1 MiB whole), `SOAK_SLOW_CLIENTS` connections (2) each
+//! ask for it, wait two seconds before reading, read it to the end, and ask
+//! again on the same connection. A reply cut short or a connection reset
+//! counts as a failure: a server must wait for a slow reader, within its
+//! limits, not give up while the reply is still queued. `SOAK_SLOW_SOCKET`
+//! sends them straight to wasp's Unix socket: a front end on loopback would
+//! take the whole reply into its own buffers, and wasp would never wait.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -58,6 +68,9 @@ struct Window {
     unexpected: u64,
     failed: u64,
     members: Members,
+    /// Large replies read slowly to the end, and those cut short.
+    slow_read: u64,
+    slow_failed: u64,
 }
 
 /// What the members did in a window.
@@ -115,11 +128,16 @@ impl Front {
 /// goes past the door's budget of 20 requests a second.
 const VISITORS: usize = 64;
 
-fn read_reply(s: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(u16, bool)> {
+fn read_reply(s: &mut impl Read, buf: &mut Vec<u8>) -> Option<(u16, bool)> {
     buf.clear();
     let mut chunk = [0u8; 16 * 1024];
+    // Once the head is in: the status, whether the server closes, and the
+    // length of head and body together.
+    let mut known: Option<(u16, bool, usize)> = None;
     loop {
-        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        if known.is_none()
+            && let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
             let head = std::str::from_utf8(&buf[..end]).ok()?;
             let status: u16 = head.get(9..12)?.parse().ok()?;
             let mut len = 0usize;
@@ -134,9 +152,12 @@ fn read_reply(s: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(u16, bool)> {
                     close = v.trim().eq_ignore_ascii_case("close");
                 }
             }
-            if buf.len() >= end + 4 + len {
-                return Some((status, close));
-            }
+            known = Some((status, close, end + 4 + len));
+        }
+        if let Some((status, close, total)) = known
+            && buf.len() >= total
+        {
+            return Some((status, close));
         }
         let n = s.read(&mut chunk).ok()?;
         if n == 0 {
@@ -221,6 +242,69 @@ fn client(
             std::thread::sleep(next - now);
         } else {
             next = now;
+        }
+    }
+}
+
+/// A connection a slow reader reads from.
+trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
+
+/// A slow reader's connection: straight to wasp's own socket when
+/// `SOAK_SLOW_SOCKET` names it (so no front end's buffers soak up the
+/// reply while the reader waits), else to `addr`.
+fn open_slow(addr: &str) -> Option<Box<dyn Stream>> {
+    #[cfg(unix)]
+    if let Ok(path) = std::env::var("SOAK_SLOW_SOCKET") {
+        let s = std::os::unix::net::UnixStream::connect(path).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+        return Some(Box::new(s));
+    }
+    connect(addr).map(|s| Box::new(s) as Box<dyn Stream>)
+}
+
+/// How long a slow reader waits before it reads a reply.
+const SLOW_PAUSE: Duration = Duration::from_secs(2);
+
+/// A slow reader: asks for `path` (a large file), waits [`SLOW_PAUSE`]
+/// before reading, reads it to the end, and asks again on the same
+/// connection. A reply cut short, a reset, or a status other than 200
+/// counts as a failure, and the next request opens a new connection.
+fn slow_client(
+    addr: String,
+    path: String,
+    seed: usize,
+    front: Front,
+    stop: Arc<AtomicBool>,
+    window: Arc<Mutex<Window>>,
+) {
+    // A visitor of its own, after the guests' addresses.
+    let fields = front.fields(60_000 + seed);
+    let request =
+        format!("GET {path} HTTP/1.1\r\n{fields}User-Agent: soak-slow\r\nAccept: */*\r\n\r\n");
+    let mut s: Option<Box<dyn Stream>> = None;
+    let mut buf = Vec::with_capacity(4 << 20);
+    while !stop.load(Ordering::Relaxed) {
+        if s.is_none() {
+            s = open_slow(&addr);
+        }
+        let got = s.as_mut().and_then(|conn| {
+            conn.write_all(request.as_bytes()).ok()?;
+            std::thread::sleep(SLOW_PAUSE);
+            read_reply(conn, &mut buf)
+        });
+        let mut w = lock(&window);
+        match got {
+            Some((200, close)) if buf.len() > 128 << 10 => {
+                w.slow_read += 1;
+                if close {
+                    s = None;
+                }
+            }
+            _ => {
+                w.slow_failed += 1;
+                s = None;
+            }
         }
     }
 }
@@ -648,6 +732,12 @@ fn report(label: &str, w: &mut Window) {
         q(&w.latencies, 0.99),
         q(&w.latencies, 1.0)
     );
+    if w.slow_read > 0 || w.slow_failed > 0 {
+        println!(
+            "{label}: slow readers: {} large replies read, {} cut short",
+            w.slow_read, w.slow_failed
+        );
+    }
     let m = &mut w.members;
     if m.sent > 0 || m.errors > 0 || m.sign_ins > 0 {
         m.ack_latencies.sort();
@@ -695,6 +785,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::thread::spawn(move || client(addr, rate, c, front, stop, window))
         })
         .collect();
+    if let Ok(path) = std::env::var("SOAK_SLOW_PATH") {
+        let n: usize = std::env::var("SOAK_SLOW_CLIENTS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2);
+        for c in 0..n {
+            let (addr, path, front, stop, window) = (
+                addr.clone(),
+                path.clone(),
+                front.clone(),
+                stop.clone(),
+                window.clone(),
+            );
+            threads.push(std::thread::spawn(move || {
+                slow_client(addr, path, c, front, stop, window);
+            }));
+        }
+    }
     if let Ok(file) = std::env::var("SOAK_MEMBERS") {
         let list = read_members(&file)?;
         let renew = Duration::from_secs(
@@ -725,6 +833,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let (mut answered, mut fivexx, mut unexpected, mut failed) = (0u64, 0u64, 0u64, 0u64);
     let (mut sent, mut acked, mut member_errors) = (0u64, 0u64, 0u64);
+    let (mut slow_read, mut slow_failed) = (0u64, 0u64);
     let total_p99 = AtomicU64::new(0);
     while started.elapsed() < Duration::from_secs(seconds) {
         std::thread::sleep(
@@ -740,6 +849,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sent += w.members.sent;
         acked += w.members.acked;
         member_errors += w.members.errors;
+        slow_read += w.slow_read;
+        slow_failed += w.slow_failed;
         let p99 = w
             .latencies
             .get((w.latencies.len() * 99 / 100).min(w.latencies.len().saturating_sub(1)))
@@ -751,12 +862,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = t.join();
     }
     println!(
-        "total: {answered} answered in {} s, 5xx {fivexx}, unexpected {unexpected}, no answer {failed}, worst window p99 {} us, member messages {sent} sent {acked} answered, member errors {member_errors}",
+        "total: {answered} answered in {} s, 5xx {fivexx}, unexpected {unexpected}, no answer {failed}, worst window p99 {} us, member messages {sent} sent {acked} answered, member errors {member_errors}, slow replies {slow_read} read {slow_failed} cut short",
         started.elapsed().as_secs(),
         total_p99.load(Ordering::Relaxed)
     );
-    if unexpected > 0 || failed > 0 || member_errors > 0 {
-        return Err("unexpected statuses, unanswered requests or member errors".into());
+    if unexpected > 0 || failed > 0 || member_errors > 0 || slow_failed > 0 {
+        return Err(
+            "unexpected statuses, unanswered requests, member errors or slow replies cut short"
+                .into(),
+        );
     }
     Ok(())
 }
