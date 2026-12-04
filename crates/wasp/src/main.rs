@@ -312,6 +312,23 @@ fn main() -> ExitCode {
         };
     }
 
+    // `wasp pictures sweep [realm]`: on a running site, through its admin
+    // socket, removes the pictures no entry shows that have gone unshown for
+    // a day.
+    #[cfg(all(unix, feature = "store-nex"))]
+    if args.first().map(String::as_str) == Some("pictures") {
+        if args.get(1).map(String::as_str) != Some("sweep") || args.len() > 3 {
+            wasp::errln!("usage: wasp pictures sweep [realm]");
+            return ExitCode::from(64);
+        }
+        let request = wasp::admin_socket::pictures_sweep_request(args.get(2).map(String::as_str));
+        if let Some(done) = ask_running(&boot.foundation().config(), &request, "not swept") {
+            return done;
+        }
+        wasp::errln!("not swept: no running site answered on its admin socket");
+        return ExitCode::from(REFUSED);
+    }
+
     // `wasp account add <email> [name] [realm] [level]`, `wasp account
     // remove <email> [realm]`, `wasp account held [realm]` and `wasp account
     // approve <email> [realm]`: on a running site, through its admin socket.

@@ -19,6 +19,7 @@
 //! | `account_list` | `match`?, `realm`? | the realm's account emails, one a line (those holding `match` when given) |
 //! | `account_held` | `realm`? | the accounts waiting to be confirmed before they may post, one a line |
 //! | `account_approve` | `account`, `realm`? | lets a waiting account post, as **Approve** on the admin page does |
+//! | `pictures_sweep` | `realm`? | removes the realm's pictures no entry shows that have gone unshown for a day (`wasp pictures sweep`), and says what it did |
 //! | `open_admin` | `realm`? | a one-time token that signs the browser posting it to `/admin/open` in as the realm's boot account, for a minute (the cPanel page's **Open admin**) |
 //!
 //! The socket is net-io's: it reads who connected from the kernel at
@@ -47,6 +48,7 @@ use crate::api::Obj;
 use crate::json::{self, Value};
 use crate::nex::{Added, DEFAULT_REALM, LEVELS, MEMBER_ROLE, NexAuth};
 use crate::site_account::CookieKeys;
+use crate::site_media::PictureSweeps;
 
 /// Where the socket is when `admin.socket` is not set.
 pub const DEFAULT_PATH: &str = "run/admin.sock";
@@ -78,6 +80,8 @@ pub struct AdminSocket {
     realms: Arc<Vec<NexAuth>>,
     /// The sites' sealed cookie keys, for `open_admin`.
     keys: Option<CookieKeys>,
+    /// The realms' picture stores, for `pictures_sweep`.
+    pictures: PictureSweeps,
     stop: Arc<AtomicBool>,
     /// The thread that holds the listener: its socket file goes when the
     /// listener does, and only while it is still this one, not a newer
@@ -101,6 +105,7 @@ impl AdminSocket {
             path,
             realms: Arc::new(realms),
             keys: None,
+            pictures: PictureSweeps::default(),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
         }
@@ -114,12 +119,20 @@ impl AdminSocket {
         self
     }
 
+    /// With the realms' picture stores (filled as the sites are made), so
+    /// `pictures_sweep` can sweep them.
+    #[must_use]
+    pub fn with_pictures(mut self, pictures: PictureSweeps) -> AdminSocket {
+        self.pictures = pictures;
+        self
+    }
+
     /// What a connection sending `request` (one line of JSON) is answered,
     /// here, without the socket: whether it was done, and the message.
     #[must_use]
     pub fn answer_here(&self, request: &str) -> (bool, String) {
         match json::parse(request.trim_end()) {
-            Ok(v) => answer(&self.realms, self.keys.as_ref(), &v),
+            Ok(v) => answer_any(&self.realms, self.keys.as_ref(), &self.pictures, &v),
             Err(_) => (false, "the request is not JSON".to_owned()),
         }
     }
@@ -195,6 +208,7 @@ impl Subsystem for AdminSocket {
         };
         log::info!(log, "admin socket open", path = shown.as_str());
         let (realms, keys, stop) = (self.realms.clone(), self.keys.clone(), self.stop.clone());
+        let pictures = self.pictures.clone();
         let thread = std::thread::Builder::new()
             .name("wasp-admin-socket".into())
             .spawn(move || {
@@ -203,7 +217,7 @@ impl Subsystem for AdminSocket {
                         Ok(Some((mut conn, info))) => {
                             let may = may_ask(info.peer_credentials, owner);
                             conn.set_limits(io_limits());
-                            serve(&realms, keys.as_ref(), may, &mut conn);
+                            serve(&realms, keys.as_ref(), &pictures, may, &mut conn);
                         }
                         Ok(None) => {}
                         Err(_) => std::thread::sleep(POLL),
@@ -250,6 +264,7 @@ fn io_limits() -> Limits {
 fn serve<S: Read + Write>(
     realms: &[NexAuth],
     keys: Option<&CookieKeys>,
+    pictures: &PictureSweeps,
     may: bool,
     stream: &mut S,
 ) {
@@ -258,7 +273,7 @@ fn serve<S: Read + Write>(
     let (ok, message) = match read {
         Ok(_) if line.ends_with('\n') => match json::parse(line.trim_end()) {
             Ok(_) if !may => (false, "this account may not use this socket".to_owned()),
-            Ok(request) => answer(realms, keys, &request),
+            Ok(request) => answer_any(realms, keys, pictures, &request),
             Err(_) => (false, "the request is not JSON".to_owned()),
         },
         Ok(_) => (false, "the request is too long or has no end".to_owned()),
@@ -271,6 +286,46 @@ fn serve<S: Read + Write>(
     let _ = stream.write_all(reply.as_bytes());
     let _ = stream.write_all(b"\n");
     let _ = stream.flush();
+}
+
+/// [`answer`], with the realms' picture stores for `pictures_sweep`.
+fn answer_any(
+    realms: &[NexAuth],
+    keys: Option<&CookieKeys>,
+    pictures: &PictureSweeps,
+    request: &Value,
+) -> (bool, String) {
+    if request.get("op").and_then(Value::as_str) != Some("pictures_sweep") {
+        return answer(realms, keys, request);
+    }
+    let realm = request
+        .get("realm")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_REALM);
+    let sweep = pictures
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(r, _)| r == realm)
+        .map(|(_, s)| s.clone());
+    let Some(sweep) = sweep else {
+        return (false, format!("realm `{realm}` keeps no pictures"));
+    };
+    match sweep.sweep() {
+        Ok(swept) => {
+            if swept.removed > 0 {
+                crate::events::audit_with(
+                    realm,
+                    BY,
+                    "pictures_swept",
+                    "",
+                    &format!("{} removed", swept.removed),
+                );
+            }
+            (true, swept.words())
+        }
+        Err(why) => (false, why),
+    }
 }
 
 /// What a request asks for, done: whether it was, and what to tell the
@@ -658,6 +713,16 @@ pub fn approve_request(account: &str, realm: Option<&str>) -> String {
     }
 }
 
+/// The request that sweeps the realm's pictures no entry shows.
+#[must_use]
+pub fn pictures_sweep_request(realm: Option<&str>) -> String {
+    let o = Obj::new().str("op", "pictures_sweep");
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
 /// The request that lists the accounts waiting to be confirmed.
 #[must_use]
 pub fn held_request(realm: Option<&str>) -> String {
@@ -683,6 +748,32 @@ pub fn remove_request(account: &str, realm: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_sweep_answers_for_a_realm_that_keeps_pictures() {
+        let pictures = PictureSweeps::default();
+        let request = json::parse(&pictures_sweep_request(None)).expect("json");
+        let (ok, why) = answer_any(&[], None, &pictures, &request);
+        assert!(!ok && why.contains("keeps no pictures"), "{why}");
+        let dir = std::env::temp_dir().join(format!("wasp-admin-pictures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = crate::blob::LocalBlobs::open(&dir).expect("store");
+        let sweep = crate::site_media::PictureSweep::new(Arc::new(store));
+        let content = Arc::new(crate::content::Content::new(crate::content::Manifest::new()));
+        sweep.watch(&content);
+        pictures
+            .lock()
+            .expect("lock")
+            .push((DEFAULT_REALM.to_owned(), sweep));
+        let (ok, said) = answer_any(&[], None, &pictures, &request);
+        assert!(ok && said.starts_with("0 removed"), "{said}");
+        let other = json::parse(&pictures_sweep_request(Some("blog"))).expect("json");
+        assert!(!answer_any(&[], None, &pictures, &other).0);
+        // Every other op is answered as before.
+        let status = json::parse(&status_request()).expect("json");
+        assert!(answer_any(&[], None, &pictures, &status).0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn requests_are_json_lines_the_reader_takes() {
@@ -718,7 +809,7 @@ mod tests {
         assert!(!may_ask(None, 1000));
         // A refused caller gets an answer and nothing is done.
         let mut talk = std::io::Cursor::new(b"{\"op\":\"ping\"}\n".to_vec());
-        serve(&[], None, false, &mut talk);
+        serve(&[], None, &PictureSweeps::default(), false, &mut talk);
         let said = String::from_utf8(talk.into_inner()).expect("utf-8");
         assert!(
             said.contains("\"refused\"") && said.contains("may not use"),
@@ -829,7 +920,7 @@ mod tests {
                     // the owner's.
                     let may = may_ask(info.peer_credentials, owner);
                     assert!(may);
-                    serve(&realms, None, may, &mut conn);
+                    serve(&realms, None, &PictureSweeps::default(), may, &mut conn);
                     served += 1;
                 }
             }
