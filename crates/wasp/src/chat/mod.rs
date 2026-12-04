@@ -41,7 +41,7 @@ pub mod presence;
 mod reactions;
 pub mod reports;
 pub mod room;
-mod saved;
+pub mod saved;
 mod search;
 pub mod store;
 mod threads;
