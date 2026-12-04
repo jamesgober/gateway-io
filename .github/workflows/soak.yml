@@ -3,12 +3,21 @@ name: Soak
 # A long run of the static bundle with the first site's settings, behind the
 # start shim: memory, open files, threads and latency every minute, and a
 # failure on growth or on any error. Started by hand.
+#
+# `target` picks the C library the binary is built for: musl, the static
+# binary the bundle ships, or gnu (glibc), to tell the allocator's share of
+# any memory growth from the program's.
 on:
   workflow_dispatch:
     inputs:
       seconds:
         description: How long the traffic runs, in seconds
         default: "19200"
+      target:
+        description: The C library to build for
+        type: choice
+        options: [musl, gnu]
+        default: musl
 
 env:
   CARGO_TERM_COLOR: always
@@ -16,28 +25,33 @@ env:
 
 jobs:
   soak:
-    name: Soak (${{ inputs.seconds }} s)
+    name: Soak (${{ inputs.seconds }} s, ${{ inputs.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 355
+    env:
+      TARGET: x86_64-unknown-linux-${{ inputs.target }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl
+          targets: ${{ env.TARGET }}
       - uses: Swatinem/rust-cache@v2
       - name: Build the bundle (as CI does)
         run: |
-          GIT_COMMIT="$(git rev-parse --short=7 HEAD)" cargo build --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa
-          deploy/bundle.sh target/x86_64-unknown-linux-musl/release/wasp "$(git rev-parse --short=7 HEAD)" dist
+          GIT_COMMIT="$(git rev-parse --short=7 HEAD)" cargo build --release --locked --target "$TARGET" -p wasp --no-default-features --features store-nex,mfa
+          deploy/bundle.sh "target/$TARGET/release/wasp" "$(git rev-parse --short=7 HEAD)" dist
+          file "target/$TARGET/release/wasp"
       - name: Build the soak driver
         run: cargo build --release --locked -p wasp --no-default-features --features store-nex --example soak
       - name: Soak
         run: bash dev/ci/soak-linux.sh dist target/release/examples/soak "${{ inputs.seconds }}" soak-out
       - name: Summary
         if: always()
-        run: cat soak-out/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+        run: |
+          echo "Built for $TARGET." >> "$GITHUB_STEP_SUMMARY"
+          cat soak-out/summary.md >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: soak-results
+          name: soak-results-${{ inputs.target }}
           path: soak-out/
