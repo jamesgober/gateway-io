@@ -486,6 +486,17 @@ select.alerts option { color: var(--text); background: var(--panel); }
 .profile-fields dt { font-weight: 600; color: var(--muted); }
 .profile-fields dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .profile .actions { margin: 1rem 0 0; display: flex; flex-wrap: wrap; gap: 0.5rem; }
+
+/* Jump to: a box and the rooms and people it finds. */
+.jumpto { align-self: start; margin-top: 12vh; }
+.jumpto input[type="search"] { width: 100%; margin: 0.8rem 0 0.4rem; font-size: 1rem; box-sizing: border-box; }
+.jumpto-list { list-style: none; margin: 0; padding: 0; max-height: min(22rem, 50vh); overflow-y: auto; }
+.jumpto-list li { display: flex; align-items: center; gap: 0.5rem; padding: 0.45em 0.6em; border-radius: 6px; cursor: pointer; }
+.jumpto-list li[aria-selected="true"] { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.jumpto-list li:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.jumpto-list .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.jumpto-list .what { font-size: 0.8rem; color: var(--muted); white-space: nowrap; }
+.jumpto-list li.off .label { color: var(--muted); font-weight: 400; }
 .profile button.danger { background: transparent; color: var(--bad); border: 1px solid var(--bad); }
 #report-form label { display: block; margin: 0.8rem 0 0.3rem; }
 #report-form textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 0.4rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); resize: vertical; }
