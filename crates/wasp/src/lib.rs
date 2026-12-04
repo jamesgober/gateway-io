@@ -426,7 +426,9 @@ pub fn upgrade_database(
     let wait: std::time::Duration = config
         .get_or("nex.lock_wait", nex::LOCK_WAIT)
         .map_err(|e| e.to_string())?;
-    if !dir.join("LOCK").is_file() {
+    // Not `LOCK`: a database restored from a backup has none until its
+    // first open.
+    if !dir.join("core").is_dir() {
         return Err(format!("no nex-db database in {}", dir.display()));
     }
     let marker = nex::Upgrading::begin(&dir)?;
