@@ -2,7 +2,7 @@
 //!
 //! | The client sends | The server answers |
 //! |---|---|
-//! | `{"op":"save","conversation":..,"number":n,"on":true}` | `{"op":"saved","conversation":..,"number":n,"on":true}` |
+//! | `{"op":"save","conversation":..,"number":n,"on":true}` | `{"op":"save","conversation":..,"number":n,"on":true}` (the edit answer is `saved`) |
 //! | `{"op":"saves"}` | `{"op":"saves","items":[{"conversation":..,"kind":..,"name":..,"message":..,"at":ms}]}`, the latest saved first |
 //! | `{"op":"locate","conversation":..,"number":n}` | `{"op":"located","conversation":..,"kind":..,"name":..,"message":..}` |
 //!
@@ -122,7 +122,7 @@ impl ChatConn {
             .set_saved(self.account, &id, number, now_ms(), on)
             .map_err(|_| unavailable())?;
         Ok(Obj::new()
-            .str("op", "saved")
+            .str("op", "save")
             .str("conversation", &id.to_string())
             .num("number", number)
             .raw("on", if on { "true" } else { "false" })

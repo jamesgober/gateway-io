@@ -2900,7 +2900,7 @@
       case 'saves':
         drawSaved(f);
         break;
-      case 'saved':
+      case 'save':
         wasSaved(f);
         break;
       case 'located':

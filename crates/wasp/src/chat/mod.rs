@@ -4537,15 +4537,11 @@ mod tests {
         };
         let saved = save(&ann, &secret, one, true);
         assert!(
-            saved.contains(r#""op":"saved""#) && saved.contains(r#""on":true"#),
+            saved.contains(r#""op":"save""#) && saved.contains(r#""on":true"#),
             "{saved}"
         );
-        assert_eq!(
-            op(&save(&ann, &secret, one, true)),
-            "saved",
-            "twice is once"
-        );
-        assert_eq!(op(&save(&ann, &dm, three, true)), "saved");
+        assert_eq!(op(&save(&ann, &secret, one, true)), "save", "twice is once");
+        assert_eq!(op(&save(&ann, &dm, three, true)), "save");
         assert_eq!(code(&save(&ann, &secret, 99, true)), "chat.no_message");
         assert_eq!(code(&save(&ann, &secret, 0, true)), "chat.no_message");
         assert_eq!(
@@ -4572,8 +4568,8 @@ mod tests {
         assert!(!ann.handle(r#"{"op":"saves"}"#).contains("first"));
         assert_eq!(code(&save(&ann, &secret, one, true)), "chat.no_message");
         // Taking one off always works.
-        assert_eq!(op(&save(&ann, &secret, one, false)), "saved");
-        assert_eq!(op(&save(&ann, &dm, three, false)), "saved");
+        assert_eq!(op(&save(&ann, &secret, one, false)), "save");
+        assert_eq!(op(&save(&ann, &dm, three, false)), "save");
         assert!(!ann.handle(r#"{"op":"saves"}"#).contains("from bob"));
         // A link to a message: only for who can read it.
         let locate = |c: &ChatConn, conv: &str, n: i64| {
@@ -4606,12 +4602,8 @@ mod tests {
         chat.store
             .set_saved(1, &dm_id, 1000, 0, false)
             .expect("off");
-        assert_eq!(op(&save(&ann, &secret, two, true)), "saved");
-        assert_eq!(
-            op(&save(&ann, &secret, two, true)),
-            "saved",
-            "already saved"
-        );
+        assert_eq!(op(&save(&ann, &secret, two, true)), "save");
+        assert_eq!(op(&save(&ann, &secret, two, true)), "save", "already saved");
     }
 
     #[test]

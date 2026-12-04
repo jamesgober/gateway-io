@@ -689,7 +689,7 @@ Every frame is one JSON object with an `op`. Account and conversation ids are 32
 | `{"op":"thread_read","conversation":..,"parent":n}` | `{"op":"thread_read","conversation":..,"parent":n}` |
 | `{"op":"read","conversation":..,"number":n}` | `{"op":"read","conversation":..,"member":..,"number":n}`, with the marker as it stands (it never goes back) |
 | `{"op":"search","q":"..","conversation":..}` | `{"op":"found","q":..,"items":[{"conversation":..,"kind":..,"name":..,"message":..}],"complete":true}`, newest first, at most 50 |
-| `{"op":"save","conversation":..,"number":n,"on":true}` | `{"op":"saved","conversation":..,"number":n,"on":true}`; `"on":false` takes it off. At most 200 (`chat.full`), only a message you can read (`chat.no_message`) |
+| `{"op":"save","conversation":..,"number":n,"on":true}` | `{"op":"save","conversation":..,"number":n,"on":true}`; `"on":false` takes it off. At most 200 (`chat.full`), only a message you can read (`chat.no_message`) |
 | `{"op":"saves"}` | `{"op":"saves","items":[{"conversation":..,"kind":..,"name":..,"message":..,"at":ms}]}`, the latest saved first |
 | `{"op":"locate","conversation":..,"number":n}` | `{"op":"located","conversation":..,"kind":..,"name":..,"message":..}` when you can read it, else `chat.no_message` or `chat.not_a_member` |
 | `{"op":"mute","conversation":..,"on":true}` | `{"op":"muted","conversation":..,"on":true}` |
