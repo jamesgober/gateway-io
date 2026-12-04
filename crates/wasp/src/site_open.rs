@@ -5,8 +5,12 @@
 //! in a form that posts to `/admin/open` on the site. The site checks the
 //! token and signs the browser in as that account.
 //!
-//! - The token is sealed with the sign-in step key, under an AAD of its own
-//!   that names the realm: it opens nowhere else.
+//! - The token is sealed with the sign-in step key (256 bits, AEAD), under
+//!   an AAD of its own that names the realm: it opens nowhere else, and
+//!   it can't be made or changed without the key. It holds 256 random bits
+//!   from crypt-io, the first 128 of them spent when it is used.
+//! - It travels only in POST bodies: the socket's answer, the panel's form,
+//!   and the form the site reads. No URL, log or audit line holds it.
 //! - It works for a minute, once: its nonce is spent when it is used, and
 //!   one made before this process started is refused, so a restart doesn't
 //!   let a spent one work again.
@@ -27,6 +31,8 @@ use crate::site_account::{Accounts, CookieKeys, open, seal, store};
 use crate::site_nex::{NexCx, NexRoute};
 use crate::theme::Form;
 
+/// A token's sealed bytes: account (16), time made (8), random (32).
+const PLAIN: usize = 56;
 /// The token's AAD, before the realm's name.
 const OPEN_AAD: &[u8] = b"wasp open admin v1 ";
 /// How long a token works, in milliseconds.
@@ -64,11 +70,11 @@ fn aad(realm: &str) -> Vec<u8> {
 /// milliseconds).
 #[cfg_attr(not(unix), allow(dead_code))]
 fn token_at(keys: &CookieKeys, realm: &str, user: UserId, made: u64) -> Option<String> {
-    let nonce = crypt_io::generate_key().ok()?;
-    let mut plain = [0u8; 40];
+    let random = crypt_io::generate_key().ok()?;
+    let mut plain = [0u8; PLAIN];
     plain[..16].copy_from_slice(&user.0.to_be_bytes());
     plain[16..24].copy_from_slice(&made.to_be_bytes());
-    plain[24..].copy_from_slice(&nonce[..16]);
+    plain[24..].copy_from_slice(&random[..]);
     seal(keys.ticket_key(), &aad(realm), &plain)
 }
 
@@ -88,12 +94,12 @@ fn read(
     now: u64,
 ) -> Option<(UserId, [u8; 16])> {
     let plain = open(keys.ticket_key(), &aad(realm), text.trim())?;
-    if plain.len() != 40 {
+    if plain.len() != PLAIN {
         return None;
     }
     let user = UserId(u128::from_be_bytes(plain[..16].try_into().ok()?));
     let made = u64::from_be_bytes(plain[16..24].try_into().ok()?);
-    let nonce: [u8; 16] = plain[24..].try_into().ok()?;
+    let nonce: [u8; 16] = plain[24..40].try_into().ok()?;
     (made >= since && made <= now.saturating_add(SKEW_MS) && now.saturating_sub(made) < OPEN_MS)
         .then_some((user, nonce))
 }
@@ -130,6 +136,15 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         };
         if !s.auth.is_boot(user).map_err(store)? || !s.auth.may_sign_in(user).map_err(store)? {
             return dead(&s, cx, &realm, &from);
+        }
+        // A session this browser held already ends: the token opens a new
+        // one, never adds to an old one.
+        if let Some(old) = cx
+            .header("cookie")
+            .and_then(|h| crate::nex::cookie(h, crate::nex::SESSION_COOKIE))
+            .map(str::to_owned)
+        {
+            let _ = s.auth.sign_out(&old);
         }
         s.finish(cx, user, false)?;
         crate::events::audit(&realm, &from, "admin_opened", &s.who(user));
@@ -196,5 +211,13 @@ mod tests {
         assert!(read(&k, "users", "", 0, 1).is_none());
         assert!(read(&k, "users", "zz", 0, 1).is_none());
         assert!(read(&k, "users", &"ab".repeat(40), 0, 1).is_none());
+        // One changed bit anywhere and it doesn't open.
+        let t = token_at(&k, "users", UserId(1), 1).expect("token");
+        for at in [0, t.len() / 2, t.len() - 1] {
+            let mut bad = t.clone().into_bytes();
+            bad[at] = if bad[at] == b'0' { b'1' } else { b'0' };
+            let bad = String::from_utf8(bad).expect("hex");
+            assert!(read(&k, "users", &bad, 0, 1).is_none(), "{at}");
+        }
     }
 }

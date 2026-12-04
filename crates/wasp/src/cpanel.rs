@@ -28,6 +28,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::json::{self, Value};
 
+/// The page's CGI header: never cached (an **Open admin** answer holds a
+/// token), and no address sent on to the site.
+const HEADERS: &str = "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\r\n";
 /// The most a form may send.
 const MAX_FORM: usize = 4096;
 /// How long a restart may take to show a new process.
@@ -81,10 +84,7 @@ pub fn page() -> ExitCode {
         ),
     };
     let mut out = std::io::stdout().lock();
-    let _ = write!(
-        out,
-        "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n\r\n{header}{body}{footer}"
-    );
+    let _ = write!(out, "{HEADERS}{header}{body}{footer}");
     let _ = out.flush();
     if let Some(l) = live {
         l.end();
@@ -478,7 +478,7 @@ fn render(home: &Path, notice: Option<&(bool, String)>, open: Option<&Open>) -> 
     if let Some(o) = open {
         let _ = writeln!(
             h,
-            "<div class=\"alert alert-info\" role=\"alert\"><form method=\"post\" action=\"https://{site}/admin/open\" target=\"_blank\" rel=\"noopener\" class=\"mb-0\"><input type=\"hidden\" name=\"token\" value=\"{token}\">Your way into {site}'s admin is ready. It works once, within a minute. <button class=\"btn btn-primary btn-sm\">Continue to {site}</button></form></div>",
+            "<div class=\"alert alert-info\" role=\"alert\"><form method=\"post\" action=\"https://{site}/admin/open\" target=\"_blank\" rel=\"noopener noreferrer\" autocomplete=\"off\" class=\"mb-0\"><input type=\"hidden\" name=\"token\" value=\"{token}\">Your way into {site}'s admin is ready. It works once, within a minute. <button class=\"btn btn-primary btn-sm\">Continue to {site}</button></form></div>",
             site = esc(&o.site),
             token = esc(&o.token)
         );
@@ -714,6 +714,13 @@ mod tests {
             page.contains("name=\"token\" value=\"ab&quot;cd\""),
             "{page}"
         );
+        assert!(page.contains("rel=\"noopener noreferrer\""), "{page}");
+        assert!(
+            !page.contains("?token") && !page.contains("&token"),
+            "{page}"
+        );
+        assert!(HEADERS.contains("Cache-Control: no-store\r\n"));
+        assert!(HEADERS.contains("Referrer-Policy: no-referrer\r\n"));
         let _ = fs::remove_dir_all(&home);
     }
 }

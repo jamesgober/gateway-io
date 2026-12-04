@@ -21,6 +21,10 @@
 //! | `account_approve` | `account`, `realm`? | lets a waiting account post, as **Approve** on the admin page does |
 //! | `open_admin` | `realm`? | a one-time token that signs the browser posting it to `/admin/open` in as the realm's boot account, for a minute (the cPanel page's **Open admin**) |
 //!
+//! On Linux the socket also asks the kernel who connected (`SO_PEERCRED`):
+//! the site's own account may send any request, root (the WHM page) only
+//! `ping` and `status`, and anyone else nothing.
+//!
 //! The answer is `{"result":"ok"|"refused","message":"..."}`. Every change
 //! writes an audit line by `admin socket`. `realm` is the realm's name
 //! (`users` when left out).
@@ -224,8 +228,46 @@ impl Subsystem for AdminSocket {
     }
 }
 
+/// Who is on the other end of a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Caller {
+    /// The account this process runs as.
+    Owner,
+    /// Root, as the WHM page is.
+    Root,
+    /// Any other account.
+    Other,
+}
+
+/// Who connected, as the kernel says. Off Linux, the folder's mode 700
+/// is the check.
+#[cfg(target_os = "linux")]
+fn caller(stream: &UnixStream) -> Caller {
+    match rustix::net::sockopt::socket_peercred(stream) {
+        Ok(c) if c.uid == rustix::process::geteuid() => Caller::Owner,
+        Ok(c) if c.uid.is_root() => Caller::Root,
+        _ => Caller::Other,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn caller(_: &UnixStream) -> Caller {
+    Caller::Owner
+}
+
+/// Whether `who` may send `op`: the owner anything, root only what reads
+/// numbers.
+fn allowed(who: Caller, op: &str) -> bool {
+    match who {
+        Caller::Owner => true,
+        Caller::Root => matches!(op, "ping" | "status"),
+        Caller::Other => false,
+    }
+}
+
 /// One connection: a request line in, an answer line out.
 fn serve(realms: &[NexAuth], keys: Option<&CookieKeys>, stream: UnixStream) {
+    let who = caller(&stream);
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(IO_WAIT));
     let _ = stream.set_write_timeout(Some(IO_WAIT));
@@ -236,7 +278,17 @@ fn serve(realms: &[NexAuth], keys: Option<&CookieKeys>, stream: UnixStream) {
     };
     let (ok, message) = match read {
         Ok(_) if line.ends_with('\n') => match json::parse(line.trim_end()) {
-            Ok(request) => answer(realms, keys, &request),
+            Ok(request) => {
+                let op = request
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if allowed(who, op) {
+                    answer(realms, keys, &request)
+                } else {
+                    (false, format!("this account may not send `{op}`"))
+                }
+            }
             Err(_) => (false, "the request is not JSON".to_owned()),
         },
         Ok(_) => (false, "the request is too long or has no end".to_owned()),
@@ -675,6 +727,27 @@ mod tests {
         let e = json::parse(&email_request("a@b.test", "c@d.test", None)).expect("json");
         assert_eq!(e.get("op").and_then(Value::as_str), Some("email"));
         assert!(e.get("realm").is_none());
+    }
+
+    #[test]
+    fn only_the_owner_asks_for_more_than_numbers() {
+        for op in ["ping", "status"] {
+            assert!(allowed(Caller::Root, op));
+        }
+        for op in [
+            "open_admin",
+            "password",
+            "email",
+            "account_add",
+            "account_list",
+        ] {
+            assert!(allowed(Caller::Owner, op));
+            assert!(!allowed(Caller::Root, op), "{op}");
+        }
+        assert!(!allowed(Caller::Other, "ping"));
+        // A connection from this process is its owner.
+        let (a, _b) = UnixStream::pair().expect("pair");
+        assert_eq!(caller(&a), Caller::Owner);
     }
 
     #[test]

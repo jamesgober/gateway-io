@@ -31,6 +31,11 @@ luminess = { workspace = true }
 # The first durable content store (embedded, first-party).
 bison-db = { workspace = true }
 
+# Who is on the other end of the admin socket (`SO_PEERCRED`), without
+# unsafe code of our own.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "net", "process"] }
+
 [features]
 default = ["gatekeeper", "tls"]
 # The gatekeeper (accounts and sessions in memory) as the site's gates. It
