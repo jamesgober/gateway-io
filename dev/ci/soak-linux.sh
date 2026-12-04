@@ -7,6 +7,14 @@
 # files and threads; at the end soak-check.py fails the run on growth, an
 # error line, or a request that went wrong.
 #
+# Memory is recorded split as the kernel counts it (/proc/<pid>/status):
+# RssAnon is the process's own (heap, stacks), RssFile is pages of files it
+# has mapped, which the kernel can take back, and RssShmem is shared memory.
+# Only RssAnon growth fails the run. The shim also writes its JavaScript
+# heap every minute (shim-memory.csv, from shim-memory.js), and the largest
+# mappings of both processes are kept at minute 15 and at the end
+# (maps-*.txt).
+#
 # Usage: dev/ci/soak-linux.sh <bundle folder> <soak driver binary> <seconds> <output folder>
 set -euo pipefail
 
@@ -42,7 +50,8 @@ for i in 1 2 3 4; do echo "soak-$i@$HOST $(secret)"; done >members.txt
 
 PID=
 start() {
-    (cd "$APP" && exec env PORT=3000 "$@" node app.js) </dev/null >>"$LOG" 2>&1 &
+    (cd "$APP" && exec env PORT=3000 SOAK_SHIM_MEMORY="$OUT/shim-memory.csv" "$@" \
+        node -r "$here/shim-memory.js" app.js) </dev/null >>"$LOG" 2>&1 &
     PID=$!
     local i
     for i in $(seq 1 120); do
@@ -72,20 +81,49 @@ start
 WASP_PID="$(pgrep -P "$PID" -x wasp)"
 echo "shim $PID, wasp $WASP_PID"
 
+# A field of /proc/<pid>/status in KiB (or a count), 0 when it is gone.
+field() {
+    awk -v k="$2:" '$1 == k {print $2; found = 1} END {if (!found) print 0}' "/proc/$1/status" 2>/dev/null || echo 0
+}
+# The largest mappings of a process by resident size, with the totals.
+maps() {
+    local pid="$1" file="$2"
+    {
+        echo "== /proc/$pid/smaps_rollup"
+        cat "/proc/$pid/smaps_rollup" 2>/dev/null || true
+        echo "== largest mappings (Rss KiB, Anonymous KiB, name)"
+        awk '/^[0-9a-f]+-[0-9a-f]+ / {name = ($6 == "" ? "[anon]" : $6)}
+             /^Rss:/ {rss[name] += $2}
+             /^Anonymous:/ {anon[name] += $2}
+             END {for (n in rss) printf "%10d %10d %s\n", rss[n], anon[n], n}' "/proc/$pid/smaps" 2>/dev/null |
+            sort -rn | head -25 || true
+    } >"$file"
+}
 sample() {
-    local t0 now
+    local t0 now taken=
     t0="$(date +%s)"
-    echo "seconds,wasp_rss_kb,wasp_fds,wasp_threads,shim_rss_kb,shim_fds,data_kb" >"$OUT/samples.csv"
+    echo "seconds,wasp_rss_kb,wasp_anon_kb,wasp_file_kb,wasp_shmem_kb,wasp_fds,wasp_threads,shim_rss_kb,shim_anon_kb,shim_file_kb,shim_shmem_kb,shim_fds,data_kb" >"$OUT/samples.csv"
     while kill -0 "$WASP_PID" 2>/dev/null; do
         now="$(date +%s)"
-        printf '%s,%s,%s,%s,%s,%s,%s\n' \
+        printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
             "$((now - t0))" \
-            "$(awk '/^VmRSS/ {print $2}' "/proc/$WASP_PID/status" 2>/dev/null || echo 0)" \
+            "$(field "$WASP_PID" VmRSS)" \
+            "$(field "$WASP_PID" RssAnon)" \
+            "$(field "$WASP_PID" RssFile)" \
+            "$(field "$WASP_PID" RssShmem)" \
             "$(ls "/proc/$WASP_PID/fd" 2>/dev/null | wc -l)" \
-            "$(awk '/^Threads/ {print $2}' "/proc/$WASP_PID/status" 2>/dev/null || echo 0)" \
-            "$(awk '/^VmRSS/ {print $2}' "/proc/$PID/status" 2>/dev/null || echo 0)" \
+            "$(field "$WASP_PID" Threads)" \
+            "$(field "$PID" VmRSS)" \
+            "$(field "$PID" RssAnon)" \
+            "$(field "$PID" RssFile)" \
+            "$(field "$PID" RssShmem)" \
             "$(ls "/proc/$PID/fd" 2>/dev/null | wc -l)" \
             "$(du -sk "$APP/data" 2>/dev/null | cut -f1)" >>"$OUT/samples.csv"
+        if [ -z "$taken" ] && [ "$((now - t0))" -ge 900 ]; then
+            maps "$WASP_PID" "$OUT/maps-wasp-15min.txt"
+            maps "$PID" "$OUT/maps-shim-15min.txt"
+            taken=1
+        fi
         sleep 60
     done
 }
@@ -96,6 +134,8 @@ driver_code=0
 SOAK_HOST="$HOST" SOAK_FORWARDED=1 SOAK_MEMBERS="$APP/members.txt" \
     "$DRIVER" 127.0.0.1:3000 8 50 "$SECONDS_TO_RUN" >"$OUT/driver.log" 2>&1 || driver_code=$?
 echo "driver exited with $driver_code"
+maps "$WASP_PID" "$OUT/maps-wasp-end.txt"
+maps "$PID" "$OUT/maps-shim-end.txt"
 stop_code=0
 stop || stop_code=$?
 kill "$SAMPLER" 2>/dev/null || true

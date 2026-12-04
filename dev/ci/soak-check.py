@@ -4,8 +4,10 @@ summary.md, and exits non-zero on growth, an error line, a driver failure or
 an unclean stop.
 
 Growth is judged after a warm-up: the median of the samples in minutes 10
-to 30 against the median of the last 30 minutes. Memory may grow by at most
-10% and 8 MiB together; open files and threads by at most 8.
+to 30 against the median of the last 30 minutes. A process's own memory
+(RssAnon) may grow by at most 10% and 8 MiB together; open files and
+threads by at most 8. Mapped file pages (RssFile), shared memory and the
+total are shown but not judged.
 
     soak-check.py <output folder> <driver exit code> <stop exit code>
 """
@@ -34,14 +36,26 @@ def main():
         problems.append("too short to judge growth (needs an hour of samples)")
     else:
         lines += ["| | minutes 10-30 | last 30 minutes | change |", "|---|---|---|---|"]
+        # None: memory, judged by the 10% and 8 MiB rule; a number: at most
+        # that much growth; -1: shown, never judged. Of the memory only
+        # RssAnon is judged: RssFile is pages of mapped files (the data
+        # grows, and the kernel takes them back when it needs to).
         for key, unit, limit in [
-            ("wasp_rss_kb", "KiB", None),
+            ("wasp_anon_kb", "KiB", None),
+            ("wasp_file_kb", "KiB", -1),
+            ("wasp_shmem_kb", "KiB", -1),
+            ("wasp_rss_kb", "KiB", -1),
             ("wasp_fds", "", 8),
             ("wasp_threads", "", 8),
-            ("shim_rss_kb", "KiB", None),
+            ("shim_anon_kb", "KiB", None),
+            ("shim_file_kb", "KiB", -1),
+            ("shim_shmem_kb", "KiB", -1),
+            ("shim_rss_kb", "KiB", -1),
             ("shim_fds", "", 8),
             ("data_kb", "KiB", -1),
         ]:
+            if key not in rows[0]:
+                continue
             a, b = median(early, key), median(late, key)
             lines.append(f"| {key} | {a} {unit} | {b} {unit} | {b - a:+} |")
             if limit is None:
@@ -50,7 +64,27 @@ def main():
             elif limit >= 0 and b - a > limit:
                 problems.append(f"{key} grew from {a} to {b}")
         peak = max(int(r["wasp_rss_kb"]) for r in rows)
-        lines += ["", f"wasp's peak memory: {peak} KiB."]
+        lines += [
+            "",
+            f"wasp's peak memory: {peak} KiB. Only RssAnon (`*_anon_kb`) growth fails the run;"
+            " RssFile is mapped file pages, which follow the data and which the kernel can reclaim.",
+        ]
+        shim = out / "shim-memory.csv"
+        if shim.exists():
+            heap = list(csv.DictReader(open(shim)))
+            h_early = [r for r in heap if 600 <= int(r["seconds"]) <= 1800]
+            h_late = [r for r in heap if int(r["seconds"]) >= end - 1800]
+            if h_early and h_late:
+                lines += [
+                    "",
+                    "The shim's own view (Node `process.memoryUsage()`):",
+                    "",
+                    "| | minutes 10-30 | last 30 minutes | change |",
+                    "|---|---|---|---|",
+                ]
+                for key in ("rss_kb", "heap_total_kb", "heap_used_kb", "external_kb", "array_buffers_kb"):
+                    a, b = median(h_early, key), median(h_late, key)
+                    lines.append(f"| {key} | {a} KiB | {b} KiB | {b - a:+} |")
 
     driver = (out / "driver.log").read_text(errors="replace")
     p99 = [int(m) for m in re.findall(r"p99 (\d+) us max", driver)]
