@@ -764,9 +764,9 @@ dependencies = [
 
 [[package]]
 name = "lsm-db"
-version = "1.8.0"
+version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2983fd62535a4b18c10f6dda6d79aced7b7a56c80c7526529374c2142d9c9bb"
+checksum = "aab89c8dab482d35b91b241029c95586a3bc9f0e812356ed42cb07f69d252b3b"
 dependencies = [
  "error-forge",
 ]
@@ -809,8 +809,8 @@ checksum = "8bfe4a65fd91025b84c79bdcf60ef724789e32f7713f3f6fba54294d6f063f6c"
 
 [[package]]
 name = "nex-db"
-version = "0.9.8"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.8#d60141a82a58c077e1928204e6c15bbc7ba127b2"
+version = "0.9.11"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.11#cef5bf10144390a013c722fa50e909db465b8dd8"
 dependencies = [
  "audit-trail",
  "crypt-io",

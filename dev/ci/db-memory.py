@@ -14,11 +14,8 @@ import sys
 FIELDS = [
     "routes_cached",
     "entries_cached",
-    "unique_values",
     "search_documents",
     "search_words",
-    "children",
-    "scheduled",
     "snapshot_keys",
     "snapshot_bytes",
     "sessions",
@@ -33,6 +30,10 @@ FIELDS = [
     "ship_buffer_bytes",
     "feed_commits",
     "feed_bytes",
+    "budget_bytes",
+    "budget_held_bytes",
+    "entry_cache_bytes",
+    "route_cache_bytes",
 ]
 
 
