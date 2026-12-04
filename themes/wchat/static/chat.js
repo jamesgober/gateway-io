@@ -406,7 +406,7 @@
       li.querySelector('.text').after(row);
     }
     row.textContent = '';
-    have.sort(([a], [b]) => REACTIONS.indexOf(a) - REACTIONS.indexOf(b));
+    // In the order they were first given, as the server keeps them.
     for (const [emoji, r] of have) {
       const b = document.createElement('button');
       b.type = 'button';
@@ -422,45 +422,115 @@
     if (!li.dataset.number) return;
     send({ op: 'react', conversation: view, number: Number(li.dataset.number), emoji, on });
   }
-  function reacted(f) {
-    if (f.conversation !== view) return;
-    for (const copy of threadCopies(f.conversation, f.number)) reactedOn(copy, f);
+  // Every copy of a message here, in the list and in an open thread.
+  function reactCopies(f) {
+    if (f.conversation !== view) return [];
+    const all = [...threadCopies(f.conversation, f.number)];
     const li = shown.get(f.number);
-    if (!li || li.classList.contains('gone')) return;
-    if (!li.reacts) li.reacts = new Map();
-    const r = li.reacts.get(f.emoji) || { count: 0, mine: false };
-    r.count = f.count;
-    if (f.account === me) r.mine = !!f.on;
-    li.reacts.set(f.emoji, r);
+    if (li) all.push(li);
+    return all.filter((x) => !x.classList.contains('gone'));
+  }
+  function redrawReacts(f, change) {
     const stick = atBottom();
-    drawReacts(li);
+    for (const li of reactCopies(f)) {
+      if (!li.reacts) li.reacts = new Map();
+      change(li);
+      drawReacts(li);
+    }
     if (stick) toBottom(false);
   }
-  function reactedOn(li, f) {
-    if (li.classList.contains('gone')) return;
-    if (!li.reacts) li.reacts = new Map();
-    const r = li.reacts.get(f.emoji) || { count: 0, mine: false };
-    r.count = f.count;
-    if (f.account === me) r.mine = !!f.on;
-    li.reacts.set(f.emoji, r);
-    drawReacts(li);
+  // My own reaction, from any of my devices: whether it's mine, and the count.
+  function reacted(f) {
+    redrawReacts(f, (li) => {
+      const r = li.reacts.get(f.emoji) || { count: 0, mine: false };
+      r.count = f.count;
+      r.mine = !!f.on;
+      li.reacts.set(f.emoji, r);
+    });
+  }
+  // The counts, sent in batches: mine stay as I know them.
+  function reactionCounts(f) {
+    redrawReacts(f, (li) => {
+      const was = li.reacts;
+      li.reacts = new Map();
+      for (const r of f.reactions || []) {
+        li.reacts.set(r.emoji, { count: r.count, mine: !!(was.get(r.emoji) || {}).mine });
+      }
+    });
   }
   function picker(li, acts) {
     const old = acts.querySelector('.pick');
     if (old) { old.remove(); return; }
     const pick = document.createElement('div');
     pick.className = 'pick';
-    for (const emoji of REACTIONS) {
+    pick.addEventListener('click', (e) => e.stopPropagation());
+    const choose = (emoji) => {
+      const mine = li.reacts && li.reacts.get(emoji);
+      react(li, emoji, !(mine && mine.mine));
+      pick.remove();
+    };
+    const offer = (emoji, into) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.textContent = emoji;
-      b.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const mine = li.reacts && li.reacts.get(emoji);
-        react(li, emoji, !(mine && mine.mine));
-        pick.remove();
+      b.addEventListener('click', () => choose(emoji));
+      into.appendChild(b);
+      return b;
+    };
+    for (const emoji of REACTIONS) offer(emoji, pick);
+    // Any other emoji: the message box's picker, its groups as tabs.
+    if (GROUPS.length) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'more';
+      more.textContent = '+';
+      more.title = 'More emoji';
+      more.setAttribute('aria-label', 'More emoji');
+      more.setAttribute('aria-expanded', 'false');
+      let all = null;
+      let group = 0;
+      const drawAll = () => {
+        all.textContent = '';
+        const tabs = document.createElement('div');
+        tabs.className = 'emoji-tabs';
+        tabs.role = 'tablist';
+        GROUPS.forEach(([name], i) => {
+          const t = document.createElement('button');
+          t.type = 'button';
+          t.role = 'tab';
+          t.textContent = name;
+          t.setAttribute('aria-selected', i === group ? 'true' : 'false');
+          t.addEventListener('click', () => { group = i; drawAll(); });
+          tabs.appendChild(t);
+        });
+        const grid = document.createElement('div');
+        grid.className = 'emoji-grid';
+        const seen = new Set();
+        for (const [code, e] of GROUPS[group][1]) {
+          if (seen.has(e)) continue;
+          seen.add(e);
+          const b = offer(e, grid);
+          b.title = ':' + code + ':';
+          b.setAttribute('aria-label', code.replace(/_/g, ' '));
+        }
+        all.append(tabs, grid);
+      };
+      more.addEventListener('click', () => {
+        if (all) { all.remove(); all = null; more.setAttribute('aria-expanded', 'false'); return; }
+        all = document.createElement('div');
+        all.className = 'pick-all';
+        drawAll();
+        pick.appendChild(all);
+        more.setAttribute('aria-expanded', 'true');
+        // Upward when the list has more room above the message than below.
+        let box = li.parentElement;
+        while (box && !/auto|scroll/.test(getComputedStyle(box).overflowY)) box = box.parentElement;
+        const area = (box || document.documentElement).getBoundingClientRect();
+        const at = pick.getBoundingClientRect();
+        const tall = all.getBoundingClientRect().height;
+        if (area.bottom - at.bottom < tall && at.top - area.top > area.bottom - at.bottom) all.classList.add('up');
       });
-      pick.appendChild(b);
+      pick.appendChild(more);
     }
     acts.appendChild(pick);
   }
@@ -3454,10 +3524,12 @@
         break;
       }
       case 'removed':
-      case 'reacted':
         break;
-      case 'reaction':
+      case 'reacted':
         reacted(f);
+        break;
+      case 'reactions':
+        reactionCounts(f);
         break;
       case 'poll':
         if (f.poll) polled(f);
@@ -3735,6 +3807,11 @@
         if (wantView) {
           wantView = null;
           say(f.message || 'You can’t go in there', 'wait');
+          setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
+          break;
+        }
+        if (f.code === 'chat.reactions_full' || f.code === 'chat.reactions_mine_full') {
+          say(f.message || 'No more reactions fit on that message', 'wait');
           setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
           break;
         }

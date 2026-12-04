@@ -62,7 +62,9 @@ use wasp_core::suite::config::Config;
 
 pub use group::{Group, GroupMember, GroupRole, GroupSettings, Invite};
 pub use polls::Poll;
-pub use reactions::{REACTIONS, reactions_from_text, reactions_text};
+pub use reactions::{
+    KINDS_MAX, MINE_MAX, REACTIONS, is_emoji, reactions_from_text, reactions_text, same_emoji,
+};
 pub use reports::Banned;
 pub use room::{Hold, Room, RoomAccess};
 pub use store::{ChatStore, ConvKind, Conversation, MemoryChat, Report, Status, Usage};
@@ -237,9 +239,9 @@ pub struct Message {
     /// Who deleted it, when it was: its author or a moderator. A deleted
     /// message keeps its place (and number) with no text.
     pub deleted_by: Option<u128>,
-    /// Its reactions: each one's place in [`REACTIONS`], with who gave it
-    /// (in order). Only reactions someone gave are there.
-    pub reactions: Vec<(u8, Vec<u128>)>,
+    /// Its reactions: each emoji with who gave it (in order), in the order
+    /// they were first given. Only reactions someone gave are there.
+    pub reactions: Vec<(String, Vec<u128>)>,
     /// The message it replies to, in a thread: that one's number.
     pub thread: Option<u64>,
     /// How many replies its thread holds; 0 for none.
@@ -484,8 +486,8 @@ pub struct ChatSettings {
     /// about it, in minutes (`chat.mail_after_minutes`, 15; 0 for never, at
     /// most 1,440: a day). Needs `[mail]`.
     pub mail_after_minutes: u64,
-    /// How often the counts of polls that changed go out, in milliseconds
-    /// (500). Not read from `wasp.conf`.
+    /// How often the counts of polls and reactions that changed go out, in
+    /// milliseconds (500). Not read from `wasp.conf`.
     pub poll_push_ms: u64,
 }
 
@@ -939,8 +941,10 @@ pub struct Chat {
     room_numbers: Mutex<HashMap<ConvId, u64>>,
     /// Polls whose counts changed since the last batch went out.
     polls_due: Mutex<std::collections::HashSet<(ConvId, u64)>>,
-    /// The thread that sends the counts, once started.
-    polls_sender: std::sync::OnceLock<()>,
+    /// Messages whose reactions changed since the last batch went out.
+    reactions_due: Mutex<std::collections::HashSet<(ConvId, u64)>>,
+    /// The thread that sends the poll and reaction counts, once started.
+    counts_sender: std::sync::OnceLock<()>,
     /// When each person last wrote in each room, for slow mode.
     slow: Mutex<HashMap<(ConvId, u128), u64>>,
     /// The realm's room message deliveries.
@@ -1094,7 +1098,8 @@ impl Chat {
             rooms: Mutex::new(None),
             room_numbers: Mutex::new(HashMap::new()),
             polls_due: Mutex::new(std::collections::HashSet::new()),
-            polls_sender: std::sync::OnceLock::new(),
+            reactions_due: Mutex::new(std::collections::HashSet::new()),
+            counts_sender: std::sync::OnceLock::new(),
             slow: Mutex::new(HashMap::new()),
             realm_fanout: Mutex::new(Bucket::full(settings.rooms.fanout.saturating_mul(2))),
             realm_presence: Mutex::new(Bucket::full(settings.rooms.presence.saturating_mul(2))),
@@ -4852,6 +4857,322 @@ mod tests {
         assert_eq!(
             code(&eve.handle(&react_frame(&id, 1, up, true))),
             "chat.not_a_member"
+        );
+    }
+
+    /// The text of `points`, for emoji the tests build.
+    fn chars(points: &[u32]) -> String {
+        points.iter().copied().filter_map(char::from_u32).collect()
+    }
+
+    /// The first message's reactions in `conn`'s history of `id`.
+    fn reactions_of(conn: &ChatConn, id: &str) -> Vec<Value> {
+        let page = conn.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        field(&page, "messages")
+            .and_then(|m| m.as_arr().and_then(|a| a.first().cloned()))
+            .and_then(|m| m.get("reactions").cloned())
+            .and_then(|r| r.as_arr().map(<[Value]>::to_vec))
+            .unwrap_or_default()
+    }
+
+    /// Joins `who` (accounts 4 and up) to the team's group.
+    fn join_team(t: &Group3, who: &[(u128, &ChatConn)]) {
+        for (n, conn) in who {
+            let inv = t.ann.handle(&format!(
+                r#"{{"op":"invite","conversation":"{}","account":"{n:032x}"}}"#,
+                t.id
+            ));
+            assert_eq!(op(&inv), "invite", "{inv}");
+            assert_eq!(
+                op(&conn.handle(&format!(r#"{{"op":"join","conversation":"{}"}}"#, t.id))),
+                "group"
+            );
+        }
+    }
+
+    #[test]
+    fn any_emoji_reacts_up_to_the_most_kinds_a_message_holds() {
+        let t = team(ChatSettings {
+            burst: 100,
+            ..ChatSettings::default()
+        });
+        let dan = t.chat.connection(4, crate::site_nex::MEMBER);
+        let eve = t.chat.connection(5, crate::site_nex::MEMBER);
+        join_team(&t, &[(4, &dan), (5, &eve)]);
+        let id = t.id.clone();
+        t.ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"news"}}]}}"#
+        ));
+        let emoji = |i: u32| chars(&[0x1F600 + i]);
+        // A family, joined: one emoji.
+        let family = chars(&[0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467]);
+        assert_eq!(
+            op(&t.bob.handle(&react_frame(&id, 1, &family, true))),
+            "reacted"
+        );
+        // Four people, five kinds each, fill the message.
+        let mut i = 1;
+        for (who, n) in [(&t.bob, 4), (&t.ann, 5), (&t.cara, 5), (&dan, 5)] {
+            for _ in 0..n {
+                assert_eq!(
+                    op(&who.handle(&react_frame(&id, 1, &emoji(i), true))),
+                    "reacted"
+                );
+                i += 1;
+            }
+        }
+        // One more kind is refused; one more of a kind already there is not.
+        assert_eq!(
+            code(&eve.handle(&react_frame(&id, 1, &emoji(40), true))),
+            "chat.reactions_full"
+        );
+        assert_eq!(
+            op(&eve.handle(&react_frame(&id, 1, &family, true))),
+            "reacted"
+        );
+        let r = reactions_of(&t.bob, &id);
+        assert_eq!(r.len(), KINDS_MAX);
+        assert_eq!(
+            r[0].get("emoji").and_then(Value::as_str),
+            Some(family.as_str()),
+            "first given, first shown"
+        );
+        assert_eq!(r[0].get("count").and_then(Value::as_int), Some(2));
+        // Taking one off makes room again.
+        t.ann.handle(&react_frame(&id, 1, &emoji(5), false));
+        assert_eq!(
+            op(&eve.handle(&react_frame(&id, 1, &emoji(40), true))),
+            "reacted"
+        );
+        // Text, two emoji, an emoji with text, or five people joined: refused.
+        let two = format!("{}{}", emoji(2), emoji(3));
+        let five = chars(&[
+            0x1F468, 0x200D, 0x1F469, 0x200D, 0x1F467, 0x200D, 0x1F466, 0x200D, 0x1F466,
+        ]);
+        for bad in ["ok", "a", two.as_str(), "<b>", five.as_str()] {
+            assert_eq!(
+                code(&eve.handle(&react_frame(&id, 1, bad, true))),
+                "chat.bad_reaction",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_person_gives_a_message_a_few_reactions_at_most() {
+        let chat = chat(ChatSettings {
+            burst: 100,
+            ..ChatSettings::default()
+        });
+        let ann = chat.connection(1, crate::site_nex::MEMBER);
+        let bob = chat.connection(2, crate::site_nex::MEMBER);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"news"}}]}}"#
+        ));
+        let emoji = |i: u32| chars(&[0x1F600 + i]);
+        assert_eq!(
+            op(&bob.handle(&react_frame(&id, 1, &emoji(9), true))),
+            "reacted"
+        );
+        for i in 0..u32::try_from(MINE_MAX).expect("small") {
+            assert_eq!(
+                op(&ann.handle(&react_frame(&id, 1, &emoji(i), true))),
+                "reacted"
+            );
+        }
+        // Neither a new kind nor one someone else gave.
+        for e in [emoji(20), emoji(9)] {
+            assert_eq!(
+                code(&ann.handle(&react_frame(&id, 1, &e, true))),
+                "chat.reactions_mine_full",
+                "{e}"
+            );
+        }
+        // Again one already given changes nothing and is fine.
+        assert_eq!(
+            op(&ann.handle(&react_frame(&id, 1, &emoji(0), true))),
+            "reacted"
+        );
+        // Someone else still can, and taking one off makes room.
+        assert_eq!(
+            op(&bob.handle(&react_frame(&id, 1, &emoji(20), true))),
+            "reacted"
+        );
+        ann.handle(&react_frame(&id, 1, &emoji(0), false));
+        assert_eq!(
+            op(&ann.handle(&react_frame(&id, 1, &emoji(9), true))),
+            "reacted"
+        );
+        assert_eq!(reactions_of(&ann, &id).len(), MINE_MAX + 1);
+    }
+
+    #[test]
+    fn an_emoji_with_or_without_its_selector_is_one_reaction() {
+        let chat = chat(ChatSettings::default());
+        let ann = chat.connection(1, crate::site_nex::MEMBER);
+        let bob = chat.connection(2, crate::site_nex::MEMBER);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"news"}}]}}"#
+        ));
+        // The heart without its selector is the page's heart.
+        let bare_heart = chars(&[0x2764]);
+        let given = ann.handle(&react_frame(&id, 1, &bare_heart, true));
+        assert_eq!(
+            field(&given, "emoji").and_then(|v| v.as_str().map(str::to_owned)),
+            Some(REACTIONS[1].to_owned()),
+            "{given}"
+        );
+        assert_eq!(
+            op(&bob.handle(&react_frame(&id, 1, REACTIONS[1], true))),
+            "reacted"
+        );
+        // Another one keeps the form it was first given in.
+        let smile = chars(&[0x263A, 0xFE0F]);
+        let bare_smile = chars(&[0x263A]);
+        assert_eq!(
+            op(&ann.handle(&react_frame(&id, 1, &smile, true))),
+            "reacted"
+        );
+        let again = bob.handle(&react_frame(&id, 1, &bare_smile, true));
+        assert_eq!(
+            field(&again, "emoji").and_then(|v| v.as_str().map(str::to_owned)),
+            Some(smile.clone()),
+            "{again}"
+        );
+        assert_eq!(field(&again, "count").and_then(|v| v.as_int()), Some(2));
+        let r = reactions_of(&ann, &id);
+        let shown: Vec<(Option<&str>, Option<i64>)> = r
+            .iter()
+            .map(|x| {
+                (
+                    x.get("emoji").and_then(Value::as_str),
+                    x.get("count").and_then(Value::as_int),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (Some(REACTIONS[1]), Some(2)),
+                (Some(smile.as_str()), Some(2))
+            ]
+        );
+        // Taken off in either form.
+        ann.handle(&react_frame(&id, 1, &bare_smile, false));
+        assert_eq!(
+            reactions_of(&ann, &id)[1]
+                .get("count")
+                .and_then(Value::as_int),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_reaction_keeps_a_sends_rules() {
+        let chat = chat(ChatSettings {
+            burst: 3,
+            ..ChatSettings::default()
+        });
+        let ann = chat.connection(1, crate::site_nex::MEMBER);
+        let bob = chat.connection(2, crate::site_nex::MEMBER);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"news"}}]}}"#
+        ));
+        // A block, either way: none.
+        bob.handle(r#"{"op":"block","account":"00000000000000000000000000000001","on":true}"#);
+        for who in [&ann, &bob] {
+            assert_eq!(
+                code(&who.handle(&react_frame(&id, 1, REACTIONS[0], true))),
+                "chat.cannot_write"
+            );
+        }
+        bob.handle(r#"{"op":"block","account":"00000000000000000000000000000001","on":false}"#);
+        // Each costs a send, so the budget runs out; one that changes
+        // nothing costs nothing, even then.
+        let slowed = REACTIONS
+            .iter()
+            .position(|e| code(&bob.handle(&react_frame(&id, 1, e, true))) == "chat.slow_down")
+            .expect("the budget runs out");
+        assert!((1..=3).contains(&slowed), "after the burst of 3: {slowed}");
+        assert_eq!(
+            op(&bob.handle(&react_frame(&id, 1, REACTIONS[0], true))),
+            "reacted"
+        );
+    }
+
+    #[test]
+    fn reaction_counts_go_out_in_batches() {
+        // A batch an hour long: only the test sends it.
+        let t = team(ChatSettings {
+            poll_push_ms: 3_600_000,
+            burst: 100,
+            ..ChatSettings::default()
+        });
+        let id = t.id.clone();
+        for text in ["one", "two"] {
+            t.ann.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"{text}"}}]}}"#
+            ));
+        }
+        for who in [&t.ann, &t.bob, &t.cara] {
+            for e in &REACTIONS[..3] {
+                assert_eq!(op(&who.handle(&react_frame(&id, 1, e, true))), "reacted");
+            }
+        }
+        assert_eq!(
+            t.chat.reactions_due(),
+            1,
+            "many reactions, one message to tell about"
+        );
+        t.bob.handle(&react_frame(&id, 2, REACTIONS[0], true));
+        assert_eq!(t.chat.reactions_due(), 2);
+        assert_eq!(t.chat.push_reactions(), 2, "one push for each message");
+        assert_eq!(t.chat.reactions_due(), 0);
+        // One that changes nothing tells no one.
+        t.bob.handle(&react_frame(&id, 2, REACTIONS[0], true));
+        assert_eq!(t.chat.reactions_due(), 0);
+        assert_eq!(t.chat.push_reactions(), 0, "nothing changed since");
+    }
+
+    #[test]
+    fn a_removed_accounts_reactions_no_longer_count() {
+        let directory = Arc::new(Vanishing(std::sync::atomic::AtomicBool::new(false)));
+        let chat = Chat::new(
+            Arc::new(MemoryChat::new()),
+            Arc::clone(&directory) as Arc<dyn Directory>,
+            "users",
+            ChatSettings::default(),
+        );
+        let ann = member(&chat, 1);
+        let bob = member(&chat, 2);
+        let id = id_of(&ann.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 2)));
+        ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"news"}}]}}"#
+        ));
+        ann.handle(&react_frame(&id, 1, REACTIONS[0], true));
+        bob.handle(&react_frame(&id, 1, REACTIONS[0], true));
+        bob.handle(&react_frame(&id, 1, REACTIONS[5], true));
+        assert_eq!(reactions_of(&ann, &id).len(), 2);
+        directory.0.store(true, Ordering::Relaxed);
+        let r = reactions_of(&ann, &id);
+        assert_eq!(r.len(), 1, "Bob's are gone with him");
+        assert_eq!(r[0].get("count").and_then(Value::as_int), Some(1));
+        // The next change writes them out for good.
+        assert_eq!(
+            op(&ann.handle(&react_frame(&id, 1, REACTIONS[2], true))),
+            "reacted"
+        );
+        let conv: ConvId = id.parse().expect("id");
+        let kept = chat.store.message(&conv, 1).expect("read").expect("kept");
+        assert_eq!(
+            kept.reactions,
+            vec![
+                (REACTIONS[0].to_owned(), vec![1]),
+                (REACTIONS[2].to_owned(), vec![1])
+            ]
         );
     }
 
