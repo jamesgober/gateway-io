@@ -75,7 +75,7 @@ fn wasp(dir: &Folder, n: u8) -> Command {
 fn tail(log: &Path) -> String {
     let text = std::fs::read_to_string(log).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
-    lines[lines.len().saturating_sub(15)..].join("\n")
+    lines[lines.len().saturating_sub(40)..].join("\n")
 }
 
 /// `/ready`'s status, through a front end that names the client.
@@ -115,6 +115,69 @@ fn wait_exit(child: &mut Child, within: Duration) -> Option<std::process::ExitSt
         std::thread::sleep(Duration::from_millis(50));
     }
     None
+}
+
+/// What a process that should have stopped is still doing: the end of its
+/// log, its open files and where each of its threads waits (`sample` on
+/// macOS, `/proc` elsewhere), so a failure says more than "it stops".
+fn stuck(pid: u32, log: &Path) -> String {
+    let run = |cmd: &str, args: &[&str]| {
+        Command::new(cmd)
+            .args(args)
+            .stderr(Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_else(|e| format!("({cmd}: {e})"))
+    };
+    let first = |text: String, n: usize| text.lines().take(n).collect::<Vec<_>>().join("\n");
+    let pid_s = pid.to_string();
+    let files = first(run("lsof", &["-n", "-P", "-p", &pid_s]), 80);
+    let threads = if cfg!(target_os = "macos") {
+        first(run("sample", &[&pid_s, "1"]), 400)
+    } else {
+        let mut out = String::new();
+        if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+            for t in tasks.flatten() {
+                let read = |f: &str| {
+                    std::fs::read_to_string(t.path().join(f))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned()
+                };
+                let stat = read("stat");
+                let state = stat
+                    .rsplit(") ")
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .next()
+                    .unwrap_or('?');
+                out.push_str(&format!(
+                    "{} {} {state} wchan={}\n",
+                    t.file_name().to_string_lossy(),
+                    read("comm"),
+                    read("wchan"),
+                ));
+            }
+        }
+        out
+    };
+    format!(
+        "log:\n{}\nopen files:\n{files}\nthreads:\n{threads}",
+        tail(log)
+    )
+}
+
+/// Waits up to 20 s for the process to stop. One that doesn't is described
+/// (see [`stuck`]) and killed, and the test fails with `what`.
+fn stops(child: &mut Child, log: &Path, what: &str) -> std::process::ExitStatus {
+    if let Some(status) = wait_exit(child, Duration::from_secs(20)) {
+        return status;
+    }
+    let report = stuck(child.id(), log);
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("{what} within 20s\n{report}");
 }
 
 fn alive(pid: u32) -> bool {
@@ -189,7 +252,7 @@ fn a_get_with_a_body_is_answered_and_its_body_never_read_as_a_request() {
     }
 
     drop(child.stdin.take());
-    let status = wait_exit(&mut child, Duration::from_secs(20)).expect("it stops");
+    let status = stops(&mut child, &log_of(&dir, 1), "it did not stop");
     assert!(status.success(), "{status}");
 }
 
@@ -204,7 +267,7 @@ fn closing_standard_input_stops_it_cleanly_and_a_restart_overlapping_the_drain_c
     drop(old.stdin.take());
     let mut new = wasp(&dir, 2).stdin(Stdio::piped()).spawn().expect("spawn");
 
-    let status = wait_exit(&mut old, Duration::from_secs(20)).expect("the old process stops");
+    let status = stops(&mut old, &log_of(&dir, 1), "the old process did not stop");
     assert!(
         status.success(),
         "a clean stop: {status}\n{}",
@@ -213,7 +276,7 @@ fn closing_standard_input_stops_it_cleanly_and_a_restart_overlapping_the_drain_c
     wait_ready(&socket(&dir, 2), &mut new, &log_of(&dir, 2));
 
     drop(new.stdin.take());
-    let status = wait_exit(&mut new, Duration::from_secs(20)).expect("the new process stops");
+    let status = stops(&mut new, &log_of(&dir, 2), "the new process did not stop");
     assert!(status.success(), "{status}");
 }
 
@@ -263,9 +326,8 @@ fn a_parent_that_dies_takes_it_down() {
     while alive(pid) {
         assert!(
             Instant::now() < until,
-            "wasp {pid} still runs 20s after its parent died (state: {})\n{}",
-            std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default(),
-            tail(&log)
+            "wasp {pid} still runs 20s after its parent died\n{}",
+            stuck(pid, &log)
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -273,5 +335,5 @@ fn a_parent_that_dies_takes_it_down() {
     let mut next = wasp(&dir, 2).stdin(Stdio::piped()).spawn().expect("spawn");
     wait_ready(&socket(&dir, 2), &mut next, &log_of(&dir, 2));
     drop(next.stdin.take());
-    assert!(wait_exit(&mut next, Duration::from_secs(20)).is_some());
+    stops(&mut next, &log_of(&dir, 2), "the next process did not stop");
 }
