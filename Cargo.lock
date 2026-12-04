@@ -506,7 +506,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1081,9 +1081,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serve-net"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbeaa160d5fbb7e127ad1ceb8c976827ac392e336b5b3cc8e97f8ef7a8787251"
+checksum = "aa98c28f8fca50879a0af90ce55ac452253fd1742e4f866700734a877ece543e"
 dependencies = [
  "h2-net",
  "http-net",
