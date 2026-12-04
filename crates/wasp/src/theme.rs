@@ -69,6 +69,7 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("reset", include_str!("../admin/pages/reset.html")),
     ("contact", include_str!("../admin/pages/contact.html")),
     ("inbox", include_str!("../admin/pages/inbox.html")),
+    ("search", include_str!("../admin/pages/search.html")),
     (
         "email-alerts",
         include_str!("../admin/pages/email-alerts.html"),
@@ -77,8 +78,8 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
 
 /// Site pages the admin theme stands in for when a site theme has none:
 /// the set-password page, there whenever the site has mail, the contact
-/// form, and the page an email alerts off link opens.
-const ADMIN_FALLBACK: &[&str] = &["reset", "contact", "email-alerts"];
+/// form, the page an email alerts off link opens, and the search page.
+const ADMIN_FALLBACK: &[&str] = &["reset", "contact", "email-alerts", "search"];
 
 /// The built-in admin theme's error page (`errors/error.html`).
 const ADMIN_ERRORS: &[(&str, &str)] = &[("error", include_str!("../admin/errors/error.html"))];
@@ -120,9 +121,45 @@ pub struct SiteInfo {
     pub css: String,
     /// The site icon's address.
     pub icon: String,
+    /// The search page's URL (`GET` with `q`).
+    pub search: String,
 }
 
-luminess::view!(SiteInfo as "site" { name: text, home: text, about: text, account: text, admin: text, css: text, icon: text });
+luminess::view!(SiteInfo as "site" { name: text, home: text, about: text, account: text, admin: text, css: text, icon: text, search: text });
+
+/// One search result (`page.search.results`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchHit {
+    /// The entry's title.
+    pub title: String,
+    /// Its address.
+    pub url: String,
+    /// `post` or `page`.
+    pub kind: String,
+    /// A post's date, else empty.
+    pub date: String,
+    /// Its summary, or the words around the first match when it has none.
+    pub summary: String,
+}
+
+luminess::view!(SearchHit as "hit" { title: text, url: text, kind: text, date: text, summary: text });
+
+/// The search page (`page.search`): what was asked and what matched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchView {
+    /// What was asked, as typed (cut at its longest).
+    pub q: String,
+    /// Whether anything was asked.
+    pub asked: bool,
+    /// What matched, the best first.
+    pub results: Arc<Vec<Arc<SearchHit>>>,
+    /// How many, in words (`3 results`, `Nothing matches.`).
+    pub count: String,
+    /// Whether more matched than are shown.
+    pub more: bool,
+}
+
+luminess::view!(SearchView as "search" { q: text, asked: bool, results: list(object(SearchHit)), count: text, more: bool });
 
 /// A form on a page (`page.form`): the sign-in form, the sign-out button.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -896,6 +933,8 @@ pub struct Page {
     pub chat_files: String,
     /// The chat page's CSRF token for its uploads; empty when it makes none.
     pub chat_csrf: String,
+    /// The search page's question and results; `None` elsewhere.
+    pub search: Option<Arc<SearchView>>,
 }
 
 luminess::view!(Page as "page" {
@@ -912,6 +951,7 @@ luminess::view!(Page as "page" {
     chat: text,
     chat_files: text,
     chat_csrf: text,
+    search: object(SearchView),
 });
 
 /// What an error page template reads, as `error`.

@@ -237,6 +237,7 @@ fn error_pages_for_404_405_and_500() {
         admin: "/admin".into(),
         css: "/theme/site.css".into(),
         icon: "/theme/favicon.svg".into(),
+        search: "/search".into(),
     });
     let ok: SiteRoute = get("/ok", move |cx: &mut SiteCx<'_>| {
         cx.render(&Page {
@@ -253,6 +254,7 @@ fn error_pages_for_404_405_and_500() {
             chat: String::new(),
             chat_files: String::new(),
             chat_csrf: String::new(),
+            search: None,
         })
     })
     .public()

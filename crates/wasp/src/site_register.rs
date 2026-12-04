@@ -97,19 +97,7 @@ pub(crate) fn email_ok(email: &str) -> bool {
         && !email.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// The key a client address is counted by: an IPv4 address itself (an
-/// IPv4 address mapped into IPv6 too), an IPv6 address by its /64.
-pub(crate) fn address_key(ip: std::net::IpAddr) -> std::net::IpAddr {
-    match ip {
-        std::net::IpAddr::V4(_) => ip,
-        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => std::net::IpAddr::V4(v4),
-            None => std::net::IpAddr::V6(std::net::Ipv6Addr::from(
-                u128::from(v6) & !u128::from(u64::MAX),
-            )),
-        },
-    }
-}
+pub(crate) use crate::site::address_key;
 
 /// The per-email counter's key: the email's hash, as an address (the
 /// tracker counts by address; this one is never a real client's).

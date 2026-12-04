@@ -33,7 +33,7 @@ impl Kind {
 
 /// One entry as the templates see it (`page.entry`, each of `page.posts`);
 /// its view schema is declared with the theme (`theme.rs`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     /// `page` or `post`.
     pub kind: String,
@@ -1458,6 +1458,8 @@ fn date_of(days: i64) -> String {
 /// wait for the swap of a pointer, never for the store.
 pub struct Content {
     live: RwLock<Arc<Manifest>>,
+    /// The search index of `live`, made again with every change (G-148).
+    index: RwLock<Arc<crate::site_search::Index>>,
     writer: Mutex<()>,
     changed: Vec<Box<dyn Fn() + Send + Sync>>,
 }
@@ -1475,7 +1477,9 @@ impl Content {
     /// The content of `manifest`.
     #[must_use]
     pub fn new(manifest: Manifest) -> Content {
+        let index = crate::site_search::Index::build(&manifest.all());
         Content {
+            index: RwLock::new(Arc::new(index)),
             live: RwLock::new(Arc::new(manifest)),
             writer: Mutex::new(()),
             changed: Vec::new(),
@@ -1499,8 +1503,20 @@ impl Content {
             .clone()
     }
 
+    /// The search index of the content as it is now.
+    pub(crate) fn search_index(&self) -> Arc<crate::site_search::Index> {
+        self.index
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn publish(&self, next: Manifest) {
+        // The index first, built before either is swapped, so a search
+        // never reads an index older than the pages it links to for long.
+        let index = Arc::new(crate::site_search::Index::build(&next.all()));
         *self.live.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+        *self.index.write().unwrap_or_else(PoisonError::into_inner) = index;
         for f in &self.changed {
             f();
         }

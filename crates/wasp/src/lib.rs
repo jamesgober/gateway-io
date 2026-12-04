@@ -72,6 +72,11 @@ mod site_files;
 pub mod site_nex;
 #[cfg(feature = "store-nex")]
 mod site_profile;
+#[cfg_attr(
+    not(any(feature = "gatekeeper", feature = "store-nex")),
+    allow(dead_code)
+)]
+mod site_search;
 pub mod theme;
 pub mod ws;
 
