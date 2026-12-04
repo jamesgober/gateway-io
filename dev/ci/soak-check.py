@@ -3,11 +3,14 @@
 summary.md, and exits non-zero on growth, an error line, a driver failure or
 an unclean stop, or a backup that slows requests.
 
-Growth is judged after a warm-up: the median of the samples in minutes 10
-to 30 against the median of the last 30 minutes. A process's own memory
-(RssAnon) may grow by at most 10% and 8 MiB together; open files and
-threads by at most 8. Mapped file pages (RssFile), shared memory and the
-total are shown but not judged.
+Growth is judged after an hour's warm-up (the database's caches and write
+buffers fill in the first fifty minutes or so): the median of the samples
+in minutes 60 to 70 against the median of the last 20 minutes, so a run
+needs two hours. wasp's own memory (RssAnon) may grow by at most 8 MiB
+plus what the database's bounded memory grew by in the same time (the
+byte counts its admin socket reports, db-memory.csv); the shim's by at most
+8 MiB. Open files and threads may grow by at most 8. Mapped file pages
+(RssFile), shared memory and the total are shown but not judged.
 
 Backups made while the driver ran are matched to the driver's 30 s
 windows (driver-start.txt and the "backup made" log lines, which say how
@@ -25,6 +28,26 @@ from pathlib import Path
 
 def median(rows, key):
     return statistics.median(int(r[key]) for r in rows) if rows else 0
+
+
+# The growth window: a baseline after the warm-up, against the run's end.
+WARM_S = 3600
+BASE_S = 600
+LATE_S = 1200
+GROWTH_MARGIN_KB = 8 * 1024
+WINDOW = "| | minutes 60-70 | last 20 minutes | change |"
+# The database's own memory, bounded by its settings (db-memory.csv, bytes).
+# store_held_bytes is the stores' write buffers, caches, indexes and
+# compactions together.
+BOUNDED_BYTES = ("store_held_bytes", "snapshot_bytes", "ship_buffer_bytes", "feed_bytes")
+
+
+def base_rows(rows):
+    return [r for r in rows if WARM_S <= int(r["seconds"]) <= WARM_S + BASE_S]
+
+
+def late_rows(rows, end):
+    return [r for r in rows if int(r["seconds"]) >= end - LATE_S]
 
 
 # A backup's windows may be no worse than this many times the 95th
@@ -99,17 +122,27 @@ def main():
     rows = list(csv.DictReader(open(out / "samples.csv")))
     rows = [r for r in rows if r["wasp_rss_kb"] not in ("", "0")]
     end = int(rows[-1]["seconds"]) if rows else 0
-    early = [r for r in rows if 600 <= int(r["seconds"]) <= 1800]
-    late = [r for r in rows if int(r["seconds"]) >= end - 1800]
+    early = base_rows(rows)
+    late = late_rows(rows, end)
     lines = ["# Soak", "", f"Ran {end // 60} minutes, {len(rows)} samples.", ""]
-    if not early or end < 3600:
-        problems.append("too short to judge growth (needs an hour of samples)")
+    db = out / "db-memory.csv"
+    held = list(csv.DictReader(open(db))) if db.exists() else []
+    d_early, d_late = base_rows(held), late_rows(held, end)
+    # What the database's bounded memory grew by, in KiB: wasp's RssAnon
+    # may follow it, plus the margin.
+    db_growth_kb = 0
+    if d_early and d_late:
+        grew = sum(median(d_late, k) - median(d_early, k) for k in BOUNDED_BYTES if k in held[0])
+        db_growth_kb = max(0, int(grew) // 1024)
+    if not early or end < 2 * WARM_S:
+        problems.append("too short to judge growth (needs two hours of samples)")
     else:
-        lines += ["| | minutes 10-30 | last 30 minutes | change |", "|---|---|---|---|"]
-        # None: memory, judged by the 10% and 8 MiB rule; a number: at most
-        # that much growth; -1: shown, never judged. Of the memory only
-        # RssAnon is judged: RssFile is pages of mapped files (the data
-        # grows, and the kernel takes them back when it needs to).
+        lines += [WINDOW, "|---|---|---|---|"]
+        # None: memory, judged by the margin (wasp's also by what the
+        # database's bounded memory grew); a number: at most that much
+        # growth; -1: shown, never judged. Of the memory only RssAnon is
+        # judged: RssFile is pages of mapped files (the data grows, and the
+        # kernel takes them back when it needs to).
         for key, unit, limit in [
             ("wasp_anon_kb", "KiB", None),
             ("wasp_file_kb", "KiB", -1),
@@ -129,8 +162,9 @@ def main():
             a, b = median(early, key), median(late, key)
             lines.append(f"| {key} | {a} {unit} | {b} {unit} | {b - a:+} |")
             if limit is None:
-                if b - a > max(a * 0.10, 8 * 1024):
-                    problems.append(f"{key} grew from {a} to {b} KiB")
+                allowed = GROWTH_MARGIN_KB + (db_growth_kb if key.startswith("wasp_") else 0)
+                if b - a > allowed:
+                    problems.append(f"{key} grew from {a} to {b} KiB (at most {allowed} KiB allowed)")
             elif limit >= 0 and b - a > limit:
                 problems.append(f"{key} grew from {a} to {b}")
         peak = max(int(r["wasp_rss_kb"]) for r in rows)
@@ -138,18 +172,19 @@ def main():
             "",
             f"wasp's peak memory: {peak} KiB. Only RssAnon (`*_anon_kb`) growth fails the run;"
             " RssFile is mapped file pages, which follow the data and which the kernel can reclaim.",
+            f"wasp's RssAnon may grow by {GROWTH_MARGIN_KB} KiB plus the database's bounded memory growth"
+            f" ({db_growth_kb} KiB in this run).",
         ]
         shim = out / "shim-memory.csv"
         if shim.exists():
             heap = list(csv.DictReader(open(shim)))
-            h_early = [r for r in heap if 600 <= int(r["seconds"]) <= 1800]
-            h_late = [r for r in heap if int(r["seconds"]) >= end - 1800]
+            h_early, h_late = base_rows(heap), late_rows(heap, end)
             if h_early and h_late:
                 lines += [
                     "",
                     "The shim's own view (Node `process.memoryUsage()`):",
                     "",
-                    "| | minutes 10-30 | last 30 minutes | change |",
+                    WINDOW,
                     "|---|---|---|---|",
                 ]
                 for key in ("rss_kb", "heap_total_kb", "heap_used_kb", "external_kb", "array_buffers_kb",
@@ -158,24 +193,19 @@ def main():
                         continue
                     a, b = median(h_early, key), median(h_late, key)
                     lines.append(f"| {key} | {a} KiB | {b} KiB | {b - a:+} |")
-        db = out / "db-memory.csv"
-        if db.exists():
-            held = list(csv.DictReader(open(db)))
-            d_early = [r for r in held if 600 <= int(r["seconds"]) <= 1800]
-            d_late = [r for r in held if int(r["seconds"]) >= end - 1800]
-            if d_early and d_late:
-                lines += [
-                    "",
-                    "What the database holds in memory (wasp's admin socket, counts unless named bytes):",
-                    "",
-                    "| | minutes 10-30 | last 30 minutes | change |",
-                    "|---|---|---|---|",
-                ]
-                for key in held[0]:
-                    if key == "seconds":
-                        continue
-                    a, b = median(d_early, key), median(d_late, key)
-                    lines.append(f"| {key} | {a} | {b} | {b - a:+} |")
+        if d_early and d_late:
+            lines += [
+                "",
+                "What the database holds in memory (wasp's admin socket, counts unless named bytes):",
+                "",
+                WINDOW,
+                "|---|---|---|---|",
+            ]
+            for key in held[0]:
+                if key == "seconds":
+                    continue
+                a, b = median(d_early, key), median(d_late, key)
+                lines.append(f"| {key} | {a} | {b} | {b - a:+} |")
 
     driver = (out / "driver.log").read_text(errors="replace")
     p99 = [int(m) for m in re.findall(r"p99 (\d+) us max", driver)]
