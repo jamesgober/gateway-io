@@ -66,6 +66,17 @@ jobs:
       - name: Audit
         run: cargo audit
 
+  app-versions:
+    name: App versions
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: A change to what an app carries raises its version
+        run: bash dev/ci/app-versions.sh "origin/${{ github.base_ref }}"
+
   musl:
     name: Static Linux build (musl)
     runs-on: ubuntu-latest
