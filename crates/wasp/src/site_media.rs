@@ -242,8 +242,10 @@ impl PictureSweep {
                     out.waiting += 1;
                     continue;
                 }
-                // The store's time, read just before removing: a picture put
-                // again on any server sharing the store stays.
+                // The store's time first, to leave a recent one alone at no
+                // cost; then the removal, which reads it again as one step
+                // against a put or touch of it on any server sharing the
+                // store.
                 match store.touched(id) {
                     Ok(Some(at)) if age(at) >= grace => {}
                     Ok(_) => {
@@ -256,11 +258,13 @@ impl PictureSweep {
                     }
                 }
                 let size = store.size(id).ok().flatten().unwrap_or(0);
-                match store.delete(id) {
-                    Ok(()) => {
+                let cutoff = now.checked_sub(grace).unwrap_or(SystemTime::UNIX_EPOCH);
+                match store.remove_untouched(id, cutoff) {
+                    Ok(true) => {
                         out.removed += 1;
                         out.freed += size;
                     }
+                    Ok(false) => out.waiting += 1,
                     Err(e) => failed = Some(format!("removing a picture: {e}")),
                 }
             }
