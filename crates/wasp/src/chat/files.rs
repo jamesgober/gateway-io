@@ -340,7 +340,7 @@ fn rank(perms: PermSet) -> u8 {
 }
 
 /// The file span `body` names, each once.
-fn files_in(body: &[Span]) -> Vec<u128> {
+pub(super) fn files_in(body: &[Span]) -> Vec<u128> {
     let mut out: Vec<u128> = Vec::new();
     for f in body.iter().filter_map(|s| s.file) {
         if !out.contains(&f) {
@@ -636,18 +636,153 @@ impl Chat {
             if file.owner != m.author || file.conversation != m.conversation {
                 continue;
             }
-            let _quota = lock(stripe(&self.account_locks, file.owner as u64));
-            if self.store.delete_file(f).is_ok() {
-                let used = self.store.files_used(file.owner).unwrap_or(0);
-                let _ = self
-                    .store
-                    .set_files_used(file.owner, used.saturating_sub(file.size));
-                if let Some(id) = file.blob {
-                    self.release_blob(&id);
+            self.drop_file(&file);
+        }
+        self.sweep_blobs();
+    }
+
+    /// Deletes `file`'s record, giving its owner the room back and letting
+    /// go of its bytes.
+    fn drop_file(&self, file: &ChatFile) {
+        let _quota = lock(stripe(&self.account_locks, file.owner as u64));
+        if self.store.delete_file(file.id).is_ok() {
+            let used = self.store.files_used(file.owner).unwrap_or(0);
+            let _ = self
+                .store
+                .set_files_used(file.owner, used.saturating_sub(file.size));
+            if let Some(id) = file.blob {
+                self.release_blob(&id);
+            }
+        }
+    }
+
+    /// The files `body` names, shared into conversation `to` for `account`
+    /// to forward (G-147): each a new record of theirs there pointing at the
+    /// same bytes, so the copy follows the rules of where it now is and
+    /// outlives the original. Like an upload it costs a send and counts
+    /// against their quota. Returns `body` naming the new records, and the
+    /// records, for [`Chat::unshare`] when the message is not sent after
+    /// all.
+    pub(super) fn share_files(
+        &self,
+        account: u128,
+        to: &ConvId,
+        mut body: Vec<Span>,
+    ) -> Result<(Vec<Span>, Vec<ChatFile>), String> {
+        let ids = files_in(&body);
+        if ids.is_empty() {
+            return Ok((body, Vec::new()));
+        }
+        let s = &self.settings.files;
+        if !s.on() {
+            return Err(error(Refused::Off.code(), &Refused::Off.words(s), None));
+        }
+        self.charge(account, 0).map_err(super::room::slow_down)?;
+        let mut copies: Vec<ChatFile> = Vec::new();
+        for f in ids {
+            match self.share_file(account, to, f) {
+                Ok(copy) => {
+                    for span in body.iter_mut().filter(|x| x.file == Some(f)) {
+                        span.file = Some(copy.id);
+                    }
+                    copies.push(copy);
+                }
+                Err(e) => {
+                    self.unshare(&copies);
+                    return Err(e);
                 }
             }
         }
-        self.sweep_blobs();
+        Ok((body, copies))
+    }
+
+    /// One file shared as [`Chat::share_files`] says.
+    fn share_file(&self, account: u128, to: &ConvId, id: u128) -> Result<ChatFile, String> {
+        let s = &self.settings.files;
+        let refused = |r: Refused| error(r.code(), &r.words(s), None);
+        let gone = || {
+            error(
+                "chat.bad_file",
+                "A file in that message is gone, so it can't be forwarded.",
+                None,
+            )
+        };
+        let file = self
+            .store
+            .file(id)
+            .map_err(|_| unavailable())?
+            .ok_or_else(gone)?;
+        if !s.types.iter().any(|k| kind_fits(*k, &file.media)) {
+            return Err(refused(Refused::Type));
+        }
+        // Bytes kept beside the record are read first, with no lock held:
+        // reading may move them, under their owner's lock.
+        let original = file.blob;
+        let bytes = match (original, self.blobs.get()) {
+            (Some(_), Some(_)) => None,
+            _ => Some(self.bytes_of(&file).map_err(refused)?.ok_or_else(gone)?),
+        };
+        let copy_id = ConvId::random().ok_or_else(unavailable)?;
+        let mut copy = ChatFile {
+            id: u128::from_be_bytes(copy_id.0),
+            owner: account,
+            conversation: *to,
+            at_ms: now_ms(),
+            blob: None,
+            ..file
+        };
+        let _quota = lock(stripe(&self.account_locks, account as u64));
+        let used = self.store.files_used(account).map_err(|_| unavailable())?;
+        if used.saturating_add(copy.size) > s.quota_bytes {
+            return Err(refused(Refused::Quota));
+        }
+        match (self.blobs.get(), bytes) {
+            (None, Some(bytes)) => self
+                .store
+                .put_file(&copy, &bytes)
+                .map_err(|_| unavailable())?,
+            (Some(blobs), bytes) => {
+                let blob = match (original, bytes) {
+                    (Some(blob), None) => blob,
+                    (_, Some(bytes)) => {
+                        blobs
+                            .put(&mut &bytes[..], u64::MAX)
+                            .map_err(|_| unavailable())?
+                            .id
+                    }
+                    (None, None) => return Err(gone()),
+                };
+                self.hold_blob(&blob).map_err(|()| unavailable())?;
+                copy.blob = Some(blob);
+                if self.store.put_file(&copy, &[]).is_err() {
+                    self.release_blob(&blob);
+                    return Err(unavailable());
+                }
+            }
+            (None, None) => return Err(gone()),
+        }
+        self.store
+            .set_files_used(account, used + copy.size)
+            .map_err(|_| unavailable())?;
+        Ok(copy)
+    }
+
+    /// Takes back files [`Chat::share_files`] made for a message that was
+    /// not sent.
+    pub(super) fn unshare(&self, copies: &[ChatFile]) {
+        for f in copies {
+            self.drop_file(f);
+        }
+    }
+}
+
+/// Whether a file served as `media` is of `kind`.
+fn kind_fits(kind: FileKind, media: &str) -> bool {
+    match kind {
+        FileKind::Image => media.starts_with("image/"),
+        FileKind::Pdf => media == "application/pdf",
+        FileKind::Zip => media == "application/zip",
+        FileKind::Text => media.starts_with("text/plain"),
     }
 }
 

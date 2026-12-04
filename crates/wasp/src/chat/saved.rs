@@ -19,7 +19,7 @@
 
 use super::edit::no_message;
 use super::{
-    Access, ChatConn, ConvId, Obj, Value, conv_of, error, list, message_json_for, now_ms,
+    Access, ChatConn, ConvId, Message, Obj, Value, conv_of, error, list, message_json_for, now_ms,
     number_of, room, unavailable,
 };
 
@@ -61,6 +61,29 @@ impl ChatConn {
     /// now. `Ok(None)` when it can't, `Err` only when the store can't be
     /// read or the conversation isn't the caller's.
     fn readable(&self, id: &ConvId, number: u64) -> Result<Option<Found>, String> {
+        let Some((m, access)) = self.readable_message(id, number)? else {
+            return Ok(None);
+        };
+        let c = access.conversation();
+        let name = match &access {
+            Access::Room(_, r) => Some(r.name.clone()),
+            Access::Group(_, g, _) => Some(g.name.clone()),
+            Access::Direct(_) => None,
+        };
+        Ok(Some(Found {
+            kind: c.kind.as_str(),
+            name,
+            message: message_json_for(&m, Some(self.account)),
+        }))
+    }
+
+    /// Message `number` of conversation `id` and the caller's access to it,
+    /// when the caller can read it now: [`Self::readable`]'s rules.
+    pub(super) fn readable_message(
+        &self,
+        id: &ConvId,
+        number: u64,
+    ) -> Result<Option<(Message, Access)>, String> {
         let chat = &self.chat;
         let access = chat.access(id, self.account, self.rank)?;
         let Some(floor) = self.floor(&access) else {
@@ -80,16 +103,7 @@ impl ChatConn {
         {
             return Ok(None);
         }
-        let name = match &access {
-            Access::Room(_, r) => Some(r.name.clone()),
-            Access::Group(_, g, _) => Some(g.name.clone()),
-            Access::Direct(_) => None,
-        };
-        Ok(Some(Found {
-            kind: c.kind.as_str(),
-            name,
-            message: message_json_for(&m, Some(self.account)),
-        }))
+        Ok(Some((m, access)))
     }
 
     pub(super) fn save(&self, v: &Value) -> Result<String, String> {

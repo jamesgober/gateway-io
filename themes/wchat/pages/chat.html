@@ -182,6 +182,17 @@
 <p id="jumpto-none" class="hint" hidden>Nothing by that name here. Browse rooms finds others.</p>
 <p class="hint">Up and down to pick, Enter to open. Ctrl+K (Cmd+K on a Mac) opens this from anywhere.</p>
 </dialog>
+<dialog id="forward-panel" class="profile jumpto" aria-labelledby="forward-title">
+<div class="profile-top">
+<h2 id="forward-title">Forward to</h2>
+<button type="button" id="forward-close" class="quiet" aria-label="Close">Close</button>
+</div>
+<input id="forward-q" type="search" placeholder="A room or a name" aria-label="A room or a name" autocomplete="off" maxlength="80">
+<ul id="forward-list" class="jumpto-list forward-list" aria-label="Where it goes"></ul>
+<p id="forward-none" class="hint" hidden>Nothing by that name. You can forward to the rooms you're in and your private messages.</p>
+<p id="forward-error" class="error" role="alert" hidden></p>
+<p class="hint">They see who wrote it first. To send it to someone new, open a private message with them first.</p>
+</dialog>
 <dialog id="viewer" class="viewer" aria-label="Picture">
 <div class="viewer-bar">
 <span id="viewer-name" class="viewer-name"></span>

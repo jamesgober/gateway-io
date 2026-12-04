@@ -33,6 +33,7 @@
 
 mod edit;
 pub mod files;
+mod forward;
 pub mod group;
 mod links;
 mod mentions;
@@ -169,6 +170,11 @@ const MARKS: &[Mark] = &[
         bit: 256,
         advanced: false,
     },
+    Mark {
+        name: "forward",
+        bit: 512,
+        advanced: false,
+    },
 ];
 
 const LINK: u16 = 4;
@@ -178,6 +184,11 @@ const MENTION: u16 = 128;
 
 /// The `file` mark: the span is a file's name, and `file` its id.
 const FILE: u16 = 256;
+
+/// The `forward` mark: a message forwarded from elsewhere starts with an
+/// empty span with it, and `account` says who wrote the original. Only the
+/// server makes one (G-147).
+const FORWARD: u16 = 512;
 
 /// The most characters in a mention, `@` included.
 const MENTION_MAX: usize = 64;
@@ -201,6 +212,8 @@ pub struct Span {
     pub mention: Option<u128>,
     /// The file it is, with the `file` mark.
     pub file: Option<u128>,
+    /// Who wrote the original, with the `forward` mark.
+    pub from: Option<u128>,
 }
 
 /// One message.
@@ -242,6 +255,9 @@ pub fn spans_json(body: &[Span]) -> String {
             .map(|m| m.name)
             .collect();
         let o = Obj::new().str("text", &s.text).strs("marks", marks);
+        if let Some(a) = s.from {
+            return o.str("account", &hex(a)).end();
+        }
         match (&s.href, s.mention, s.file) {
             (Some(h), _, _) => o.str("href", h).end(),
             (None, Some(a), _) => o.str("account", &hex(a)).end(),
@@ -256,13 +272,24 @@ pub fn spans_json(body: &[Span]) -> String {
 #[must_use]
 pub fn spans_from_json(text: &str) -> Option<Vec<Span>> {
     let v = json::parse(text).ok()?;
-    read_spans(&v, true, usize::MAX).ok()
+    spans_checked(&v, true, usize::MAX, true).ok()
 }
 
 /// The spans in `v`, checked: at most [`MAX_SPANS`], at most `max_len`
 /// characters in all, only the marks `advanced` allows, a link with a safe
 /// address.
 fn read_spans(v: &Value, advanced: bool, max_len: usize) -> Result<Vec<Span>, &'static str> {
+    spans_checked(v, advanced, max_len, false)
+}
+
+/// [`read_spans`], and with `stored` a `forward` span too, which only the
+/// server writes.
+fn spans_checked(
+    v: &Value,
+    advanced: bool,
+    max_len: usize,
+    stored: bool,
+) -> Result<Vec<Span>, &'static str> {
     let items = v.as_arr().ok_or("the body must be a list of spans")?;
     if items.is_empty() {
         return Err("a message needs some text");
@@ -297,6 +324,23 @@ fn read_spans(v: &Value, advanced: bool, max_len: usize) -> Result<Vec<Span>, &'
                 }
                 marks |= mark.bit;
             }
+        }
+        if marks & FORWARD != 0 {
+            if !stored {
+                return Err("only the server marks a message forwarded");
+            }
+            let from = item
+                .get("account")
+                .and_then(Value::as_str)
+                .filter(|a| a.len() == 32 && marks == FORWARD && text.is_empty())
+                .and_then(|a| u128::from_str_radix(a, 16).ok())
+                .ok_or("a forward mark is an empty span with its account")?;
+            out.push(Span {
+                marks,
+                from: Some(from),
+                ..Span::default()
+            });
+            continue;
         }
         let href = match (marks & LINK != 0, item.get("href").and_then(Value::as_str)) {
             (true, Some(h)) if crate::content::address_ok(h) => Some(h.to_owned()),
@@ -335,6 +379,7 @@ fn read_spans(v: &Value, advanced: bool, max_len: usize) -> Result<Vec<Span>, &'
             href,
             mention,
             file,
+            from: None,
         });
     }
     if total == 0 {
@@ -1475,6 +1520,7 @@ impl ChatConn {
             Some("open") => self.open(&v),
             Some("history") => self.history(&v),
             Some("send") => self.send(&v, nonce.as_deref()),
+            Some("forward") => self.forward(&v, nonce.as_deref()),
             Some("edit") => self.edit(&v, nonce.as_deref()),
             Some("delete") => self.delete(&v),
             Some("react") => self.react(&v),
@@ -1902,6 +1948,19 @@ impl ChatConn {
         let Some(id) = conv_of(v) else {
             return Err(bad_conversation());
         };
+        self.send_to(&id, v, nonce, None)
+    }
+
+    /// Sends to conversation `id`: the body in `v`, or `given` (a body the
+    /// server made, such as a forward), with the marks the place allows.
+    pub(super) fn send_to(
+        &self,
+        id: &ConvId,
+        v: &Value,
+        nonce: Option<&str>,
+        given: Option<Vec<Span>>,
+    ) -> Result<String, String> {
+        let id = *id;
         let chat = &self.chat;
         let access = chat.access(&id, self.account, self.rank)?;
         let (recipients, advanced): (Vec<u128>, bool) = match &access {
@@ -1927,13 +1986,18 @@ impl ChatConn {
                     .collect(),
                 self.advanced && g.settings.advanced,
             ),
-            Access::Room(_, r) => return self.room_send(&id, r, &access, v, nonce),
+            Access::Room(_, r) => return self.room_send(&id, r, &access, v, nonce, given),
         };
-        let body = v
-            .get("body")
-            .ok_or_else(|| error("chat.bad_body", "`body` is a list of spans.", None))?;
-        let body = read_spans(body, advanced, chat.settings.max_length)
-            .map_err(|why| error("chat.bad_body", why, None))?;
+        let body = match given {
+            Some(body) => forward::allowed(body, advanced),
+            None => {
+                let body = v
+                    .get("body")
+                    .ok_or_else(|| error("chat.bad_body", "`body` is a list of spans.", None))?;
+                read_spans(body, advanced, chat.settings.max_length)
+                    .map_err(|why| error("chat.bad_body", why, None))?
+            }
+        };
         chat.check_files(self.account, &id, &body)?;
         let thread = self.reply_to(&access, &id, v)?;
         if let Err(ms) = chat.charge(self.account, chat.connections(&recipients)) {
@@ -2572,6 +2636,7 @@ mod tests {
                 href: None,
                 mention: None,
                 file: None,
+                from: None,
             }],
             edited_ms: 0,
             deleted_by: None,
@@ -3816,6 +3881,300 @@ mod tests {
         assert!(store.status(2).expect("read").is_none());
     }
 
+    #[test]
+    fn a_forward_copies_what_was_written_to_where_the_caller_may_write() {
+        let store = Arc::new(MemoryChat::new());
+        let chat = Chat::new(store.clone(), Arc::new(Everyone), "users", room_settings());
+        let ed = editor(&chat, 1);
+        let ann = member(&chat, 2);
+        let bob = member(&chat, 3);
+        let lobby = id_of(&ed.handle(r#"{"op":"create_room","name":"Lobby"}"#));
+        let other = id_of(&ed.handle(r#"{"op":"create_room","name":"Other"}"#));
+        for c in [&ed, &ann, &bob] {
+            c.handle(&format!(r#"{{"op":"enter","room":"{lobby}"}}"#));
+        }
+        let number = |answer: &str| {
+            field(answer, "number")
+                .and_then(|v| v.as_int())
+                .and_then(|i| u64::try_from(i).ok())
+                .unwrap_or_else(|| panic!("no number: {answer}"))
+        };
+        let said = ed.handle(&format!(
+            r#"{{"op":"send","conversation":"{lobby}","body":[{{"text":"ask "}},{{"text":"@bob","marks":["mention"],"account":"{:032x}"}}]}}"#,
+            3
+        ));
+        let n = number(&said);
+        let dm = id_of(&ann.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 3)));
+        let forward = |c: &ChatConn, from: &str, n: u64, to: &str| {
+            c.handle(&format!(
+                r#"{{"op":"forward","conversation":"{from}","number":{n},"to":"{to}","nonce":"f1"}}"#
+            ))
+        };
+
+        // ann forwards ed's line to bob: it names ed, and calls nobody.
+        let done = forward(&ann, &lobby, n, &dm);
+        assert_eq!(op(&done), "forwarded", "{done}");
+        assert!(done.contains(r#""nonce":"f1""#), "{done}");
+        let k = number(&done);
+        let copy = store
+            .message(&dm.parse().expect("id"), k)
+            .expect("read")
+            .expect("kept");
+        assert_eq!(copy.author, 2);
+        assert_eq!(copy.body[0].marks, FORWARD);
+        assert_eq!(copy.body[0].from, Some(1));
+        assert_eq!(copy.body[2].text, "@bob");
+        assert_eq!(copy.body[2].mention, None, "a forward calls nobody");
+        let seen = bob.handle(&format!(
+            r#"{{"op":"history","conversation":"{dm}","limit":5}}"#
+        ));
+        assert!(
+            seen.contains(&format!(
+                r#"{{"text":"","marks":["forward"],"account":"{:032x}"}}"#,
+                1
+            )),
+            "{seen}"
+        );
+        // Where it came from is never said: no room id, no room name.
+        assert!(!seen.contains(&lobby) && !seen.contains("Lobby"), "{seen}");
+
+        // A forward of the forward still names ed, once.
+        let again = forward(&bob, &dm, k, &lobby);
+        let twice = store
+            .message(&lobby.parse().expect("id"), number(&again))
+            .expect("read")
+            .expect("kept");
+        assert_eq!(twice.body[0].from, Some(1));
+        assert_eq!(
+            twice.body.iter().filter(|s| s.marks & FORWARD != 0).count(),
+            1
+        );
+
+        // An edit keeps the forward line.
+        let edited = ann.handle(&format!(
+            r#"{{"op":"edit","conversation":"{dm}","number":{k},"body":[{{"text":"fixed"}}]}}"#
+        ));
+        assert!(!edited.contains(r#""op":"error""#), "{edited}");
+        let copy = store
+            .message(&dm.parse().expect("id"), k)
+            .expect("read")
+            .expect("kept");
+        assert_eq!(copy.body[0].from, Some(1));
+        assert_eq!(copy.body[1].text, "fixed");
+
+        // Nobody marks a message forwarded by hand.
+        let forged = ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{dm}","body":[{{"text":"","marks":["forward"],"account":"{:032x}"}},{{"text":"hi"}}]}}"#,
+            1
+        ));
+        assert_eq!(code(&forged), "chat.bad_body", "{forged}");
+        // Not to the same place, not what isn't there, not into a room
+        // ann isn't in, and not a message by someone she blocked.
+        assert_eq!(code(&forward(&ann, &lobby, n, &lobby)), "chat.bad_forward");
+        assert_eq!(code(&forward(&ann, &lobby, 999, &dm)), "chat.no_message");
+        assert_eq!(code(&forward(&ann, &lobby, n, &other)), "chat.not_in_room");
+        ann.handle(&format!(
+            r#"{{"op":"block","account":"{:032x}","on":true}}"#,
+            1
+        ));
+        assert_eq!(code(&forward(&ann, &lobby, n, &dm)), "chat.no_message");
+        assert_eq!(
+            code(&ann.handle(r#"{"op":"forward","conversation":"x","number":1}"#)),
+            "chat.bad_forward"
+        );
+    }
+
+    #[test]
+    fn a_forward_keeps_blocks_both_ways_and_never_follows_the_original() {
+        let store = Arc::new(MemoryChat::new());
+        let chat = Chat::new(store.clone(), Arc::new(Everyone), "users", room_settings());
+        let ed = editor(&chat, 1);
+        let ann = member(&chat, 2);
+        let bob = member(&chat, 3);
+        let lobby = id_of(&ed.handle(r#"{"op":"create_room","name":"Lobby"}"#));
+        for c in [&ed, &ann] {
+            c.handle(&format!(r#"{{"op":"enter","room":"{lobby}"}}"#));
+        }
+        let said = ed.handle(&format!(
+            r#"{{"op":"send","conversation":"{lobby}","body":[{{"text":"as first said"}}]}}"#
+        ));
+        let n = field(&said, "number")
+            .and_then(|v| v.as_int())
+            .expect("number");
+        let dm = id_of(&ann.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 3)));
+        let forward = || {
+            ann.handle(&format!(
+                r#"{{"op":"forward","conversation":"{lobby}","number":{n},"to":"{dm}"}}"#
+            ))
+        };
+        let block = |c: &ChatConn, who: u128, on: bool| {
+            c.handle(&format!(
+                r#"{{"op":"block","account":"{who:032x}","on":{on}}}"#
+            ));
+        };
+        // ann blocked bob: she can't forward to him.
+        block(&ann, 3, true);
+        assert_eq!(code(&forward()), "chat.cannot_write");
+        block(&ann, 3, false);
+        // bob blocked ann: nor then.
+        block(&bob, 2, true);
+        assert_eq!(code(&forward()), "chat.cannot_write");
+        block(&bob, 2, false);
+        let done = forward();
+        assert_eq!(op(&done), "forwarded", "{done}");
+        let k = field(&done, "number")
+            .and_then(|v| v.as_int())
+            .and_then(|i| u64::try_from(i).ok())
+            .expect("number");
+        let copy = || {
+            store
+                .message(&dm.parse().expect("id"), k)
+                .expect("read")
+                .expect("kept")
+                .body
+        };
+        let before = copy();
+        // ed edits his line, then deletes it: the copy stays as it was.
+        let edited = ed.handle(&format!(
+            r#"{{"op":"edit","conversation":"{lobby}","number":{n},"body":[{{"text":"changed later"}}]}}"#
+        ));
+        assert_eq!(op(&edited), "saved", "{edited}");
+        assert_eq!(copy(), before);
+        let gone = ed.handle(&format!(
+            r#"{{"op":"delete","conversation":"{lobby}","number":{n}}}"#
+        ));
+        assert_eq!(op(&gone), "removed", "{gone}");
+        assert_eq!(copy(), before);
+        assert!(before.iter().any(|s| s.text == "as first said"));
+        // And a deleted message is not forwarded again.
+        assert_eq!(code(&forward()), "chat.no_message");
+    }
+
+    #[test]
+    fn forwarding_spends_the_send_budget() {
+        let chat = chat(ChatSettings {
+            rate: 1,
+            burst: 3,
+            ..room_settings()
+        });
+        let ann = member(&chat, 2);
+        let _bob = member(&chat, 3);
+        let _cat = member(&chat, 4);
+        let to_bob = id_of(&ann.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 3)));
+        let to_cat = id_of(&ann.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 4)));
+        let said = ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{to_bob}","body":[{{"text":"once"}}]}}"#
+        ));
+        assert_eq!(op(&said), "sent", "{said}");
+        let mut answers = Vec::new();
+        for _ in 0..6 {
+            answers.push(ann.handle(&format!(
+                r#"{{"op":"forward","conversation":"{to_bob}","number":1,"to":"{to_cat}"}}"#
+            )));
+        }
+        assert!(
+            answers.iter().any(|a| code(a) == "chat.slow_down"),
+            "{answers:?}"
+        );
+        assert!(
+            answers.iter().filter(|a| op(a) == "forwarded").count() < 3,
+            "the send used part of the budget: {answers:?}"
+        );
+    }
+
+    #[test]
+    fn a_forwarded_file_is_shared_and_read_by_the_new_place() {
+        use crate::blob::{BlobStore, LocalBlobs};
+        let m = crate::site_nex::MEMBER;
+        for blobs in [false, true] {
+            let chat = chat(room_settings());
+            let dir =
+                std::env::temp_dir().join(format!("wasp-chat-fwd-{}-{blobs}", std::process::id()));
+            if blobs {
+                let _ = std::fs::remove_dir_all(&dir);
+                let store: Arc<dyn BlobStore> = Arc::new(LocalBlobs::open(&dir).expect("blobs"));
+                chat.use_blobs(store);
+            }
+            let ann = member(&chat, 2);
+            let bob = member(&chat, 3);
+            let _cat = member(&chat, 4);
+            let ann_bob = id_of(&ann.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 3)));
+            let bob_cat = id_of(&bob.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 4)));
+            let f = chat
+                .upload(2, m, &ann_bob, "notes.txt", b"shared, not copied")
+                .expect("upload");
+            let sent = ann.handle(&format!(
+                r#"{{"op":"send","conversation":"{ann_bob}","body":[{{"text":"notes.txt","marks":["file"],"file":"{:032x}"}}]}}"#,
+                f.id
+            ));
+            assert_eq!(op(&sent), "sent", "{sent}");
+            // cat can't read where it was sent.
+            assert!(chat.download(4, m, f.id).expect("store").is_none());
+            let done = bob.handle(&format!(
+                r#"{{"op":"forward","conversation":"{ann_bob}","number":1,"to":"{bob_cat}"}}"#
+            ));
+            assert_eq!(op(&done), "forwarded", "{done}");
+            let k = field(&done, "number")
+                .and_then(|v| v.as_int())
+                .and_then(|i| u64::try_from(i).ok())
+                .expect("number");
+            let copy = chat
+                .store
+                .message(&bob_cat.parse().expect("id"), k)
+                .expect("read")
+                .expect("kept");
+            let shared = files::files_in(&copy.body);
+            assert_eq!(shared.len(), 1);
+            assert_ne!(shared[0], f.id, "a record of its own");
+            let record = chat.store.file(shared[0]).expect("store").expect("there");
+            assert_eq!(record.owner, 3);
+            assert_eq!(record.conversation.to_string(), bob_cat);
+            assert_eq!(chat.store.files_used(3).expect("store"), f.size);
+            if blobs {
+                assert_eq!(record.blob, f.blob, "the same bytes");
+                let blob = f.blob.expect("a blob");
+                assert_eq!(chat.store.blob_refs(&blob).expect("refs"), 2);
+            }
+            let read = |who: u128, id: u128| {
+                chat.download(who, m, id).expect("store").map(|d| {
+                    let mut out = Vec::new();
+                    let mut body = d.body;
+                    std::io::Read::read_to_end(&mut body, &mut out).expect("read");
+                    out
+                })
+            };
+            // cat reads the copy by the rules of where it now is.
+            assert_eq!(
+                read(4, shared[0]).as_deref(),
+                Some(&b"shared, not copied"[..])
+            );
+            // ann deletes hers: the copy stays.
+            let gone = ann.handle(&format!(
+                r#"{{"op":"delete","conversation":"{ann_bob}","number":1}}"#
+            ));
+            assert_eq!(op(&gone), "removed", "{gone}");
+            assert!(read(3, f.id).is_none());
+            assert_eq!(
+                read(4, shared[0]).as_deref(),
+                Some(&b"shared, not copied"[..])
+            );
+            // bob deletes the copy: his room comes back.
+            let gone = bob.handle(&format!(
+                r#"{{"op":"delete","conversation":"{bob_cat}","number":{k}}}"#
+            ));
+            assert_eq!(op(&gone), "removed", "{gone}");
+            assert_eq!(chat.store.files_used(3).expect("store"), 0);
+            assert!(read(4, shared[0]).is_none());
+            if blobs {
+                assert_eq!(
+                    chat.store.blob_refs(&f.blob.expect("blob")).expect("refs"),
+                    0
+                );
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
     // The security read of groups and rooms: one test per finding.
 
     fn who_has(c: &ChatConn, id: &str, n: u128) -> bool {
@@ -4284,6 +4643,7 @@ mod tests {
                 href: None,
                 mention: None,
                 file: None,
+                from: None,
             }],
             edited_ms: 0,
             deleted_by: None,
