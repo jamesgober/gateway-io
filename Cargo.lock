@@ -1377,6 +1377,7 @@ dependencies = [
  "gateway-io",
  "key-vault",
  "luminess",
+ "net-io",
  "nex-db",
  "serve-net",
  "wasp-core",

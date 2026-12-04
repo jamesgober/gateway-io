@@ -57,6 +57,18 @@ fn open(conf: &Config) -> (Door, SocketAddr) {
 
 /// Opens the site, with a handle on its accounts.
 fn open_with_auth(conf: &Config) -> (Door, SocketAddr, NexAuth) {
+    let (door, addr, auth, _) = open_all(conf);
+    (door, addr, auth)
+}
+
+#[cfg(unix)]
+type Socket = Option<wasp::admin_socket::AdminSocket>;
+#[cfg(not(unix))]
+type Socket = ();
+
+/// Opens the site, with a handle on its accounts and its admin socket (not
+/// started).
+fn open_all(conf: &Config) -> (Door, SocketAddr, NexAuth, Socket) {
     let t = Instant::now();
     let wiring = loop {
         match wasp::wire(conf) {
@@ -75,6 +87,10 @@ fn open_with_auth(conf: &Config) -> (Door, SocketAddr, NexAuth) {
         .expect("member");
     auth.ensure_account(ADMIN, PASSWORD, &[MEMBER_ROLE, EDITOR_ROLE, ADMIN_ROLE])
         .expect("admin");
+    #[cfg(unix)]
+    let socket = wiring.admin_socket;
+    #[cfg(not(unix))]
+    let socket = ();
     let mut web = WebServices::new();
     web.attach(wiring.core.service_tag("web").expect("web"), wiring.site);
     let settings = Settings {
@@ -135,7 +151,7 @@ fn open_with_auth(conf: &Config) -> (Door, SocketAddr, NexAuth) {
     )
     .expect("opens");
     let addr = door.local_addr().expect("addr");
-    (door, addr, auth)
+    (door, addr, auth, socket)
 }
 
 #[derive(Debug)]
@@ -1710,4 +1726,134 @@ fn a_picture_is_uploaded_checked_by_its_bytes_and_served_to_members_only() {
         page.body
     );
     drop(door);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_hosting_panel_opens_the_admin_with_a_one_time_token() {
+    use wasp::admin_socket::open_admin_request;
+
+    let data = temp_dir("open-admin");
+    let (_door, addr, auth, socket) = open_all(&config(&data.0, ""));
+    let socket = socket.expect("admin socket");
+
+    // No boot account yet: nothing to open.
+    let (ok, why) = socket.answer_here(&open_admin_request(None));
+    assert!(!ok && why.contains("no boot account"), "{why}");
+    let root = auth.known(ADMIN).expect("known").expect("root");
+    auth.mark_boot(root, ADMIN).expect("boot");
+    let (ok, said) = socket.answer_here(&open_admin_request(Some("elsewhere")));
+    assert!(!ok && said.contains("no realm"), "{said}");
+    let (ok, token) = socket.answer_here(&open_admin_request(None));
+    assert!(ok, "{token}");
+
+    // 256 random bits and more, sealed: two tokens never match.
+    let (_, other) = socket.answer_here(&open_admin_request(None));
+    assert_ne!(token, other);
+    assert!(token.len() >= 2 * 56, "{token}");
+
+    // The panel's form, posted from the panel's own address.
+    let post_from_panel = |target: &str, body: &str, cookie: Option<&str>| {
+        let c = cookie
+            .map(|c| format!("Cookie: {c}\r\n"))
+            .unwrap_or_default();
+        send(
+            addr,
+            format!(
+                "POST {target} HTTP/1.1\r\nHost: localhost\r\n{c}Origin: https://panel.example:2083\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    let from_panel =
+        |token: &str| post_from_panel("/admin/open", &format!("token={}", encode(token)), None);
+
+    // In the address it is not read.
+    let in_url = post_from_panel(&format!("/admin/open?token={}", encode(&token)), "", None);
+    assert!(matches!(in_url.status, 400 | 410 | 422), "{in_url:?}");
+    assert!(in_url.cookie("__Host-nex").is_none(), "{in_url:?}");
+
+    // A browser signed in already: that session ends, a new one starts.
+    let before = sign_in(addr, MEMBER, PASSWORD);
+    let opened = post_from_panel(
+        "/admin/open",
+        &format!("token={}", encode(&token)),
+        Some(&before),
+    );
+    assert_eq!(opened.status, 303, "{opened:?}");
+    assert_eq!(opened.field("location"), Some("/admin"), "{opened:?}");
+    for (_, v) in &opened.fields {
+        assert!(!v.contains(&token), "the token in a header: {v}");
+    }
+    assert!(!opened.body.contains(&token));
+    let session = opened.cookie("__Host-nex").expect("session");
+    assert_ne!(session, before);
+    assert!(signed_in(addr, &session));
+    assert!(!signed_in(addr, &before), "the old session ended");
+    let admin = get(addr, "/admin", &[&session]);
+    assert_eq!(admin.status, 200, "{admin:?}");
+    // The session cookie a password sign-in gets, with no remembered device.
+    let flags = |g: &Got| -> Vec<String> {
+        g.fields
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, v)| v.as_str())
+            .filter(|v| v.starts_with("__Host-nex=") && !v.starts_with("__Host-nex=;"))
+            .map(|v| {
+                v.split_once(';')
+                    .map(|(_, f)| f.to_owned())
+                    .unwrap_or_default()
+            })
+            .collect()
+    };
+    let (by_password, _) = password_step(addr, ADMIN, PASSWORD, &[]);
+    assert_eq!(flags(&opened), flags(&by_password));
+    assert!(flags(&opened)[0].contains("Secure; HttpOnly; SameSite=Lax"));
+    assert!(opened.cookie("__Host-nexdev").is_none(), "{opened:?}");
+    // The same rights as the account signed in with its password.
+    let pw = by_password.cookie("__Host-nex").expect("session");
+    for page in ["/admin", "/admin/accounts", "/account"] {
+        assert_eq!(
+            get(addr, page, &[&session]).status,
+            get(addr, page, &[&pw]).status,
+            "{page}"
+        );
+    }
+
+    // Two at once with one token: exactly one gets in.
+    let (_, twice) = socket.answer_here(&open_admin_request(None));
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let racers: Vec<_> = (0..2)
+        .map(|_| {
+            let (gate, twice) = (gate.clone(), twice.clone());
+            std::thread::spawn(move || {
+                let body = format!("token={}", encode(&twice));
+                let request = format!(
+                    "POST /admin/open HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                gate.wait();
+                send(addr, request).status
+            })
+        })
+        .collect();
+    let mut codes: Vec<u16> = racers
+        .into_iter()
+        .map(|r| r.join().expect("racer"))
+        .collect();
+    codes.sort_unstable();
+    assert_eq!(codes, vec![303, 410]);
+
+    // Once only, and nothing else opens.
+    for dead in [token.as_str(), "", "00ff"] {
+        let again = from_panel(dead);
+        assert_eq!(again.status, 410, "{again:?}");
+        assert!(again.cookie("__Host-nex").is_none(), "{again:?}");
+        assert!(
+            again.body.contains("expired or was already used"),
+            "{}",
+            again.body
+        );
+        assert!(!again.body.contains("<form"), "{}", again.body);
+    }
 }

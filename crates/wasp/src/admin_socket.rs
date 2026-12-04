@@ -19,6 +19,12 @@
 //! | `account_list` | `match`?, `realm`? | the realm's account emails, one a line (those holding `match` when given) |
 //! | `account_held` | `realm`? | the accounts waiting to be confirmed before they may post, one a line |
 //! | `account_approve` | `account`, `realm`? | lets a waiting account post, as **Approve** on the admin page does |
+//! | `open_admin` | `realm`? | a one-time token that signs the browser posting it to `/admin/open` in as the realm's boot account, for a minute (the cPanel page's **Open admin**) |
+//!
+//! The socket is net-io's: it reads who connected from the kernel at
+//! accept (`SO_PEERCRED` on Linux, `getpeereid` on macOS). The site's own
+//! account and root may send any request; any other account, or a caller
+//! the kernel says nothing about, is refused.
 //!
 //! The answer is `{"result":"ok"|"refused","message":"..."}`. Every change
 //! writes an audit line by `admin socket`. `realm` is the realm's name
@@ -26,12 +32,13 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use net_io::{Limits, LocalOptions, PeerCredentials, UnixListener};
 use wasp_core::suite::config::Config;
 use wasp_core::suite::lifecycle::{Deadline, Failure, Link, Subsystem};
 use wasp_core::suite::log;
@@ -39,6 +46,7 @@ use wasp_core::suite::log;
 use crate::api::Obj;
 use crate::json::{self, Value};
 use crate::nex::{Added, DEFAULT_REALM, LEVELS, MEMBER_ROLE, NexAuth};
+use crate::site_account::CookieKeys;
 
 /// Where the socket is when `admin.socket` is not set.
 pub const DEFAULT_PATH: &str = "run/admin.sock";
@@ -68,11 +76,13 @@ pub fn path(config: &Config) -> Result<Option<PathBuf>, String> {
 pub struct AdminSocket {
     path: PathBuf,
     realms: Arc<Vec<NexAuth>>,
+    /// The sites' sealed cookie keys, for `open_admin`.
+    keys: Option<CookieKeys>,
     stop: Arc<AtomicBool>,
+    /// The thread that holds the listener: its socket file goes when the
+    /// listener does, and only while it is still this one, not a newer
+    /// process's.
     thread: Option<std::thread::JoinHandle<()>>,
-    /// The socket file this process made (device, inode): removed at the
-    /// stop only when it is still this one, not a newer process's.
-    made: Option<(u64, u64)>,
 }
 
 impl std::fmt::Debug for AdminSocket {
@@ -90,14 +100,33 @@ impl AdminSocket {
         AdminSocket {
             path,
             realms: Arc::new(realms),
+            keys: None,
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
-            made: None,
         }
     }
 
-    /// Opens the socket, once its folder is checked.
-    fn bind(&self) -> Result<(UnixListener, (u64, u64)), String> {
+    /// With the sites' sealed cookie keys, so `open_admin` can make a token
+    /// they open. Without them, `open_admin` is refused.
+    #[must_use]
+    pub fn with_keys(mut self, keys: CookieKeys) -> AdminSocket {
+        self.keys = Some(keys);
+        self
+    }
+
+    /// What a connection sending `request` (one line of JSON) is answered,
+    /// here, without the socket: whether it was done, and the message.
+    #[must_use]
+    pub fn answer_here(&self, request: &str) -> (bool, String) {
+        match json::parse(request.trim_end()) {
+            Ok(v) => answer(&self.realms, self.keys.as_ref(), &v),
+            Err(_) => (false, "the request is not JSON".to_owned()),
+        }
+    }
+
+    /// Opens the socket, once its folder is checked: the listener, and the
+    /// account it belongs to (the account this process runs as).
+    fn bind(&self) -> Result<(UnixListener, u32), String> {
         let dir = match self.path.parent() {
             Some(d) if !d.as_os_str().is_empty() => d,
             _ => Path::new("."),
@@ -129,19 +158,17 @@ impl AdminSocket {
             }
             Err(_) => {}
         }
-        let listener =
-            UnixListener::bind(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let listener = UnixListener::bind_with(&self.path, LocalOptions::new().mode(0o600))
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
         let file = std::fs::metadata(&self.path).map_err(|e| e.to_string())?;
         // The socket is this process's: its folder must be this account's.
         if file.uid() != folder.uid() {
-            let _ = std::fs::remove_file(&self.path);
             return Err(format!(
                 "{} belongs to another account than this process",
                 dir.display()
             ));
         }
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        Ok((listener, (file.dev(), file.ino())))
+        Ok((listener, file.uid()))
     }
 }
 
@@ -154,7 +181,7 @@ impl Subsystem for AdminSocket {
         let log = link.foundation().log();
         let shown = self.path.display().to_string();
         // A site without its admin socket still serves: say why and go on.
-        let (listener, made) = match self.bind() {
+        let (listener, owner) = match self.bind() {
             Ok(x) => x,
             Err(reason) => {
                 log::warn!(
@@ -166,19 +193,20 @@ impl Subsystem for AdminSocket {
                 return Ok(());
             }
         };
-        self.made = Some(made);
         log::info!(log, "admin socket open", path = shown.as_str());
-        let (realms, stop) = (self.realms.clone(), self.stop.clone());
+        let (realms, keys, stop) = (self.realms.clone(), self.keys.clone(), self.stop.clone());
         let thread = std::thread::Builder::new()
             .name("wasp-admin-socket".into())
             .spawn(move || {
                 while !stop.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((stream, _)) => serve(&realms, stream),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::park_timeout(POLL);
+                    match listener.accept_timeout(POLL) {
+                        Ok(Some((mut conn, info))) => {
+                            let may = may_ask(info.peer_credentials, owner);
+                            conn.set_limits(io_limits());
+                            serve(&realms, keys.as_ref(), may, &mut conn);
                         }
-                        Err(_) => std::thread::park_timeout(POLL),
+                        Ok(None) => {}
+                        Err(_) => std::thread::sleep(POLL),
                     }
                 }
             })?;
@@ -189,31 +217,48 @@ impl Subsystem for AdminSocket {
     fn stop(&mut self, _deadline: Deadline) -> Result<(), Failure> {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
-            t.thread().unpark();
             let _ = t.join();
-        }
-        if let Some((dev, ino)) = self.made.take()
-            && std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.dev() == dev && m.ino() == ino)
-        {
-            let _ = std::fs::remove_file(&self.path);
         }
         Ok(())
     }
 }
 
-/// One connection: a request line in, an answer line out.
-fn serve(realms: &[NexAuth], stream: UnixStream) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(IO_WAIT));
-    let _ = stream.set_write_timeout(Some(IO_WAIT));
+/// Whether the caller may use the socket, from what the kernel said at
+/// accept (`SO_PEERCRED` on Linux, `getpeereid` on macOS and the BSDs), for
+/// a socket that belongs to `owner`: that account, or root (an operator's
+/// `wasp` commands on a systemd install, the WHM page), which can read the
+/// data and the config anyway. Any other account is refused, and so is a
+/// caller the kernel says nothing about.
+fn may_ask(credentials: Option<PeerCredentials>, owner: u32) -> bool {
+    credentials
+        .and_then(|c| c.uid)
+        .is_some_and(|uid| uid == owner || uid == 0)
+}
+
+/// How long one connection may take to send its request and read the
+/// answer.
+fn io_limits() -> Limits {
+    Limits::builder()
+        .read_timeout(IO_WAIT)
+        .write_timeout(IO_WAIT)
+        .build()
+        .unwrap_or_default()
+}
+
+/// One connection: a request line in, an answer line out. `may`: the
+/// caller may use the socket.
+fn serve<S: Read + Write>(
+    realms: &[NexAuth],
+    keys: Option<&CookieKeys>,
+    may: bool,
+    stream: &mut S,
+) {
     let mut line = String::new();
-    let read = match stream.try_clone() {
-        Ok(s) => BufReader::new(s.take(MAX_REQUEST)).read_line(&mut line),
-        Err(e) => Err(e),
-    };
+    let read = BufReader::new((&mut *stream).take(MAX_REQUEST)).read_line(&mut line);
     let (ok, message) = match read {
         Ok(_) if line.ends_with('\n') => match json::parse(line.trim_end()) {
-            Ok(request) => answer(realms, &request),
+            Ok(_) if !may => (false, "this account may not use this socket".to_owned()),
+            Ok(request) => answer(realms, keys, &request),
             Err(_) => (false, "the request is not JSON".to_owned()),
         },
         Ok(_) => (false, "the request is too long or has no end".to_owned()),
@@ -223,14 +268,14 @@ fn serve(realms: &[NexAuth], stream: UnixStream) {
         .str("result", if ok { "ok" } else { "refused" })
         .str("message", &message)
         .end();
-    let mut stream = stream;
     let _ = stream.write_all(reply.as_bytes());
     let _ = stream.write_all(b"\n");
+    let _ = stream.flush();
 }
 
 /// What a request asks for, done: whether it was, and what to tell the
 /// operator.
-fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
+fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bool, String) {
     let text = |k: &str| request.get(k).and_then(Value::as_str);
     let op = text("op").unwrap_or_default();
     if op == "ping" {
@@ -248,6 +293,7 @@ fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
             | "account_list"
             | "account_held"
             | "account_approve"
+            | "open_admin"
     ) {
         return (false, format!("unknown op `{op}`"));
     }
@@ -258,6 +304,12 @@ fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
     if op == "account_list" {
         return match list(auth, text("match").unwrap_or_default()) {
             Ok(said) => (true, said),
+            Err(why) => (false, why),
+        };
+    }
+    if op == "open_admin" {
+        return match open_admin(auth, keys) {
+            Ok(token) => (true, token),
             Err(why) => (false, why),
         };
     }
@@ -522,6 +574,20 @@ pub fn add_request(
     }
 }
 
+/// A one-time token for `auth`'s boot account (the `open_admin` op).
+fn open_admin(auth: &NexAuth, keys: Option<&CookieKeys>) -> Result<String, String> {
+    let Some(keys) = keys else {
+        return Err("this site keeps no secret file, so it can't make a sign-in token".to_owned());
+    };
+    let Some((user, _)) = auth.boot_user().map_err(|e| e.to_string())? else {
+        return Err(format!("realm {} has no boot account", auth.realm()));
+    };
+    let token = crate::site_open::token(keys, auth.realm(), user)
+        .ok_or_else(|| "no token could be made".to_owned())?;
+    crate::events::audit(auth.realm(), BY, "admin_open_token", "boot account");
+    Ok(token)
+}
+
 /// The running process's numbers, as one JSON object (the `status` op),
 /// with what the database holds in memory (`db_` and nex-db's name) when
 /// the site has one.
@@ -551,6 +617,17 @@ fn status_line(realms: &[NexAuth]) -> String {
         o = o.num("p50_ms", ms(p50)).num("p99_ms", ms(p99));
     }
     o.str("last_start", &s.last_start).end()
+}
+
+/// The request for a one-time token that opens `realm`'s admin as its boot
+/// account.
+#[must_use]
+pub fn open_admin_request(realm: Option<&str>) -> String {
+    let o = Obj::new().str("op", "open_admin");
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
 }
 
 /// The request that asks the running site for its numbers.
@@ -623,21 +700,48 @@ mod tests {
     }
 
     #[test]
+    fn only_the_owner_and_root_use_the_socket() {
+        let may = |uid| {
+            may_ask(
+                Some(PeerCredentials {
+                    pid: Some(1),
+                    uid,
+                    gid: None,
+                }),
+                1000,
+            )
+        };
+        assert!(may(Some(1000)));
+        assert!(may(Some(0)));
+        assert!(!may(Some(1001)));
+        assert!(!may(None));
+        assert!(!may_ask(None, 1000));
+        // A refused caller gets an answer and nothing is done.
+        let mut talk = std::io::Cursor::new(b"{\"op\":\"ping\"}\n".to_vec());
+        serve(&[], None, false, &mut talk);
+        let said = String::from_utf8(talk.into_inner()).expect("utf-8");
+        assert!(
+            said.contains("\"refused\"") && said.contains("may not use"),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn an_unknown_op_or_realm_is_refused() {
         let v = json::parse(r#"{"op":"drop"}"#).expect("json");
-        assert!(!answer(&[], &v).0);
+        assert!(!answer(&[], None, &v).0);
         let v = json::parse(r#"{"op":"ping"}"#).expect("json");
-        let (ok, said) = answer(&[], &json::parse(&status_request()).expect("json"));
+        let (ok, said) = answer(&[], None, &json::parse(&status_request()).expect("json"));
         assert!(ok);
         let numbers = json::parse(&said).expect("a JSON object");
         assert_eq!(
             numbers.get("version").and_then(Value::as_str),
             Some(env!("CARGO_PKG_VERSION"))
         );
-        assert!(answer(&[], &v).0);
+        assert!(answer(&[], None, &v).0);
         let v =
             json::parse(r#"{"op":"email","account":"a@b.test","new":"c@d.test"}"#).expect("json");
-        let (ok, why) = answer(&[], &v);
+        let (ok, why) = answer(&[], None, &v);
         assert!(!ok && why.contains("no realm"));
     }
 
@@ -646,14 +750,14 @@ mod tests {
         use crate::nex::NexDb;
         let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
         let request = json::parse(&status_request()).expect("json");
-        let (ok, said) = answer(std::slice::from_ref(&auth), &request);
+        let (ok, said) = answer(std::slice::from_ref(&auth), None, &request);
         assert!(ok);
         let numbers = json::parse(&said).expect("a JSON object");
         for (k, _) in auth.memory().fields() {
             let key = format!("db_{k}");
             assert!(numbers.get(&key).is_some(), "{key} missing from {said}");
         }
-        let (_, without) = answer(&[], &request);
+        let (_, without) = answer(&[], None, &request);
         assert!(!without.contains("db_"));
     }
 
@@ -668,7 +772,7 @@ mod tests {
         let bob = auth.known("bob@example.com").expect("known").expect("bob");
         auth.hold_new(bob).expect("hold");
         let realms = [auth.clone()];
-        let ask = |r: &str| answer(&realms, &json::parse(r).expect("json"));
+        let ask = |r: &str| answer(&realms, None, &json::parse(r).expect("json"));
         assert_eq!(
             ask(&held_request(None)),
             (
@@ -709,19 +813,24 @@ mod tests {
         assert!(ask(&path, &password_request("ann@example.com", None, "x")).is_none());
 
         let socket = AdminSocket::new(path.clone(), vec![auth.clone()]);
-        let (listener, _) = socket.bind().expect("bind");
+        let (listener, owner) = socket.bind().expect("bind");
         let folder = std::fs::metadata(dir.join("run")).expect("run");
         assert_eq!(folder.mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&path).expect("socket").mode() & 0o777,
+            0o600
+        );
         let realms = socket.realms.clone();
         let server = std::thread::spawn(move || {
             let mut served = 0;
             while served < 9 {
-                match listener.accept() {
-                    Ok((s, _)) => {
-                        serve(&realms, s);
-                        served += 1;
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                if let Ok(Some((mut conn, info))) = listener.accept_timeout(POLL) {
+                    // This test's own connections: the kernel says they are
+                    // the owner's.
+                    let may = may_ask(info.peer_credentials, owner);
+                    assert!(may);
+                    serve(&realms, None, may, &mut conn);
+                    served += 1;
                 }
             }
         });

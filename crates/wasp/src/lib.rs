@@ -40,6 +40,8 @@ mod site_email;
 #[cfg(feature = "store-nex")]
 mod site_forgot;
 #[cfg(feature = "store-nex")]
+mod site_open;
+#[cfg(feature = "store-nex")]
 mod site_register;
 pub mod status;
 #[cfg(all(unix, feature = "store-nex"))]
@@ -1263,12 +1265,22 @@ fn wire_with(
     // The admin socket changes accounts in every realm the site has.
     #[cfg(all(unix, feature = "store-nex"))]
     let admin_socket = match (&gates, admin_socket::path(config)?) {
-        (Gates::Nex(a), Some(path)) => Some(admin_socket::AdminSocket::new(
-            path,
-            std::iter::once(a.clone())
-                .chain(nex_realms.iter().cloned())
-                .collect(),
-        )),
+        (Gates::Nex(a), Some(path)) => {
+            let socket = admin_socket::AdminSocket::new(
+                path,
+                std::iter::once(a.clone())
+                    .chain(nex_realms.iter().cloned())
+                    .collect(),
+            );
+            // The sites' keys, when they are kept in a file: a run without
+            // one makes fresh keys for each site, and a token made with
+            // another set would not open.
+            Some(if master_secret_path(config, secret_dir)?.is_some() {
+                socket.with_keys(site_keys(config, secret_dir, None)?.cookies)
+            } else {
+                socket
+            })
+        }
         _ => None,
     };
     let guest_pages = Arc::new(wasp_core::GuestPages::default());
