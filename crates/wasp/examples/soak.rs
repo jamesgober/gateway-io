@@ -295,7 +295,7 @@ fn slow_client(
         });
         let mut w = lock(&window);
         match got {
-            Some((200, close)) if buf.len() > 512 << 10 => {
+            Some((200, close)) if buf.len() > 128 << 10 => {
                 w.slow_read += 1;
                 if close {
                     s = None;

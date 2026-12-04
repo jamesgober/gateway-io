@@ -49,11 +49,12 @@ every = "1h"
 EOF
 chmod 600 wasp.conf
 for i in 1 2 3 4; do echo "soak-$i@$HOST $(secret)"; done >members.txt
-# A large file for the slow readers, about 885 KB: more than the socket
-# buffers hold, so a reply is still queued while they wait, and under 1 MiB,
-# so it goes out in one piece (a bigger file goes in parts, each handed over
-# only as the last one leaves).
-head -c 655360 /dev/urandom | base64 >themes/default/static/soak-large.txt
+# A file for the slow readers, 250,000 bytes: more than the socket buffers
+# hold, so part of a reply is still queued in wasp while they wait, but
+# less than the buffers plus wasp's output queue (256 KiB), so all of it is
+# handed over at once. A reply that size is the one a server's idle timer
+# can cut short while the reader waits.
+head -c 187500 /dev/urandom | base64 -w0 >themes/default/static/soak-large.txt
 LARGE_BYTES="$(wc -c <themes/default/static/soak-large.txt)"
 
 PID=
