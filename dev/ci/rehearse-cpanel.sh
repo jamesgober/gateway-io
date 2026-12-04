@@ -150,6 +150,10 @@ step "7. Check it"
 expect 200 site "$SITE" get /ready
 expect 200 site "$SITE" get /health
 expect "301 https://$HOST/health" curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H "Host: $HOST" http://127.0.0.1/health
+# A GET that carries a body, then a second GET on the same connection: both
+# answered at once, and the body never taken for a request of its own.
+python3 "$here/get-body.py" 127.0.0.1:3000 "$HOST" || fail "a GET with a body went wrong at the shim"
+python3 "$here/get-body.py" 127.0.0.1:443 "$HOST" --tls || fail "a GET with a body went wrong through the front end"
 if ss -ltnpH 2>/dev/null | grep -q '"wasp"'; then fail "wasp listens on a TCP port"; fi
 echo "ok: wasp listens on no TCP port"
 [ "$(mode data)" = 700 ] || fail "data is $(mode data), not 700"
