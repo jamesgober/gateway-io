@@ -416,6 +416,161 @@ fn meta_of(body: &str, attr: &str) -> Option<String> {
     Some(body[at..at + body[at..].find('"')?].to_owned())
 }
 
+/// An entry's form with its status and publish time.
+fn publish_body(kind: &str, slug: &str, title: &str, status: &str, at: &str, csrf: &str) -> String {
+    format!(
+        "{}&status={status}&publish_at={}",
+        entry_body(kind, slug, slug, title, "Plans about zeppelins.", csrf),
+        encode(at)
+    )
+}
+
+#[test]
+fn drafts_and_scheduled_entries_stay_off_the_site() {
+    let data = temp_dir("drafts");
+    let conf = config(&data.0);
+    let (door, addr) = open(&conf);
+    let ed = sign_in_as(addr, EDITOR);
+    let csrf = get(addr, "/admin/new/post", &[&ed]).csrf();
+    let edit = get(addr, "/admin/new/post", &[&ed]);
+    assert!(
+        edit.body.contains("name=\"status\"") && edit.body.contains("name=\"publish_at\""),
+        "{}",
+        edit.body
+    );
+
+    // A draft: saved, then its preview, never the public page.
+    let saved = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &publish_body("post", "secret-plan", "Secret plan", "draft", "", &csrf),
+    );
+    assert_eq!(saved.status, 303, "{saved:?}");
+    assert_eq!(
+        saved.field("location"),
+        Some("/admin/preview/posts/secret-plan")
+    );
+    let guest_view = |path: &str| get(addr, path, &[]);
+    assert_eq!(guest_view("/posts/secret-plan").status, 404);
+    assert!(!guest_view("/").body.contains("Secret plan"));
+    let search = guest_view("/search?q=zeppelins");
+    assert!(!search.body.contains("secret-plan"), "{}", search.body);
+
+    // The editor sees it, marked, with a preview only editors open.
+    let list = get(addr, "/admin", &[&ed]);
+    assert!(
+        list.body.contains("Secret plan") && list.body.contains("Draft"),
+        "{}",
+        list.body
+    );
+    assert!(
+        list.body.contains("/admin/preview/posts/secret-plan"),
+        "{}",
+        list.body
+    );
+    let preview = get(addr, "/admin/preview/posts/secret-plan", &[&ed]);
+    assert_eq!(preview.status, 200, "{preview:?}");
+    assert!(preview.body.contains("Plans about zeppelins."));
+    assert_eq!(preview.field("cache-control"), Some("no-store"));
+    assert_eq!(preview.field("x-robots-tag"), Some("noindex"));
+    assert!(
+        preview.body.contains("content=\"noindex\""),
+        "{}",
+        preview.body
+    );
+    assert_eq!(
+        guest_view("/admin/preview/posts/secret-plan").status,
+        303,
+        "sign in"
+    );
+    let member = sign_in(addr);
+    assert_eq!(
+        get(addr, "/admin/preview/posts/secret-plan", &[&member]).status,
+        403
+    );
+    assert_eq!(
+        get(addr, "/admin/preview/secret-plan", &[&ed]).status,
+        404,
+        "a post isn't previewed as a page"
+    );
+    let form = get(addr, "/admin/edit/secret-plan", &[&ed]);
+    assert!(
+        form.body.contains("<option value=\"draft\" selected>"),
+        "{}",
+        form.body
+    );
+
+    // Scheduled for later: off the site until then, listed with its time.
+    let later = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &publish_body(
+            "page",
+            "launch",
+            "Launch",
+            "live",
+            "2099-01-01T09:30",
+            &csrf,
+        ),
+    );
+    assert_eq!(later.status, 303, "{later:?}");
+    assert_eq!(later.field("location"), Some("/admin/preview/launch"));
+    assert_eq!(guest_view("/launch").status, 404);
+    let list = get(addr, "/admin", &[&ed]);
+    assert!(
+        list.body.contains("Scheduled for 2099-01-01T09:30 UTC"),
+        "{}",
+        list.body
+    );
+    let bad = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &publish_body("page", "launch", "Launch", "live", "next week", &csrf),
+    );
+    assert_eq!(bad.status, 422, "{bad:?}");
+    assert!(bad.body.contains("YYYY-MM-DDTHH:MM"), "{}", bad.body);
+
+    // Both survive a restart as they were.
+    let _ = door.close(Duration::from_secs(2));
+    let (door, addr) = open(&conf);
+    let ed = sign_in_as(addr, EDITOR);
+    assert_eq!(get(addr, "/posts/secret-plan", &[]).status, 404);
+    assert_eq!(get(addr, "/launch", &[]).status, 404);
+    let list = get(addr, "/admin", &[&ed]);
+    assert!(
+        list.body.contains("Draft") && list.body.contains("Scheduled for 2099-01-01T09:30 UTC"),
+        "{}",
+        list.body
+    );
+
+    // Published: on the site, in search, and its preview link is a view.
+    let csrf = get(addr, "/admin/new/post", &[&ed]).csrf();
+    let live = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &publish_body("post", "secret-plan", "Secret plan", "live", "", &csrf),
+    );
+    assert_eq!(live.status, 303, "{live:?}");
+    assert_eq!(live.field("location"), Some("/posts/secret-plan"));
+    assert_eq!(get(addr, "/posts/secret-plan", &[]).status, 200);
+    assert!(get(addr, "/", &[]).body.contains("Secret plan"));
+    let search = get(addr, "/search?q=zeppelins", &[]);
+    assert!(
+        search.body.contains("/posts/secret-plan"),
+        "{}",
+        search.body
+    );
+    let _ = door.close(Duration::from_secs(2));
+}
+
 #[test]
 fn declared_fields_are_edited_kept_and_shown() {
     let data = temp_dir("fields");

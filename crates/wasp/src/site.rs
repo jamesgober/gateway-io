@@ -370,7 +370,11 @@ impl Pages {
                 feed: feeds.feed_path(),
             }),
             origin,
-            content: Arc::new(content),
+            content: {
+                let content = Arc::new(content);
+                content.schedule();
+                content
+            },
             chat: cfg!(feature = "store-nex") && settings.chat.is_some(),
             contact: cfg!(feature = "store-nex") && settings.contact,
             chat_mail: false,
@@ -468,6 +472,17 @@ impl Pages {
             ..(*page.head).clone()
         });
         page
+    }
+
+    /// The editor's preview of `entry` (a draft or a scheduled entry
+    /// included): its page as the site would show it, marked `noindex`.
+    #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+    pub(crate) fn preview(&self, entry: &Arc<Entry>) -> Page {
+        let mut view = self.page(&entry.title, Some(entry.clone()), "", None);
+        let mut head = (*view.head).clone();
+        "noindex".clone_into(&mut head.robots);
+        view.head = Arc::new(head);
+        view
     }
 
     /// A page view.
@@ -1025,6 +1040,7 @@ mod tests {
                 date: "",
                 meta,
                 fields: Vec::new(),
+                publish: crate::content::Publish::default(),
             })
             .expect("save");
         let entry = manifest.get(Kind::Page, "about").expect("entry");
@@ -1046,6 +1062,7 @@ mod tests {
             date: "2030-01-01",
             meta: Meta::default(),
             fields: Vec::new(),
+            publish: crate::content::Publish::default(),
         };
         p.content.save(&draft, None).expect("save");
         let after = p.feeds.docs();
@@ -1064,6 +1081,77 @@ mod tests {
         p.content.remove("fresh").expect("remove");
         assert_eq!(p.feeds.docs().feed, before.feed);
         assert_eq!(p.feeds.docs().sitemap, before.sitemap);
+    }
+
+    #[test]
+    fn drafts_and_scheduled_entries_stay_out_of_search_and_feeds_until_live() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let config = wasp_core::suite::config::Config::from_text(
+            "[site]\nhosts = [\"example.com\"]\nbase = \"/blog\"\n",
+        )
+        .expect("config");
+        let settings = SiteSettings::from_config(&config).expect("settings");
+        let clock = Arc::new(AtomicI64::new(1_796_392_440));
+        let c = clock.clone();
+        let content =
+            Content::new(Manifest::with_base("/blog")).with_clock(move || c.load(Ordering::SeqCst));
+        let p = Pages::new(&settings, content);
+        let save = |slug: &'static str, draft: bool, at: &str| {
+            p.content
+                .save(
+                    &Draft {
+                        kind: Kind::Post,
+                        slug,
+                        title: slug,
+                        summary: "",
+                        body: "Zebra words.",
+                        date: "2026-12-04",
+                        meta: Meta::default(),
+                        fields: Vec::new(),
+                        publish: crate::content::Publish {
+                            draft,
+                            at: at.to_owned(),
+                        },
+                    },
+                    None,
+                )
+                .expect("save");
+        };
+        save("unfinished", true, "");
+        save("tomorrow", false, "2026-12-05T08:00");
+        let feeds = p.feeds.docs();
+        let words = ["zebra".to_owned()];
+        for slug in ["unfinished", "tomorrow"] {
+            for doc in [&feeds.feed, &feeds.sitemap] {
+                assert!(!doc.as_ref().expect("doc").body.contains(slug), "{slug}");
+            }
+        }
+        assert!(p.content.search_index().search(&words).0.is_empty());
+        assert!(
+            p.content.snapshot().posts().is_empty(),
+            "not on the home page"
+        );
+
+        // Its time comes: in the feed, the sitemap and search; the draft
+        // still in none of them.
+        clock.store(publish_time_of("2026-12-05T08:00"), Ordering::SeqCst);
+        p.content.refresh();
+        let feeds = p.feeds.docs();
+        for doc in [&feeds.feed, &feeds.sitemap] {
+            let body = &doc.as_ref().expect("doc").body;
+            assert!(
+                body.contains("https://example.com/blog/posts/tomorrow"),
+                "{body}"
+            );
+            assert!(!body.contains("unfinished"), "{body}");
+        }
+        let (hits, _) = p.content.search_index().search(&words);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(p.content.snapshot().posts().len(), 1);
+    }
+
+    fn publish_time_of(at: &str) -> i64 {
+        crate::content::publish_time(at).expect("time").0
     }
 
     #[test]

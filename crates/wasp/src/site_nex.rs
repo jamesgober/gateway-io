@@ -138,6 +138,9 @@ struct EntryForm {
     summary: String,
     date: String,
     body: String,
+    /// `draft` or `live` (G-151).
+    status: String,
+    publish_at: String,
     meta: Meta,
     fields: Vec<(String, String)>,
 }
@@ -175,6 +178,8 @@ impl form_net::FormBuilder for EntryFormBuilder {
             "summary" => &mut f.summary,
             "date" => &mut f.date,
             "body" => &mut f.body,
+            "status" => &mut f.status,
+            "publish_at" => &mut f.publish_at,
             other => {
                 if let Some(m) = f.meta.get_mut(other) {
                     m
@@ -231,6 +236,14 @@ impl EntryForm {
     fn meta(&self) -> Meta {
         self.meta.clone()
     }
+
+    /// Draft or live, and when, as typed.
+    fn publish(&self) -> crate::content::Publish {
+        crate::content::Publish {
+            draft: self.status == "draft",
+            at: self.publish_at.trim().to_owned(),
+        }
+    }
 }
 
 form_net::form! {
@@ -248,8 +261,31 @@ fn editor(cx: &mut NexCx<'_>, pages: &Pages) -> Result<Editor, web_net::Error> {
     // the admin pages' own content security policy.
     cx.set_header("cache-control", "no-store");
     cx.set_header("content-security-policy", crate::theme::ADMIN_CSP);
+    // Every entry, with what the public site shows of it.
+    let snapshot = pages.content.snapshot();
+    let entries = snapshot
+        .all_any()
+        .into_iter()
+        .map(|e| {
+            let state = if e.draft {
+                "draft"
+            } else if snapshot.live(&e) {
+                ""
+            } else {
+                "scheduled"
+            };
+            if state.is_empty() {
+                e
+            } else {
+                Arc::new(Entry {
+                    state: state.to_owned(),
+                    ..(*e).clone()
+                })
+            }
+        })
+        .collect();
     Ok(Editor {
-        entries: Arc::new(pages.content.snapshot().all()),
+        entries: Arc::new(entries),
         save: cx.url("/admin/save")?,
         delete: cx.url("/admin/delete")?,
         new_post: cx.url("/admin/new/post")?,
@@ -319,6 +355,8 @@ fn filled(editor: Editor, entry: &Entry) -> Editor {
         title: entry.title.clone(),
         summary: entry.summary.clone(),
         date: entry.date.clone(),
+        draft: entry.draft,
+        publish_at: entry.publish_at.clone(),
         body: entry.text.clone(),
         meta: entry.meta.clone(),
         ..editor
@@ -341,6 +379,55 @@ fn path_of(kind: Kind, slug: &str) -> String {
         Kind::Page if slug == crate::content::HOME => "/".to_owned(),
         Kind::Page => format!("/{slug}"),
     }
+}
+
+/// The editor's preview of an entry, whatever its state.
+fn preview_of(kind: Kind, slug: &str) -> String {
+    match kind {
+        Kind::Post => format!("/admin/preview/posts/{slug}"),
+        Kind::Page => format!("/admin/preview/{slug}"),
+    }
+}
+
+/// The editor's preview routes (G-151): an entry as the site would show it,
+/// draft or scheduled, for editors only, never kept by a cache and never
+/// indexed.
+fn preview_routes(pages: &Pages) -> [NexRoute; 2] {
+    let route = |path: &'static str, kind: Kind, template: &'static str, name: &'static str| {
+        let p = pages.clone();
+        get(path, move |cx: &mut NexCx<'_>| {
+            let slug = cx.param("slug")?.into_owned();
+            let Some(entry) = p
+                .content
+                .snapshot()
+                .find_any(&slug)
+                .filter(|e| e.kind == kind.as_str())
+            else {
+                return Err(web_net::Error::not_found("admin.unknown"));
+            };
+            cx.set_header("cache-control", "no-store");
+            cx.set_header("x-robots-tag", "noindex");
+            let view = p.preview(&entry);
+            cx.render(&view)
+        })
+        .allow(EDITING)
+        .template(template)
+        .name(name)
+    };
+    [
+        route(
+            "/admin/preview/posts/:slug",
+            Kind::Post,
+            "post",
+            "admin-preview-post",
+        ),
+        route(
+            "/admin/preview/:slug",
+            Kind::Page,
+            "page",
+            "admin-preview-page",
+        ),
+    ]
 }
 
 /// The content editor's routes.
@@ -398,7 +485,7 @@ fn editor_routes(pages: &Pages) -> [NexRoute; 5] {
     let p = pages.clone();
     let edit: NexRoute = get("/admin/edit/:slug", move |cx: &mut NexCx<'_>| {
         let slug = cx.param("slug")?.into_owned();
-        let Some(entry) = p.content.snapshot().find(&slug) else {
+        let Some(entry) = p.content.snapshot().find_any(&slug) else {
             return Err(crate::site::fail(
                 cx,
                 404,
@@ -440,10 +527,20 @@ fn editor_routes(pages: &Pages) -> [NexRoute; 5] {
             date: form.date.trim(),
             meta: form.meta(),
             fields: form.fields.clone(),
+            publish: form.publish(),
         };
         let was = form.was.trim();
         match p.content.save(&draft, (!was.is_empty()).then_some(was)) {
-            Ok(()) => cx.redirect(303, &path_of(kind, draft.slug)),
+            // A draft or a scheduled entry isn't on the site yet: its
+            // preview instead.
+            Ok(()) => {
+                let live = p.content.snapshot().find(draft.slug).is_some();
+                if live {
+                    cx.redirect(303, &path_of(kind, draft.slug))
+                } else {
+                    cx.redirect(303, &preview_of(kind, draft.slug))
+                }
+            }
             Err(SaveError::Invalid(why)) => {
                 // The form again, as it was typed, with the reason.
                 let view = Editor {
@@ -455,6 +552,8 @@ fn editor_routes(pages: &Pages) -> [NexRoute; 5] {
                     title: form.title.clone(),
                     summary: form.summary.clone(),
                     date: form.date.clone(),
+                    draft: form.status == "draft",
+                    publish_at: form.publish_at.clone(),
                     body: form.body.clone(),
                     meta: form.meta(),
                     ..editor(cx, &p)?
@@ -826,6 +925,7 @@ pub fn build(
     let [home, post_page, about, page, search, feed, sitemap, robots] =
         content_routes::<NexWho, Rule>(&pages);
     let [list, new_entry, edit, save, delete] = editor_routes(&pages);
+    let [preview_post, preview_page] = preview_routes(&pages);
     let mut builder = builder
         .route(search)
         .route(feed)
@@ -840,6 +940,8 @@ pub fn build(
         .route(edit)
         .route(save)
         .route(delete)
+        .route(preview_post)
+        .route(preview_page)
         .route(account)
         .route(sign_in)
         .route(sign_out);

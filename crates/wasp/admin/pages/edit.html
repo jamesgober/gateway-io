@@ -18,6 +18,12 @@
 <label>Title <input name="title" value="{{ page.editor.title }}" required></label>
 <label>Summary <input name="summary" value="{{ page.editor.summary }}"></label>
 <label>Date <input type="date" name="date" value="{{ page.editor.date }}"></label>
+<label>Status <select name="status">
+<option value="live"{% if not page.editor.draft %} selected{% endif %}>Published</option>
+<option value="draft"{% if page.editor.draft %} selected{% endif %}>Draft (only editors see it)</option>
+</select></label>
+<label>Publish at (UTC) <input type="datetime-local" name="publish_at" value="{{ page.editor.publish_at }}"></label>
+<p class="muted">Left empty, a published entry is on the site when it is saved. A time to come keeps it off the site until then.</p>
 <label>Body <textarea name="body" rows="18">{{ page.editor.body }}</textarea></label>
 {%- for f in page.editor.fields %}
 {%- if f.kind == "textarea" %}

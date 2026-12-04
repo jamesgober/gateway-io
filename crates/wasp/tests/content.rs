@@ -121,6 +121,7 @@ mod bison {
                         ..wasp::content::Meta::default()
                     },
                     fields: vec![("author".into(), "Ann".into())],
+                    publish: wasp::content::Publish::default(),
                 })
                 .expect("put");
         }
@@ -192,6 +193,7 @@ mod bison {
                         date: "2026-11-12".into(),
                         meta: wasp::content::Meta::default(),
                         fields: Vec::new(),
+                        publish: wasp::content::Publish::default(),
                     })
                     .expect("put");
             }

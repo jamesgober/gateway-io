@@ -384,6 +384,7 @@ fn draft<'a>(kind: Kind, slug: &'a str, p: &'a Parsed) -> Draft<'a> {
         date: &p.date,
         meta: p.meta.clone(),
         fields: p.fields.clone(),
+        publish: crate::content::Publish::default(),
     }
 }
 
@@ -442,6 +443,7 @@ Seeded.",
             date: "",
             meta: Meta::default(),
             fields: Vec::new(),
+            publish: crate::content::Publish::default(),
         };
         m.save(&draft).expect("save");
         let r = seed(&mut m, &dir.join("seeds"), None, &marker).expect("upgrade");
@@ -487,6 +489,7 @@ Seeded.",
             date: "",
             meta: Meta::default(),
             fields: Vec::new(),
+            publish: crate::content::Publish::default(),
         };
         m.save(&draft).expect("save");
     }

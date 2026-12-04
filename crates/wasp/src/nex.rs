@@ -28,7 +28,9 @@ use wasp_core::{
     RequestView, SessionId, Standing, UserId,
 };
 
-use crate::content::{ContentStore, FIELD_PREFIX, Meta, StoreError, StoreErrorKind, Stored};
+use crate::content::{
+    ContentStore, FIELD_PREFIX, Meta, Publish, StoreError, StoreErrorKind, Stored,
+};
 use crate::policy::{MfaMode, Policy, PolicyCell, Rules};
 
 mod accounts;
@@ -776,6 +778,10 @@ impl ContentStore for NexStore {
                                 Some((name.to_owned(), v.as_text()?.to_owned()))
                             })
                             .collect(),
+                        publish: Publish {
+                            draft: text("status") == "draft",
+                            at: text("publish_at"),
+                        },
                     };
                     let at = e.updated_at();
                     match changed.get(&stored.slug).copied() {
@@ -819,6 +825,9 @@ impl ContentStore for NexStore {
         for name in Meta::FIELDS {
             fields.push((name, entry.meta.get(name).unwrap_or("")));
         }
+        // Always written, so taking a draft live clears the mark (G-151).
+        fields.push(("status", if entry.publish.draft { "draft" } else { "" }));
+        fields.push(("publish_at", &entry.publish.at));
         let custom: Vec<(String, &str)> = entry
             .fields
             .iter()

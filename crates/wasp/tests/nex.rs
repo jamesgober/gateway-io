@@ -133,6 +133,7 @@ fn content_in_nex_db_is_served_and_kept() {
                 date: "2026-11-18".into(),
                 meta: wasp::content::Meta::default(),
                 fields: Vec::new(),
+                publish: wasp::content::Publish::default(),
             })
             .expect("put");
         // A put on a known slug updates the entity at that route.
@@ -146,6 +147,7 @@ fn content_in_nex_db_is_served_and_kept() {
                 date: "2026-11-18".into(),
                 meta: wasp::content::Meta::default(),
                 fields: Vec::new(),
+                publish: wasp::content::Publish::default(),
             })
             .expect("update");
         assert_eq!(store.load().expect("load").len(), 5, "updated, not added");
@@ -379,6 +381,7 @@ fn a_kind_change_survives_a_restart() {
         },
         meta: wasp::content::Meta::default(),
         fields: Vec::new(),
+        publish: wasp::content::Publish::default(),
     };
     {
         let store = NexStore::new(NexDb::open(&dir).expect("open"));
