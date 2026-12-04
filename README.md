@@ -350,6 +350,24 @@ The home page lists the newest 10 posts (`site.per_page`, 1 to 100), and `/page/
 
 A theme reads one page of posts in `page.posts`, and `page.paging` when there is more than one page: `number`, `pages`, and the `newer` and `older` addresses, each empty at its end. Pages other than the listing get the first page of posts.
 
+### Pictures
+
+The post editor has an **Add a picture** box. Pick a PNG, JPEG, WebP or GIF, describe it for people who can't see it, and save. The description is required; for a picture that is only decoration, tick the box that says so and it gets an empty alt text. The picture goes where you typed `[picture]` in the body, or at the end, as a line of its own:
+
+```text
+![A red bicycle by the door](/media/3f9a...e1.jpg)
+```
+
+That line shows the picture on the page, and in the feed. Move it, copy it into another post, or delete it like any other text. A line that names an address anywhere else stays text: the site shows only pictures it keeps.
+
+Only editors can add pictures, from the editor's own form. A picture is judged by its bytes, never by its name, so an SVG (which can carry script) or anything else renamed to `.png` is refused. Camera details are taken out when it is kept: a JPEG loses its EXIF, XMP and IPTC segments (where the photo was taken, the camera, the date), keeping only which way up it goes; a PNG loses its `eXIf` chunk and a WebP its EXIF and XMP chunks. Nothing is decoded or re-encoded, so the picture itself is unchanged.
+
+Its address is the hash of its bytes: it never changes what it shows, browsers and caches keep it for a year, and nobody finds a picture in a draft by guessing. `/media/` lists nothing. It is sent with the type its bytes have, `nosniff`, and a policy that runs nothing.
+
+Pictures are at most 4,096 KB each (`site.picture_max_kb`, up to 16,384; `0` turns the box off), and all of a site's pictures together at most 1,024 MB (`site.picture_quota_mb`). The same picture saved twice is kept once and counted once. Each editor may add 20 pictures at once, then one every 3 seconds; past that the form comes back as typed and says how long to wait. Pictures are kept beside chat files, in `<realm>.pictures` under `blobs.path`. Backups copy them with the rest.
+
+A picture stays when the post that shows it changes or goes, since another post may show it and its address may be linked from elsewhere. Clearing out pictures no post shows is planned.
+
 ### Search
 
 Every page of the default theme has a search box, and `/search?q=` lists the posts and pages whose title, summary or text hold every word you typed, in any case. A word of two letters or more also finds the words it starts, so `pass` finds `passport`. A title match comes first, then a summary match, then one in the text; among equals the newest post comes first. A result shows its summary, or the words around the match when it has none. It shows at most 50 results and says when there are more.
@@ -869,6 +887,8 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `site.name` | `WASP` | the site's name, in every page title |
 | `site.theme` | `themes/default` | the theme folder (`pages/`, `errors/`, `static/`) |
 | `site.per_page` | `10` | posts on each page of the home listing, 1 to 100 |
+| `site.picture_max_kb` | `4096` | the largest picture the post editor adds, 0 to 16,384; `0` turns pictures off. Needs a database on disk |
+| `site.picture_quota_mb` | `1024` | all of a site's pictures together, 1 to 1,048,576 |
 | `site.theme_poll` | `1s` | how often the theme folder is checked for changes (`0s` turns live reload off) |
 | `admin.theme` | `builtin` | the admin pages' theme: `builtin`, or a folder (`pages/`, `static/`) when `admin.custom_theme` allows it |
 | `admin.custom_theme` | false | whether `admin.theme` may name a folder; without it a folder refuses the boot |
@@ -928,7 +948,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `site.ws_echo` | none | the echo WebSocket route's path (a build with the `ws-echo` feature; for tests and trials) |
 | `backup.path` | none | where the running site backs itself up (nex-db's online backup and the master secret): at start, every `backup.every`, and at a clean stop. `wasp restore <backup> <new data folder>` makes a data folder from it; see `deploy/BACKUP.md` |
 | `backup.every` | `1h` | how often a running site backs up (1m to 7d) |
-| `blobs.path` | `blobs` beside the database | where files sent in chat are kept, one folder per realm. A database kept only in memory keeps them in itself |
+| `blobs.path` | `blobs` beside the database | where files sent in chat are kept, one folder per realm, and the pictures in posts, in `<realm>.pictures`. A database kept only in memory keeps them in itself |
 | `jobs.threads` | 2 | threads of the in-process job runner |
 | `jobs.queue` | 1024 | jobs that may wait; a full queue refuses new jobs |
 | `hello.slow_route` | false | `GET /slow?ms=N` waits, for drain tests (with `site.service = "hello"`; refused unless `gateway.listen` is a loopback address) |
