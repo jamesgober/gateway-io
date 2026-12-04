@@ -509,6 +509,13 @@
         drawAll();
         pick.appendChild(all);
         more.setAttribute('aria-expanded', 'true');
+        // Upward when the list has more room above the message than below.
+        let box = li.parentElement;
+        while (box && !/auto|scroll/.test(getComputedStyle(box).overflowY)) box = box.parentElement;
+        const area = (box || document.documentElement).getBoundingClientRect();
+        const at = pick.getBoundingClientRect();
+        const tall = all.getBoundingClientRect().height;
+        if (area.bottom - at.bottom < tall && at.top - area.top > area.bottom - at.bottom) all.classList.add('up');
       });
       pick.appendChild(more);
     }
