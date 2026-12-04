@@ -122,6 +122,13 @@ pub(crate) mod unix {
     }
     /// The oldest Node the start shim runs on.
     const NODE_MIN: u32 = 18;
+
+    /// The start shim's Node options. Node sizes its heap for the whole
+    /// machine and keeps what it grew to after a burst; the shim only passes
+    /// bytes along and holds about 20 MiB at most, so its old space is kept
+    /// to 64 MiB and its young generation to two 8 MiB halves (88 MiB in
+    /// all, against about 4 GiB by default).
+    const NODE_OPTIONS: &str = "--max-old-space-size=64 --max-semi-space-size=8";
     /// The shortest admin password the installer takes: the `admin` role's
     /// rule under the default settings, checked again when it is set.
     const PASSWORD_MIN: usize = 12;
@@ -2015,6 +2022,8 @@ pub(crate) mod unix {
                     "deployment_mode=production",
                     "enabled=1",
                     &format!("nodejs={}", node.display()),
+                    "envvar_name=NODE_OPTIONS",
+                    &format!("envvar_value={NODE_OPTIONS}"),
                     "--output=json",
                 ],
             )?;

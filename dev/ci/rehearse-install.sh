@@ -111,6 +111,7 @@ M="$(ls -d "$R"/root/wasp-install-backups/*/ | head -1)"
 echo "-- manifest"; cat "$M/manifest.txt"
 check "two apps registered" '[ "$(wc -l < "$S/apps.txt")" = 2 ]'
 check "node 22 picked" 'grep -q "nodejs=$R/opt/cpanel/ea-nodejs22/bin/node" "$S/calls.log"'
+check "the shim's heap capped" '[ "$(grep "register_application" "$S/calls.log" | grep -c "envvar_name=NODE_OPTIONS envvar_value=--max-old-space-size=64 --max-semi-space-size=8")" = 2 ]'
 check "Force HTTPS on" 'grep -q "ssl_redirect: 1" "$R/var/cpanel/userdata/$ACCT/a.test"'
 check "passenger includes" '[ -f "$R/etc/apache2/conf.d/userdata/ssl/2_4/$ACCT/a.test/wasp-passenger.conf" ] && [ -f "$R/etc/apache2/conf.d/userdata/std/2_4/$ACCT/b.a.test/zz-wasp-shared.conf" ]'
 check "nginx include replaced" 'grep -q "run-ws/ws.sock" "$R/etc/nginx/conf.d/users/$ACCT/b.a.test/wasp-ws.conf"'

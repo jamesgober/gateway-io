@@ -68,7 +68,7 @@ Open **Setup Node.js App** (on some hosts, **Application Manager**; it works the
    - **Application root**: the folder from step 2, for example `wasp`.
    - **Application URL**: your domain.
    - **Application startup file**: `app.js`.
-3. Under **Environment variables**, add `WASP_ADMIN_PASSWORD` with a long password (at least 12 characters) for the admin account.
+3. Under **Environment variables**, add `WASP_ADMIN_PASSWORD` with a long password (at least 12 characters) for the admin account, and `NODE_OPTIONS` set to `--max-old-space-size=64 --max-semi-space-size=8`. Node sizes its memory for the whole server and keeps what it grew to after a busy spell; the shim only passes requests through, so about 90 MB is plenty and keeps it small.
 4. Click **Create**, then **Start**. Don't run `npm install`: the shim needs nothing.
 
 ## 6. The first admin account
