@@ -65,8 +65,8 @@ head -c 187500 /dev/urandom | base64 -w0 >themes/default/static/soak-large.txt
 LARGE_BYTES="$(wc -c <themes/default/static/soak-large.txt)"
 
 PID=
-# SOAK_MALLOC_ARENA_MAX, when set, caps glibc's malloc arenas in wasp (the
-# shim passes its environment on), to tell allocator retention apart.
+# SOAK_MALLOC_ARENA_MAX, when set, replaces the cap app.js puts on glibc's
+# malloc arenas in wasp (2), to tell allocator retention apart.
 if [ -n "${SOAK_MALLOC_ARENA_MAX:-}" ]; then
     export MALLOC_ARENA_MAX="$SOAK_MALLOC_ARENA_MAX"
 fi

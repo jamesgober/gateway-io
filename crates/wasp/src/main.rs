@@ -143,6 +143,9 @@ fn main() -> ExitCode {
         {
             wasp::errln!("warning: mail: {why}");
         }
+        if let Some(why) = wasp::malloc_arenas_warning() {
+            wasp::errln!("warning: memory: {why}");
+        }
         return match checked {
             Ok(()) => {
                 wasp::outln!("{path}: ok");
@@ -531,6 +534,13 @@ fn main() -> ExitCode {
                 wasp::events::warn(format!("mail: {why}"));
             }
         });
+    }
+
+    if let Some(why) = wasp::malloc_arenas_warning() {
+        #[cfg(feature = "store-nex")]
+        wasp::events::warn(format!("memory: {why}"));
+        #[cfg(not(feature = "store-nex"))]
+        log::warn!(boot.foundation().log(), "memory", reason = why.as_str());
     }
 
     // PHASE 4: the door opens last.

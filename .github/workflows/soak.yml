@@ -19,7 +19,7 @@ on:
         options: [musl, gnu]
         default: musl
       malloc_arena_max:
-        description: MALLOC_ARENA_MAX for a glibc build (empty to leave it unset)
+        description: MALLOC_ARENA_MAX for a glibc build (empty for the start file's own, 2)
         default: ""
 
 env:

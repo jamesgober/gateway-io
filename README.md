@@ -40,6 +40,8 @@ cargo build --release -p wasp --no-default-features --features store-nex,mfa
 
 HTTPS served by wasp itself is the `tls` feature, in the default build. It uses `ring`, which needs a C compiler, so the static musl build above leaves it out: on cPanel, Apache serves HTTPS in front of wasp.
 
+A build for glibc (the usual Linux target) should run with `MALLOC_ARENA_MAX=2`. Without it glibc keeps a memory pool for each thread that allocated and gives little back, so a busy site's memory grows over the day. The systemd service file and the cPanel `app.js` set it, and wasp warns at start and in `wasp check` when it is missing. The musl build doesn't need it.
+
 ## Run
 
 ```bash

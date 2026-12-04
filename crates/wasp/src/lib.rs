@@ -835,6 +835,30 @@ pub fn wire_in(config: &Config, data_dir: &std::path::Path) -> Result<Wiring, St
     )
 }
 
+/// On a build with glibc's allocator, why `MALLOC_ARENA_MAX` should be set
+/// when it isn't: glibc keeps a memory pool per thread that ran malloc and
+/// gives little of it back, so a busy site grows by tens of MB over a day.
+/// Two pools hold it flat. The shipped service file and cPanel start file
+/// set it; the musl build doesn't need it. Said at start and by `wasp check`.
+#[must_use]
+pub fn malloc_arenas_warning() -> Option<String> {
+    arenas_warning(
+        cfg!(all(target_os = "linux", target_env = "gnu")),
+        std::env::var_os("MALLOC_ARENA_MAX").as_deref(),
+    )
+}
+
+fn arenas_warning(glibc: bool, set: Option<&std::ffi::OsStr>) -> Option<String> {
+    (glibc && set.is_none_or(std::ffi::OsStr::is_empty)).then(|| {
+        concat!(
+            "this build uses glibc and MALLOC_ARENA_MAX is not set, so its memory grows over ",
+            "time. Start it with MALLOC_ARENA_MAX=2 (the service file and the cPanel app.js ",
+            "wasp ships set it), or use the musl build."
+        )
+        .to_owned()
+    })
+}
+
 /// `wasp check`: the configuration read as a start would read it (a key
 /// this build does not know, a bad value), without opening anything.
 ///
@@ -1732,6 +1756,15 @@ fn wire_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_glibc_build_without_capped_arenas_is_told_so() {
+        use std::ffi::OsStr;
+        assert!(arenas_warning(true, None).is_some());
+        assert!(arenas_warning(true, Some(OsStr::new(""))).is_some());
+        assert!(arenas_warning(true, Some(OsStr::new("2"))).is_none());
+        assert!(arenas_warning(false, None).is_none());
+    }
 
     fn conf(text: &str) -> Config {
         Config::from_text(text).expect("config")
