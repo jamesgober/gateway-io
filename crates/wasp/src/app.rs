@@ -1776,11 +1776,30 @@ mod unix {
 
         let names = host::site_names(&s.config);
         let old_text = s.text.clone();
+        let restarted = std::time::SystemTime::now();
         let how = s.restart_or(&names, || {
             s.write_conf(&old_text)?;
             host::remove(&folder)?;
             fs::rename(&previous, &folder).map_err(|e| e.to_string())
         })?;
+        // The site's pages from the app: which followed it, which were kept.
+        let seeded = host::data_of(&s.dir)
+            .join("apps")
+            .join(format!("{profile}.seed-report"));
+        if fs::metadata(&seeded)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t >= restarted)
+        {
+            for line in fs::read_to_string(&seeded).unwrap_or_default().lines() {
+                match line.split_once(' ') {
+                    Some(("updated", slug)) => {
+                        crate::outln!("updated   page {slug}: no one had changed it");
+                    }
+                    Some(("kept", slug)) => crate::outln!("kept      your edited page: {slug}"),
+                    _ => {}
+                }
+            }
+        }
         host::audit(
             &host::data_of(&s.dir),
             "app_upgraded",

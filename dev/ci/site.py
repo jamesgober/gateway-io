@@ -8,6 +8,8 @@ chat socket. Standard library only.
         the password from SITE_PASSWORD; exit 0 once signed in
     site.py TARGET ws PATH --jar FILE
         exit 0 once the socket opens and the first frame arrives
+    site.py TARGET save-page SLUG TITLE BODY --jar FILE
+        saves a page through the editor, signed in; exit 0 on 303
 
 TARGET is https://HOST (127.0.0.1:443, the certificate not checked),
 http://HOST[:PORT] (127.0.0.1), or unix:PATH@HOST (a Unix socket). The jar is
@@ -140,6 +142,19 @@ def sign_in(target, email, jar, extra=()):
     print("signed in")
 
 
+def save_page(target, slug, title, body, jar, extra=()):
+    status, _, page = request(target, "GET", "/admin/edit/" + slug, jar, extra=extra)
+    token = csrf(page)
+    if not token:
+        sys.exit(f"no editor for {slug} ({status})")
+    form = {"csrf_token": token, "kind": "page", "slug": slug, "was": slug, "title": title,
+            "summary": "", "date": "", "body": body}
+    status, _, _ = request(target, "POST", "/admin/save", jar, form, extra=extra)
+    if status != 303:
+        sys.exit(f"save answered {status}")
+    print("saved")
+
+
 def read_exact(s, n, buf):
     while len(buf) < n:
         chunk = s.recv(65536)
@@ -218,6 +233,8 @@ def main():
         sign_in(target, positional[0], opts["--jar"], extra)
     elif command == "ws":
         ws(target, positional[0], opts["--jar"], extra)
+    elif command == "save-page":
+        save_page(target, positional[0], positional[1], positional[2], opts["--jar"], extra)
     else:
         sys.exit(f"unknown command {command}")
 
