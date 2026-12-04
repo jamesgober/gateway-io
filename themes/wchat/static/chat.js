@@ -422,28 +422,41 @@
     if (!li.dataset.number) return;
     send({ op: 'react', conversation: view, number: Number(li.dataset.number), emoji, on });
   }
-  function reacted(f) {
-    if (f.conversation !== view) return;
-    for (const copy of threadCopies(f.conversation, f.number)) reactedOn(copy, f);
+  // Every copy of a message here, in the list and in an open thread.
+  function reactCopies(f) {
+    if (f.conversation !== view) return [];
+    const all = [...threadCopies(f.conversation, f.number)];
     const li = shown.get(f.number);
-    if (!li || li.classList.contains('gone')) return;
-    if (!li.reacts) li.reacts = new Map();
-    const r = li.reacts.get(f.emoji) || { count: 0, mine: false };
-    r.count = f.count;
-    if (f.account === me) r.mine = !!f.on;
-    li.reacts.set(f.emoji, r);
+    if (li) all.push(li);
+    return all.filter((x) => !x.classList.contains('gone'));
+  }
+  function redrawReacts(f, change) {
     const stick = atBottom();
-    drawReacts(li);
+    for (const li of reactCopies(f)) {
+      if (!li.reacts) li.reacts = new Map();
+      change(li);
+      drawReacts(li);
+    }
     if (stick) toBottom(false);
   }
-  function reactedOn(li, f) {
-    if (li.classList.contains('gone')) return;
-    if (!li.reacts) li.reacts = new Map();
-    const r = li.reacts.get(f.emoji) || { count: 0, mine: false };
-    r.count = f.count;
-    if (f.account === me) r.mine = !!f.on;
-    li.reacts.set(f.emoji, r);
-    drawReacts(li);
+  // My own reaction, from any of my devices: whether it's mine, and the count.
+  function reacted(f) {
+    redrawReacts(f, (li) => {
+      const r = li.reacts.get(f.emoji) || { count: 0, mine: false };
+      r.count = f.count;
+      r.mine = !!f.on;
+      li.reacts.set(f.emoji, r);
+    });
+  }
+  // The counts, sent in batches: mine stay as I know them.
+  function reactionCounts(f) {
+    redrawReacts(f, (li) => {
+      const was = li.reacts;
+      li.reacts = new Map();
+      for (const r of f.reactions || []) {
+        li.reacts.set(r.emoji, { count: r.count, mine: !!(was.get(r.emoji) || {}).mine });
+      }
+    });
   }
   function picker(li, acts) {
     const old = acts.querySelector('.pick');
@@ -3511,10 +3524,12 @@
         break;
       }
       case 'removed':
-      case 'reacted':
         break;
-      case 'reaction':
+      case 'reacted':
         reacted(f);
+        break;
+      case 'reactions':
+        reactionCounts(f);
         break;
       case 'poll':
         if (f.poll) polled(f);

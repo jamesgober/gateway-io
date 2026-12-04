@@ -1,20 +1,30 @@
 //! Reactions: any emoji anyone who can read a message may put on it, one
 //! of each per account, and take off again. A message holds at most
-//! [`KINDS_MAX`] different ones.
+//! [`KINDS_MAX`] different ones, and one account gives one message at most
+//! [`MINE_MAX`].
 //!
 //! | The client sends | The server answers |
 //! |---|---|
-//! | `{"op":"react","conversation":..,"number":n,"emoji":"👍","on":true}` | `{"op":"reacted","conversation":..,"number":n,"emoji":..,"on":true}` |
+//! | `{"op":"react","conversation":..,"number":n,"emoji":"👍","on":true}` | `{"op":"reacted","conversation":..,"number":n,"emoji":..,"on":true,"count":n}` |
 //!
-//! Everyone who would hear a new message there gets `{"op":"reaction",
-//! "conversation":..,"number":n,"emoji":..,"account":..,"on":true,
-//! "count":n}`. A message carries `"reactions":[{"emoji":..,"count":n,
-//! "mine":true}]` (`mine` in history, for the reader's own), in the order
-//! they were first given. A reaction costs a send from the budgets; one
-//! that changes nothing costs nothing and tells no one.
+//! The answer goes to every connection of the account that reacted, so its
+//! other devices know which are theirs. The counts go to everyone who would
+//! hear a new message there in batches, as a poll's do: `{"op":"reactions",
+//! "conversation":..,"number":n,"reactions":[{"emoji":..,"count":n}]}`, once
+//! however many reactions came in between. A message carries
+//! `"reactions":[{"emoji":..,"count":n,"mine":true}]` (`mine` in history,
+//! for the reader's own), in the order they were first given. The same
+//! emoji with or without its variation selector is one reaction, kept in
+//! the form it was first given (one of [`REACTIONS`] always in the page's
+//! form). A reaction costs a send from the budgets; one that changes
+//! nothing costs nothing and tells no one. The reactions of an account that
+//! was removed no longer count.
+
+use std::sync::Arc;
 
 use super::{
-    Access, ChatConn, Obj, Value, cannot_write, error, hex, list, now_ms, room, unavailable,
+    Access, Chat, ChatConn, ConvId, Obj, Value, cannot_write, error, hex, list, lock, now_ms, room,
+    unavailable,
 };
 
 /// The reactions the page offers first, in the order it shows them.
@@ -33,8 +43,15 @@ pub const REACTION_MAX: usize = 1000;
 /// The most different reactions one message holds.
 pub const KINDS_MAX: usize = 20;
 
+/// The most different reactions one account gives one message, so no one
+/// fills a message on their own.
+pub const MINE_MAX: usize = 5;
+
 /// The longest reaction, in bytes: a family, or a flag with its tags.
 const EMOJI_BYTES: usize = 40;
+
+/// The most pictures one emoji joins: a family of four.
+const PICTURES_MAX: usize = 4;
 
 /// Whether `u` is a picture an emoji starts from (Unicode's pictographic
 /// blocks and the older symbols that show as emoji).
@@ -110,7 +127,7 @@ pub fn is_emoji(s: &str) -> bool {
                 // One picture after another only across a joiner, or as a
                 // flag's pair of letters.
                 let pair = pictures == 1 && regional(c) && regional(chars[i - 1]);
-                if after_picture && !pair {
+                if (after_picture && !pair) || pictures == PICTURES_MAX {
                     return false;
                 }
                 pictures += 1;
@@ -120,6 +137,41 @@ pub fn is_emoji(s: &str) -> bool {
         }
     }
     pictures > 0
+}
+
+/// Whether `a` and `b` are the same emoji, with or without the variation
+/// selector (U+FE0F) that asks for its picture.
+#[must_use]
+pub fn same_emoji(a: &str, b: &str) -> bool {
+    let bare = |s: &str| {
+        s.chars()
+            .filter(|c| u32::from(*c) != 0xFE0F)
+            .collect::<Vec<_>>()
+    };
+    a == b || bare(a) == bare(b)
+}
+
+/// The form `emoji` is kept in: one of [`REACTIONS`] as the page has it,
+/// any other as given.
+fn kept_form(emoji: &str) -> String {
+    REACTIONS
+        .iter()
+        .find(|r| same_emoji(r, emoji))
+        .map_or_else(|| emoji.to_owned(), |r| (*r).to_owned())
+}
+
+/// Takes out the reactions of accounts that were removed, and any emoji
+/// no one is left on: whether there were any.
+pub(super) fn prune_gone(chat: &Chat, reactions: &mut Vec<(String, Vec<u128>)>) -> bool {
+    let before: usize = reactions.iter().map(|(_, who)| who.len()).sum();
+    if before == 0 {
+        return false;
+    }
+    for (_, who) in reactions.iter_mut() {
+        who.retain(|a| !chat.directory.gone(*a));
+    }
+    reactions.retain(|(_, who)| !who.is_empty());
+    reactions.iter().map(|(_, who)| who.len()).sum::<usize>() != before
 }
 
 /// Reactions as a store keeps them, `;` between them: one of [`REACTIONS`]
@@ -179,7 +231,7 @@ pub fn reactions_from_text(text: &str) -> Vec<(String, Vec<u128>)> {
         let Some(emoji) = key_emoji(key) else {
             continue;
         };
-        if out.iter().any(|(e, _)| *e == emoji) {
+        if out.iter().any(|(e, _)| same_emoji(e, &emoji)) {
             continue;
         }
         let mut who: Vec<u128> = who
@@ -220,7 +272,7 @@ impl ChatConn {
                 None,
             )
         };
-        let emoji = v
+        let given = v
             .get("emoji")
             .and_then(Value::as_str)
             .filter(|e| is_emoji(e))
@@ -248,29 +300,54 @@ impl ChatConn {
             }
             Access::Group(..) => {}
         }
-        let answer = Obj::new()
-            .str("op", "reacted")
-            .str("conversation", &id.to_string())
-            .num("number", number)
-            .str("emoji", emoji)
-            .raw("on", if on { "true" } else { "false" })
-            .end();
-        let count = {
+        let answer = |emoji: &str, count: usize| {
+            Obj::new()
+                .str("op", "reacted")
+                .str("conversation", &id.to_string())
+                .num("number", number)
+                .str("emoji", emoji)
+                .raw("on", if on { "true" } else { "false" })
+                .num("count", count as u64)
+                .end()
+        };
+        let (emoji, count) = {
             let _numbering = chat.conversation_lock(&id);
             let mut m = self.kept(&access, &id, number)?;
             if m.deleted_by.is_some() {
                 return Err(super::edit::no_message());
             }
-            let at = m.reactions.iter().position(|(e, _)| e == emoji);
+            let pruned = prune_gone(chat, &mut m.reactions);
+            let at = m.reactions.iter().position(|(e, _)| same_emoji(e, given));
+            // The form it is kept in, so every client matches it.
+            let emoji = at.map_or_else(|| kept_form(given), |a| m.reactions[a].0.clone());
             let has = at.is_some_and(|a| m.reactions[a].1.binary_search(&self.account).is_ok());
             // Nothing to change: nothing written, no one told.
             if has == on {
-                return Ok(answer);
+                if pruned {
+                    // Write out the removed accounts' while here; a failure
+                    // leaves them for the next change.
+                    let _ = chat.store.replace(&m);
+                }
+                let count = at.map_or(0, |a| m.reactions[a].1.len());
+                return Ok(answer(&emoji, count));
             }
-            if at.is_none() && m.reactions.len() >= KINDS_MAX {
+            if on && at.is_none() && m.reactions.len() >= KINDS_MAX {
                 return Err(error(
                     "chat.reactions_full",
                     "That message has as many different reactions as it can hold.",
+                    None,
+                ));
+            }
+            if on
+                && m.reactions
+                    .iter()
+                    .filter(|(_, who)| who.binary_search(&self.account).is_ok())
+                    .count()
+                    >= MINE_MAX
+            {
+                return Err(error(
+                    "chat.reactions_mine_full",
+                    "You have given that message as many reactions as one person may.",
                     None,
                 ));
             }
@@ -292,7 +369,7 @@ impl ChatConn {
                     who.len()
                 }
                 (None, true) => {
-                    m.reactions.push((emoji.to_owned(), vec![self.account]));
+                    m.reactions.push((emoji.clone(), vec![self.account]));
                     1
                 }
                 (Some(a), false) => {
@@ -309,19 +386,59 @@ impl ChatConn {
             if !chat.store.replace(&m).map_err(|_| unavailable())? {
                 return Err(super::edit::no_message());
             }
-            count
+            (emoji, count)
         };
-        let push = Obj::new()
-            .str("op", "reaction")
-            .str("conversation", &id.to_string())
-            .num("number", number)
-            .str("emoji", emoji)
-            .str("account", &hex(self.account))
-            .raw("on", if on { "true" } else { "false" })
-            .num("count", count as u64)
-            .end();
-        self.push_change(&access, &id, self.account, &push);
+        let answer = answer(&emoji, count);
+        // Its other devices learn it is theirs now; everyone else gets the
+        // counts with the next batch.
+        chat.push(self.account, &answer);
+        chat.reactions_changed(id, number);
         Ok(answer)
+    }
+}
+
+impl Chat {
+    /// Notes that the reactions on message `number` in `id` changed. Their
+    /// counts go out with the next batch, once however many came in
+    /// between.
+    pub(super) fn reactions_changed(self: &Arc<Chat>, id: ConvId, number: u64) {
+        lock(&self.reactions_due).insert((id, number));
+        self.start_counts();
+    }
+
+    /// Sends the reaction counts of each message whose reactions changed
+    /// since the last batch to whoever would hear a change to it: how many
+    /// messages went out.
+    pub(super) fn push_reactions(&self) -> usize {
+        let due: Vec<(ConvId, u64)> = std::mem::take(&mut *lock(&self.reactions_due))
+            .into_iter()
+            .collect();
+        let mut sent = 0;
+        for (id, number) in due {
+            let Ok(Some(mut m)) = self.store.message(&id, number) else {
+                continue;
+            };
+            if m.deleted_by.is_some() {
+                continue;
+            }
+            prune_gone(self, &mut m.reactions);
+            let text = Obj::new()
+                .str("op", "reactions")
+                .str("conversation", &id.to_string())
+                .num("number", number)
+                .raw("reactions", &json(&m.reactions, None))
+                .end();
+            if self.push_about(&id, m.author, &text) {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    /// How many messages wait for the next batch of reaction counts.
+    #[cfg(test)]
+    pub(super) fn reactions_due(&self) -> usize {
+        lock(&self.reactions_due).len()
     }
 }
 
