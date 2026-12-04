@@ -14,11 +14,8 @@ import sys
 FIELDS = [
     "routes_cached",
     "entries_cached",
-    "unique_values",
     "search_documents",
     "search_words",
-    "children",
-    "scheduled",
     "snapshot_keys",
     "snapshot_bytes",
     "sessions",
