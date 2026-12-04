@@ -3,7 +3,8 @@
 # accounts and content, the messenger on, backups every hour), run as on the
 # host: the start shim on PORT, wasp behind it on its Unix socket. The soak
 # driver sends guest traffic from many visitors and keeps members signed in
-# and chatting. Every minute it records wasp's and the shim's memory, open
+# and chatting, and two slow readers ask for a large file and wait before
+# reading it. Every minute it records wasp's and the shim's memory, open
 # files and threads; at the end soak-check.py fails the run on growth, an
 # error line, or a request that went wrong.
 #
@@ -48,6 +49,10 @@ every = "1h"
 EOF
 chmod 600 wasp.conf
 for i in 1 2 3 4; do echo "soak-$i@$HOST $(secret)"; done >members.txt
+# A large file for the slow readers: more than the socket buffers hold, so a
+# reply is still queued while they wait.
+head -c 2097152 /dev/urandom | base64 >themes/default/static/soak-large.txt
+LARGE_BYTES="$(wc -c <themes/default/static/soak-large.txt)"
 
 PID=
 start() {
@@ -82,6 +87,8 @@ stop
 start
 WASP_PID="$(pgrep -P "$PID" -x wasp)"
 echo "shim $PID, wasp $WASP_PID"
+got="$(curl -s -o /dev/null -w '%{http_code} %{size_download}' -H "Host: $HOST" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" http://127.0.0.1:3000/theme/soak-large.txt)"
+[ "$got" = "200 $LARGE_BYTES" ] || { echo "the large file is not served whole: $got, $LARGE_BYTES bytes on disk" >&2; exit 1; }
 
 # A field of /proc/<pid>/status in KiB (or a count), 0 when it is gone.
 field() {
@@ -134,7 +141,7 @@ sample &
 SAMPLER=$!
 
 driver_code=0
-SOAK_HOST="$HOST" SOAK_FORWARDED=1 SOAK_MEMBERS="$APP/members.txt" \
+SOAK_HOST="$HOST" SOAK_FORWARDED=1 SOAK_MEMBERS="$APP/members.txt" SOAK_SLOW_PATH=/theme/soak-large.txt \
     "$DRIVER" 127.0.0.1:3000 8 50 "$SECONDS_TO_RUN" >"$OUT/driver.log" 2>&1 || driver_code=$?
 echo "driver exited with $driver_code"
 maps "$WASP_PID" "$OUT/maps-wasp-end.txt"
