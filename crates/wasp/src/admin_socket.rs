@@ -23,9 +23,8 @@
 //!
 //! The socket is net-io's: it reads who connected from the kernel at
 //! accept (`SO_PEERCRED` on Linux, `getpeereid` on macOS). The site's own
-//! account may send any request, root (the WHM page) only `ping` and
-//! `status`, and anyone else (or a caller the kernel says nothing about)
-//! nothing.
+//! account and root may send any request; any other account, or a caller
+//! the kernel says nothing about, is refused.
 //!
 //! The answer is `{"result":"ok"|"refused","message":"..."}`. Every change
 //! writes an audit line by `admin socket`. `realm` is the realm's name
@@ -202,9 +201,9 @@ impl Subsystem for AdminSocket {
                 while !stop.load(Ordering::Acquire) {
                     match listener.accept_timeout(POLL) {
                         Ok(Some((mut conn, info))) => {
-                            let who = caller(info.peer_credentials, owner);
+                            let may = may_ask(info.peer_credentials, owner);
                             conn.set_limits(io_limits());
-                            serve(&realms, keys.as_ref(), who, &mut conn);
+                            serve(&realms, keys.as_ref(), may, &mut conn);
                         }
                         Ok(None) => {}
                         Err(_) => std::thread::sleep(POLL),
@@ -224,26 +223,16 @@ impl Subsystem for AdminSocket {
     }
 }
 
-/// Who is on the other end of a connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Caller {
-    /// The account this process runs as.
-    Owner,
-    /// Root, as the WHM page is.
-    Root,
-    /// Any other account.
-    Other,
-}
-
-/// Who connected, from what the kernel said at accept (`SO_PEERCRED` on
-/// Linux, `getpeereid` on macOS and the BSDs), for a socket that belongs to
-/// `owner`. A connection the kernel says nothing about is refused.
-fn caller(credentials: Option<PeerCredentials>, owner: u32) -> Caller {
-    match credentials.and_then(|c| c.uid) {
-        Some(uid) if uid == owner => Caller::Owner,
-        Some(0) => Caller::Root,
-        _ => Caller::Other,
-    }
+/// Whether the caller may use the socket, from what the kernel said at
+/// accept (`SO_PEERCRED` on Linux, `getpeereid` on macOS and the BSDs), for
+/// a socket that belongs to `owner`: that account, or root (an operator's
+/// `wasp` commands on a systemd install, the WHM page), which can read the
+/// data and the config anyway. Any other account is refused, and so is a
+/// caller the kernel says nothing about.
+fn may_ask(credentials: Option<PeerCredentials>, owner: u32) -> bool {
+    credentials
+        .and_then(|c| c.uid)
+        .is_some_and(|uid| uid == owner || uid == 0)
 }
 
 /// How long one connection may take to send its request and read the
@@ -256,38 +245,20 @@ fn io_limits() -> Limits {
         .unwrap_or_default()
 }
 
-/// Whether `who` may send `op`: the owner anything, root only what reads
-/// numbers.
-fn allowed(who: Caller, op: &str) -> bool {
-    match who {
-        Caller::Owner => true,
-        Caller::Root => matches!(op, "ping" | "status"),
-        Caller::Other => false,
-    }
-}
-
-/// One connection from `who`: a request line in, an answer line out.
+/// One connection: a request line in, an answer line out. `may`: the
+/// caller may use the socket.
 fn serve<S: Read + Write>(
     realms: &[NexAuth],
     keys: Option<&CookieKeys>,
-    who: Caller,
+    may: bool,
     stream: &mut S,
 ) {
     let mut line = String::new();
     let read = BufReader::new((&mut *stream).take(MAX_REQUEST)).read_line(&mut line);
     let (ok, message) = match read {
         Ok(_) if line.ends_with('\n') => match json::parse(line.trim_end()) {
-            Ok(request) => {
-                let op = request
-                    .get("op")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if allowed(who, op) {
-                    answer(realms, keys, &request)
-                } else {
-                    (false, format!("this account may not send `{op}`"))
-                }
-            }
+            Ok(_) if !may => (false, "this account may not use this socket".to_owned()),
+            Ok(request) => answer(realms, keys, &request),
             Err(_) => (false, "the request is not JSON".to_owned()),
         },
         Ok(_) => (false, "the request is too long or has no end".to_owned()),
@@ -729,23 +700,9 @@ mod tests {
     }
 
     #[test]
-    fn only_the_owner_asks_for_more_than_numbers() {
-        for op in ["ping", "status"] {
-            assert!(allowed(Caller::Root, op));
-        }
-        for op in [
-            "open_admin",
-            "password",
-            "email",
-            "account_add",
-            "account_list",
-        ] {
-            assert!(allowed(Caller::Owner, op));
-            assert!(!allowed(Caller::Root, op), "{op}");
-        }
-        assert!(!allowed(Caller::Other, "ping"));
-        let who = |uid| {
-            caller(
+    fn only_the_owner_and_root_use_the_socket() {
+        let may = |uid| {
+            may_ask(
                 Some(PeerCredentials {
                     pid: Some(1),
                     uid,
@@ -754,10 +711,19 @@ mod tests {
                 1000,
             )
         };
-        assert_eq!(who(Some(1000)), Caller::Owner);
-        assert_eq!(who(Some(0)), Caller::Root);
-        assert_eq!(who(Some(1001)), Caller::Other);
-        assert_eq!(who(None), Caller::Other);
+        assert!(may(Some(1000)));
+        assert!(may(Some(0)));
+        assert!(!may(Some(1001)));
+        assert!(!may(None));
+        assert!(!may_ask(None, 1000));
+        // A refused caller gets an answer and nothing is done.
+        let mut talk = std::io::Cursor::new(b"{\"op\":\"ping\"}\n".to_vec());
+        serve(&[], None, false, &mut talk);
+        let said = String::from_utf8(talk.into_inner()).expect("utf-8");
+        assert!(
+            said.contains("\"refused\"") && said.contains("may not use"),
+            "{said}"
+        );
     }
 
     #[test]
@@ -861,9 +827,9 @@ mod tests {
                 if let Ok(Some((mut conn, info))) = listener.accept_timeout(POLL) {
                     // This test's own connections: the kernel says they are
                     // the owner's.
-                    let who = caller(info.peer_credentials, owner);
-                    assert_eq!(who, Caller::Owner);
-                    serve(&realms, None, who, &mut conn);
+                    let may = may_ask(info.peer_credentials, owner);
+                    assert!(may);
+                    serve(&realms, None, may, &mut conn);
                     served += 1;
                 }
             }
