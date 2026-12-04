@@ -15,6 +15,7 @@
 //! | `{"op":"block","account":..,"on":true}` | `{"op":"blocked","account":..,"on":true}` |
 //! | `{"op":"hush","account":..,"on":true}` | `{"op":"hushed","account":..,"on":true}`: muted for the caller alone |
 //! | `{"op":"report",..}` | `{"op":"reported","account":..}` (see [`reports`]) |
+//! | `{"op":"vote",..}`, `{"op":"close_poll",..}` | `{"op":"voted",..}`, `{"op":"poll_closed",..}` (see [`polls`]; a poll is asked with `send`) |
 //! | `{"op":"typing",..}`, `{"op":"away",..}` | nothing (see [`presence`]) |
 //! | `{"op":"seen","accounts":[..]}` | `{"op":"seen","items":[{"account":..,"online":true}, {"account":..,"at":ms}]}` |
 //! | `{"op":"pin",..}`, `{"op":"pins",..}` | see [`pins`] |
@@ -39,6 +40,7 @@ mod links;
 mod mentions;
 pub mod missed;
 pub mod pins;
+pub mod polls;
 pub mod presence;
 mod reactions;
 pub mod reports;
@@ -59,6 +61,7 @@ use wasp_core::PermSet;
 use wasp_core::suite::config::Config;
 
 pub use group::{Group, GroupMember, GroupRole, GroupSettings, Invite};
+pub use polls::Poll;
 pub use reactions::{REACTIONS, reactions_from_text, reactions_text};
 pub use reports::Banned;
 pub use room::{Hold, Room, RoomAccess};
@@ -243,6 +246,8 @@ pub struct Message {
     pub replies: u64,
     /// When the last reply came, in Unix milliseconds; 0 for none.
     pub reply_ms: u64,
+    /// The poll it asks, when it is one: its body is the question.
+    pub poll: Option<Box<Poll>>,
 }
 
 /// `body` as JSON spans.
@@ -479,6 +484,9 @@ pub struct ChatSettings {
     /// about it, in minutes (`chat.mail_after_minutes`, 15; 0 for never, at
     /// most 1,440: a day). Needs `[mail]`.
     pub mail_after_minutes: u64,
+    /// How often the counts of polls that changed go out, in milliseconds
+    /// (500). Not read from `wasp.conf`.
+    pub poll_push_ms: u64,
 }
 
 /// The rooms' settings (`[chat.rooms]`).
@@ -537,6 +545,7 @@ impl Default for ChatSettings {
             delete_minutes: 0,
             files: files::FileSettings::default(),
             mail_after_minutes: 15,
+            poll_push_ms: 500,
             member: Limits {
                 page: 50,
                 history: 1000,
@@ -705,6 +714,7 @@ impl ChatSettings {
             delete_minutes,
             files: files::FileSettings::from_config(config)?,
             mail_after_minutes,
+            poll_push_ms: d.poll_push_ms,
             member: limits("member", d.member)?,
             editor: limits("editor", d.editor)?,
             admin: limits("admin", d.admin)?,
@@ -927,6 +937,10 @@ pub struct Chat {
     rooms: Mutex<room::RoomCache>,
     /// Ephemeral rooms' numbers, in memory.
     room_numbers: Mutex<HashMap<ConvId, u64>>,
+    /// Polls whose counts changed since the last batch went out.
+    polls_due: Mutex<std::collections::HashSet<(ConvId, u64)>>,
+    /// The thread that sends the counts, once started.
+    polls_sender: std::sync::OnceLock<()>,
     /// When each person last wrote in each room, for slow mode.
     slow: Mutex<HashMap<(ConvId, u128), u64>>,
     /// The realm's room message deliveries.
@@ -1021,6 +1035,9 @@ fn message_json_for(m: &Message, reader: Option<u128>) -> String {
     if m.replies > 0 {
         o = o.num("replies", m.replies).num("reply_at", m.reply_ms);
     }
+    if let Some(p) = &m.poll {
+        o = o.raw("poll", &p.json(reader, now_ms()));
+    }
     // Who deleted it says only which: its author, or a moderator.
     match m.deleted_by {
         Some(by) if by == m.author => o.str("deleted", "author").end(),
@@ -1076,6 +1093,8 @@ impl Chat {
             presence: Mutex::new(HashMap::new()),
             rooms: Mutex::new(None),
             room_numbers: Mutex::new(HashMap::new()),
+            polls_due: Mutex::new(std::collections::HashSet::new()),
+            polls_sender: std::sync::OnceLock::new(),
             slow: Mutex::new(HashMap::new()),
             realm_fanout: Mutex::new(Bucket::full(settings.rooms.fanout.saturating_mul(2))),
             realm_presence: Mutex::new(Bucket::full(settings.rooms.presence.saturating_mul(2))),
@@ -1484,6 +1503,7 @@ const POSTING: &[&str] = &[
     "send",
     "edit",
     "react",
+    "vote",
     "create",
     "invite",
     "create_room",
@@ -1524,6 +1544,8 @@ impl ChatConn {
             Some("edit") => self.edit(&v, nonce.as_deref()),
             Some("delete") => self.delete(&v),
             Some("react") => self.react(&v),
+            Some("vote") => self.vote(&v),
+            Some("close_poll") => self.close_poll(&v),
             Some("thread") => self.thread(&v),
             Some("follow") => self.follow(&v),
             Some("thread_read") => self.thread_read(&v),
@@ -1931,7 +1953,7 @@ impl ChatConn {
                     continue;
                 }
             }
-            messages.push(message_json_for(&m, Some(self.account)));
+            messages.push(self.chat.reader_json(&m, self.account));
         }
         let o = Obj::new()
             .str("op", "history")
@@ -1988,6 +2010,7 @@ impl ChatConn {
             ),
             Access::Room(_, r) => return self.room_send(&id, r, &access, v, nonce, given),
         };
+        let given_poll = given.is_some();
         let body = match given {
             Some(body) => forward::allowed(body, advanced),
             None => {
@@ -2000,6 +2023,7 @@ impl ChatConn {
         };
         chat.check_files(self.account, &id, &body)?;
         let thread = self.reply_to(&access, &id, v)?;
+        let poll = self.poll_asked(v, given_poll, thread, &body)?;
         if let Err(ms) = chat.charge(self.account, chat.connections(&recipients)) {
             return Err(Obj::new()
                 .str("op", "error")
@@ -2041,6 +2065,7 @@ impl ChatConn {
                     thread,
                     replies: 0,
                     reply_ms: 0,
+                    poll: poll.map(Box::new),
                 };
                 // Write once: a number already taken (another process, or a
                 // send cut short before it moved `last`) is stepped over.
@@ -2644,6 +2669,7 @@ mod tests {
             thread: None,
             replies: 0,
             reply_ms: 0,
+            poll: None,
         };
         assert!(store.append(&kept).expect("append"));
         assert!(!store.append(&kept).expect("append"), "taken");
@@ -4651,6 +4677,7 @@ mod tests {
             thread: None,
             replies: 0,
             reply_ms: 0,
+            poll: None,
         };
         assert!(chat.store.replace(&old).expect("replace"));
         assert_eq!(code(&ann.handle(&edit_frame(&id, 1, "x"))), "chat.too_late");
@@ -5680,5 +5707,398 @@ mod tests {
             code(&ed.handle(&thread_frame(&now, 1, ""))),
             "chat.no_thread"
         );
+    }
+
+    fn poll_frame(id: &str, options: &str, more: &str) -> String {
+        format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"Lunch?"}}],"poll":{{"options":[{options}]{more}}}}}"#
+        )
+    }
+
+    fn vote_frame(id: &str, number: u64, choices: &str) -> String {
+        format!(r#"{{"op":"vote","conversation":"{id}","number":{number},"choices":[{choices}]}}"#)
+    }
+
+    /// The poll on message `number` as `c` reads it in history.
+    fn poll_of(c: &ChatConn, id: &str, number: u64) -> Option<Value> {
+        let page = c.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        field(&page, "messages")?
+            .as_arr()?
+            .iter()
+            .find(|m| m.get("number").and_then(Value::as_int) == i64::try_from(number).ok())?
+            .get("poll")
+            .cloned()
+    }
+
+    fn counts(poll: &Value) -> Vec<i64> {
+        poll.get("options")
+            .and_then(Value::as_arr)
+            .map(|o| {
+                o.iter()
+                    .map(|x| x.get("count").and_then(Value::as_int).unwrap_or(-1))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_poll_takes_one_vote_per_account_and_never_says_whose() {
+        let chat = chat(ChatSettings::default());
+        let ann = member(&chat, 1);
+        let bob = member(&chat, 2);
+        let id = id_of(&ann.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 2)));
+        let asked = ann.handle(&poll_frame(
+            &id,
+            r#""Pizza","Soup","Salad""#,
+            r#","minutes":60"#,
+        ));
+        assert_eq!(op(&asked), "sent", "{asked}");
+        let poll = poll_of(&bob, &id, 1).expect("a poll");
+        assert_eq!(counts(&poll), vec![0, 0, 0]);
+        assert!(poll.get("ends").is_some() && poll.get("closed").is_none());
+        // One vote each, changed or taken back, never two answers.
+        assert_eq!(op(&bob.handle(&vote_frame(&id, 1, "1"))), "voted");
+        assert_eq!(op(&ann.handle(&vote_frame(&id, 1, "1"))), "voted");
+        assert_eq!(op(&bob.handle(&vote_frame(&id, 1, "1"))), "voted", "again");
+        let poll = poll_of(&bob, &id, 1).expect("poll");
+        assert_eq!(counts(&poll), vec![0, 2, 0]);
+        assert_eq!(poll.get("voters").and_then(Value::as_int), Some(2));
+        assert_eq!(op(&ann.handle(&vote_frame(&id, 1, "0"))), "voted");
+        assert_eq!(counts(&poll_of(&ann, &id, 1).expect("poll")), vec![1, 1, 0]);
+        let mine = poll_of(&ann, &id, 1).expect("poll");
+        let mine = mine
+            .get("options")
+            .and_then(Value::as_arr)
+            .expect("options");
+        assert_eq!(mine[0].get("mine"), Some(&Value::Bool(true)));
+        assert_eq!(mine[1].get("mine"), None, "Bob's, not Ann's");
+        // Nobody is told who chose what: Bob's id is nowhere in Ann's page.
+        let page = ann.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        assert!(!page.contains(&format!("{:032x}", 2)), "{page}");
+        for bad in ["0,1", "3", "-1", r#""1""#] {
+            assert_eq!(
+                code(&bob.handle(&vote_frame(&id, 1, bad))),
+                "chat.bad_poll",
+                "{bad}"
+            );
+        }
+        assert_eq!(op(&bob.handle(&vote_frame(&id, 1, ""))), "voted");
+        assert_eq!(counts(&poll_of(&ann, &id, 1).expect("poll")), vec![1, 0, 0]);
+        // A plain message is no poll, and a poll is never edited, forwarded
+        // or a reply.
+        ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"plain"}}]}}"#
+        ));
+        assert_eq!(code(&bob.handle(&vote_frame(&id, 2, "0"))), "chat.bad_poll");
+        assert_eq!(
+            code(&ann.handle(&format!(
+                r#"{{"op":"edit","conversation":"{id}","number":1,"body":[{{"text":"Dinner?"}}]}}"#
+            ))),
+            "chat.bad_poll"
+        );
+        let eve = member(&chat, 3);
+        let to_eve = id_of(&ann.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 3)));
+        assert_eq!(
+            code(&ann.handle(&format!(
+                r#"{{"op":"forward","conversation":"{id}","number":1,"to":"{to_eve}"}}"#
+            ))),
+            "chat.bad_forward"
+        );
+        assert_eq!(
+            code(&ann.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","thread":1,"body":[{{"text":"Q"}}],"poll":{{"options":["a","b"]}}}}"#
+            ))),
+            "chat.bad_poll"
+        );
+        assert_eq!(
+            code(&eve.handle(&vote_frame(&id, 1, "0"))),
+            "chat.not_a_member"
+        );
+        // A block stops votes both ways.
+        bob.handle(&format!(
+            r#"{{"op":"block","account":"{:032x}","on":true}}"#,
+            1
+        ));
+        // Blocked, her poll is not his to read; she may not vote past it.
+        assert_eq!(
+            code(&bob.handle(&vote_frame(&id, 1, "2"))),
+            "chat.no_message"
+        );
+        assert_eq!(
+            code(&ann.handle(&vote_frame(&id, 1, "2"))),
+            "chat.cannot_write"
+        );
+        bob.handle(&format!(
+            r#"{{"op":"block","account":"{:032x}","on":false}}"#,
+            1
+        ));
+        // Only its author closes it here; then it takes no votes.
+        let close = format!(r#"{{"op":"close_poll","conversation":"{id}","number":1}}"#);
+        assert_eq!(code(&bob.handle(&close)), "chat.not_yours");
+        assert_eq!(op(&ann.handle(&close)), "poll_closed");
+        assert_eq!(op(&ann.handle(&close)), "poll_closed", "again");
+        assert_eq!(
+            code(&bob.handle(&vote_frame(&id, 1, "2"))),
+            "chat.poll_closed"
+        );
+        let poll = poll_of(&bob, &id, 1).expect("poll");
+        assert_eq!(poll.get("closed"), Some(&Value::Bool(true)));
+        assert_eq!(counts(&poll), vec![1, 0, 0], "the result stays");
+        // Deleting it deletes its votes.
+        ann.handle(&delete_frame(&id, 1));
+        assert!(poll_of(&bob, &id, 1).is_none());
+        assert_eq!(
+            code(&bob.handle(&vote_frame(&id, 1, "0"))),
+            "chat.no_message"
+        );
+    }
+
+    #[test]
+    fn a_poll_ends_on_its_own_and_is_held_to_the_budgets() {
+        let chat = chat(ChatSettings {
+            rate: 1,
+            burst: 3,
+            ..ChatSettings::default()
+        });
+        let ann = member(&chat, 1);
+        let bob = member(&chat, 2);
+        let id = id_of(&ann.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 2)));
+        assert_eq!(op(&ann.handle(&poll_frame(&id, r#""a","b""#, ""))), "sent");
+        // Switching back and forth spends the send budget.
+        let answers: Vec<String> = (0..8)
+            .map(|i| bob.handle(&vote_frame(&id, 1, if i % 2 == 0 { "0" } else { "1" })))
+            .collect();
+        assert!(
+            answers.iter().any(|a| code(a) == "chat.slow_down"),
+            "{answers:?}"
+        );
+        // Past its end it takes no votes, and says it is closed.
+        let conv: ConvId = id.parse().expect("id");
+        let mut m = chat.store.message(&conv, 1).expect("read").expect("kept");
+        if let Some(p) = m.poll.as_mut() {
+            p.ends_ms = 1;
+        }
+        assert!(chat.store.replace(&m).expect("replace"));
+        let poll = poll_of(&ann, &id, 1).expect("poll");
+        assert_eq!(poll.get("closed"), Some(&Value::Bool(true)));
+        let late = ann.handle(&vote_frame(&id, 1, "0"));
+        assert!(
+            code(&late) == "chat.poll_closed" || code(&late) == "chat.slow_down",
+            "{late}"
+        );
+    }
+
+    #[test]
+    fn polls_in_groups_and_rooms_follow_their_rules() {
+        // A group: a moderator closes a member's poll; several answers.
+        let t = team(ChatSettings::default());
+        let asked = t.bob.handle(&poll_frame(
+            &t.id,
+            r#""Mon","Tue","Wed""#,
+            r#","multi":true"#,
+        ));
+        assert_eq!(op(&asked), "sent", "{asked}");
+        assert_eq!(op(&t.cara.handle(&vote_frame(&t.id, 1, "0,2"))), "voted");
+        assert_eq!(
+            counts(&poll_of(&t.ann, &t.id, 1).expect("poll")),
+            vec![1, 0, 1]
+        );
+        let close = format!(
+            r#"{{"op":"close_poll","conversation":"{}","number":1}}"#,
+            t.id
+        );
+        assert_eq!(code(&t.cara.handle(&close)), "chat.not_yours");
+        assert_eq!(op(&t.ann.handle(&close)), "poll_closed", "the owner may");
+        // A room: its words reach the answers; a room that keeps nothing
+        // takes no polls.
+        let chat = chat(room_settings());
+        let ed = editor(&chat, 1);
+        let ann = member(&chat, 2);
+        let lobby = id_of(&ed.handle(r#"{"op":"create_room","name":"Lobby"}"#));
+        let now = id_of(&ed.handle(r#"{"op":"create_room","name":"Now","persistent":false}"#));
+        for room in [&lobby, &now] {
+            ann.handle(&format!(r#"{{"op":"enter","room":"{room}"}}"#));
+        }
+        assert_eq!(
+            code(&ann.handle(&poll_frame(&lobby, r#""fine","well DARN""#, ""))),
+            "chat.filtered"
+        );
+        assert_eq!(
+            code(&ann.handle(&poll_frame(&now, r#""a","b""#, ""))),
+            "chat.not_kept"
+        );
+        assert_eq!(
+            op(&ann.handle(&poll_frame(&lobby, r#""a","b""#, ""))),
+            "sent"
+        );
+        assert_eq!(op(&ed.handle(&vote_frame(&lobby, 1, "1"))), "voted");
+        assert_eq!(
+            op(&ed.handle(&format!(
+                r#"{{"op":"close_poll","conversation":"{lobby}","number":1}}"#
+            ))),
+            "poll_closed",
+            "the room's owner may"
+        );
+    }
+
+    #[test]
+    fn a_poll_question_and_answers_are_capped() {
+        let chat = chat(ChatSettings::default());
+        let ann = member(&chat, 1);
+        let _bob = member(&chat, 2);
+        let id = id_of(&ann.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 2)));
+        let ask = |q: &str, options: &str| {
+            ann.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"{q}"}}],"poll":{{"options":[{options}]}}}}"#
+            ))
+        };
+        let q = "q".repeat(polls::QUESTION_MAX);
+        assert_eq!(op(&ask(&q, r#""a","b""#)), "sent");
+        assert_eq!(code(&ask(&format!("{q}?"), r#""a","b""#)), "chat.bad_poll");
+        let many: Vec<String> = (0..=polls::OPTIONS_MAX)
+            .map(|i| format!("\"{i}\""))
+            .collect();
+        assert_eq!(code(&ask("Q", &many.join(","))), "chat.bad_poll");
+        assert_eq!(code(&ask("Q", r#""only""#)), "chat.bad_poll");
+        let long = format!("\"{}\"", "x".repeat(polls::OPTION_MAX + 1));
+        assert_eq!(code(&ask("Q", &format!(r#""a",{long}"#))), "chat.bad_poll");
+        let most: Vec<String> = (0..polls::OPTIONS_MAX)
+            .map(|i| format!("\"{i}\""))
+            .collect();
+        assert_eq!(op(&ask("Q", &most.join(","))), "sent");
+    }
+
+    #[test]
+    fn only_who_can_read_a_poll_now_votes_on_it() {
+        let t = team(ChatSettings::default());
+        assert_eq!(
+            op(&t.ann.handle(&poll_frame(&t.id, r#""a","b""#, ""))),
+            "sent"
+        );
+        // Dave joins after it, and the group keeps what came before from
+        // newcomers: he cannot read it, so he cannot vote.
+        let dave = t.chat.connection(4, crate::site_nex::MEMBER);
+        t.ann.handle(&format!(
+            r#"{{"op":"invite","conversation":"{}","account":"{:032x}"}}"#,
+            t.id, 4
+        ));
+        assert_eq!(
+            op(&dave.handle(&format!(r#"{{"op":"join","conversation":"{}"}}"#, t.id))),
+            "group"
+        );
+        assert_eq!(
+            code(&dave.handle(&vote_frame(&t.id, 1, "0"))),
+            "chat.no_message"
+        );
+        // Cara blocked Bob: his poll is not hers to read, nor to vote on.
+        t.cara.handle(&format!(
+            r#"{{"op":"block","account":"{:032x}","on":true}}"#,
+            2
+        ));
+        assert_eq!(
+            op(&t.bob.handle(&poll_frame(&t.id, r#""x","y""#, ""))),
+            "sent"
+        );
+        assert_eq!(
+            code(&t.cara.handle(&vote_frame(&t.id, 2, "0"))),
+            "chat.no_message"
+        );
+        assert_eq!(op(&t.ann.handle(&vote_frame(&t.id, 2, "0"))), "voted");
+    }
+
+    #[test]
+    fn a_vote_at_the_moment_a_poll_ends_is_refused() {
+        let chat = chat(ChatSettings::default());
+        let ann = member(&chat, 1);
+        let bob = member(&chat, 2);
+        let id = id_of(&ann.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 2)));
+        assert_eq!(
+            op(&ann.handle(&poll_frame(&id, r#""a","b""#, r#","minutes":1"#))),
+            "sent"
+        );
+        let conv: ConvId = id.parse().expect("id");
+        let mut m = chat.store.message(&conv, 1).expect("read").expect("kept");
+        if let Some(p) = m.poll.as_mut() {
+            p.ends_ms = now_ms();
+        }
+        assert!(chat.store.replace(&m).expect("replace"));
+        assert_eq!(
+            code(&bob.handle(&vote_frame(&id, 1, "0"))),
+            "chat.poll_closed"
+        );
+        assert_eq!(counts(&poll_of(&ann, &id, 1).expect("poll")), vec![0, 0]);
+    }
+
+    #[test]
+    fn counts_go_out_in_batches_not_once_a_vote() {
+        // A batch an hour long: only the test sends it.
+        let t = team(ChatSettings {
+            poll_push_ms: 3_600_000,
+            ..ChatSettings::default()
+        });
+        assert_eq!(
+            op(&t.ann.handle(&poll_frame(&t.id, r#""a","b","c""#, ""))),
+            "sent"
+        );
+        let other = t.ann.handle(&poll_frame(&t.id, r#""x","y""#, ""));
+        assert_eq!(op(&other), "sent");
+        for i in 0..6 {
+            for who in [&t.bob, &t.cara] {
+                let v = who.handle(&vote_frame(&t.id, 1, &(i % 3).to_string()));
+                assert_eq!(op(&v), "voted", "{v}");
+            }
+        }
+        assert_eq!(
+            t.chat.polls_due(),
+            1,
+            "twelve votes, one poll to tell about"
+        );
+        assert_eq!(op(&t.bob.handle(&vote_frame(&t.id, 2, "1"))), "voted");
+        assert_eq!(t.chat.polls_due(), 2);
+        assert_eq!(t.chat.push_polls(), 2, "one push for each poll");
+        assert_eq!(t.chat.polls_due(), 0);
+        assert_eq!(t.chat.push_polls(), 0, "nothing changed since");
+        assert_eq!(
+            counts(&poll_of(&t.ann, &t.id, 1).expect("poll")),
+            vec![0, 0, 2]
+        );
+    }
+
+    /// A directory where account 2 may be removed.
+    struct Vanishing(std::sync::atomic::AtomicBool);
+    impl Directory for Vanishing {
+        fn reachable(&self, _account: u128) -> bool {
+            true
+        }
+        fn gone(&self, account: u128) -> bool {
+            account == 2 && self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn a_removed_accounts_vote_no_longer_counts() {
+        let directory = Arc::new(Vanishing(std::sync::atomic::AtomicBool::new(false)));
+        let chat = Chat::new(
+            Arc::new(MemoryChat::new()),
+            Arc::clone(&directory) as Arc<dyn Directory>,
+            "users",
+            ChatSettings::default(),
+        );
+        let ann = member(&chat, 1);
+        let bob = member(&chat, 2);
+        let id = id_of(&ann.handle(&format!(r#"{{"op":"open","with":"{:032x}"}}"#, 2)));
+        assert_eq!(op(&ann.handle(&poll_frame(&id, r#""a","b""#, ""))), "sent");
+        assert_eq!(op(&bob.handle(&vote_frame(&id, 1, "0"))), "voted");
+        assert_eq!(op(&ann.handle(&vote_frame(&id, 1, "1"))), "voted");
+        assert_eq!(counts(&poll_of(&ann, &id, 1).expect("poll")), vec![1, 1]);
+        directory.0.store(true, Ordering::Relaxed);
+        let poll = poll_of(&ann, &id, 1).expect("poll");
+        assert_eq!(counts(&poll), vec![0, 1], "Bob's vote is gone with him");
+        assert_eq!(poll.get("voters").and_then(Value::as_int), Some(1));
+        // The next change writes it out of the poll for good.
+        assert_eq!(op(&ann.handle(&vote_frame(&id, 1, "0"))), "voted");
+        let conv: ConvId = id.parse().expect("id");
+        let kept = chat.store.message(&conv, 1).expect("read").expect("kept");
+        assert_eq!(kept.poll.map(|p| p.votes), Some(vec![(1, 0b01)]));
     }
 }

@@ -1362,6 +1362,7 @@ impl ChatConn {
             }
         }
         let advanced = self.advanced && r.advanced;
+        let given_poll = given.is_some();
         let body = match given {
             Some(body) => super::forward::allowed(body, advanced),
             None => {
@@ -1374,12 +1375,24 @@ impl ChatConn {
         };
         chat.check_files(self.account, id, &body)?;
         let thread = self.reply_to(access, id, v)?;
+        let poll = self.poll_asked(v, given_poll, thread, &body)?;
+        if poll.is_some() && !r.persistent {
+            return Err(error(
+                "chat.not_kept",
+                "This room keeps no messages, so it takes no polls.",
+                None,
+            ));
+        }
         // The budgets first: a refused message costs a send like any other.
         let others = chat.audience(id, self.account);
         chat.charge(self.account, others).map_err(slow_down)?;
         // Spans are joined as they read, so a word split over two spans is
         // still one word.
-        let text: String = body.iter().map(|s| s.text.as_str()).collect();
+        let mut text: String = body.iter().map(|s| s.text.as_str()).collect();
+        if poll.is_some() {
+            text.push(' ');
+            text.push_str(&super::polls::words(poll.as_ref()));
+        }
         if filtered(&text, &chat.site_words, &r.words) {
             if chat.log_filtered(self.account, now) {
                 chat.audit(self.account, "chat.filtered", self.account, id);
@@ -1405,6 +1418,7 @@ impl ChatConn {
             thread,
             replies: 0,
             reply_ms: 0,
+            poll: poll.map(Box::new),
         };
         let mut replied = None;
         if r.persistent {

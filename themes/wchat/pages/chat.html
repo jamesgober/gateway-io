@@ -155,6 +155,24 @@
 <p class="hint">Anyone signed in who opens a link goes on the list. A link shows only once, so copy it now. Take one back any time.</p>
 <ul id="link-list" class="invite-list"></ul>
 </dialog>
+<dialog id="poll-panel" class="profile" aria-labelledby="poll-title">
+<div class="profile-top">
+<h2 id="poll-title">Ask a poll</h2>
+<button type="button" id="poll-close" class="quiet" aria-label="Close">Close</button>
+</div>
+<form id="poll-form" class="poll-form" autocomplete="off">
+<label for="poll-question">Question</label>
+<input id="poll-question" maxlength="300" placeholder="What should we ask?">
+<p class="hint">Answers</p>
+<div id="poll-answers" class="poll-inputs"></div>
+<p><button type="button" id="poll-add" class="quiet">Add an answer</button></p>
+<label class="check"><input type="checkbox" id="poll-multi"> People may choose more than one</label>
+<label>Ends <select id="poll-for"><option value="0" selected>when I end it</option><option value="60">in 1 hour</option><option value="1440">in 1 day</option><option value="4320">in 3 days</option><option value="10080">in 1 week</option></select></label>
+<p class="hint">Votes are anonymous: everyone sees how many chose each answer, never who, and that includes you.</p>
+<p id="poll-error" class="error" role="alert" hidden></p>
+<p class="actions"><button type="submit">Send poll</button></p>
+</form>
+</dialog>
 <dialog id="status-panel" class="profile" aria-labelledby="status-title">
 <div class="profile-top">
 <h2 id="status-title">Your status</h2>
@@ -250,6 +268,7 @@
 <button type="button" data-wrap="_" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
 <button type="button" id="emoji-toggle" title="Emoji" aria-label="Emoji" aria-expanded="false" aria-controls="emoji">🙂</button>
 <button type="button" id="attach" title="Send a file" aria-label="Send a file" hidden>📎</button>
+<button type="button" id="poll-open" title="Ask a poll" aria-label="Ask a poll">📊</button>
 <input type="file" id="attach-file" hidden>
 <span class="tools-hint">**bold** _italic_ :emoji:</span>
 </div>

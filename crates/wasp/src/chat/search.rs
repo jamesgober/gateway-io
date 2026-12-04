@@ -16,8 +16,7 @@
 //! costs a send from the budgets.
 
 use super::{
-    Access, ChatConn, ConvId, Message, Obj, Value, conv_of, error, list, message_json_for, room,
-    unavailable,
+    Access, ChatConn, ConvId, Message, Obj, Value, conv_of, error, list, room, unavailable,
 };
 
 /// The most messages one search reads.
@@ -125,7 +124,7 @@ impl ChatConn {
                     };
                     found.push((
                         m.at_ms,
-                        o.raw("message", &message_json_for(&m, Some(self.account)))
+                        o.raw("message", &self.chat.reader_json(&m, self.account))
                             .end(),
                     ));
                 }

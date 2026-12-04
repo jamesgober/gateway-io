@@ -864,6 +864,7 @@ fn a_taken_number_is_never_written_over() {
         thread: None,
         replies: 0,
         reply_ms: 0,
+        poll: None,
     };
     assert!(store.append(&planted).expect("append"));
     assert!(!store.append(&planted).expect("append"), "create only");

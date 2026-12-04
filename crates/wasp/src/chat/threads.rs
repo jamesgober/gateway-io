@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use super::store::Thread;
 use super::{
     Access, Chat, ChatConn, ConvId, Message, Obj, Value, conv_of, error, list, message_json,
-    message_json_for, number_of, unavailable,
+    number_of, unavailable,
 };
 
 /// The most replies one thread holds.
@@ -202,13 +202,13 @@ impl ChatConn {
             if self.hides(&mut seen, shared, m.author)? {
                 continue;
             }
-            replies.push(message_json_for(&m, Some(self.account)));
+            replies.push(self.chat.reader_json(&m, self.account));
         }
         let mut shown = None;
         if let Some(m) = &head
             && !self.hides(&mut seen, shared, m.author)?
         {
-            shown = Some(message_json_for(m, Some(self.account)));
+            shown = Some(self.chat.reader_json(m, self.account));
         }
         let o = Obj::new()
             .str("op", "thread")

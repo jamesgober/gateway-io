@@ -12,7 +12,7 @@
 //! audit line.
 
 use super::room::{PINS_MAX, bad_room, not_allowed, room_of, slow_down};
-use super::{ChatConn, Obj, error, hex, message_json_for, number_of};
+use super::{ChatConn, Obj, error, hex, number_of};
 use crate::api::list;
 use crate::json::Value;
 
@@ -119,7 +119,7 @@ impl ChatConn {
                 && m.deleted_by.is_none()
                 && !blocked.contains(&m.author)
             {
-                items.push(message_json_for(&m, Some(self.account)));
+                items.push(self.chat.reader_json(&m, self.account));
             }
         }
         Ok(Obj::new()

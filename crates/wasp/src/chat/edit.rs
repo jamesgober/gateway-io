@@ -69,7 +69,7 @@ impl ChatConn {
     /// Whether this caller moderates the conversation: a room's owner and
     /// moderators (and a site admin outside private rooms), a group's owner
     /// and moderators. No one moderates a direct conversation.
-    fn moderates_conversation(&self, access: &Access) -> bool {
+    pub(super) fn moderates_conversation(&self, access: &Access) -> bool {
         match access {
             Access::Room(_, r) => self.moderates(r),
             Access::Group(_, _, m) => m.role != GroupRole::Member,
@@ -198,6 +198,13 @@ impl ChatConn {
                     None,
                 ));
             }
+            if m.poll.is_some() {
+                return Err(error(
+                    "chat.bad_poll",
+                    "A poll is not edited once it is asked.",
+                    None,
+                ));
+            }
             if now.saturating_sub(m.at_ms) > settings.edit_minutes.saturating_mul(60_000) {
                 return Err(error(
                     "chat.too_late",
@@ -310,6 +317,7 @@ impl ChatConn {
             let before = m.clone();
             m.body.clear();
             m.reactions.clear();
+            m.poll = None;
             m.deleted_by = Some(self.account);
             if access.room().is_some() {
                 chat.store
