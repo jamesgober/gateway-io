@@ -51,7 +51,8 @@ for i in 1 2 3 4; do echo "soak-$i@$HOST $(secret)"; done >members.txt
 
 PID=
 start() {
-    (cd "$APP" && exec env PORT=3000 SOAK_SHIM_MEMORY="$OUT/shim-memory.csv" "$@" \
+    # NODE_OPTIONS as `wasp install` registers it on cPanel.
+    (cd "$APP" && exec env PORT=3000 NODE_OPTIONS="--max-old-space-size=64 --max-semi-space-size=8" SOAK_SHIM_MEMORY="$OUT/shim-memory.csv" "$@" \
         node -r "$here/shim-memory.js" app.js) </dev/null >>"$LOG" 2>&1 &
     PID=$!
     local i

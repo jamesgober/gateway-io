@@ -82,7 +82,10 @@ def main():
                     "| | minutes 10-30 | last 30 minutes | change |",
                     "|---|---|---|---|",
                 ]
-                for key in ("rss_kb", "heap_total_kb", "heap_used_kb", "external_kb", "array_buffers_kb"):
+                for key in ("rss_kb", "heap_total_kb", "heap_used_kb", "external_kb", "array_buffers_kb",
+                            "new_space_kb", "old_space_kb", "heap_limit_kb"):
+                    if key not in heap[0]:
+                        continue
                     a, b = median(h_early, key), median(h_late, key)
                     lines.append(f"| {key} | {a} KiB | {b} KiB | {b - a:+} |")
         db = out / "db-memory.csv"
