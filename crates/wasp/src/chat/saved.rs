@@ -19,8 +19,8 @@
 
 use super::edit::no_message;
 use super::{
-    Access, ChatConn, ConvId, Message, Obj, Value, conv_of, error, list, message_json_for, now_ms,
-    number_of, room, unavailable,
+    Access, ChatConn, ConvId, Message, Obj, Value, conv_of, error, list, now_ms, number_of, room,
+    unavailable,
 };
 
 /// The most messages one account keeps saved.
@@ -73,7 +73,7 @@ impl ChatConn {
         Ok(Some(Found {
             kind: c.kind.as_str(),
             name,
-            message: message_json_for(&m, Some(self.account)),
+            message: self.chat.reader_json(&m, self.account),
         }))
     }
 

@@ -352,6 +352,9 @@
       }
     }
     drawReacts(li);
+    if (m.deleted) li.poll = null;
+    else if (m.poll) li.poll = keepMine(li.poll, m.poll);
+    drawPoll(li);
     if (m.replies !== undefined) { li.replies = m.replies; li.replyAt = m.reply_at || 0; }
     drawReplies(li);
     vanish(li);
@@ -462,6 +465,113 @@
     acts.appendChild(pick);
   }
 
+  // Polls: the question is the message, the answers follow it. Votes are
+  // counted, never named. A pushed poll doesn't say which are mine, so the
+  // ones I knew stay.
+  function keepMine(was, p) {
+    const out = { ...p, options: (p.options || []).map((o) => ({ ...o })) };
+    if (was && was.options && !out.options.some((o) => o.mine !== undefined)) {
+      out.options.forEach((o, i) => { o.mine = !!(was.options[i] && was.options[i].mine); });
+    }
+    return out;
+  }
+  function drawPoll(li) {
+    let box = li.querySelector(':scope > .poll');
+    const p = li.poll;
+    if (!p || li.classList.contains('gone')) { if (box) box.remove(); return; }
+    if (!box) {
+      box = document.createElement('div');
+      box.className = 'poll';
+      li.querySelector('.text').after(box);
+    }
+    box.textContent = '';
+    clearTimeout(li.pollTimer);
+    const ended = !!p.closed || (!!p.ends && Date.now() >= p.ends);
+    const total = p.voters || 0;
+    const answers = document.createElement('div');
+    answers.className = 'poll-answers';
+    answers.setAttribute('role', 'group');
+    answers.setAttribute('aria-label', p.multi ? 'Answers, choose any' : 'Answers, choose one');
+    p.options.forEach((o, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'poll-option' + (o.mine ? ' mine' : '');
+      b.setAttribute('aria-pressed', o.mine ? 'true' : 'false');
+      b.disabled = ended || !li.dataset.number;
+      const share = total ? Math.round((o.count * 100) / total) : 0;
+      const bar = document.createElement('span');
+      bar.className = 'poll-bar';
+      bar.style.width = share + '%';
+      const label = document.createElement('span');
+      label.className = 'poll-label';
+      label.textContent = (p.multi ? (o.mine ? '☑ ' : '☐ ') : (o.mine ? '● ' : '○ ')) + o.text;
+      const count = document.createElement('span');
+      count.className = 'poll-count';
+      count.textContent = total ? o.count + ' · ' + share + '%' : '0';
+      b.append(bar, label, count);
+      if (!b.disabled) b.title = o.mine ? 'Take your vote back' : 'Vote for this';
+      b.addEventListener('click', (e) => { e.stopPropagation(); vote(li, i); });
+      answers.appendChild(b);
+    });
+    const foot = document.createElement('p');
+    foot.className = 'poll-foot';
+    const bits = [total === 1 ? '1 vote' : total + ' votes', 'anonymous', p.multi ? 'choose any' : 'choose one'];
+    if (ended) bits.push('ended');
+    else if (p.ends) bits.push('ends ' + stamp(p.ends));
+    foot.textContent = bits.join(' · ');
+    const closer = li.dataset.author === me || !!(rooms.get(view) || {}).moderates;
+    if (!ended && closer && li.dataset.number) {
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'poll-close';
+      close.textContent = 'End poll';
+      close.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!window.confirm('End this poll now? Nobody can vote after that.')) return;
+        counter += 1;
+        send({ op: 'close_poll', conversation: view, number: Number(li.dataset.number), nonce: 'v' + counter });
+      });
+      foot.append(' ', close);
+    }
+    box.append(answers, foot);
+    // Redrawn as it ends, so the answers stop taking votes on time.
+    if (!ended && p.ends) {
+      const wait = p.ends - Date.now() + 500;
+      if (wait < 2147483647) li.pollTimer = setTimeout(() => drawPoll(li), wait);
+    }
+  }
+  function vote(li, i) {
+    const p = li.poll;
+    if (!p || !li.dataset.number) return;
+    let picked = p.options.map((o) => !!o.mine);
+    if (p.multi) picked[i] = !picked[i];
+    else { const was = picked[i]; picked = picked.map(() => false); picked[i] = !was; }
+    const choices = picked.map((on, k) => (on ? k : -1)).filter((k) => k >= 0);
+    counter += 1;
+    send({ op: 'vote', conversation: view, number: Number(li.dataset.number), choices, nonce: 'v' + counter });
+  }
+  // Each copy of the message on the page: the list's and a thread's.
+  function pollCopies(f) {
+    if (f.conversation !== view) return [];
+    const out = [...threadCopies(f.conversation, f.number)];
+    const li = shown.get(f.number);
+    if (li) out.push(li);
+    return out.filter((li) => !li.classList.contains('gone'));
+  }
+  function polled(f) {
+    for (const li of pollCopies(f)) {
+      li.poll = keepMine(li.poll, f.poll);
+      drawPoll(li);
+    }
+  }
+  function voted(f) {
+    for (const li of pollCopies(f)) {
+      if (!li.poll) continue;
+      li.poll.options.forEach((o, k) => { o.mine = (f.choices || []).includes(k); });
+      drawPoll(li);
+    }
+  }
+
   // The spans back as they'd be typed, for the edit box.
   function asTyped(body) {
     return body.map((s) => {
@@ -501,10 +611,10 @@
       const on = !keptForLater.has(view + '.' + n);
       button(on ? 'Save' : 'Saved', () => saveIt(view, n, on));
       button('Link', () => copyLink(n));
-      button('Forward', () => openForward(view, n));
+      if (!li.poll) button('Forward', () => openForward(view, n));
     }
     // A message with a file is deleted, never edited: an edit would drop it.
-    if (mine && !(li.body || []).some((s) => s.file)) button('Edit', () => startEdit(li));
+    if (mine && !li.poll && !(li.body || []).some((s) => s.file)) button('Edit', () => startEdit(li));
     if (!mine) button('Report', () => openReport(
       { conversation: view, number: Number(li.dataset.number) },
       'Report this message from ' + nameOf(li.dataset.author) + ' to the site’s admins.'));
@@ -2729,6 +2839,58 @@
   });
 
   // Sending a file: the paperclip button, or pasting a picture into the box.
+  // Asking a poll: a question, two to ten answers, one or several
+  // choices, and how long it runs.
+  const pollPanel = $('poll-panel');
+  const pollForm = $('poll-form');
+  const pollQuestion = $('poll-question');
+  const pollAnswers = $('poll-answers');
+  const pollAdd = $('poll-add');
+  const pollError = $('poll-error');
+  let pollNonce = '';
+  function pollSays(t) { pollError.textContent = t; pollError.hidden = !t; }
+  function pollAnswer(value) {
+    const input = document.createElement('input');
+    input.maxLength = 80;
+    input.value = value || '';
+    input.placeholder = 'Answer ' + (pollAnswers.children.length + 1);
+    input.setAttribute('aria-label', input.placeholder);
+    pollAnswers.appendChild(input);
+    pollAdd.hidden = pollAnswers.children.length >= 10;
+    return input;
+  }
+  $('poll-open').addEventListener('click', () => {
+    if (!view) return;
+    const r = rooms.get(view);
+    pollQuestion.value = '';
+    pollAnswers.textContent = '';
+    pollAnswer(); pollAnswer();
+    $('poll-multi').checked = false;
+    $('poll-for').value = '0';
+    pollNonce = '';
+    pollSays(r && r.persistent === false ? 'This room keeps no messages, so it takes no polls.' : '');
+    pollPanel.showModal();
+    pollQuestion.focus();
+  });
+  pollAdd.addEventListener('click', () => pollAnswer().focus());
+  $('poll-close').addEventListener('click', () => pollPanel.close());
+  pollForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (pollNonce || !view) return;
+    const question = pollQuestion.value.trim();
+    const options = [...pollAnswers.querySelectorAll('input')].map((i) => i.value.trim()).filter(Boolean);
+    if (!question) { pollSays('Ask a question.'); return; }
+    if (options.length < 2) { pollSays('Give at least two answers.'); return; }
+    counter += 1;
+    pollNonce = 'pl' + counter;
+    pollSays('');
+    const poll = { options, multi: $('poll-multi').checked, minutes: Number($('poll-for').value) };
+    if (!send({ op: 'send', conversation: view, body: [{ text: question }], poll, nonce: pollNonce })) {
+      pollNonce = '';
+      pollSays('Not connected. Try again in a moment.');
+    }
+  });
+
   const attach = $('attach');
   const attachFile = $('attach-file');
   attach.hidden = !FILES;
@@ -3264,6 +3426,7 @@
         break;
       }
       case 'sent':
+        if (f.nonce === pollNonce) { pollNonce = ''; pollPanel.close(); break; }
         confirmed(f.nonce, f.number);
         break;
       case 'forwarded':
@@ -3295,6 +3458,14 @@
         break;
       case 'reaction':
         reacted(f);
+        break;
+      case 'poll':
+        if (f.poll) polled(f);
+        break;
+      case 'voted':
+        voted(f);
+        break;
+      case 'poll_closed':
         break;
       case 'mentioned': {
         const m = f.message;
@@ -3474,6 +3645,18 @@
           fwdSays(f.code === 'chat.slow_down' ? 'Wait a moment, then try again.'
             : f.code === 'chat.not_in_room' ? 'Go into that room first, then try again.'
             : (f.message || 'It was not forwarded.'));
+          break;
+        }
+        if (f.nonce && f.nonce === pollNonce) {
+          pollNonce = '';
+          pollSays(f.code === 'chat.slow_down' ? 'Wait a moment, then try again.'
+            : f.code === 'chat.not_in_room' ? 'Go into the room first, then try again.'
+            : (f.message || 'The poll was not sent.'));
+          break;
+        }
+        if (f.nonce && /^v\d+$/.test(f.nonce)) {
+          say(f.code === 'chat.slow_down' ? 'Wait a moment, then vote again' : (f.message || 'That vote did not count'), 'wait');
+          setTimeout(() => { if (room) say('Live', 'ok'); }, 4000);
           break;
         }
         if (f.nonce === 'st1') {

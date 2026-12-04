@@ -163,10 +163,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A message as its bucket keeps it: a format mark, then tab-separated
 /// author, time, edit time, who deleted it, reactions, thread, replies,
-/// last reply, and the body's JSON last (JSON has no raw tab).
+/// last reply, and the body's JSON last (JSON has no raw tab). A poll
+/// (format 2) comes before the body; a message without one keeps format 1,
+/// which every earlier build reads.
 fn record(m: &Message) -> String {
+    let poll = m
+        .poll
+        .as_ref()
+        .map(|p| format!("{}\t", p.text()))
+        .unwrap_or_default();
     format!(
-        "1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{poll}{}",
+        if m.poll.is_some() { 2 } else { 1 },
         hex(m.author),
         m.at_ms,
         m.edited_ms,
@@ -180,8 +188,9 @@ fn record(m: &Message) -> String {
 }
 
 fn from_record(conversation: ConvId, number: u64, text: &str) -> Option<Message> {
-    let mut p = text.splitn(10, '\t');
-    if p.next()? != "1" {
+    let version = text.split_once('\t')?.0;
+    let mut p = text.splitn(if version == "2" { 11 } else { 10 }, '\t');
+    if !matches!(p.next()?, "1" | "2") {
         return None;
     }
     let author = u128::from_str_radix(p.next()?, 16).ok()?;
@@ -192,6 +201,11 @@ fn from_record(conversation: ConvId, number: u64, text: &str) -> Option<Message>
     let thread = p.next()?.parse().ok();
     let replies = p.next()?.parse().ok()?;
     let reply_ms = p.next()?.parse().ok()?;
+    let poll = if version == "2" {
+        crate::chat::Poll::from_text(p.next()?).map(Box::new)
+    } else {
+        None
+    };
     let body = crate::chat::spans_from_json(p.next()?).unwrap_or_default();
     Some(Message {
         conversation,
@@ -205,6 +219,7 @@ fn from_record(conversation: ConvId, number: u64, text: &str) -> Option<Message>
         thread,
         replies,
         reply_ms,
+        poll,
     })
 }
 
@@ -474,6 +489,7 @@ impl NexChat {
             thread: Self::text(e, "thread").parse().ok(),
             replies: Self::number(e, "replies"),
             reply_ms: Self::number(e, "reply_at"),
+            poll: None,
         }
     }
 
@@ -1890,6 +1906,7 @@ mod tests {
             thread: None,
             replies: 0,
             reply_ms: 0,
+            poll: None,
         }
     }
 
@@ -1947,6 +1964,13 @@ mod tests {
         m.thread = Some(3);
         m.replies = 4;
         m.reply_ms = 5;
+        m.poll = Some(Box::new(crate::chat::Poll {
+            options: vec!["Yes".to_owned(), "No	tab".to_owned()],
+            multi: true,
+            ends_ms: 7,
+            closed_ms: 0,
+            votes: vec![(1, 3), (2, 1)],
+        }));
         m.body.push(crate::chat::Span {
             text: " and more".to_owned(),
             ..crate::chat::Span::default()
@@ -2234,6 +2258,7 @@ mod tests {
             thread: None,
             replies: 2,
             reply_ms: 9,
+            poll: None,
         };
         let reply = Message {
             number: 4,
@@ -2262,5 +2287,44 @@ mod tests {
         // A thread goes with its parent.
         chat.delete_messages(&id, 3, 3).expect("delete");
         assert_eq!(chat.thread(&id, 3).expect("read"), None);
+    }
+
+    #[test]
+    fn a_poll_and_its_end_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "wasp-poll-restart-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos())
+        ));
+        let id = ConvId([7; 16]);
+        let mut m = msg(id, 1, "Which day?");
+        m.poll = Some(Box::new(crate::chat::Poll {
+            options: vec!["Mon".to_owned(), "Tue".to_owned()],
+            multi: false,
+            ends_ms: 4_102_444_800_000,
+            closed_ms: 0,
+            votes: vec![(0xa11, 1), (0xb0b, 2)],
+        }));
+        {
+            let db = NexDb::open(&dir).expect("db");
+            let chat = NexChat::new(db.clone(), super::super::DEFAULT_REALM);
+            assert!(chat.append(&m).expect("append"));
+            drop(chat);
+            db.close(std::time::Duration::from_secs(5)).expect("closed");
+        }
+        let db = NexDb::open(&dir).expect("reopened");
+        let chat = NexChat::new(db.clone(), super::super::DEFAULT_REALM);
+        let back = chat.message(&id, 1).expect("read").expect("kept");
+        assert_eq!(
+            back.poll, m.poll,
+            "its answers, votes and end, as they were"
+        );
+        assert!(!back.poll.as_ref().expect("poll").closed(1_800_000_000_000));
+        assert!(back.poll.as_ref().expect("poll").closed(4_102_444_800_000));
+        drop(chat);
+        let _ = db.close(std::time::Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

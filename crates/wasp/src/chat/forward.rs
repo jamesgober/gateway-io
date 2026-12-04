@@ -87,6 +87,9 @@ impl ChatConn {
         let Some((m, _)) = self.readable_message(&from, number)? else {
             return Err(super::edit::no_message());
         };
+        if m.poll.is_some() {
+            return Err(bad_forward("A poll stays where it was asked."));
+        }
         // Somewhere the caller may write, before any file is shared there.
         self.chat.access(&to, self.account, self.rank)?;
         let (body, copies) =

@@ -89,6 +89,7 @@ fn write(dir: &std::path::Path, count: u64, convs: u64) -> Result<(), Box<dyn st
             thread: None,
             replies: 0,
             reply_ms: 0,
+            poll: None,
         })?;
         assert!(fresh, "message {number} of {id} was taken");
         chat.set_last(&id, number, 1_796_000_000_000 + n)?;

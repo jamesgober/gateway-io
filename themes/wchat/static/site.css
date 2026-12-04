@@ -182,6 +182,25 @@ body.room { overflow: hidden; overscroll-behavior: none; }
   background: var(--bg); color: var(--text); border: 1px solid var(--line);
 }
 .react.mine { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.poll { margin: 0.3rem 0 0.2rem; max-width: 28rem; grid-column: 2 / -1; }
+.poll-answers { display: flex; flex-direction: column; gap: 0.3rem; }
+.poll-option {
+  position: relative; display: flex; justify-content: space-between; gap: 0.8rem; overflow: hidden;
+  padding: 0.35rem 0.6rem; text-align: left; font-size: 0.9rem; line-height: 1.4; border-radius: 8px;
+  background: var(--bg); color: var(--text); border: 1px solid var(--line);
+}
+.poll-option.mine { border-color: var(--accent); }
+.poll-option:disabled { cursor: default; opacity: 1; }
+.poll-bar { position: absolute; inset: 0 auto 0 0; background: color-mix(in srgb, var(--accent) 16%, transparent); pointer-events: none; }
+.poll-label, .poll-count { position: relative; }
+.poll-label { overflow-wrap: anywhere; }
+.poll-count { flex: none; color: var(--muted); font-size: 0.8rem; }
+.poll-foot { margin: 0.3rem 0 0; font-size: 0.75rem; color: var(--muted); }
+.poll-close { padding: 0 0.3rem; font-size: 0.75rem; background: transparent; color: var(--accent); border: 0; }
+.msg.hushed .poll { display: none; }
+.poll-form input:not([type]), .poll-form #poll-question { width: 100%; }
+.poll-inputs { display: flex; flex-direction: column; gap: 0.4rem; }
+.poll-form .check { display: flex; align-items: center; gap: 0.4rem; margin: 0.6rem 0; }
 @media (hover: hover) { .msg:hover .acts, .msg:focus-within .acts { display: flex; } }
 .msg.show-acts .acts { display: flex; }
 form.edit { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.2rem 0; grid-column: 2 / -1; }
