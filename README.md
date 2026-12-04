@@ -366,7 +366,7 @@ Its address is the hash of its bytes: it never changes what it shows, browsers a
 
 Pictures are at most 4,096 KB each (`site.picture_max_kb`, up to 16,384; `0` turns the box off), and all of a site's pictures together at most 1,024 MB (`site.picture_quota_mb`). The same picture saved twice is kept once and counted once. Each editor may add 20 pictures at once, then one every 3 seconds; past that the form comes back as typed and says how long to wait. Pictures are kept beside chat files, in `<realm>.pictures` under `blobs.path`. Backups copy them with the rest.
 
-A picture no post or page shows any more (live, scheduled or a draft) is removed once it has gone a day without being shown. The day gives time to save a form a picture was just added in, or to put back a post removed by mistake. A picture several posts show stays until none of them does. The site looks once an hour, and the day counts from the first look that finds the picture unshown (a restart starts the count again). To look now, on a running site:
+A picture no post or page shows (live, scheduled or a draft) is removed once a day has passed since it was last added. The day gives time to save a form a picture was just added in. Adding the same picture again starts its day over, on any server that shares the picture folder, since the day is counted from the time the folder keeps for the file. A picture several posts show stays until none of them does. The site looks once an hour. To look now, on a running site:
 
 ```bash
 ./wasp pictures sweep [realm]

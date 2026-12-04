@@ -1282,6 +1282,7 @@ fn wire_with(
     };
     // The picture stores of the realms, filled as the sites are made: their
     // sweeps, for the admin socket.
+    #[cfg(feature = "store-nex")]
     let picture_sweeps = site_media::PictureSweeps::default();
     // The admin socket changes accounts in every realm the site has.
     #[cfg(all(unix, feature = "store-nex"))]

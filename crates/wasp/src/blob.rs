@@ -20,6 +20,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// A blob's id: the BLAKE3-256 hash of its bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -131,6 +132,29 @@ pub trait BlobStore: Send + Sync {
     fn size(&self, id: &BlobId) -> Result<Option<u64>, BlobError> {
         let _ = id;
         Ok(None)
+    }
+
+    /// When blob `id` was last put, or put again: `None` when it is not
+    /// here or the store can't tell. Every server sharing the store reads
+    /// the same time (a file's modified time on disk, an object's
+    /// last-modified in a remote store).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn touched(&self, id: &BlobId) -> Result<Option<SystemTime>, BlobError> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Blob `id` put again: its [`touched`](Self::touched) time becomes
+    /// now. `false` when it is not here (nothing is done).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn touch(&self, id: &BlobId) -> Result<bool, BlobError> {
+        self.exists(id)
     }
 
     /// Deletes blob `id`; nothing when it is not here.
@@ -296,8 +320,9 @@ impl BlobStore for LocalBlobs {
         };
         let to = self.path(&stored.id);
         if to.exists() {
-            // Kept already: the same bytes, by their hash.
+            // Kept already: the same bytes, by their hash, put again now.
             let _ = fs::remove_file(&tmp);
+            let _ = touch_file(&to);
             return Ok(stored);
         }
         let dir = to.parent().unwrap_or(&self.root);
@@ -336,6 +361,25 @@ impl BlobStore for LocalBlobs {
             Ok(m) if m.is_file() => Ok(Some(m.len())),
             Ok(_) => Ok(None),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Self::fail(&path, &e)),
+        }
+    }
+
+    fn touched(&self, id: &BlobId) -> Result<Option<SystemTime>, BlobError> {
+        let path = self.path(id);
+        match fs::metadata(&path) {
+            Ok(m) if m.is_file() => m.modified().map(Some).map_err(|e| Self::fail(&path, &e)),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Self::fail(&path, &e)),
+        }
+    }
+
+    fn touch(&self, id: &BlobId) -> Result<bool, BlobError> {
+        let path = self.path(id);
+        match touch_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(Self::fail(&path, &e)),
         }
     }
@@ -419,6 +463,14 @@ fn sync_dir(dir: &Path) {
     let _ = dir;
 }
 
+/// Sets `path`'s modified time to now.
+fn touch_file(path: &Path) -> io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_modified(SystemTime::now())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +479,39 @@ mod tests {
         let d = std::env::temp_dir().join(format!("wasp-blob-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn putting_the_same_bytes_again_makes_their_time_now() {
+        let dir = temp("touched");
+        let s = LocalBlobs::open(&dir).expect("open");
+        let id = s.put(&mut &b"a picture"[..], 1024).expect("put").id;
+        let long_ago = SystemTime::now() - std::time::Duration::from_secs(86_400);
+        let back = |s: &LocalBlobs| {
+            OpenOptions::new()
+                .write(true)
+                .open(s.path(&id))
+                .expect("open")
+                .set_modified(long_ago)
+                .expect("back-dated");
+        };
+        let recent = |s: &LocalBlobs| {
+            let at = s.touched(&id).expect("time").expect("there");
+            at.elapsed().unwrap_or_default() < std::time::Duration::from_secs(3_600)
+        };
+        back(&s);
+        assert!(!recent(&s));
+        // Put again, by another handle on the same folder.
+        let other = LocalBlobs::open(&dir).expect("open");
+        assert_eq!(other.put(&mut &b"a picture"[..], 1024).expect("put").id, id);
+        assert!(recent(&s));
+        back(&s);
+        assert!(other.touch(&id).expect("touch"));
+        assert!(recent(&s));
+        let missing = BlobId::of(b"never put");
+        assert!(!s.touch(&missing).expect("touch"));
+        assert_eq!(s.touched(&missing).expect("time"), None);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
