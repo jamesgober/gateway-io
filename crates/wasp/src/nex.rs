@@ -223,6 +223,81 @@ pub struct NexDb {
     temporary: Option<Arc<TemporaryFolder>>,
 }
 
+/// What the database holds in memory now, by structure (nex-db's report,
+/// summed over the realms and spaces this process hosts). Counts, except
+/// where the name says bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DbMemory {
+    /// Routes held decoded (bounded).
+    pub routes_cached: u64,
+    /// Entities whose entries are held decoded (bounded).
+    pub entries_cached: u64,
+    /// Entities in the listing indexes.
+    pub listed: u64,
+    /// Rows in the listing indexes.
+    pub listing_rows: u64,
+    /// Values of unique fields held for their checks.
+    pub unique_values: u64,
+    /// Entities indexed for search.
+    pub search_documents: u64,
+    /// Distinct words in the search indexes.
+    pub search_words: u64,
+    /// Entities with a parent in a page tree.
+    pub children: u64,
+    /// Scheduled changes waiting.
+    pub scheduled: u64,
+    /// Keys whose older versions are kept for running snapshots.
+    pub snapshot_keys: u64,
+    /// Heap those versions hold.
+    pub snapshot_bytes: u64,
+    /// Sessions held in memory.
+    pub sessions: u64,
+    /// Stores open.
+    pub stores: u64,
+}
+
+impl DbMemory {
+    /// The report as `(name, value)` pairs, in the order of the fields.
+    #[must_use]
+    pub fn fields(&self) -> [(&'static str, u64); 13] {
+        [
+            ("routes_cached", self.routes_cached),
+            ("entries_cached", self.entries_cached),
+            ("listed", self.listed),
+            ("listing_rows", self.listing_rows),
+            ("unique_values", self.unique_values),
+            ("search_documents", self.search_documents),
+            ("search_words", self.search_words),
+            ("children", self.children),
+            ("scheduled", self.scheduled),
+            ("snapshot_keys", self.snapshot_keys),
+            ("snapshot_bytes", self.snapshot_bytes),
+            ("sessions", self.sessions),
+            ("stores", self.stores),
+        ]
+    }
+
+    fn of(db: &nex_db::Database) -> DbMemory {
+        let m = db.memory();
+        let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+        DbMemory {
+            routes_cached: n(m.routes_cached()),
+            entries_cached: n(m.entries_cached()),
+            listed: n(m.listed()),
+            listing_rows: n(m.listing_rows()),
+            unique_values: n(m.unique_values()),
+            search_documents: n(m.search_documents()),
+            search_words: n(m.search_words()),
+            children: n(m.children()),
+            scheduled: n(m.scheduled()),
+            snapshot_keys: n(m.snapshot_keys()),
+            snapshot_bytes: n(m.snapshot_bytes()),
+            sessions: n(m.sessions()),
+            stores: n(m.stores()),
+        }
+    }
+}
+
 /// A folder removed when the last handle to its database is dropped.
 struct TemporaryFolder(std::path::PathBuf);
 
@@ -341,6 +416,12 @@ impl NexDb {
     /// The database, for this adapter only: nothing outside it names nex-db.
     fn db(&self) -> &nex_db::Database {
         &self.db
+    }
+
+    /// What the database holds in memory now.
+    #[must_use]
+    pub fn memory(&self) -> DbMemory {
+        DbMemory::of(&self.db)
     }
 
     /// Backs the database up into `to` while it runs: a base into an empty
@@ -721,6 +802,12 @@ impl NexAuth {
     #[must_use]
     pub fn realm(&self) -> &str {
         &self.realm
+    }
+
+    /// What the whole database (every realm) holds in memory now.
+    #[must_use]
+    pub fn memory(&self) -> DbMemory {
+        self.db.memory()
     }
 
     /// The realm's auth engine.

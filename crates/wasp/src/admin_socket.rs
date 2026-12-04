@@ -11,7 +11,7 @@
 //! | `op` | fields | does |
 //! |---|---|---|
 //! | `ping` | | answers that the site runs |
-//! | `status` | | the running process's numbers: a JSON object in the message (`version`, `uptime_s`, `memory`, `peak`, `per_minute`, `total`, `p50_ms`, `p99_ms`, `last_start`; a number the system doesn't give is left out) |
+//! | `status` | | the running process's numbers: a JSON object in the message (`version`, `uptime_s`, `memory`, `peak`, `per_minute`, `total`, `p50_ms`, `p99_ms`, `last_start`; a number the system doesn't give is left out), and what the database holds in memory (`db_routes_cached`, `db_entries_cached`, `db_listed`, `db_listing_rows`, `db_unique_values`, `db_search_documents`, `db_search_words`, `db_children`, `db_scheduled`, `db_snapshot_keys`, `db_snapshot_bytes`, `db_sessions`, `db_stores`) |
 //! | `password` | `account`, `password`, `realm`? | as `wasp password` |
 //! | `email` | `account`, `new`, `realm`? | gives the account a new email |
 //! | `account_add` | `account`, `password`, `name`?, `level`?, `realm`? | makes an account (`member` when no level is given) |
@@ -237,7 +237,7 @@ fn answer(realms: &[NexAuth], request: &Value) -> (bool, String) {
         return (true, "wasp is running".to_owned());
     }
     if op == "status" {
-        return (true, status_line());
+        return (true, status_line(realms));
     }
     if !matches!(
         op,
@@ -522,9 +522,16 @@ pub fn add_request(
     }
 }
 
-/// The running process's numbers, as one JSON object (the `status` op).
-fn status_line() -> String {
+/// The running process's numbers, as one JSON object (the `status` op),
+/// with what the database holds in memory (`db_` and nex-db's name) when
+/// the site has one.
+fn status_line(realms: &[NexAuth]) -> String {
     let mut o = Obj::new().str("version", env!("CARGO_PKG_VERSION"));
+    if let Some(auth) = realms.first() {
+        for (k, v) in auth.memory().fields() {
+            o = o.num(&format!("db_{k}"), v);
+        }
+    }
     let Some(s) = crate::status::snapshot() else {
         return o.end();
     };
@@ -632,6 +639,22 @@ mod tests {
             json::parse(r#"{"op":"email","account":"a@b.test","new":"c@d.test"}"#).expect("json");
         let (ok, why) = answer(&[], &v);
         assert!(!ok && why.contains("no realm"));
+    }
+
+    #[test]
+    fn status_says_what_the_database_holds_in_memory() {
+        use crate::nex::NexDb;
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        let request = json::parse(&status_request()).expect("json");
+        let (ok, said) = answer(std::slice::from_ref(&auth), &request);
+        assert!(ok);
+        let numbers = json::parse(&said).expect("a JSON object");
+        for (k, _) in auth.memory().fields() {
+            let key = format!("db_{k}");
+            assert!(numbers.get(&key).is_some(), "{key} missing from {said}");
+        }
+        let (_, without) = answer(&[], &request);
+        assert!(!without.contains("db_"));
     }
 
     #[test]
