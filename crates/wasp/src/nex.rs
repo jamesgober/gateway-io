@@ -405,9 +405,10 @@ pub struct DbMemory {
     pub store_held_bytes: u64,
     /// The stores' write buffers (each empties at a flush).
     pub store_write_buffer_bytes: u64,
-    /// The stores' block caches.
+    /// The stores' block caches, the index blocks they keep included.
     pub store_cache_bytes: u64,
-    /// The stores' run indexes and filters (grows with the data).
+    /// The top levels of the stores' run indexes, and their filters (the
+    /// rest of an index is read through the block cache).
     pub store_index_bytes: u64,
     /// A running compaction's buffers.
     pub store_compaction_bytes: u64,
