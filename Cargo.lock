@@ -918,9 +918,9 @@ checksum = "dc1b4d8d7792dd9d5f59d9b7c45083646976950b3fb2b0b0fda0ebef71d0ec92"
 
 [[package]]
 name = "net-io"
-version = "0.8.7"
+version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdf6ea4ec2f3457f3313b734e563fb83ffd452315274896014400705849f90b4"
+checksum = "891f4c0ccac2aef7c3d30f9364f2be93ee43b519821ce6b903573fb889fc400b"
 
 [[package]]
 name = "nex-db"

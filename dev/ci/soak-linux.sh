@@ -206,6 +206,12 @@ echo "driver exited with $driver_code"
 malloc_stats end
 maps "$WASP_PID" "$OUT/maps-wasp-end.txt"
 maps "$PID" "$OUT/maps-shim-end.txt"
+# Then 30 s with no traffic: what wasp holds once the site has gone quiet.
+quiet_line() { echo "$1 wasp_anon_kb=$(field "$WASP_PID" RssAnon) wasp_rss_kb=$(field "$WASP_PID" VmRSS)" | tee -a "$OUT/quiet.txt"; }
+quiet_line "traffic stopped:"
+sleep 30
+quiet_line "after 30 s quiet:"
+malloc_stats quiet
 stop_code=0
 stop || stop_code=$?
 kill "$SAMPLER" 2>/dev/null || true
