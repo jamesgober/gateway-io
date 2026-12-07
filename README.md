@@ -38,7 +38,9 @@ Two-step sign-in (TOTP) for nex-db accounts is the `mfa` feature. It is pure Rus
 cargo build --release -p wasp --no-default-features --features store-nex,mfa
 ```
 
-HTTPS served by wasp itself is the `tls` feature, in the default build. It uses `ring`, which needs a C compiler, so the static musl build above leaves it out: on cPanel, Apache serves HTTPS in front of wasp.
+HTTPS served by wasp itself is the `tls` feature, in the default build. The static musl build leaves it out: on cPanel, Apache serves HTTPS in front of wasp.
+
+Notifications in a closed chat tab need wasp to make HTTPS requests of its own, to the browsers' push services. That is the `outbound` feature. It uses `ring`, which has C in it, so a static musl build with it needs musl's C compiler (`musl-tools`, and `CC_x86_64_unknown_linux_musl=musl-gcc`); the binary stays fully static. See `deploy/README.md`.
 
 A build for glibc (the usual Linux target) should run with `MALLOC_ARENA_MAX=2`. Without it glibc keeps a memory pool for each thread that allocated and gives little back, so a busy site's memory grows over the day. The systemd service file and the cPanel `app.js` set it, and wasp warns at start and in `wasp check` when it is missing. The musl build doesn't need it.
 
@@ -290,7 +292,7 @@ deploy/app-bundle.sh ./wasp wchat maker.key dist
 
 A site runs the app it installed, not the theme in this repository, so a change to an app's folder or its theme reaches a site only as a new version. CI holds a pull request to that: `dev/ci/app-versions.sh` fails one that changes what an app carries without raising its `version`.
 
-Keep the key file to yourself: whoever holds it can make bundles every site that trusts it will install. App bundles are a cargo feature, `apps`. Their signatures are pure Rust, so the static musl build has them: `--no-default-features --features store-nex,mfa,apps`.
+Keep the key file to yourself: whoever holds it can make bundles every site that trusts it will install. App bundles are a cargo feature, `apps`. Their signatures are pure Rust, so the static musl build has them: `--no-default-features --features store-nex,mfa,apps,outbound`.
 
 ## Edit content
 

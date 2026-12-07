@@ -248,6 +248,17 @@ impl Https {
     pub fn send(&self, host: &str, request: Request) -> Result<Answer, OutError> {
         let deadline = Instant::now() + self.limits.total;
         let addr = resolve(host, 443)?;
+        self.send_to(addr, host, request, deadline)
+    }
+
+    /// [`send`](Self::send) to `addr`, already checked, by `deadline`.
+    fn send_to(
+        &self,
+        addr: SocketAddr,
+        host: &str,
+        request: Request,
+        deadline: Instant,
+    ) -> Result<Answer, OutError> {
         let mut tcp = TcpStream::connect_timeout(&addr, self.limits.connect.min(self.limits.total))
             .map_err(|e| io_error(&e))?;
         let _ = tcp.set_nodelay(true);
@@ -395,6 +406,74 @@ mod tests {
         );
         assert_eq!(got, Err(OutError::Timeout));
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    const CA: &[u8] = include_bytes!("../../gateway-io/tests/data/ca.pem");
+    const SITE: &[u8] = include_bytes!("../../gateway-io/tests/data/site.pem");
+    const SITE_KEY: &[u8] = include_bytes!("../../gateway-io/tests/data/site.key");
+
+    #[test]
+    fn an_answer_comes_back_over_tls_and_a_name_the_certificate_lacks_is_refused() {
+        let server = tls_net::TlsServer::builder()
+            .certificate(SITE, tls_net::KeySource::Pem(SITE_KEY))
+            .and_then(tls_net::ServerBuilder::build)
+            .unwrap_or_else(|e| panic!("server: {e}"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("bind: {e}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("addr: {e}"));
+        let done = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for _ in 0..2 {
+                let Ok((tcp, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                let Ok(mut tls) = server.accept_stream(tcp) else {
+                    continue;
+                };
+                let mut got = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = tls.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+                let _ = tls.close();
+                asked.push(got);
+            }
+            asked
+        });
+        let https = Https {
+            tls: tls_net::client_with_ca_pem(CA).unwrap_or_else(|e| panic!("client: {e}")),
+            limits: Limits::default(),
+        };
+        let answer = https.send_to(
+            addr,
+            "example.test",
+            Request::post("/push/x").body(Vec::new()),
+            soon(),
+        );
+        assert_eq!(
+            answer,
+            Ok(Answer {
+                status: 201,
+                body: Vec::new()
+            })
+        );
+        assert_eq!(
+            https.send_to(addr, "other.test", Request::get("/"), soon()),
+            Err(OutError::Tls),
+            "the certificate doesn't name it"
+        );
+        let asked = done.join().unwrap_or_default();
+        assert_eq!(asked.len(), 1, "only the first got through");
+        let sent = String::from_utf8_lossy(&asked[0]).to_ascii_lowercase();
+        assert!(sent.starts_with("post /push/x http/1.1\r\n"), "{sent}");
+        assert!(sent.contains("host: example.test\r\n"), "{sent}");
+        assert!(sent.contains("connection: close\r\n"), "{sent}");
     }
 
     #[test]

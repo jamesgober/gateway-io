@@ -41,9 +41,8 @@ net-io = { workspace = true, optional = true }
 
 [features]
 default = ["gatekeeper", "tls"]
-# The gatekeeper (accounts and sessions in memory) as the site's gates. It
-# brings the only C dependency: a build without it links a static musl
-# binary without a C toolchain.
+# The gatekeeper (accounts and sessions in memory) as the site's gates. Its
+# crypto (AWS-LC) is C and needs musl's C compiler for a static build.
 gatekeeper = [
     "gateway-io/gatekeeper", "dep:gatekeeper-io", "dep:key-vault",
     "crypt-io/std", "crypt-io/zeroize", "crypt-io/aead-chacha20", "crypt-io/aead-aes-gcm",
@@ -69,8 +68,8 @@ mfa = ["store-nex", "nex-db/totp"]
 # here: that one brings AWS-LC (C) back.
 apps = ["store-nex", "crypt-io/sign-ed25519-pure", "crypt-io/hash-sha2"]
 # Outbound HTTPS (G-156): pushes to browsers' push services. tls-net's
-# client on ring, which compiles C with the system's C compiler (no musl
-# toolchain needed); the cPanel bundle has it.
+# client on ring, whose C needs musl's C compiler (`musl-tools`) for the
+# static build; the cPanel bundle has it.
 outbound = ["dep:tls-net", "dep:http-net"]
 # An echo WebSocket route (`site.ws_echo`), for tests and trials: off by
 # default, so no build ships a WebSocket route it was not asked for.
