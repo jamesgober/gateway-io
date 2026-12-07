@@ -20,6 +20,7 @@
 //! | `{"op":"seen","accounts":[..]}` | `{"op":"seen","items":[{"account":..,"online":true}, {"account":..,"at":ms}]}` |
 //! | `{"op":"pin",..}`, `{"op":"pins",..}` | see [`pins`] |
 //! | `{"op":"save",..}`, `{"op":"saves"}`, `{"op":"locate",..}` | see [`saved`] |
+//! | `{"op":"push_key"}`, `{"op":"push_on",..}`, `{"op":"push_off",..}`, `{"op":"push_list"}` | see [`push`] |
 //!
 //! The first page of conversations also says who the caller blocked
 //! (`blocked`) and muted (`hushed`), and whether the caller is one of the site's admins
@@ -42,6 +43,7 @@ pub mod missed;
 pub mod pins;
 pub mod polls;
 pub mod presence;
+pub mod push;
 mod reactions;
 pub mod reports;
 pub mod room;
@@ -928,6 +930,9 @@ pub struct Chat {
     blob_locks: Box<[Mutex<()>]>,
     /// Where files' bytes go (G-113); without one they stay in the store.
     blobs: std::sync::OnceLock<Arc<dyn crate::blob::BlobStore>>,
+    /// The site's push identity, when it sends notifications to closed
+    /// tabs (G-156).
+    push_key: std::sync::OnceLock<Arc<dyn push::PushKey>>,
     /// When unreferenced blobs were last swept (ms since 1970).
     last_sweep: AtomicU64,
     /// Group records read or written in this process.
@@ -1091,6 +1096,7 @@ impl Chat {
             account_locks: (0..64).map(|_| Mutex::new(())).collect(),
             blob_locks: (0..64).map(|_| Mutex::new(())).collect(),
             blobs: std::sync::OnceLock::new(),
+            push_key: std::sync::OnceLock::new(),
             last_sweep: AtomicU64::new(0),
             groups: Mutex::new(HashMap::new()),
             budgets: Mutex::new(HashMap::new()),
@@ -1570,6 +1576,10 @@ impl ChatConn {
             Some("save") => self.save(&v),
             Some("saves") => self.saves(),
             Some("locate") => self.locate(&v),
+            Some("push_key") => self.push_key(),
+            Some("push_on") => self.push_on(&v),
+            Some("push_off") => self.push_off(&v),
+            Some("push_list") => self.push_list(),
             Some("read") => self.read(&v),
             Some("mute") => self.mute(&v),
             Some("block") => self.block(&v),
@@ -5353,6 +5363,70 @@ mod tests {
             assert_eq!(op(&make(&ann, "")), "room_link");
         }
         assert_eq!(code(&make(&ann, "")), "chat.full");
+    }
+
+    #[test]
+    fn push_subscriptions_are_kept_per_account_on_known_services_only() {
+        struct Key;
+        impl push::PushKey for Key {
+            fn public_key(&self) -> String {
+                "BKey".to_owned()
+            }
+        }
+        let chat = chat(room_settings());
+        let ann = member(&chat, 1);
+        let bob = member(&chat, 2);
+        let on =
+            |c: &ChatConn, e: &str| c.handle(&format!(r#"{{"op":"push_on","endpoint":"{e}"}}"#));
+        let fcm = "https://fcm.googleapis.com/fcm/send/ann-1";
+        // Off until the site has a key.
+        assert!(ann.handle(r#"{"op":"push_key"}"#).contains("chat.no_push"));
+        assert!(on(&ann, fcm).contains("chat.no_push"));
+        chat.use_push(Arc::new(Key));
+        assert!(
+            ann.handle(r#"{"op":"push_key"}"#)
+                .contains(r#""key":"BKey""#)
+        );
+        for bad in [
+            "https://evil.test/x",
+            "http://fcm.googleapis.com/x",
+            "https://fcm.googleapis.com:444/x",
+        ] {
+            assert!(on(&ann, bad).contains("chat.bad_endpoint"), "{bad}");
+        }
+        assert_eq!(op(&on(&ann, fcm)), "push_on");
+        assert_eq!(op(&on(&ann, fcm)), "push_on", "twice is once");
+        assert_eq!(chat.push_subs(1).expect("subs").len(), 1);
+        assert!(
+            chat.push_subs(2).expect("subs").is_empty(),
+            "bob's are his own"
+        );
+        assert!(!bob.handle(r#"{"op":"push_list"}"#).contains("ann-1"));
+        // Past the most, the oldest goes.
+        for n in 2..=(push::PUSH_MAX + 1) {
+            assert_eq!(
+                op(&on(
+                    &ann,
+                    &format!("https://fcm.googleapis.com/fcm/send/ann-{n}")
+                )),
+                "push_on"
+            );
+        }
+        let subs = chat.push_subs(1).expect("subs");
+        assert_eq!(subs.len(), push::PUSH_MAX);
+        assert!(!subs.iter().any(|p| p.endpoint == fcm), "the oldest went");
+        let listed = ann.handle(r#"{"op":"push_list"}"#);
+        assert!(
+            listed.contains("ann-11") && !listed.contains("ann-1\""),
+            "{listed}"
+        );
+        let off = ann
+            .handle(r#"{"op":"push_off","endpoint":"https://fcm.googleapis.com/fcm/send/ann-11"}"#);
+        assert_eq!(op(&off), "push_off", "{off}");
+        assert_eq!(chat.push_subs(1).expect("subs").len(), push::PUSH_MAX - 1);
+        chat.push_gone(1, "https://fcm.googleapis.com/fcm/send/ann-2")
+            .expect("gone");
+        assert_eq!(chat.push_subs(1).expect("subs").len(), push::PUSH_MAX - 2);
     }
 
     #[test]
