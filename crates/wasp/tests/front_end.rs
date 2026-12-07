@@ -156,7 +156,7 @@ fn stuck(pid: u32, log: &Path) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     let threads = if cfg!(target_os = "macos") {
-        first(run("sample", &[&pid_s, "1"]), 400)
+        per_thread(&run("sample", &[&pid_s, "1"]), 30)
     } else {
         let mut out = String::new();
         if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
@@ -189,6 +189,61 @@ fn stuck(pid: u32, log: &Path) -> String {
         "log:\n{}\nopen files:\n{files}\nprocesses:\n{processes}\nthreads:\n{threads}",
         tail(log)
     )
+}
+
+/// Every thread of a macOS `sample` report, each cut to its first `n`
+/// lines: the whole report cut at a fixed length showed the first threads
+/// only, and the one that kept the process up (the standard-input watcher,
+/// the parent watcher) was past the cut. Thread names are listed first.
+fn per_thread(sample: &str, n: usize) -> String {
+    let is_head = |l: &str| {
+        let t = l.trim_start();
+        t.split_once(' ').is_some_and(|(count, rest)| {
+            count.parse::<u32>().is_ok() && rest.starts_with("Thread_")
+        })
+    };
+    let names: Vec<&str> = sample
+        .lines()
+        .filter(|l| is_head(l))
+        .map(str::trim)
+        .collect();
+    let mut out = format!("{} threads:\n{}\n", names.len(), names.join("\n"));
+    let mut kept = 0;
+    let mut inside = false;
+    for line in sample.lines() {
+        if is_head(line) {
+            inside = true;
+            kept = 0;
+        } else if line.trim().is_empty() {
+            inside = false;
+        }
+        if inside && kept < n {
+            out.push_str(line);
+            out.push('\n');
+            kept += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn a_stuck_report_names_every_thread_however_deep_the_first_ones_go() {
+    let mut sample = String::from("Call graph:\n    1 Thread_1   DispatchQueue_1: main\n");
+    for i in 0..500 {
+        sample.push_str(&format!("    + 1 frame_{i}\n"));
+    }
+    sample.push_str("    1 Thread_2: wasp-stdin\n    + 1 read\n\nTotal number in stack:\n");
+    let report = per_thread(&sample, 30);
+    assert!(report.starts_with("2 threads:\n"), "{report}");
+    assert!(
+        report.contains("Thread_2: wasp-stdin\n    + 1 read\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains("frame_28\n") && !report.contains("frame_29\n"),
+        "{report}"
+    );
+    assert!(!report.contains("Total number"), "{report}");
 }
 
 /// Waits up to 20 s for the process to stop. One that doesn't is described
