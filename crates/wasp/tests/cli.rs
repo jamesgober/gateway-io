@@ -65,3 +65,40 @@ fn check_reads_the_configuration_and_names_a_typo() {
     assert!(out.status.success(), "{out:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// Every command the site answers through its admin socket gets past the
+// gate: with no site running, `wasp pictures sweep` says so, rather than
+// calling `pictures` an unknown command.
+#[cfg(all(unix, feature = "store-nex"))]
+#[test]
+fn pictures_sweep_is_a_command() {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(format!("wasp-cli-pictures-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .expect("dir");
+    let conf = dir.join("wasp.conf");
+    std::fs::write(&conf, "[site]\nhosts = [\"a.test\"]\n").expect("write");
+    let mut run = Command::new(env!("CARGO_BIN_EXE_wasp"));
+    run.args(["pictures", "sweep"])
+        .env("WASP_CONFIG", &conf)
+        .env("HOME", &dir);
+    for (name, sub) in [
+        ("WASP_DATA_DIR", "data"),
+        ("WASP_STATE_DIR", "state"),
+        ("WASP_LOGS_DIR", "logs"),
+        ("WASP_CACHE_DIR", "cache"),
+        ("WASP_TEMP_DIR", "tmp"),
+        ("WASP_RUNTIME_DIR", "run"),
+        ("WASP_CONFIG_DIR", "etc"),
+    ] {
+        run.env(name, dir.join(sub));
+    }
+    let out = run.output().expect("run wasp");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!said.contains("no command"), "{said}");
+    assert!(said.contains("not swept"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
