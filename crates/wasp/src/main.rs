@@ -149,9 +149,16 @@ fn main() -> ExitCode {
         #[cfg(feature = "store-nex")]
         if let Ok(text) = std::fs::read_to_string(&path)
             && let Ok(config) = wasp_core::suite::config::Config::from_text(&text)
-            && let Some(why) = wasp::secret_export_warning(&config)
         {
-            wasp::errln!("warning: secret: {why}");
+            for why in [
+                wasp::secret_export_warning(&config),
+                wasp::secret_place_warning(&config),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                wasp::errln!("warning: secret: {why}");
+            }
         }
         return match checked {
             Ok(()) => {

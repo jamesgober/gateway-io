@@ -524,6 +524,9 @@ impl DbMemory {
     }
 }
 
+/// What an open refused for its key says.
+const KEY_REFUSED: &str = "the root key is missing or is not this database's";
+
 /// A folder removed when the last handle to its database is dropped.
 struct TemporaryFolder(std::path::PathBuf);
 
@@ -545,6 +548,50 @@ impl NexDb {
     /// [`open`](Self::open), waiting at most `wait` for another process to
     /// let go of the database.
     pub fn open_waiting(dir: &Path, wait: Duration) -> Result<NexDb, StoreError> {
+        NexDb::open_keyed(dir, wait, None)
+    }
+
+    /// [`open_waiting`](Self::open_waiting) with the database's root key
+    /// held by wasp (derived from the master secret) rather than in a file
+    /// in the database folder. A database still on its own key file
+    /// (`auth/keys`, every database before this) is opened with it once and
+    /// re-keyed to `key`: nex-db overwrites and deletes the file, and
+    /// backups from then on hold no key. A re-key a crash cut short finishes
+    /// at the next open, which then opens with `key`.
+    pub fn open_keyed(
+        dir: &Path,
+        wait: Duration,
+        key: Option<&[u8; 32]>,
+    ) -> Result<NexDb, StoreError> {
+        match NexDb::open_with(dir, wait, key) {
+            Err(e)
+                if key.is_some()
+                    && e.message().contains(KEY_REFUSED)
+                    && dir.join("auth").join("keys").is_file() =>
+            {
+                let db = NexDb::open_with(dir, wait, None)?;
+                let Some(key) = key else {
+                    return Ok(db);
+                };
+                let mut copy = *key;
+                db.db.rekey(nex_db::Keys::secret(&mut copy)).map_err(nex)?;
+                crate::events::warn(format!(
+                    "{}: the database's key now comes from the master secret; its key file is gone",
+                    dir.display()
+                ));
+                Ok(db)
+            }
+            Err(e) if key.is_some() && e.message().contains(KEY_REFUSED) => {
+                Err(StoreError::unavailable(format!(
+                    "the master secret does not open the database {}: put back the master secret it was made with (from `wasp secret export`)",
+                    dir.display()
+                )))
+            }
+            other => other,
+        }
+    }
+
+    fn open_with(dir: &Path, wait: Duration, key: Option<&[u8; 32]>) -> Result<NexDb, StoreError> {
         private_folder(dir)
             .map_err(|e| StoreError::unavailable(format!("nex-db {}: {e}", dir.display())))?;
         let until = std::time::Instant::now() + wait;
@@ -571,8 +618,16 @@ impl NexDb {
                     wait.as_secs()
                 )));
             }
+            let keys = match key {
+                Some(k) => {
+                    let mut copy = *k;
+                    nex_db::Keys::secret(&mut copy)
+                }
+                None => nex_db::Keys::in_directory(),
+            };
             match nex_db::Database::builder(dir)
                 .observer(crate::events::StoreEvents)
+                .keys(keys)
                 .open()
             {
                 Ok(db) => break db,
@@ -599,6 +654,12 @@ impl NexDb {
                         dir.display(),
                         holder(dir),
                         dir.join("LOCK").display()
+                    )));
+                }
+                Err(nex_db::Error::KeyUnavailable) => {
+                    return Err(StoreError::unavailable(format!(
+                        "nex-db {}: {KEY_REFUSED}",
+                        dir.display()
                     )));
                 }
                 Err(other) => {

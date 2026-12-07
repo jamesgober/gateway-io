@@ -22,6 +22,9 @@ use crypt_io::Zeroizing;
 /// A master secret's length.
 pub const LEN: usize = 32;
 
+/// The purpose the nex-db database's root key is derived for.
+pub const DATABASE_KEY: &str = "wasp nex-db v1";
+
 /// 32 fresh random bytes.
 pub fn fresh() -> Result<Zeroizing<[u8; LEN]>, String> {
     crypt_io::generate_key().map_err(|e| format!("random master secret: {e}"))
@@ -157,6 +160,78 @@ pub fn derive(master: &[u8; LEN], purpose: &str) -> Result<Zeroizing<[u8; LEN]>,
     crypt_io::kdf::hkdf_sha256_into(master, None, purpose.as_bytes(), &mut key[..])
         .map_err(|e| format!("deriving the {purpose} key: {e}"))?;
     Ok(key)
+}
+
+/// Moves the secret at `old` to `new` when only `old` has one: copied
+/// (owner-only, into a folder made owner-only when it is new), compared,
+/// and only then removed from `old`, with its export time. A move a crash
+/// cut short leaves the same secret in both places, and the next call
+/// removes the one at `old`. What it did, if anything.
+///
+/// # Errors
+///
+/// When both places hold a secret and they differ (which one the database
+/// opens with is for the operator to say), or a file cannot be written.
+#[cfg(feature = "store-nex")]
+pub fn settle(old: &Path, new: &Path) -> Result<Option<String>, String> {
+    if !old.exists() {
+        return Ok(None);
+    }
+    if new.exists() {
+        let same = std::fs::read(old).ok().map(Zeroizing::new)
+            == std::fs::read(new).ok().map(Zeroizing::new);
+        if !same {
+            return Err(format!(
+                "two master secrets, {} and {} (auth.secret), and they differ: keep the one this site was using and move the other away",
+                old.display(),
+                new.display()
+            ));
+        }
+    } else {
+        if let Some(dir) = new.parent().filter(|d| !d.as_os_str().is_empty())
+            && !dir.exists()
+        {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+        }
+        copy(old, new)?;
+        // The same secret, made when it was made: an export taken before
+        // the move still counts.
+        if let Ok(made) = std::fs::metadata(old).and_then(|m| m.modified()) {
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(new)
+                .and_then(|f| f.set_modified(made));
+        }
+        let same = std::fs::read(old).ok().map(Zeroizing::new)
+            == std::fs::read(new).ok().map(Zeroizing::new);
+        if !same {
+            return Err(format!(
+                "the master secret copied to {} does not read back the same: {} is kept",
+                new.display(),
+                old.display()
+            ));
+        }
+    }
+    let (old_mark, new_mark) = (export_mark(old), export_mark(new));
+    if old_mark.exists() {
+        if !new_mark.exists() {
+            std::fs::copy(&old_mark, &new_mark)
+                .map_err(|e| format!("{}: {e}", new_mark.display()))?;
+        }
+        let _ = std::fs::remove_file(&old_mark);
+    }
+    std::fs::remove_file(old).map_err(|e| format!("{}: {e}", old.display()))?;
+    Ok(Some(format!(
+        "the master secret moved from {} to {} (auth.secret)",
+        old.display(),
+        new.display()
+    )))
 }
 
 /// The file beside the secret that says when it was last exported: the
@@ -386,5 +461,65 @@ mod tests {
             let shared = export(&secret, &open.join("k"), &[&data]).expect_err("others can read");
             assert!(shared.contains("every user"), "{shared}");
         }
+    }
+
+    #[test]
+    fn a_secret_moves_to_its_new_place_once_and_two_different_ones_are_refused() {
+        let dir = TempDir(std::env::temp_dir().join(format!("wasp-settle-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let old = dir.0.join("data").join("gate.key");
+        let new = dir.0.join("config").join("wasp").join("gate.key");
+        assert_eq!(
+            settle(&old, &new).expect("nothing"),
+            None,
+            "nothing to move"
+        );
+        let master = read_or_create(&old).expect("made");
+        let away = dir.0.join("away");
+        std::fs::create_dir_all(&away).expect("away");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&away, std::fs::Permissions::from_mode(0o700)).expect("700");
+        }
+        export(&old, &away.join("k"), &[]).expect("exported");
+
+        let said = settle(&old, &new).expect("moved").expect("said");
+        assert!(said.contains("moved"), "{said}");
+        assert!(
+            !old.exists() && !export_mark(&old).exists(),
+            "nothing left behind"
+        );
+        assert_eq!(
+            *read_or_create(&new).expect("read"),
+            *master,
+            "the same secret"
+        );
+        assert_eq!(
+            export_warning(&new),
+            None,
+            "the export from before still counts"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(new.parent().expect("dir"))
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "a new folder is owner-only");
+        }
+
+        // A move a crash cut short: the same secret in both places.
+        copy(&new, &old).expect("copy back");
+        settle(&old, &new).expect("finished");
+        assert!(!old.exists());
+
+        // Two different secrets: the operator says which.
+        std::fs::remove_file(&old).ok();
+        create(&old).expect("another");
+        let err = settle(&old, &new).expect_err("two secrets");
+        assert!(err.contains("differ"), "{err}");
+        assert!(old.exists() && new.exists(), "neither touched");
     }
 }
