@@ -26,6 +26,7 @@ pub(crate) fn routes(chat: &Arc<Chat>) -> Vec<NexRoute> {
         cx.set_header("x-content-type-options", "nosniff");
         cx.bytes(200, "text/javascript; charset=utf-8", WORKER.as_bytes())
     })
+    .public()
     .name("chat-worker");
 
     let c = Arc::clone(chat);
