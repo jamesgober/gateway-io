@@ -615,6 +615,12 @@ fn a_rotated_master_secret_keeps_the_data_and_retires_the_old_export() {
             .expect("account");
         db.close(Duration::from_secs(5)).expect("closed");
     }
+    // An export goes only to a folder others can't open.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&away.0, std::fs::Permissions::from_mode(0o700)).expect("700");
+    }
     let old = away.0.join("old.key");
     wasp::export_secret(&conf, &data.0, &old).expect("exported");
     assert!(wasp::secret_export_warning(&conf).is_none(), "exported");
