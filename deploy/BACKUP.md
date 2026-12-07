@@ -1,6 +1,8 @@
 # Backups and restores
 
-A wasp site is its data folder: the nex-db database (`nex/`), the master secret beside it (`gate.key`) and the audit files (`audit.log` and the older ones set aside). Everything else is files you already have: the configuration, the theme folder and the binary.
+A wasp site is its data folder, the nex-db database (`nex/`) and the audit files (`audit.log` and the older ones set aside), plus the master secret (`gate.key`, beside the database unless `auth.secret` puts it elsewhere). Everything else is files you already have: the configuration, the theme folder and the binary.
+
+The database's key comes from the master secret, and backups don't hold it. A backup restores only with the master secret, so keep an export of it offline (`wasp secret export`, see the README). **Without the secret a backup can't be restored.**
 
 Don't copy `nex/` while wasp runs. A copy made mid-write can't be trusted. Let wasp make the backups itself, or copy the folder while it's stopped.
 
@@ -26,7 +28,6 @@ The folder looks like this:
 wasp-backups/
 ├─ nex/              the database's backup: a base, then everything committed since
 ├─ nex.<time>.old/   an earlier backup the database had moved past (the two newest are kept)
-├─ gate.key          the master secret, owner-only
 └─ audit/            the audit files, owner-only
 ```
 
@@ -34,7 +35,9 @@ wasp-backups/
 
 When the database is restarted, its log can move past what the backup holds. The next backup then moves the old one aside as `nex.<time>.old` and starts a new base. The two newest of those are kept and older ones are removed.
 
-The backup holds everything needed to sign people in, including the master secret. Keep it as private as the data folder: owner-only, never in a web-served folder.
+The backup holds no key, but it still holds the site's content, the email addresses and everything else the site stores. Keep it as private as the data folder: owner-only, never in a web-served folder.
+
+Backups made by older versions of wasp hold the master secret as `gate.key`, and older databases kept their own key in `nex/auth/keys`. The first start of this version moves the database onto the master secret and the next backup removes `gate.key` from the backup folder. An older backup set aside as `nex.<time>.old` that still holds its key is named in the log (`an old backup still holds its database's key`): delete it, along with any copies of the backup folder made before, once a new backup has been made.
 
 ## Copying it off the server
 
@@ -52,11 +55,11 @@ A copy can catch a backup being appended. The next copy fixes that, and a restor
 2. Make a new data folder from the backup. wasp refuses to restore over a database that's already there:
 
    ```bash
-   ./wasp restore /home/you/wasp-backups /home/you/wasp-data-restored
+   ./wasp restore /home/you/wasp-backups /home/you/wasp-data-restored --secret /path/to/site-secret.key
    ```
 
-   This writes `nex/`, `gate.key` and the audit files into the new folder and prints what it did.
-3. Point the site at the new folder (`nex.path = "/home/you/wasp-data-restored/nex"`) and start it.
+   `--secret` is the file `wasp secret export` wrote. This writes `nex/`, `gate.key` and the audit files into the new folder and prints what it did. Without `--secret`, a restore refuses a backup whose database opens only with the master secret, and leaves nothing behind. Delete the copy of the secret you brought to the server once the site runs, if `auth.secret` keeps it elsewhere.
+3. Point the site at the new folder (`nex.path = "/home/you/wasp-data-restored/nex"`) and start it. With `auth.secret` set, the secret moves from the new folder to that place at the first start.
 
 If a revocation happened after the last backup (a sign-out everywhere, a ban, a password change, a revoked key), it's applied again when the restored database first opens. A restore never brings back access that was taken away.
 
@@ -66,7 +69,7 @@ On the restored site:
 
 - `/ready` answers 200;
 - someone signs in with their password;
-- a browser that was signed in before the backup is still signed in. That shows the master secret came back;
+- a browser that was signed in before the backup is still signed in. That shows the right master secret came back;
 - an API key made before the backup still works;
 - the pages and posts are there;
 - in `/chat`, conversations, groups and their messages are there, and so are rooms with their settings. Rooms are empty, since nobody is in them yet.
