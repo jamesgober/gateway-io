@@ -116,7 +116,8 @@ jobs:
       - name: Outbound TLS from the musl build (a handshake with a local server)
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
-        run: cargo test --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa,apps,push --lib -- outbound:: site_push::
+        run: |
+          cargo test --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa,apps,push --lib -- outbound:: site_push::
       - name: Bundle (binary, theme, start shim, deploy notes, example configuration)
         run: deploy/bundle.sh target/x86_64-unknown-linux-musl/release/wasp "$(git rev-parse --short=7 HEAD)" dist
       - name: The bundle's checksum and contents
