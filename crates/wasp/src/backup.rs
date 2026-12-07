@@ -1,15 +1,18 @@
 //! Backups of a running site (G-89): nex-db's own online backup of the
-//! database, and the master secret beside it, so a backup restores into a
-//! site that serves the same accounts, sessions, keys, content and
-//! messages.
+//! database, so a backup restores into a site that serves the same
+//! accounts, sessions, keys, content and messages.
 //!
 //! ```text
 //!  <backup.path>/
 //!  ├─ nex/        nex-db's backup: a base, then the log since, appended
-//!  ├─ gate.key    the master secret (owner-only), as it was at the backup
 //!  ├─ audit/      the audit files: each set aside once, audit.log each time
 //!  └─ blobs/      each realm's files, by realm: only new ones are copied
 //! ```
+//!
+//! A backup holds no key: the database opens only with the master secret,
+//! which stays out of it. A restore takes the secret from the file `wasp
+//! secret export` wrote (`wasp restore --secret <file>`), so keep that file
+//! offline and apart from the backups.
 //!
 //! A backup is made when the site starts, every `backup.every` while it
 //! runs, and once more when it stops cleanly. nex-db writes its base while
@@ -67,8 +70,10 @@ impl BackupSettings {
 pub struct Made {
     /// Whether it appended to the backup there (else it wrote a base).
     pub incremental: bool,
-    /// Whether the master secret was copied beside it.
-    pub secret: bool,
+    /// Backups put aside from before the database's key moved to the master
+    /// secret: each still holds the old key file, and so opens with no
+    /// secret. Destroy them once a new backup is in.
+    pub keyed_set_aside: Vec<PathBuf>,
     /// The backup that could not be added to and was put aside, when one
     /// was.
     pub set_aside: Option<PathBuf>,
@@ -80,14 +85,13 @@ pub struct Made {
 /// A backup that holds writes longer than this is a warning.
 const HELD_WARN_MS: u64 = 1000;
 
-/// Makes one backup of `db` into `to`, with the master secret at `secret`
-/// copied beside it. A backup the database can no longer add to (its log
+/// Makes one backup of `db` into `to`. A backup the database can no longer add to (its log
 /// moved past it) is put aside as `nex.<time>.old`, and a new one begun.
 ///
 /// # Errors
 ///
 /// When the folder cannot be made, or nex-db cannot back up.
-pub fn make(db: &NexDb, to: &Path, secret: Option<&Path>) -> Result<Made, String> {
+pub fn make(db: &NexDb, to: &Path) -> Result<Made, String> {
     std::fs::create_dir_all(to).map_err(|e| format!("backup.path {}: {e}", to.display()))?;
     private(to);
     let into = to.join("nex");
@@ -109,19 +113,33 @@ pub fn make(db: &NexDb, to: &Path, secret: Option<&Path>) -> Result<Made, String
         Err(e) => return Err(e.to_string()),
     };
     let held_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let secret = match secret.filter(|s| s.exists()) {
-        Some(s) => {
-            crate::secret::copy(s, &to.join("gate.key"))?;
-            true
-        }
-        None => false,
-    };
+    // The master secret that backups before this one kept beside them.
+    let _ = std::fs::remove_file(to.join("gate.key"));
     Ok(Made {
         incremental,
-        secret,
+        keyed_set_aside: keyed_set_aside(to),
         set_aside,
         held_ms,
     })
+}
+
+/// The backups put aside in `to` that still hold a key file of their own.
+fn keyed_set_aside(to: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(to) else {
+        return Vec::new();
+    };
+    let mut keyed: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("nex.") && n.ends_with(".old"))
+                && p.join("auth").join("keys").exists()
+        })
+        .collect();
+    keyed.sort();
+    keyed
 }
 
 /// Where the backup in `to` is put aside at `at` (seconds): `nex.<at>.old`,
@@ -168,7 +186,9 @@ fn prune_set_aside(to: &Path) {
 
 /// Makes a data folder from a backup: the database into `<data>/nex`, at
 /// the last commit the backup holds, the master secret beside it, and the
-/// audit files.
+/// audit files. The secret comes from `secret` (the file `wasp secret
+/// export` wrote), else from the backup itself (backups made before they
+/// stopped keeping it).
 /// Revocations made after the backup's point are applied again when the
 /// restored database first opens, so a restore never brings back access
 /// that was taken away.
@@ -176,8 +196,9 @@ fn prune_set_aside(to: &Path) {
 /// # Errors
 ///
 /// When `<data>/nex` is not empty, a `gate.key` already there differs from
-/// the backup's, or the backup fails nex-db's checks.
-pub fn restore(backup: &Path, data: &Path) -> Result<String, String> {
+/// the one given, the database opens only with a master secret and none
+/// was given, or the backup fails nex-db's checks.
+pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<String, String> {
     let from = backup.join("nex");
     if !from.join("BACKUP").exists() {
         return Err(format!(
@@ -192,30 +213,50 @@ pub fn restore(backup: &Path, data: &Path) -> Result<String, String> {
             into.display()
         ));
     }
-    let key = backup.join("gate.key");
+    let key = match secret {
+        Some(s) if !s.is_file() => return Err(format!("{}: no such file", s.display())),
+        Some(s) => Some(s.to_path_buf()),
+        None => Some(backup.join("gate.key")).filter(|k| k.exists()),
+    };
     let key_to = data.join("gate.key");
-    if key.exists() && key_to.exists() {
-        let same = std::fs::read(&key).ok() == std::fs::read(&key_to).ok();
+    if let Some(key) = &key
+        && key_to.exists()
+    {
+        let same = std::fs::read(key).ok() == std::fs::read(&key_to).ok();
         if !same {
             return Err(format!(
-                "{} is there already and is not the backup's: move it away first",
-                key_to.display()
+                "{} is there already and is not {}: move it away first",
+                key_to.display(),
+                key.display()
             ));
         }
     }
     std::fs::create_dir_all(data).map_err(|e| format!("{}: {e}", data.display()))?;
     private(data);
     crate::nex::restore(&from, &into).map_err(|e| e.to_string())?;
-    let secret = if key.exists() {
-        crate::secret::copy(&key, &key_to)?;
-        "and its master secret"
-    } else {
-        "without a master secret (none was in the backup: open forms and remembered devices start again)"
+    // A database whose key comes from the master secret opens with nothing
+    // else: without it the restore is no use.
+    if key.is_none() && !key_to.exists() && !into.join("auth").join("keys").exists() {
+        let _ = std::fs::remove_dir_all(&into);
+        return Err(
+            "this backup's database opens only with its master secret: run again with --secret <the file `wasp secret export` wrote>"
+                .to_owned(),
+        );
+    }
+    let said = match &key {
+        Some(key) => {
+            crate::secret::copy(key, &key_to)?;
+            "and its master secret"
+        }
+        None if key_to.exists() => "with the master secret already there",
+        None => {
+            "without a master secret (none was given: open forms and remembered devices start again)"
+        }
     };
     let audit = crate::audit::restore(backup, data)?;
     let blobs = restore_blobs(backup, data)?;
     Ok(format!(
-        "restored {} into {}, {secret}, with {audit} audit file(s) and {blobs} file(s) sent in chat",
+        "restored {} into {}, {said}, with {audit} audit file(s) and {blobs} file(s) sent in chat",
         backup.display(),
         into.display()
     ))
@@ -259,7 +300,6 @@ fn private(dir: &Path) {
 pub struct Backups {
     settings: BackupSettings,
     db: NexDb,
-    secret: Option<PathBuf>,
     audit: Option<PathBuf>,
     blobs: Blobs,
     stop: Arc<AtomicBool>,
@@ -276,13 +316,12 @@ impl std::fmt::Debug for Backups {
 }
 
 impl Backups {
-    /// Backups of `db` (and the master secret at `secret`) by `settings`.
+    /// Backups of `db` by `settings`.
     #[must_use]
-    pub fn new(settings: BackupSettings, db: NexDb, secret: Option<PathBuf>) -> Backups {
+    pub fn new(settings: BackupSettings, db: NexDb) -> Backups {
         Backups {
             settings,
             db,
-            secret,
             audit: None,
             blobs: Vec::new(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -308,13 +347,12 @@ impl Backups {
     fn once(
         db: &NexDb,
         to: &Path,
-        secret: Option<&Path>,
         audit: Option<&Path>,
         blobs: &Blobs,
         link: Option<&Link>,
         when: &str,
     ) {
-        let result = make(db, to, secret);
+        let result = make(db, to);
         // The audit files even when the database's backup failed: they are
         // the record of what was done.
         let audit = audit.map(|data| crate::audit::back_up(data, to));
@@ -371,9 +409,16 @@ impl Backups {
                     when = when,
                     path = shown.as_str(),
                     incremental = made.incremental,
-                    master_key_copied = made.secret,
                     ms = made.held_ms
                 );
+                for old in &made.keyed_set_aside {
+                    let old = old.display().to_string();
+                    log::warn!(
+                        log,
+                        "an old backup still holds its database's key: destroy it",
+                        path = old.as_str()
+                    );
+                }
                 if made.held_ms > HELD_WARN_MS {
                     log::warn!(
                         log,
@@ -405,10 +450,9 @@ impl Subsystem for Backups {
 
     fn start(&mut self, link: &Link) -> Result<(), Failure> {
         self.link = Some(link.clone());
-        let (db, to, secret, audit, blobs, every, stop, link) = (
+        let (db, to, audit, blobs, every, stop, link) = (
             self.db.clone(),
             self.settings.path.clone(),
-            self.secret.clone(),
             self.audit.clone(),
             self.blobs.clone(),
             self.settings.every,
@@ -416,15 +460,7 @@ impl Subsystem for Backups {
             link.clone(),
         );
         // The first at once: a site never runs long without one.
-        Self::once(
-            &db,
-            &to,
-            secret.as_deref(),
-            audit.as_deref(),
-            &blobs,
-            Some(&link),
-            "start",
-        );
+        Self::once(&db, &to, audit.as_deref(), &blobs, Some(&link), "start");
         let thread = std::thread::Builder::new()
             .name("wasp-backup".into())
             .spawn(move || {
@@ -433,15 +469,7 @@ impl Subsystem for Backups {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    Self::once(
-                        &db,
-                        &to,
-                        secret.as_deref(),
-                        audit.as_deref(),
-                        &blobs,
-                        Some(&link),
-                        "every",
-                    );
+                    Self::once(&db, &to, audit.as_deref(), &blobs, Some(&link), "every");
                 }
             })?;
         self.thread = Some(thread);
@@ -458,7 +486,6 @@ impl Subsystem for Backups {
         Self::once(
             &self.db,
             &self.settings.path,
-            self.secret.as_deref(),
             self.audit.as_deref(),
             &self.blobs,
             self.link.as_ref(),
@@ -541,9 +568,9 @@ mod tests {
         std::fs::write(dir.join("backup/nex/BACKUP"), b"x").expect("file");
         std::fs::create_dir_all(dir.join("data/nex")).expect("dir");
         std::fs::write(dir.join("data/nex/LOCK"), b"x").expect("file");
-        let refused = restore(&dir.join("backup"), &dir.join("data")).expect_err("refused");
+        let refused = restore(&dir.join("backup"), &dir.join("data"), None).expect_err("refused");
         assert!(refused.contains("not empty"), "{refused}");
-        assert!(restore(&dir.join("nothing"), &dir.join("new")).is_err());
+        assert!(restore(&dir.join("nothing"), &dir.join("new"), None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

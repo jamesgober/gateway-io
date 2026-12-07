@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let db = NexDb::open(&dir)?;
+    let db = NexDb::open_beside_secret(&dir)?;
     let out = std::io::stdout();
     let mut out = out.lock();
     let mut total = 0u64;

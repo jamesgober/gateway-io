@@ -86,11 +86,23 @@ fn send(addr: SocketAddr, target: &str, cookie: Option<&str>) -> (u16, String) {
     )
 }
 
+/// Opens a site's database the way the site does: with the root key
+/// derived from the master secret beside it, when there is one.
+fn open_db(dir: &Path) -> Result<NexDb, wasp::content::StoreError> {
+    let secret = dir.parent().expect("parent").join("gate.key");
+    if !secret.exists() {
+        return NexDb::open_keyed(dir, Duration::from_secs(30), None);
+    }
+    let master = wasp::secret::read_or_create(&secret).expect("secret");
+    let key = wasp::secret::derive(&master, wasp::secret::DATABASE_KEY).expect("key");
+    NexDb::open_keyed(dir, Duration::from_secs(30), Some(&key))
+}
+
 /// Opens the database a closed door held (its threads let go a moment later).
 fn reopen(dir: &Path) -> NexDb {
     let t = Instant::now();
     loop {
-        match NexDb::open(dir) {
+        match open_db(dir) {
             Ok(db) => return db,
             Err(_) if t.elapsed() < Duration::from_secs(5) => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -192,7 +204,7 @@ impl Service for WhoAmI {
 #[test]
 fn the_core_authenticates_nex_db_sessions() {
     let data = temp_dir("auth");
-    let db = NexDb::open(&data.0.join("nex")).expect("open");
+    let db = open_db(&data.0.join("nex")).expect("open");
     let auth = NexAuth::with_roles(db.clone(), &[("member", 1), ("editor", 4)]);
     let user = auth
         .ensure_account(
@@ -301,7 +313,7 @@ fn a_cookie_without_a_value_does_not_hide_the_session() {
 #[test]
 fn a_new_boot_account_needs_a_long_password() {
     let data = temp_dir("boot");
-    let auth = NexAuth::new(NexDb::open(&data.0.join("nex")).expect("open"));
+    let auth = NexAuth::new(open_db(&data.0.join("nex")).expect("open"));
     let err = auth
         .ensure_account("boot@example.com", "short", &["member"])
         .expect_err("too short");
@@ -384,7 +396,7 @@ fn a_kind_change_survives_a_restart() {
         publish: wasp::content::Publish::default(),
     };
     {
-        let store = NexStore::new(NexDb::open(&dir).expect("open"));
+        let store = NexStore::new(open_db(&dir).expect("open"));
         store.put(&entry("page")).expect("page");
         store.put(&entry("post")).expect("now a post");
     }
@@ -440,7 +452,7 @@ admin = "mod@example.test"
     // Made once: the next time it is a reset like any other.
     set("boss@example.test", None, "a long password 3").expect("reset");
 
-    let auth = NexAuth::new(NexDb::open(&path).expect("db"));
+    let auth = NexAuth::new(open_db(&path).expect("db"));
     assert!(
         auth.sign_in("boss@example.test", "a long password 3")
             .expect("sign in")
@@ -474,7 +486,7 @@ fn a_lost_password_is_set_from_the_command_line() {
     ))
     .expect("config");
     let old_session = {
-        let auth = NexAuth::new(NexDb::open(&path).expect("db"));
+        let auth = NexAuth::new(open_db(&path).expect("db"));
         auth.ensure_account(WHO, "the old password 1", &[wasp::nex::MEMBER_ROLE])
             .expect("account");
         auth.sign_in(WHO, "the old password 1")
@@ -485,7 +497,7 @@ fn a_lost_password_is_set_from_the_command_line() {
         |who: &str, password: &str| wasp::reset_password(&conf, &dir.0, who, None, password);
 
     // The site still running holds the database: refused, nothing changed.
-    let held = NexDb::open(&path).expect("db");
+    let held = open_db(&path).expect("db");
     assert!(reset(WHO, "a new password 22").is_err());
     drop(held);
 
@@ -494,7 +506,7 @@ fn a_lost_password_is_set_from_the_command_line() {
     assert!(reset(WHO, "short").is_err(), "the password rules apply");
     reset(WHO, "a new password 22").expect("set");
 
-    let auth = NexAuth::new(NexDb::open(&path).expect("db"));
+    let auth = NexAuth::new(open_db(&path).expect("db"));
     assert_eq!(
         auth.sign_in(WHO, "the old password 1").expect("sign in"),
         None
@@ -511,4 +523,221 @@ fn a_lost_password_is_set_from_the_command_line() {
         .expect("sessions");
     assert_eq!(left.len(), 1, "only the session made after the reset");
     assert!(!old_session.is_empty());
+}
+
+/// `wasp::wire`, again while the last one's threads let go of the database.
+fn wire_again(conf: &Config) -> Result<wasp::Wiring, String> {
+    let t = Instant::now();
+    loop {
+        match wasp::wire(conf) {
+            Err(e)
+                if e.contains("in use by another process")
+                    && t.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
+#[test]
+fn a_database_on_its_own_key_file_moves_to_the_master_secret_once() {
+    let data = temp_dir("rekey");
+    let dir = data.0.join("nex");
+    let keys = dir.join("auth").join("keys");
+    // A database from before: its root key in a file in its own folder.
+    {
+        let db = NexDb::open(&dir).expect("a database as before");
+        NexAuth::new(db.clone())
+            .ensure_account("old@example.com", "a password from before", &["member"])
+            .expect("account");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    assert!(keys.is_file(), "the key file is there before");
+    let conf = config(&data.0);
+
+    // The first start moves it to the key derived from the master secret.
+    drop(wire_again(&conf).expect("the first start"));
+    assert!(!keys.exists(), "the key file is gone");
+    let secret = data.0.join("gate.key");
+    assert!(secret.is_file(), "the master secret beside the database");
+    {
+        let auth = NexAuth::new(reopen(&dir));
+        assert!(
+            auth.sign_in("old@example.com", "a password from before")
+                .expect("sign in")
+                .is_some(),
+            "the account from before signs in"
+        );
+    }
+    // Without the secret the database does not open: its key is nowhere in
+    // its folder.
+    std::thread::sleep(Duration::from_millis(100));
+    let err = NexDb::open_keyed(&dir, Duration::from_secs(5), None).expect_err("no key");
+    assert!(err.message().contains("root key"), "{err}");
+
+    // A missing secret is refused, and never made again in its place.
+    let kept = data.0.join("gate.key.kept");
+    std::fs::rename(&secret, &kept).expect("away");
+    let missing = wire_again(&conf).map(drop).expect_err("missing secret");
+    assert!(missing.contains("is missing"), "{missing}");
+    assert!(!secret.exists(), "no new secret made");
+
+    // Another secret is refused, naming what to do.
+    std::fs::write(&secret, [9u8; 32]).expect("another");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).expect("600");
+    }
+    let wrong = wire_again(&conf).map(drop).expect_err("another secret");
+    assert!(wrong.contains("does not open the database"), "{wrong}");
+
+    // Put back, it opens again.
+    std::fs::remove_file(&secret).expect("remove");
+    std::fs::rename(&kept, &secret).expect("back");
+    drop(wire_again(&conf).expect("opens with its secret"));
+}
+
+#[test]
+fn a_rotated_master_secret_keeps_the_data_and_retires_the_old_export() {
+    let data = temp_dir("rotate");
+    let away = temp_dir("rotate-away");
+    let dir = data.0.join("nex");
+    let conf = config(&data.0);
+    let secret = data.0.join("gate.key");
+    drop(wire_again(&conf).expect("the first start"));
+    {
+        let db = reopen(&dir);
+        NexAuth::new(db.clone())
+            .ensure_account("kept@example.com", "a password to keep", &["member"])
+            .expect("account");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    // An export goes only to a folder others can't open.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&away.0, std::fs::Permissions::from_mode(0o700)).expect("700");
+    }
+    let old = away.0.join("old.key");
+    wasp::export_secret(&conf, &data.0, &old).expect("exported");
+    assert!(wasp::secret_export_warning(&conf).is_none(), "exported");
+    let before = std::fs::read(&secret).expect("secret");
+
+    let said = wasp::rotate_secret(&conf, &data.0, false).expect("rotated");
+    assert!(said.contains("Export it now"), "{said}");
+    let after = std::fs::read(&secret).expect("secret");
+    assert_ne!(before, after, "a new secret");
+    assert!(
+        !data.0.join("gate.key.next").exists(),
+        "nothing left halfway"
+    );
+    assert!(
+        wasp::secret_export_warning(&conf).is_some(),
+        "the old export no longer counts"
+    );
+    let signs_in = |dir: &Path| {
+        NexAuth::new(reopen(dir))
+            .sign_in("kept@example.com", "a password to keep")
+            .expect("sign in")
+            .is_some()
+    };
+    assert!(signs_in(&dir), "the account signs in after the rotation");
+
+    // The old export no longer opens the database.
+    std::thread::sleep(Duration::from_millis(100));
+    let master = wasp::secret::read_or_create(&old).expect("old");
+    let key = wasp::secret::derive(&master, wasp::secret::DATABASE_KEY).expect("key");
+    let err = NexDb::open_keyed(&dir, Duration::from_secs(5), Some(&key)).expect_err("old key");
+    assert!(err.message().contains("does not open"), "{err}");
+
+    // A rotation cut short after the re-key, before the new secret took
+    // the old one's place, is finished at the next start.
+    let next = data.0.join("gate.key.next");
+    wasp::secret::create(&next).expect("next");
+    {
+        let db = reopen(&dir);
+        let master = wasp::secret::read_or_create(&next).expect("next");
+        let key = wasp::secret::derive(&master, wasp::secret::DATABASE_KEY).expect("key");
+        db.rekey(&key).expect("re-keyed");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let new = std::fs::read(&next).expect("next");
+    drop(wire_again(&conf).expect("starts, finishing the rotation"));
+    assert!(!next.exists(), "finished");
+    assert_eq!(
+        std::fs::read(&secret).expect("secret"),
+        new,
+        "the new secret in place"
+    );
+    assert!(
+        signs_in(&dir),
+        "the account signs in after the finished rotation"
+    );
+}
+
+// The data folder stays owner-only, whether the first start makes it (the
+// master secret is written before the database) or a database from before
+// moves to the master secret.
+#[cfg(unix)]
+#[test]
+fn the_data_folder_stays_owner_only_on_a_fresh_start_and_after_the_move() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+    let root = temp_dir("modes");
+
+    // A fresh start: nothing there yet.
+    let fresh = root.0.join("fresh");
+    drop(wire_again(&config(&fresh)).expect("the first start"));
+    assert!(fresh.join("gate.key").is_file());
+    assert_eq!(mode(&fresh), 0o700, "data folder after a fresh start");
+    assert_eq!(
+        mode(&fresh.join("nex")),
+        0o700,
+        "database folder after a fresh start"
+    );
+
+    // A database from before, on its own key file, moved at the first start.
+    let before = root.0.join("before");
+    {
+        let db = NexDb::open(&before.join("nex")).expect("a database as before");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    assert!(before.join("nex").join("auth").join("keys").is_file());
+    drop(wire_again(&config(&before)).expect("the start that moves it"));
+    assert!(
+        !before.join("nex").join("auth").join("keys").exists(),
+        "moved"
+    );
+    assert_eq!(mode(&before), 0o700, "data folder after the move");
+    assert_eq!(
+        mode(&before.join("nex")),
+        0o700,
+        "database folder after the move"
+    );
+}
+
+// Tools open a site's database with the master secret beside it; nex-db's
+// own key file alone no longer opens it.
+#[test]
+fn a_tool_opens_the_site_database_with_the_secret_beside_it() {
+    let data = temp_dir("beside");
+    let dir = data.0.join("nex");
+    drop(wire_again(&config(&data.0)).expect("the first start"));
+    std::thread::sleep(Duration::from_millis(100));
+    let t = Instant::now();
+    let db = loop {
+        match NexDb::open_beside_secret(&dir) {
+            Ok(db) => break db,
+            Err(e) if t.elapsed() < Duration::from_secs(5) && e.message().contains("in use") => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    db.close(Duration::from_secs(5)).expect("closed");
+    let err = NexDb::open_keyed(&dir, Duration::from_secs(5), None).expect_err("own key file");
+    assert!(err.message().contains("root key"), "{err}");
 }
