@@ -71,6 +71,28 @@ Open **Setup Node.js App** (on some hosts, **Application Manager**; it works the
 3. Under **Environment variables**, add `WASP_ADMIN_PASSWORD` with a long password (at least 12 characters) for the admin account, and `NODE_OPTIONS` set to `--max-old-space-size=64 --max-semi-space-size=8`. Node sizes its memory for the whole server and keeps what it grew to after a busy spell; the shim only passes requests through, so about 90 MB is plenty and keeps it small.
 4. Click **Create**, then **Start**. Don't run `npm install`: the shim needs nothing.
 
+### When the variables don't reach the application
+
+cPanel passes these variables through Apache's `mod_env`. Some servers don't load it, and then the variables never reach the application. cPanel doesn't say so: the shim starts without the memory limit, and a first start refuses to load for want of the password. To check, open **Terminal** once the application has answered a request:
+
+```bash
+tr '\0' '\n' < /proc/$(pgrep -u "$USER" -f 'Passenger NodeApp' | head -1)/environ | grep NODE_OPTIONS
+```
+
+No line means they didn't arrive. If you have root, installing `mod_env` (on EasyApache 4, `ea-apache24-mod_env`) fixes it for every account. Without root, set them in your own `~/.bashrc`: Passenger starts the application through your login shell, and `IN_PASSENGER` keeps them out of everything else you run.
+
+1. Add this to the end of `~/.bashrc`:
+
+   ```bash
+   # wasp: shim heap cap
+   if [ -n "${IN_PASSENGER:-}" ]; then
+       export NODE_OPTIONS="--max-old-space-size=64 --max-semi-space-size=8"
+   fi
+   ```
+
+2. For the first start only, also put `export WASP_ADMIN_PASSWORD='a long password'` inside the `if`, and run `chmod 600 ~/.bashrc` first, so no other account on the server can read it. Take that line out again once you can sign in: wasp needs it only until the admin account exists.
+3. Restart the application, and run the check above again.
+
 ## 6. The first admin account
 
 On its first start, wasp makes the admin account, the `admin` email from `wasp.conf`, with the password from `WASP_ADMIN_PASSWORD`.

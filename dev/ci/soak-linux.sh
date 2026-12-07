@@ -143,8 +143,22 @@ cpu() {
     fi
     CPU_LAST="$now"
 }
+# SOAK_MALLOC_STATS, when set on a glibc build, has glibc print its own
+# account of wasp's heap (malloc_stats: per arena, the bytes taken from the
+# system and the bytes in use) at minute 62, clear of the 15-minute backups,
+# and once the traffic ends. The difference is memory freed but kept by the
+# allocator. gdb stops wasp for a moment to ask.
+malloc_stats() {
+    [ -n "${SOAK_MALLOC_STATS:-}" ] || return 0
+    local mark
+    mark="soak: malloc_stats $1 $(date +%s)"
+    echo "$mark" >>"$LOG"
+    sudo -n gdb -p "$WASP_PID" -batch -nx -ex 'call (void) malloc_stats()' >"$OUT/gdb-$1.txt" 2>&1 || true
+    sleep 1
+    awk -v m="$mark" 'f && /^(Arena [0-9]+:|system bytes|in use bytes|Total|max mmap)/; $0 == m {f = 1}' "$LOG" >"$OUT/malloc-stats-$1.txt"
+}
 sample() {
-    local t0 now taken=
+    local t0 now taken= stats=
     t0="$(date +%s)"
     echo "seconds,wasp_rss_kb,wasp_anon_kb,wasp_file_kb,wasp_shmem_kb,wasp_fds,wasp_threads,shim_rss_kb,shim_anon_kb,shim_file_kb,shim_shmem_kb,shim_fds,data_kb,cpu_busy_pct,cpu_steal_pct,load1" >"$OUT/samples.csv"
     while kill -0 "$WASP_PID" 2>/dev/null; do
@@ -172,6 +186,10 @@ sample() {
             maps "$PID" "$OUT/maps-shim-15min.txt"
             taken=1
         fi
+        if [ -z "$stats" ] && [ "$((now - t0))" -ge 3720 ]; then
+            malloc_stats 62min
+            stats=1
+        fi
         sleep 60
     done
 }
@@ -185,6 +203,7 @@ SOAK_HOST="$HOST" SOAK_FORWARDED=1 SOAK_MEMBERS="$APP/members.txt" \
     SOAK_SLOW_PATH=/theme/soak-large.txt SOAK_SLOW_SOCKET="$APP/run/wasp.sock" \
     "$DRIVER" 127.0.0.1:3000 8 50 "$SECONDS_TO_RUN" >"$OUT/driver.log" 2>&1 || driver_code=$?
 echo "driver exited with $driver_code"
+malloc_stats end
 maps "$WASP_PID" "$OUT/maps-wasp-end.txt"
 maps "$PID" "$OUT/maps-shim-end.txt"
 stop_code=0
