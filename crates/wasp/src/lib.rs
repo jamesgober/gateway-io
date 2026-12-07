@@ -1725,6 +1725,15 @@ fn wire_with(
     if config.contains("audit_log") {
         return Err("[audit_log] needs nex-db: build wasp with the `store-nex` feature".to_owned());
     }
+    // Every start says so while the master secret has no export newer
+    // than itself.
+    #[cfg(feature = "store-nex")]
+    if shared.nex.is_some()
+        && let Some(path) = master_secret_path(config, secret_dir)?
+        && let Some(why) = secret::export_warning(&path)
+    {
+        notices.push(why);
+    }
     #[cfg(feature = "store-nex")]
     let backups = match (backup::BackupSettings::from_config(config)?, &shared.nex) {
         (None, _) => None,
