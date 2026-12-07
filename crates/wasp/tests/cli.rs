@@ -250,3 +250,149 @@ fn the_master_secret_never_reaches_the_terminal_or_a_log() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// After the move to the master secret, every command that opens the
+// database from the command line opens it: none reaches for nex-db's own
+// key file, which is gone.
+#[cfg(all(unix, feature = "store-nex"))]
+#[test]
+fn every_command_that_opens_the_database_opens_it_after_the_move() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    let dir = std::env::temp_dir().join(format!("wasp-cli-opens-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let away = dir.join("away");
+    for d in [&dir, &away] {
+        std::fs::create_dir_all(d).expect("dir");
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).expect("700");
+    }
+    let conf = dir.join("wasp.conf");
+    std::fs::write(
+        &conf,
+        "[site]\nhosts = [\"a.test\"]\n\n[content]\nstore = \"nex\"\n\n[auth]\nstore = \"nex\"\n",
+    )
+    .expect("write");
+    let data = dir.join("data");
+    let db_dir = data.join("nex");
+    // A database from before: on its own key file, with an account.
+    {
+        let db = wasp::nex::NexDb::open(&db_dir).expect("a database as before");
+        wasp::nex::NexAuth::new(db.clone())
+            .ensure_account(
+                "old@example.com",
+                "a password from before it moved",
+                &["member"],
+            )
+            .expect("account");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    assert!(db_dir.join("auth").join("keys").is_file());
+    let pages = dir.join("import").join("pages");
+    std::fs::create_dir_all(&pages).expect("pages");
+    std::fs::write(
+        pages.join("hello.md"),
+        "title: Hello\n\nImported after the move.\n",
+    )
+    .expect("page");
+
+    let run = |args: &[&str], new_password: Option<&str>| {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_wasp"));
+        run.args(args).env("WASP_CONFIG", &conf).env("HOME", &dir);
+        for (name, sub) in [
+            ("WASP_DATA_DIR", "data"),
+            ("WASP_STATE_DIR", "state"),
+            ("WASP_LOGS_DIR", "logs"),
+            ("WASP_CACHE_DIR", "cache"),
+            ("WASP_TEMP_DIR", "tmp"),
+            ("WASP_RUNTIME_DIR", "run"),
+            ("WASP_CONFIG_DIR", "etc"),
+        ] {
+            run.env(name, dir.join(sub));
+        }
+        if let Some(p) = new_password {
+            run.env("WASP_NEW_PASSWORD", p);
+        }
+        let out = run.output().expect("run wasp");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!said.contains("root key"), "{args:?}: {said}");
+        (out.status.code(), said)
+    };
+    let ok = |args: &[&str], new_password: Option<&str>| {
+        let (code, said) = run(args, new_password);
+        assert_eq!(code, Some(0), "{args:?}: {said}");
+    };
+
+    // The move, as `wasp upgrade` runs it.
+    ok(&["db", "upgrade"], None);
+    assert!(!db_dir.join("auth").join("keys").exists(), "moved");
+    assert!(data.join("gate.key").is_file(), "the master secret");
+    let new_password = "a new password after the move";
+    ok(&["password", "old@example.com"], Some(new_password));
+    ok(
+        &["account", "email", "old@example.com", "new@example.com"],
+        None,
+    );
+    let import = dir.join("import");
+    ok(&["import", import.to_str().expect("utf-8")], None);
+    ok(
+        &[
+            "secret",
+            "export",
+            away.join("one.key").to_str().expect("utf-8"),
+        ],
+        None,
+    );
+    ok(&["secret", "rotate"], None);
+    ok(&["db", "upgrade"], None);
+
+    // A backup of the moved database restores with the secret, and only
+    // with it.
+    {
+        let db = wasp::nex::NexDb::open_beside_secret(&db_dir).expect("open");
+        wasp::backup::make(&db, &dir.join("backups")).expect("backup");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let backups = dir.join("backups");
+    let (code, said) = run(
+        &[
+            "restore",
+            backups.to_str().expect("utf-8"),
+            dir.join("bare").to_str().expect("utf-8"),
+        ],
+        None,
+    );
+    assert_ne!(code, Some(0), "restored without the secret: {said}");
+    assert!(said.contains("--secret"), "{said}");
+    let restored = dir.join("restored");
+    let secret = data.join("gate.key");
+    ok(
+        &[
+            "restore",
+            backups.to_str().expect("utf-8"),
+            restored.to_str().expect("utf-8"),
+            "--secret",
+            secret.to_str().expect("utf-8"),
+        ],
+        None,
+    );
+
+    // Both open with the master secret, and the account signs in with what
+    // the commands set.
+    for d in [&db_dir, &restored.join("nex")] {
+        let db = wasp::nex::NexDb::open_beside_secret(d).expect("opens with the secret");
+        assert!(
+            wasp::nex::NexAuth::new(db.clone())
+                .sign_in("new@example.com", new_password)
+                .expect("sign in")
+                .is_some(),
+            "{}",
+            d.display()
+        );
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
