@@ -169,8 +169,10 @@ grep -q '"path":"/health".*"client":"127.0.0.2"' "$LOG" || fail "the access line
 if grep -q '203.0.113.66' "$LOG"; then fail "a visitor's own X-Forwarded-For was believed"; fi
 echo "ok: the client is 127.0.0.2, and the visitor's own field is ignored"
 [ -d "$ACCOUNT/wasp-backups/nex" ] || fail "no backup at start"
-[ "$(mode "$ACCOUNT/wasp-backups/gate.key")" = 600 ] || fail "the backup's gate.key is not 600"
-echo "ok: the backup made at start"
+[ ! -e "$ACCOUNT/wasp-backups/gate.key" ] || fail "the backup holds the master secret"
+[ ! -e "$ACCOUNT/wasp-backups/nex/auth/keys" ] || fail "the backup holds the database's key file"
+[ ! -e data/nex/auth/keys ] || fail "the database still has its own key file"
+echo "ok: the backup made at start, with no key in it"
 
 step "8. Restarting: a clean stop, and a start without the variable"
 stop_app
@@ -234,7 +236,9 @@ wait "$PID" || code=$?
 echo "ok: the end of standard input stopped it cleanly"
 
 step "8b. Restore from the backup"
-"$APP/wasp" restore "$ACCOUNT/wasp-backups" "$ACCOUNT/wasp-data-restored" || fail "wasp restore failed"
+if "$APP/wasp" restore "$ACCOUNT/wasp-backups" "$ACCOUNT/wasp-data-bare" 2>/dev/null; then fail "a restore without the master secret went through"; fi
+[ ! -e "$ACCOUNT/wasp-data-bare/nex" ] || fail "a refused restore left a database behind"
+"$APP/wasp" restore "$ACCOUNT/wasp-backups" "$ACCOUNT/wasp-data-restored" --secret "$APP/data/gate.key" || fail "wasp restore failed"
 grep -q '"action":"password_reset_by_operator"' "$ACCOUNT/wasp-backups/audit/audit.log" || fail "the backup holds no audit file"
 grep -q '"action":"password_reset_by_operator"' "$ACCOUNT/wasp-data-restored/audit.log" || fail "the restore did not bring the audit file back"
 [ "$(stat -c %a "$ACCOUNT/wasp-data-restored/audit.log")" = 600 ] || fail "the restored audit file is not owner-only"

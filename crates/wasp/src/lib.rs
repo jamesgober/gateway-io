@@ -205,7 +205,7 @@ fn site_keys(
     secret_dir: Option<&std::path::Path>,
     boot: Option<String>,
 ) -> Result<site_nex::SiteKeys, String> {
-    let master = match master_secret_path(config, secret_dir)? {
+    let master = match settled_secret_path(config, secret_dir)? {
         Some(path) => secret::read_or_create(&path)?,
         None => secret::fresh()?,
     };
@@ -220,24 +220,117 @@ fn site_keys(
     })
 }
 
-/// Where the master secret lives: `auth.secret`, else beside the database
-/// (`gate.key` next to `nex.path`), so it follows the site and its
-/// backups and two sites never share it, else in `secret_dir`.
+/// `wasp secret export <file>`: the master secret written to a new
+/// owner-only file outside the data and database folders, for keeping
+/// offline; what to tell the operator (never the key).
+///
+/// # Errors
+///
+/// When the site has no master secret file, or the export is refused (see
+/// [`secret::export`]).
+#[cfg(feature = "store-nex")]
+pub fn export_secret(
+    config: &Config,
+    data: &std::path::Path,
+    to: &std::path::Path,
+) -> Result<String, String> {
+    let Some(path) = settled_secret_path(config, Some(data))? else {
+        return Err("this site keeps no master secret file".to_owned());
+    };
+    let database: Option<std::path::PathBuf> = config.get("nex.path").map_err(|e| e.to_string())?;
+    let mut inside: Vec<&std::path::Path> = vec![data];
+    if let Some(db) = database.as_deref() {
+        inside.push(db);
+    }
+    if let Some(folder) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        inside.push(folder);
+    }
+    secret::export(&path, to, &inside)?;
+    Ok(format!(
+        "master secret exported to {} (owner-only). Keep it offline and apart from the backups: a restore needs it.",
+        to.display()
+    ))
+}
+
+/// For `wasp check`: why the master secret should be exported, when the
+/// configuration names where it is (`auth.secret`, or beside `nex.path`).
+#[cfg(feature = "store-nex")]
+#[must_use]
+pub fn secret_export_warning(config: &Config) -> Option<String> {
+    let path = master_secret_path(config, None).ok().flatten()?;
+    secret::export_warning(&path)
+}
+
+/// Where the master secret lives: `auth.secret`, else its default place
+/// (see [`default_secret_path`]).
 #[cfg(feature = "store-nex")]
 fn master_secret_path(
     config: &Config,
     secret_dir: Option<&std::path::Path>,
 ) -> Result<Option<std::path::PathBuf>, String> {
     let named: Option<std::path::PathBuf> = config.get("auth.secret").map_err(|e| e.to_string())?;
+    Ok(named.or(default_secret_path(config, secret_dir)?))
+}
+
+/// The master secret's default place: `gate.key` beside the database
+/// (next to `nex.path`), else in `secret_dir`.
+#[cfg(feature = "store-nex")]
+fn default_secret_path(
+    config: &Config,
+    secret_dir: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, String> {
     let database: Option<std::path::PathBuf> = config.get("nex.path").map_err(|e| e.to_string())?;
     let beside = database.map(|db| {
         db.parent()
             .unwrap_or_else(|| std::path::Path::new(""))
             .join("gate.key")
     });
-    Ok(named
-        .or(beside)
-        .or_else(|| secret_dir.map(|d| d.join("gate.key"))))
+    Ok(beside.or_else(|| secret_dir.map(|d| d.join("gate.key"))))
+}
+
+/// [`master_secret_path`], after moving the secret there from its default
+/// place when `auth.secret` names another one and only the default place
+/// has it (a site that set `auth.secret` to keep the secret out of its data
+/// folder). See [`secret::settle`].
+#[cfg(feature = "store-nex")]
+fn settled_secret_path(
+    config: &Config,
+    secret_dir: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(path) = master_secret_path(config, secret_dir)? else {
+        return Ok(None);
+    };
+    if let Some(old) = default_secret_path(config, secret_dir)?
+        && old != path
+        && let Some(said) = secret::settle(&old, &path)?
+    {
+        crate::events::warn(said);
+    }
+    Ok(Some(path))
+}
+
+/// For `wasp check`: why the master secret's place is a poor one, when it
+/// is inside the database's folder (a copy of the folder, or a backup of
+/// it, carries the key with the data).
+#[cfg(feature = "store-nex")]
+#[must_use]
+pub fn secret_place_warning(config: &Config) -> Option<String> {
+    let path = master_secret_path(config, None).ok().flatten()?;
+    let database: std::path::PathBuf = config.get("nex.path").ok().flatten()?;
+    let folder = database.parent()?;
+    let inside = |p: &std::path::Path| {
+        let p = p.parent().unwrap_or(p);
+        p.canonicalize()
+            .ok()
+            .zip(folder.canonicalize().ok())
+            .is_some_and(|(p, f)| p.starts_with(f))
+    };
+    inside(&path).then(|| {
+        format!(
+            "the master secret {} is in the database's folder, so a copy of that folder carries the key with the data: set auth.secret to a file outside it (wasp moves the secret there at its next start)",
+            path.display()
+        )
+    })
 }
 
 /// Moves a realm's messages still kept one per entity into buckets
@@ -264,7 +357,7 @@ fn bucket_messages(
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("before-message-buckets");
         if !to.join("nex").exists() {
-            backup::make(db, &to, master_secret_path(config, secret_dir)?.as_deref())
+            backup::make(db, &to)
                 .map_err(|e| format!("chat: the backup before moving messages: {e}"))?;
         }
         saved = Some(to);
@@ -286,6 +379,134 @@ fn bucket_messages(
 
 /// The nex-db database (`[nex] path`, default `<data_dir>/nex`), opened once
 /// and shared by everything kept in it.
+/// Opens the site's database in `db_dir` with its root key derived from
+/// the master secret ("wasp nex-db v1"), so neither the database folder
+/// nor its backups hold the key; without a master secret file (tests and
+/// tools on a temporary database), with nex-db's own key file. A database
+/// that already exists and has moved off its own key file needs the secret
+/// it was moved with: a missing secret is refused, never made new. A
+/// rotation cut short (`gate.key.next` beside the secret, the database
+/// already on its key) is finished here.
+#[cfg(feature = "store-nex")]
+fn open_site_db(
+    config: &Config,
+    secret_dir: Option<&std::path::Path>,
+    db_dir: &std::path::Path,
+    wait: std::time::Duration,
+) -> Result<nex::NexDb, String> {
+    let Some(path) = settled_secret_path(config, secret_dir)? else {
+        return nex::NexDb::open_keyed(db_dir, wait, None).map_err(|e| e.to_string());
+    };
+    // An existing database (`core/`) no longer on its own key file.
+    if !path.exists() && db_dir.join("core").is_dir() && !db_dir.join("auth").join("keys").exists()
+    {
+        return Err(format!(
+            "the master secret {} is missing, and the database {} opens only with it: put it back from the file `wasp secret export` wrote",
+            path.display(),
+            db_dir.display()
+        ));
+    }
+    let key = secret::derive(&*secret::read_or_create(&path)?, secret::DATABASE_KEY)?;
+    match nex::NexDb::open_keyed(db_dir, wait, Some(&key)) {
+        Err(e) if e.message().contains(nex::SECRET_REFUSED) && next_secret(&path).exists() => {
+            let next = next_secret(&path);
+            let key = secret::derive(&*secret::read_or_create(&next)?, secret::DATABASE_KEY)?;
+            let db = nex::NexDb::open_keyed(db_dir, wait, Some(&key)).map_err(|e| e.to_string())?;
+            std::fs::rename(&next, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+            secret::forget_export(&path)?;
+            crate::events::warn(format!(
+                "finished a rotation of the master secret {} that stopped halfway: export the new one (`wasp secret export`)",
+                path.display()
+            ));
+            Ok(db)
+        }
+        other => other.map_err(|e| e.to_string()),
+    }
+}
+
+/// Where `wasp secret rotate` keeps the new secret until the database is
+/// on its key.
+#[cfg(feature = "store-nex")]
+fn next_secret(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".next");
+    path.with_file_name(name)
+}
+
+/// `wasp secret rotate [--stop]`: a new master secret, with the site
+/// stopped (with `stop`, the running wasp is asked to stop first). The new
+/// one is written beside the old, the database is re-keyed to it, and only
+/// then does it take the old one's place: a rotation a crash cuts short is
+/// finished at the next start. What it did, never the key.
+///
+/// # Errors
+///
+/// When the site has no master secret or database, the database can't be
+/// opened (the site still runs), or a file can't be written.
+#[cfg(feature = "store-nex")]
+pub fn rotate_secret(
+    config: &Config,
+    data_dir: &std::path::Path,
+    stop: bool,
+) -> Result<String, String> {
+    let Some(path) = settled_secret_path(config, Some(data_dir))? else {
+        return Err("this site keeps no master secret file".to_owned());
+    };
+    if !path.exists() {
+        return Err(format!(
+            "there is no master secret at {} to rotate",
+            path.display()
+        ));
+    }
+    let db_path: Option<std::path::PathBuf> = config.get("nex.path").map_err(|e| e.to_string())?;
+    let dir = db_path.unwrap_or_else(|| data_dir.join("nex"));
+    if !dir.join("core").is_dir() {
+        return Err(format!("no nex-db database in {}", dir.display()));
+    }
+    let wait: std::time::Duration = config
+        .get_or("nex.lock_wait", nex::LOCK_WAIT)
+        .map_err(|e| e.to_string())?;
+    let mut said = Vec::new();
+    #[cfg(unix)]
+    if stop && let Some((pid, took)) = nex::stop_holder(&dir, wait)? {
+        said.push(format!(
+            "stopped the running wasp (pid {pid}) in {:.1} s",
+            took.as_secs_f64()
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = stop;
+    let next = next_secret(&path);
+    let resumed = next.exists();
+    // Opened with the old secret, or, after a rotation a crash cut short
+    // once the database was on the new key, with the new one (and that
+    // rotation finished).
+    let db = open_site_db(config, Some(data_dir), &dir, wait)?;
+    if resumed && !next.exists() {
+        db.close(std::time::Duration::from_secs(5))
+            .map_err(|n| format!("{n} handles to the database were still held"))?;
+        said.push(format!(
+            "finished the rotation that stopped halfway: the new master secret is in {}. Export it now (`wasp secret export <file>`)",
+            path.display()
+        ));
+        return Ok(said.join("; "));
+    }
+    if !next.exists() {
+        secret::create(&next)?;
+    }
+    let key = secret::derive(&*secret::read_or_create(&next)?, secret::DATABASE_KEY)?;
+    db.rekey(&key).map_err(|e| e.to_string())?;
+    db.close(std::time::Duration::from_secs(5))
+        .map_err(|n| format!("{n} handles to the database were still held"))?;
+    std::fs::rename(&next, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    secret::forget_export(&path)?;
+    said.push(format!(
+        "a new master secret in {}, and the database is on its key. Export it now (`wasp secret export <file>`) and keep it offline: the old export no longer opens the database. Open forms are refused once, and chat notifications come back when each browser next opens the chat",
+        path.display()
+    ));
+    Ok(said.join("; "))
+}
+
 #[cfg(feature = "store-nex")]
 fn nex_db(
     config: &Config,
@@ -299,12 +520,12 @@ fn nex_db(
     let wait: std::time::Duration = config
         .get_or("nex.lock_wait", nex::LOCK_WAIT)
         .map_err(|e| e.to_string())?;
+    let secret_dir = (!shared.temporary).then_some(data_dir);
     let db = match path {
-        Some(path) => nex::NexDb::open_waiting(&path, wait),
-        None if shared.temporary => nex::NexDb::open_temporary(),
-        None => nex::NexDb::open_waiting(&data_dir.join("nex"), wait),
-    }
-    .map_err(|e| e.to_string())?;
+        Some(path) => open_site_db(config, secret_dir, &path, wait)?,
+        None if shared.temporary => nex::NexDb::open_temporary().map_err(|e| e.to_string())?,
+        None => open_site_db(config, secret_dir, &data_dir.join("nex"), wait)?,
+    };
     shared.nex = Some(db.clone());
     Ok(db)
 }
@@ -465,7 +686,7 @@ pub fn upgrade_database(
     #[cfg(not(unix))]
     let _ = stop;
     let started = std::time::Instant::now();
-    let db = nex::NexDb::open_waiting(&dir, wait).map_err(|e| e.to_string())?;
+    let db = open_site_db(config, Some(data_dir), &dir, wait)?;
     let opened = started.elapsed();
     db.close(std::time::Duration::from_secs(5))
         .map_err(|n| format!("{n} handles to the database were still held"))?;
@@ -1684,17 +1905,22 @@ fn wire_with(
     if config.contains("audit_log") {
         return Err("[audit_log] needs nex-db: build wasp with the `store-nex` feature".to_owned());
     }
+    // Every start says so while the master secret has no export newer
+    // than itself.
+    #[cfg(feature = "store-nex")]
+    if shared.nex.is_some()
+        && let Some(path) = master_secret_path(config, secret_dir)?
+        && let Some(why) = secret::export_warning(&path)
+    {
+        notices.push(why);
+    }
     #[cfg(feature = "store-nex")]
     let backups = match (backup::BackupSettings::from_config(config)?, &shared.nex) {
         (None, _) => None,
         (Some(settings), Some(db)) => Some(
-            backup::Backups::new(
-                settings,
-                db.clone(),
-                master_secret_path(config, secret_dir)?,
-            )
-            .with_audit(secret_dir.map(|d| audit::folder(config, d)))
-            .with_blobs(blob_stores),
+            backup::Backups::new(settings, db.clone())
+                .with_audit(secret_dir.map(|d| audit::folder(config, d)))
+                .with_blobs(blob_stores),
         ),
         (Some(_), None) => {
             return Err(

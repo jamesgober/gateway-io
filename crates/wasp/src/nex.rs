@@ -357,6 +357,38 @@ fn nex(e: nex_db::Error) -> StoreError {
     StoreError::new(kind_of(&e), format!("nex-db: {e}"))
 }
 
+/// Issues a session, again after a short wait when another sign-in of the
+/// same account won the commit. Two sign-ins under a session cap conflict
+/// by design (that is how the cap holds); a conflict never means the
+/// password was wrong. Still conflicting after the last try, the answer is
+/// "unavailable, try again shortly".
+fn issue_retrying<T>(mut issue: impl FnMut() -> nex_db::Result<T>) -> Result<T, StoreError> {
+    const WAITS_MS: [u64; 3] = [10, 40, 120];
+    let mut tries = 0;
+    loop {
+        match issue() {
+            Err(nex_db::Error::Conflict) if tries < WAITS_MS.len() => {
+                // Up to half the wait again, so the sign-ins that met do not
+                // meet again.
+                let jitter = u64::from(
+                    SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .map_or(0, |d| d.subsec_nanos()),
+                ) % (WAITS_MS[tries] / 2 + 1);
+                std::thread::sleep(Duration::from_millis(WAITS_MS[tries] + jitter));
+                tries += 1;
+            }
+            Err(nex_db::Error::Conflict) => {
+                return Err(StoreError::new(
+                    StoreErrorKind::Unavailable,
+                    "nex-db: sign-ins of one account kept meeting; try again shortly",
+                ));
+            }
+            other => return other.map_err(nex),
+        }
+    }
+}
+
 /// The backend-neutral kind of a nex-db error.
 fn kind_of(e: &nex_db::Error) -> StoreErrorKind {
     use nex_db::Error as E;
@@ -492,6 +524,12 @@ impl DbMemory {
     }
 }
 
+/// What an open refused for its key says.
+const KEY_REFUSED: &str = "the root key is missing or is not this database's";
+
+/// What an open refused for the master secret's key says.
+pub(crate) const SECRET_REFUSED: &str = "the master secret does not open the database";
+
 /// A folder removed when the last handle to its database is dropped.
 struct TemporaryFolder(std::path::PathBuf);
 
@@ -513,6 +551,69 @@ impl NexDb {
     /// [`open`](Self::open), waiting at most `wait` for another process to
     /// let go of the database.
     pub fn open_waiting(dir: &Path, wait: Duration) -> Result<NexDb, StoreError> {
+        NexDb::open_keyed(dir, wait, None)
+    }
+
+    /// Opens a site's database in `dir` from outside the site (tools, the
+    /// soak), with its key from the master secret `gate.key` beside it, as
+    /// the site keeps it by default. With no `gate.key` there (a database
+    /// not yet moved, or a tool's own), with the database's own key file.
+    /// A site whose `auth.secret` is elsewhere opens through [`crate::wire`].
+    pub fn open_beside_secret(dir: &Path) -> Result<NexDb, StoreError> {
+        let secret = dir
+            .parent()
+            .map(|p| p.join("gate.key"))
+            .filter(|s| s.is_file());
+        let Some(secret) = secret else {
+            return NexDb::open(dir);
+        };
+        let master = crate::secret::read_or_create(&secret).map_err(StoreError::unavailable)?;
+        let key = crate::secret::derive(&master, crate::secret::DATABASE_KEY)
+            .map_err(StoreError::unavailable)?;
+        NexDb::open_keyed(dir, LOCK_WAIT, Some(&key))
+    }
+
+    /// [`open_waiting`](Self::open_waiting) with the database's root key
+    /// held by wasp (derived from the master secret) rather than in a file
+    /// in the database folder. A database still on its own key file
+    /// (`auth/keys`, every database before this) is opened with it once and
+    /// re-keyed to `key`: nex-db overwrites and deletes the file, and
+    /// backups from then on hold no key. A re-key a crash cut short finishes
+    /// at the next open, which then opens with `key`.
+    pub fn open_keyed(
+        dir: &Path,
+        wait: Duration,
+        key: Option<&[u8; 32]>,
+    ) -> Result<NexDb, StoreError> {
+        match NexDb::open_with(dir, wait, key) {
+            Err(e)
+                if key.is_some()
+                    && e.message().contains(KEY_REFUSED)
+                    && dir.join("auth").join("keys").is_file() =>
+            {
+                let db = NexDb::open_with(dir, wait, None)?;
+                let Some(key) = key else {
+                    return Ok(db);
+                };
+                let mut copy = *key;
+                db.db.rekey(nex_db::Keys::secret(&mut copy)).map_err(nex)?;
+                crate::events::warn(format!(
+                    "{}: the database's key now comes from the master secret; its key file is gone",
+                    dir.display()
+                ));
+                Ok(db)
+            }
+            Err(e) if key.is_some() && e.message().contains(KEY_REFUSED) => {
+                Err(StoreError::unavailable(format!(
+                    "{SECRET_REFUSED} {}: put back the master secret it was made with (from `wasp secret export`)",
+                    dir.display()
+                )))
+            }
+            other => other,
+        }
+    }
+
+    fn open_with(dir: &Path, wait: Duration, key: Option<&[u8; 32]>) -> Result<NexDb, StoreError> {
         private_folder(dir)
             .map_err(|e| StoreError::unavailable(format!("nex-db {}: {e}", dir.display())))?;
         let until = std::time::Instant::now() + wait;
@@ -539,8 +640,16 @@ impl NexDb {
                     wait.as_secs()
                 )));
             }
+            let keys = match key {
+                Some(k) => {
+                    let mut copy = *k;
+                    nex_db::Keys::secret(&mut copy)
+                }
+                None => nex_db::Keys::in_directory(),
+            };
             match nex_db::Database::builder(dir)
                 .observer(crate::events::StoreEvents)
+                .keys(keys)
                 .open()
             {
                 Ok(db) => break db,
@@ -567,6 +676,12 @@ impl NexDb {
                         dir.display(),
                         holder(dir),
                         dir.join("LOCK").display()
+                    )));
+                }
+                Err(nex_db::Error::KeyUnavailable) => {
+                    return Err(StoreError::unavailable(format!(
+                        "nex-db {}: {KEY_REFUSED}",
+                        dir.display()
                     )));
                 }
                 Err(other) => {
@@ -604,6 +719,14 @@ impl NexDb {
         let mut db = NexDb::open(&dir)?;
         db.temporary = Some(Arc::new(guard));
         Ok(db)
+    }
+
+    /// Moves the database to the root key `key`: from now on only `key`
+    /// opens it. nex-db finishes the work at the checkpoint the call ends
+    /// with, or (after a crash) at the next open.
+    pub fn rekey(&self, key: &[u8; 32]) -> Result<(), StoreError> {
+        let mut copy = *key;
+        self.db.rekey(nex_db::Keys::secret(&mut copy)).map_err(nex)
     }
 
     /// Closes the database once this is its last handle, waiting at most
@@ -1398,28 +1521,19 @@ impl NexAuth {
         let policy = self.policy();
         let (perms, names) = self.roles_of(account)?;
         let rules = policy.rules_for(names.iter().map(String::as_str));
+        // Past the cap, nex-db ends the oldest sessions in the commit that
+        // issues this one, so the cap holds however many sign in at once.
         let spec = SessionSpec::new(rules.absolute)
             .map_err(nex)?
             .idle(rules.idle)
             .recheck_after(policy.recheck)
+            .max_per_account(rules.max_sessions)
             .payload(&perms.0.to_le_bytes())
             .map_err(nex)?;
         let auth = self.auth()?;
-        let token = auth.issue_session(account, spec).map_err(nex)?;
+        let token = issue_retrying(|| auth.issue_session(account, spec))?;
         if let Validation::Valid(s) = auth.validate(token.as_str()).map_err(nex)? {
             self.record_session(user, s.id(), session_id(token.as_str()), from)?;
-        }
-        if rules.max_sessions > 0 {
-            let mut sessions = auth.sessions(account).map_err(nex)?;
-            let cap = usize::try_from(rules.max_sessions).unwrap_or(usize::MAX);
-            if sessions.len() > cap {
-                // Oldest first; the one just issued is the newest.
-                sessions.sort_by_key(nex_db::SessionInfo::created_at);
-                let over = sessions.len() - cap;
-                for s in sessions.iter().take(over) {
-                    let _ = auth.revoke_session(account, s.id()).map_err(nex)?;
-                }
-            }
         }
         Ok(format!(
             "{SESSION_COOKIE}={}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={}",

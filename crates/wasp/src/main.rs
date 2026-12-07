@@ -78,15 +78,27 @@ fn main() -> ExitCode {
     #[cfg(not(unix))]
     let _ = allow_root;
 
-    // `wasp restore <backup folder> <data folder>` needs no site: it runs
-    // before anything boots, and exits.
+    // `wasp restore <backup folder> <data folder> [--secret <file>]` needs
+    // no site: it runs before anything boots, and exits. The master secret
+    // comes from the file `wasp secret export` wrote.
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("restore") {
-        let (Some(from), Some(into)) = (args.get(1), args.get(2)) else {
-            wasp::errln!("usage: wasp restore <backup folder> <new data folder>");
-            return ExitCode::from(64);
+        let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        let (from, into, secret) = match rest.as_slice() {
+            [from, into] => (*from, *into, None),
+            [from, into, "--secret", file] => (*from, *into, Some(std::path::Path::new(*file))),
+            _ => {
+                wasp::errln!(
+                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>]"
+                );
+                return ExitCode::from(64);
+            }
         };
-        return match wasp::backup::restore(std::path::Path::new(from), std::path::Path::new(into)) {
+        return match wasp::backup::restore(
+            std::path::Path::new(from),
+            std::path::Path::new(into),
+            secret,
+        ) {
             Ok(done) => {
                 wasp::outln!("{done}");
                 ExitCode::SUCCESS
@@ -146,6 +158,20 @@ fn main() -> ExitCode {
         if let Some(why) = wasp::malloc_arenas_warning() {
             wasp::errln!("warning: memory: {why}");
         }
+        #[cfg(feature = "store-nex")]
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(config) = wasp_core::suite::config::Config::from_text(&text)
+        {
+            for why in [
+                wasp::secret_export_warning(&config),
+                wasp::secret_place_warning(&config),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                wasp::errln!("warning: secret: {why}");
+            }
+        }
         return match checked {
             Ok(()) => {
                 wasp::outln!("{path}: ok");
@@ -163,7 +189,7 @@ fn main() -> ExitCode {
     if let Some(first) = args.first() {
         let mut commands = vec!["check", "import"];
         if cfg!(feature = "store-nex") {
-            commands.extend(["password", "account", "restore", "db"]);
+            commands.extend(["password", "account", "restore", "db", "secret"]);
         }
         if cfg!(all(unix, feature = "store-nex")) {
             commands.extend(["install", "upgrade", "rollback", "uninstall", "pictures"]);
@@ -217,6 +243,41 @@ fn main() -> ExitCode {
             }
             Err(why) => {
                 wasp::errln!("database not upgraded: {why}");
+                ExitCode::from(REFUSED)
+            }
+        };
+    }
+
+    // `wasp secret export <file>`: the master secret into a new owner-only
+    // file, for keeping offline. `wasp secret rotate [--stop]`: a new
+    // master secret, the database re-keyed to it. The key goes to the
+    // export file only, never to the terminal or a log.
+    #[cfg(feature = "store-nex")]
+    if args.first().map(String::as_str) == Some("secret") {
+        let data = boot.foundation().paths().data().to_path_buf();
+        let config = boot.foundation().config();
+        let words: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        let (done, failed) = match words.as_slice() {
+            ["export", to] => (
+                wasp::export_secret(&config, &data, std::path::Path::new(to)),
+                "not exported",
+            ),
+            ["rotate"] => (wasp::rotate_secret(&config, &data, false), "not rotated"),
+            ["rotate", "--stop"] => (wasp::rotate_secret(&config, &data, true), "not rotated"),
+            _ => {
+                wasp::errln!(
+                    "usage: wasp secret export <new file outside the data folder>\n       wasp secret rotate [--stop]"
+                );
+                return ExitCode::from(64);
+            }
+        };
+        return match done {
+            Ok(said) => {
+                wasp::outln!("{said}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                wasp::errln!("{failed}: {why}");
                 ExitCode::from(REFUSED)
             }
         };
