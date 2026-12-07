@@ -357,7 +357,7 @@ fn bucket_messages(
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("before-message-buckets");
         if !to.join("nex").exists() {
-            backup::make(db, &to, master_secret_path(config, secret_dir)?.as_deref())
+            backup::make(db, &to)
                 .map_err(|e| format!("chat: the backup before moving messages: {e}"))?;
         }
         saved = Some(to);
@@ -1827,13 +1827,9 @@ fn wire_with(
     let backups = match (backup::BackupSettings::from_config(config)?, &shared.nex) {
         (None, _) => None,
         (Some(settings), Some(db)) => Some(
-            backup::Backups::new(
-                settings,
-                db.clone(),
-                master_secret_path(config, secret_dir)?,
-            )
-            .with_audit(secret_dir.map(|d| audit::folder(config, d)))
-            .with_blobs(blob_stores),
+            backup::Backups::new(settings, db.clone())
+                .with_audit(secret_dir.map(|d| audit::folder(config, d)))
+                .with_blobs(blob_stores),
         ),
         (Some(_), None) => {
             return Err(

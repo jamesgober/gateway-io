@@ -1571,12 +1571,17 @@ fn a_backup_made_while_the_site_runs_restores_the_whole_site() {
     // While it runs: a base, then what came since.
     let backups = data.0.join("backups");
     let secret = data.0.join("gate.key");
-    let first = wasp::backup::make(&db, &backups, Some(&secret)).expect("backup");
-    assert!(!first.incremental && first.secret, "{first:?}");
+    let first = wasp::backup::make(&db, &backups).expect("backup");
+    assert!(!first.incremental, "{first:?}");
+    // No key in a backup: the database opens only with the master secret.
+    assert!(
+        !backups.join("gate.key").exists(),
+        "no master secret in the backup"
+    );
     ann.ask(&format!(
         r#"{{"op":"send","conversation":"{id}","body":[{{"text":"after it"}}]}}"#
     ));
-    let second = wasp::backup::make(&db, &backups, Some(&secret)).expect("backup");
+    let second = wasp::backup::make(&db, &backups).expect("backup");
     assert!(second.incremental, "{second:?}");
     let _ = door.close(Duration::from_secs(2));
     drop((ann, bob, db));
@@ -1584,10 +1589,12 @@ fn a_backup_made_while_the_site_runs_restores_the_whole_site() {
     // A new folder from the backup. Never over a database.
     let restored = temp_dir("restored");
     assert!(
-        wasp::backup::restore(&backups, &data.0).is_err(),
+        wasp::backup::restore(&backups, &data.0, Some(&secret)).is_err(),
         "not over the old one"
     );
-    let done = wasp::backup::restore(&backups, &restored.0).expect("restore");
+    let without = wasp::backup::restore(&backups, &restored.0, None).expect_err("no secret");
+    assert!(without.contains("--secret"), "{without}");
+    let done = wasp::backup::restore(&backups, &restored.0, Some(&secret)).expect("restore");
     assert!(done.contains("master secret"), "{done}");
     assert_eq!(
         std::fs::read(restored.0.join("gate.key")).expect("key"),

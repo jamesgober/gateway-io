@@ -78,15 +78,27 @@ fn main() -> ExitCode {
     #[cfg(not(unix))]
     let _ = allow_root;
 
-    // `wasp restore <backup folder> <data folder>` needs no site: it runs
-    // before anything boots, and exits.
+    // `wasp restore <backup folder> <data folder> [--secret <file>]` needs
+    // no site: it runs before anything boots, and exits. The master secret
+    // comes from the file `wasp secret export` wrote.
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("restore") {
-        let (Some(from), Some(into)) = (args.get(1), args.get(2)) else {
-            wasp::errln!("usage: wasp restore <backup folder> <new data folder>");
-            return ExitCode::from(64);
+        let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        let (from, into, secret) = match rest.as_slice() {
+            [from, into] => (*from, *into, None),
+            [from, into, "--secret", file] => (*from, *into, Some(std::path::Path::new(*file))),
+            _ => {
+                wasp::errln!(
+                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>]"
+                );
+                return ExitCode::from(64);
+            }
         };
-        return match wasp::backup::restore(std::path::Path::new(from), std::path::Path::new(into)) {
+        return match wasp::backup::restore(
+            std::path::Path::new(from),
+            std::path::Path::new(into),
+            secret,
+        ) {
             Ok(done) => {
                 wasp::outln!("{done}");
                 ExitCode::SUCCESS
