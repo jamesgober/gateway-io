@@ -99,7 +99,7 @@ pub fn make(db: &NexDb, to: &Path, secret: Option<&Path>) -> Result<Made, String
             let at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            let old = to.join(format!("nex.{at}.old"));
+            let old = set_aside_name(to, at);
             std::fs::rename(&into, &old)
                 .map_err(|e| format!("backup.path: setting {} aside: {e}", into.display()))?;
             set_aside = Some(old);
@@ -122,6 +122,20 @@ pub fn make(db: &NexDb, to: &Path, secret: Option<&Path>) -> Result<Made, String
         set_aside,
         held_ms,
     })
+}
+
+/// Where the backup in `to` is put aside at `at` (seconds): `nex.<at>.old`,
+/// or the next second free, when two restarts in one second each began a
+/// new backup.
+fn set_aside_name(to: &Path, at: u64) -> PathBuf {
+    let mut at = at;
+    loop {
+        let old = to.join(format!("nex.{at}.old"));
+        if !old.exists() {
+            return old;
+        }
+        at += 1;
+    }
 }
 
 /// How many backups put aside are kept: the newest, the oldest go.
@@ -488,6 +502,17 @@ mod tests {
         assert_eq!(s.every, Duration::from_secs(3600));
         assert!(read("[backup]\npath = \"x\"\nevery = \"10s\"\n").is_err());
         assert!(read("[backup]\npath = \"x\"\nevery = \"30d\"\n").is_err());
+    }
+
+    #[test]
+    fn a_second_set_aside_in_the_same_second_takes_the_next_name() {
+        let dir = std::env::temp_dir().join(format!("wasp-backup-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("nex.500.old")).expect("dir");
+        std::fs::create_dir_all(dir.join("nex.501.old")).expect("dir");
+        assert_eq!(set_aside_name(&dir, 500), dir.join("nex.502.old"));
+        assert_eq!(set_aside_name(&dir, 600), dir.join("nex.600.old"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
