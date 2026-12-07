@@ -44,6 +44,7 @@ pub mod pins;
 pub mod polls;
 pub mod presence;
 pub mod push;
+pub mod push_send;
 mod reactions;
 pub mod reports;
 pub mod room;
@@ -5371,6 +5372,9 @@ mod tests {
         impl push::PushKey for Key {
             fn public_key(&self) -> String {
                 "BKey".to_owned()
+            }
+            fn sign(&self, _: &[u8]) -> Option<[u8; 64]> {
+                Some([7; 64])
             }
         }
         let chat = chat(room_settings());

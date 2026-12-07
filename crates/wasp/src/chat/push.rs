@@ -50,13 +50,22 @@ pub trait PushKey: Send + Sync + 'static {
     /// The public key, as `subscribe` takes it: the uncompressed P-256
     /// point, base64url without padding.
     fn public_key(&self) -> String;
+    /// `data` signed with ECDSA P-256 and SHA-256, as `r || s` (ES256);
+    /// `None` when it can't be signed.
+    fn sign(&self, data: &[u8]) -> Option<[u8; 64]>;
 }
 
 /// Whether `endpoint` is one the site sends to: https on port 443, a host
 /// in `hosts`, nothing but a host before the path, and printable ASCII.
 #[must_use]
 pub fn endpoint_ok(endpoint: &str, hosts: &[&str]) -> bool {
-    if endpoint.len() > ENDPOINT_MAX || !endpoint.bytes().all(|b| b.is_ascii_graphic()) {
+    // Printable, and nothing that could end a quoted value where it is
+    // handed on (`"`, `\`), or that a URL never holds unescaped.
+    if endpoint.len() > ENDPOINT_MAX
+        || !endpoint
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b"\"\\<>`{}|^".contains(&b))
+    {
         return false;
     }
     let Some(rest) = endpoint.strip_prefix("https://") else {
@@ -257,6 +266,8 @@ mod tests {
             "https://fcm.googleapis.com/",
             "https://127.0.0.1/x",
             "https://fcm.googleapis.com/a b",
+            "https://fcm.googleapis.com/a\"b",
+            "https://fcm.googleapis.com/a\\b",
             "fcm.googleapis.com/x",
         ] {
             assert!(!endpoint_ok(bad, PUSH_HOSTS), "{bad}");

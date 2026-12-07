@@ -381,6 +381,9 @@ mod tests {
             fn public_key(&self) -> String {
                 String::new()
             }
+            fn sign(&self, _: &[u8]) -> Option<[u8; 64]> {
+                Some([7; 64])
+            }
         }
         // No mailer: pushes alone keep what was missed.
         let chat = Chat::new(
