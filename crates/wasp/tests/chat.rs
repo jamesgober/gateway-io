@@ -1826,14 +1826,22 @@ fn a_batch_of_files_past_the_send_budget_is_refused_by_the_server() {
     // The batch: in until the budget runs out, then a 429 that says how
     // long to wait, in the body and in `Retry-After`.
     let mut sent = 0;
+    let started = Instant::now();
     let refused = loop {
         let r = send_file(addr, &ann_s, &csrf, &id, b"one of many\n");
         if r.status != 201 {
             break r;
         }
         sent += 1;
-        // Three in the budget, and at most one more refilled meanwhile.
-        assert!(sent <= 4, "more files than the budget allows");
+        // Three in the budget, plus one a second refilled meanwhile (a slow
+        // runner can take over a second per upload).
+        let refilled = started.elapsed().as_secs() + 1;
+        assert!(
+            sent <= 3 + refilled,
+            "more files than the budget allows: {sent} in {:?}",
+            started.elapsed()
+        );
+        assert!(sent < 30, "the budget never ran out");
     };
     assert!(sent >= 1, "none went before the budget ran out");
     assert_eq!(refused.status, 429, "{}", refused.body);
