@@ -261,6 +261,15 @@ pub fn secret_export_warning(config: &Config) -> Option<String> {
     secret::export_warning(&path)
 }
 
+/// For `wasp check`: the backup put aside before content was sealed still
+/// holds that content unsealed, for as long as it is kept.
+#[cfg(feature = "store-nex")]
+#[must_use]
+pub fn before_sealing_warning(config: &Config) -> Option<String> {
+    let settings = backup::BackupSettings::from_config(config).ok().flatten()?;
+    backup::before_sealing_warning(&settings.path)
+}
+
 /// Where the master secret lives: `auth.secret`, else its default place
 /// (see [`default_secret_path`]).
 #[cfg(feature = "store-nex")]

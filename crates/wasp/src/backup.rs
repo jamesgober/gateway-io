@@ -159,6 +159,19 @@ pub fn set_aside_before_sealing(to: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(aside))
 }
 
+/// Why the backup put aside before sealing should go, while it is kept in
+/// `to`: it still holds content unsealed.
+#[must_use]
+pub fn before_sealing_warning(to: &Path) -> Option<String> {
+    let aside = to.join(BEFORE_SEALING);
+    aside.exists().then(|| {
+        format!(
+            "{} holds content from before it was sealed, unsealed: destroy it once you no longer need to roll back",
+            aside.display()
+        )
+    })
+}
+
 /// The backups put aside in `to` that still hold a key file of their own.
 fn keyed_set_aside(to: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(to) else {
@@ -459,6 +472,13 @@ impl Backups {
                     incremental = made.incremental,
                     ms = made.held_ms
                 );
+                if let Some(why) = before_sealing_warning(to) {
+                    log::warn!(
+                        log,
+                        "backup put aside before sealing",
+                        reason = why.as_str()
+                    );
+                }
                 for old in &made.keyed_set_aside {
                     let old = old.display().to_string();
                     log::warn!(
@@ -596,12 +616,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         assert_eq!(set_aside_before_sealing(&dir).expect("none"), None);
+        assert_eq!(before_sealing_warning(&dir), None);
         std::fs::create_dir_all(dir.join("nex")).expect("dir");
         std::fs::write(dir.join("nex/BACKUP"), "first").expect("write");
         let aside = set_aside_before_sealing(&dir)
             .expect("aside")
             .expect("moved");
         assert_eq!(aside, dir.join(BEFORE_SEALING));
+        assert!(
+            before_sealing_warning(&dir).is_some_and(|w| w.contains("unsealed")),
+            "warned while it is kept"
+        );
         assert!(!dir.join("nex").exists());
         assert_eq!(
             std::fs::read_to_string(aside.join("nex/BACKUP")).expect("read"),
