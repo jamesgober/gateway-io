@@ -31,6 +31,8 @@ pub mod json;
 pub mod mail_health;
 #[cfg(feature = "store-nex")]
 pub mod nex;
+#[cfg(feature = "outbound")]
+pub mod outbound;
 #[cfg(feature = "store-nex")]
 mod site_chat_mail;
 #[cfg(feature = "store-nex")]

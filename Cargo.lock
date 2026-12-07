@@ -1253,6 +1253,7 @@ dependencies = [
  "net-io",
  "ring",
  "rustls",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1375,11 +1376,13 @@ dependencies = [
  "crypt-io",
  "gatekeeper-io",
  "gateway-io",
+ "http-net",
  "key-vault",
  "luminess",
  "net-io",
  "nex-db",
  "serve-net",
+ "tls-net",
  "wasp-core",
  "web-net",
  "ws-net",
@@ -1405,6 +1408,15 @@ dependencies = [
  "form-net",
  "parse-net 0.9.3",
  "serve-net",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

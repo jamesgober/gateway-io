@@ -28,6 +28,10 @@ serve-net = { workspace = true }
 ws-net = { workspace = true }
 # The render engine: themes compiled at boot, values through the View trait.
 luminess = { workspace = true }
+# Outbound HTTPS (`outbound`): tls-net's client with Mozilla's roots, and
+# http-net for the request and the answer.
+tls-net = { workspace = true, optional = true, features = ["webpki-roots"] }
+http-net = { workspace = true, optional = true }
 # The first durable content store (embedded, first-party).
 bison-db = { workspace = true }
 
@@ -64,6 +68,10 @@ mfa = ["store-nex", "nex-db/totp"]
 # Rust backend, so the static musl build has them too. Never `sign-ed25519`
 # here: that one brings AWS-LC (C) back.
 apps = ["store-nex", "crypt-io/sign-ed25519-pure", "crypt-io/hash-sha2"]
+# Outbound HTTPS (G-156): pushes to browsers' push services. tls-net's
+# client on ring, which compiles C with the system's C compiler (no musl
+# toolchain needed); the cPanel bundle has it.
+outbound = ["dep:tls-net", "dep:http-net"]
 # An echo WebSocket route (`site.ws_echo`), for tests and trials: off by
 # default, so no build ships a WebSocket route it was not asked for.
 ws-echo = ["store-nex"]
