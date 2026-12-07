@@ -526,8 +526,34 @@ fn nex_db(
         None if shared.temporary => nex::NexDb::open_temporary().map_err(|e| e.to_string())?,
         None => open_site_db(config, secret_dir, &data_dir.join("nex"), wait)?,
     };
+    // Content from before it was encrypted at rest, when `wasp db upgrade`
+    // has not sealed it already. A failure is no reason to stop: the
+    // checkpoints carry on with it.
+    match seal_stored_content(&db) {
+        Ok(Some(said)) => crate::events::warn(format!("content: {said}")),
+        Ok(None) => {}
+        Err(e) => crate::events::warn(format!("content: {e}; the checkpoints carry on with it")),
+    }
     shared.nex = Some(db.clone());
     Ok(db)
+}
+
+/// Seals the content a database still holds in plaintext (written before
+/// content was encrypted at rest), to the end: what it did, or `None` when
+/// there was nothing to seal.
+#[cfg(feature = "store-nex")]
+fn seal_stored_content(db: &nex::NexDb) -> Result<Option<String>, String> {
+    let started = std::time::Instant::now();
+    let sealed = db
+        .seal_content()
+        .map_err(|e| format!("sealing the content stored in plaintext: {e}"))?;
+    // A new database records once that it holds no plaintext: nothing to say.
+    Ok(sealed.filter(|n| *n > 0).map(|n| {
+        format!(
+            "sealed the content stored in plaintext ({n} values) in {:.1} s",
+            started.elapsed().as_secs_f64()
+        )
+    }))
 }
 
 /// The content store `[content]` names, opened.
@@ -688,14 +714,17 @@ pub fn upgrade_database(
     let started = std::time::Instant::now();
     let db = open_site_db(config, Some(data_dir), &dir, wait)?;
     let opened = started.elapsed();
+    let sealed = seal_stored_content(&db)?;
+    let closing = std::time::Instant::now();
     db.close(std::time::Duration::from_secs(5))
         .map_err(|n| format!("{n} handles to the database were still held"))?;
     drop(marker);
     said.push(format!(
         "opened the database in {:.1} s and closed it in {:.1} s",
         opened.as_secs_f64(),
-        (started.elapsed() - opened).as_secs_f64()
+        closing.elapsed().as_secs_f64()
     ));
+    said.extend(sealed);
     Ok(said.join("; "))
 }
 

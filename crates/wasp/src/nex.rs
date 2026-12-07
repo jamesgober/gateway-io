@@ -729,6 +729,27 @@ impl NexDb {
         self.db.rekey(nex_db::Keys::secret(&mut copy)).map_err(nex)
     }
 
+    /// Seals, to the end now, the content stored in plaintext before
+    /// content was encrypted at rest: the number of values sealed, or
+    /// `None` when there was none left. Checkpoints do the same a few
+    /// thousand values at a time; this finishes it and checkpoints.
+    pub fn seal_content(&self) -> Result<Option<u64>, StoreError> {
+        if !self.content_sealing() {
+            return Ok(None);
+        }
+        self.db.encrypt_content().map_err(nex)?;
+        Ok(Some(
+            self.db.key_status().map_or(0, |s| s.content_resealed()),
+        ))
+    }
+
+    /// Whether content stored in plaintext (from before content was
+    /// encrypted at rest) is still being sealed.
+    #[must_use]
+    pub fn content_sealing(&self) -> bool {
+        self.db.key_status().is_some_and(|s| s.content_sealing())
+    }
+
     /// Closes the database once this is its last handle, waiting at most
     /// `wait` for the others to be let go: the close writes a checkpoint, so
     /// the next start replays nothing and every realm's records are on
