@@ -31,6 +31,8 @@ pub mod json;
 pub mod mail_health;
 #[cfg(feature = "store-nex")]
 pub mod nex;
+#[cfg(feature = "outbound")]
+pub mod outbound;
 #[cfg(feature = "store-nex")]
 mod site_chat_mail;
 #[cfg(feature = "store-nex")]
@@ -79,6 +81,8 @@ pub mod site_media;
 pub mod site_nex;
 #[cfg(feature = "store-nex")]
 mod site_profile;
+#[cfg(feature = "store-nex")]
+mod site_push;
 #[cfg_attr(
     not(any(feature = "gatekeeper", feature = "store-nex")),
     allow(dead_code)
@@ -207,6 +211,7 @@ fn site_keys(
     };
     Ok(site_nex::SiteKeys {
         csrf: secret::derive(&master, "wasp csrf v1")?,
+        push: secret::derive(&master, "wasp push v1")?,
         cookies: site_account::CookieKeys::new(
             secret::derive(&master, "wasp sign-in step v1")?,
             secret::derive(&master, "wasp device v1")?,
@@ -937,6 +942,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "max_length",
             "max_messages",
             "path",
+            "push",
             "rate",
             "role",
             "rooms",

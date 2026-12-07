@@ -20,6 +20,7 @@
 //! | `{"op":"seen","accounts":[..]}` | `{"op":"seen","items":[{"account":..,"online":true}, {"account":..,"at":ms}]}` |
 //! | `{"op":"pin",..}`, `{"op":"pins",..}` | see [`pins`] |
 //! | `{"op":"save",..}`, `{"op":"saves"}`, `{"op":"locate",..}` | see [`saved`] |
+//! | `{"op":"push_key"}`, `{"op":"push_on",..}`, `{"op":"push_off",..}`, `{"op":"push_list"}` | see [`push`] |
 //!
 //! The first page of conversations also says who the caller blocked
 //! (`blocked`) and muted (`hushed`), and whether the caller is one of the site's admins
@@ -42,6 +43,8 @@ pub mod missed;
 pub mod pins;
 pub mod polls;
 pub mod presence;
+pub mod push;
+pub mod push_send;
 mod reactions;
 pub mod reports;
 pub mod room;
@@ -486,6 +489,9 @@ pub struct ChatSettings {
     /// about it, in minutes (`chat.mail_after_minutes`, 15; 0 for never, at
     /// most 1,440: a day). Needs `[mail]`.
     pub mail_after_minutes: u64,
+    /// Whether browsers are notified in a closed tab (`chat.push`, on):
+    /// needs a build with `push` and a site on https (G-156).
+    pub push: bool,
     /// How often the counts of polls and reactions that changed go out, in
     /// milliseconds (500). Not read from `wasp.conf`.
     pub poll_push_ms: u64,
@@ -547,6 +553,7 @@ impl Default for ChatSettings {
             delete_minutes: 0,
             files: files::FileSettings::default(),
             mail_after_minutes: 15,
+            push: true,
             poll_push_ms: 500,
             member: Limits {
                 page: 50,
@@ -584,6 +591,7 @@ pub const KEYS: &[&str] = &[
     "max_length",
     "max_messages",
     "path",
+    "push",
     "rate",
     "role",
     "rooms",
@@ -640,6 +648,7 @@ impl ChatSettings {
         let edit_minutes = ranged("chat.edit_minutes", d.edit_minutes, 0, 10_080)?;
         let delete_minutes = ranged("chat.delete_minutes", d.delete_minutes, 0, 525_600)?;
         let mail_after_minutes = ranged("chat.mail_after_minutes", d.mail_after_minutes, 0, 1440)?;
+        let push: bool = config.get_or("chat.push", d.push).map_err(e)?;
         if let Some(k) = config
             .keys("chat.group")
             .into_iter()
@@ -716,6 +725,7 @@ impl ChatSettings {
             delete_minutes,
             files: files::FileSettings::from_config(config)?,
             mail_after_minutes,
+            push,
             poll_push_ms: d.poll_push_ms,
             member: limits("member", d.member)?,
             editor: limits("editor", d.editor)?,
@@ -928,6 +938,11 @@ pub struct Chat {
     blob_locks: Box<[Mutex<()>]>,
     /// Where files' bytes go (G-113); without one they stay in the store.
     blobs: std::sync::OnceLock<Arc<dyn crate::blob::BlobStore>>,
+    /// The site's push identity, when it sends notifications to closed
+    /// tabs (G-156).
+    push_key: std::sync::OnceLock<Arc<dyn push::PushKey>>,
+    /// Who to push to, for the push thread (G-156).
+    push_queue: std::sync::OnceLock<std::sync::mpsc::SyncSender<(u128, push_send::Urgency)>>,
     /// When unreferenced blobs were last swept (ms since 1970).
     last_sweep: AtomicU64,
     /// Group records read or written in this process.
@@ -1091,6 +1106,8 @@ impl Chat {
             account_locks: (0..64).map(|_| Mutex::new(())).collect(),
             blob_locks: (0..64).map(|_| Mutex::new(())).collect(),
             blobs: std::sync::OnceLock::new(),
+            push_key: std::sync::OnceLock::new(),
+            push_queue: std::sync::OnceLock::new(),
             last_sweep: AtomicU64::new(0),
             groups: Mutex::new(HashMap::new()),
             budgets: Mutex::new(HashMap::new()),
@@ -1570,6 +1587,10 @@ impl ChatConn {
             Some("save") => self.save(&v),
             Some("saves") => self.saves(),
             Some("locate") => self.locate(&v),
+            Some("push_key") => self.push_key(),
+            Some("push_on") => self.push_on(&v),
+            Some("push_off") => self.push_off(&v),
+            Some("push_list") => self.push_list(),
             Some("read") => self.read(&v),
             Some("mute") => self.mute(&v),
             Some("block") => self.block(&v),
@@ -5353,6 +5374,73 @@ mod tests {
             assert_eq!(op(&make(&ann, "")), "room_link");
         }
         assert_eq!(code(&make(&ann, "")), "chat.full");
+    }
+
+    #[test]
+    fn push_subscriptions_are_kept_per_account_on_known_services_only() {
+        struct Key;
+        impl push::PushKey for Key {
+            fn public_key(&self) -> String {
+                "BKey".to_owned()
+            }
+            fn sign(&self, _: &[u8]) -> Option<[u8; 64]> {
+                Some([7; 64])
+            }
+        }
+        let chat = chat(room_settings());
+        let ann = member(&chat, 1);
+        let bob = member(&chat, 2);
+        let on =
+            |c: &ChatConn, e: &str| c.handle(&format!(r#"{{"op":"push_on","endpoint":"{e}"}}"#));
+        let fcm = "https://fcm.googleapis.com/fcm/send/ann-1";
+        // Off until the site has a key.
+        assert!(ann.handle(r#"{"op":"push_key"}"#).contains("chat.no_push"));
+        assert!(on(&ann, fcm).contains("chat.no_push"));
+        chat.use_push(Arc::new(Key));
+        assert!(
+            ann.handle(r#"{"op":"push_key"}"#)
+                .contains(r#""key":"BKey""#)
+        );
+        for bad in [
+            "https://evil.test/x",
+            "http://fcm.googleapis.com/x",
+            "https://fcm.googleapis.com:444/x",
+        ] {
+            assert!(on(&ann, bad).contains("chat.bad_endpoint"), "{bad}");
+        }
+        assert_eq!(op(&on(&ann, fcm)), "push_on");
+        assert_eq!(op(&on(&ann, fcm)), "push_on", "twice is once");
+        assert_eq!(chat.push_subs(1).expect("subs").len(), 1);
+        assert!(
+            chat.push_subs(2).expect("subs").is_empty(),
+            "bob's are his own"
+        );
+        assert!(!bob.handle(r#"{"op":"push_list"}"#).contains("ann-1"));
+        // Past the most, the oldest goes.
+        for n in 2..=(push::PUSH_MAX + 1) {
+            assert_eq!(
+                op(&on(
+                    &ann,
+                    &format!("https://fcm.googleapis.com/fcm/send/ann-{n}")
+                )),
+                "push_on"
+            );
+        }
+        let subs = chat.push_subs(1).expect("subs");
+        assert_eq!(subs.len(), push::PUSH_MAX);
+        assert!(!subs.iter().any(|p| p.endpoint == fcm), "the oldest went");
+        let listed = ann.handle(r#"{"op":"push_list"}"#);
+        assert!(
+            listed.contains("ann-11") && !listed.contains("ann-1\""),
+            "{listed}"
+        );
+        let off = ann
+            .handle(r#"{"op":"push_off","endpoint":"https://fcm.googleapis.com/fcm/send/ann-11"}"#);
+        assert_eq!(op(&off), "push_off", "{off}");
+        assert_eq!(chat.push_subs(1).expect("subs").len(), push::PUSH_MAX - 1);
+        chat.push_gone(1, "https://fcm.googleapis.com/fcm/send/ann-2")
+            .expect("gone");
+        assert_eq!(chat.push_subs(1).expect("subs").len(), push::PUSH_MAX - 2);
     }
 
     #[test]

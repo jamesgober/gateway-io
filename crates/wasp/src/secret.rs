@@ -10,7 +10,9 @@
 //!
 //! Rotating it on purpose: stop the site, move the file away, start again.
 //! Every open form (and, with the gatekeeper, every session) is then
-//! refused once.
+//! refused once. The chat's notification key comes from it too, so every
+//! browser's notification subscription is dropped at its next push, and
+//! each subscribes again the next time it opens the chat.
 
 use std::io::Write;
 use std::path::Path;

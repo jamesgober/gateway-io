@@ -71,4 +71,4 @@ How it reads the accounts:
 deploy/cpanel-plugin.sh target/x86_64-unknown-linux-musl/release/wasp <version> dist
 ```
 
-Use the static musl build (`--no-default-features --features store-nex,mfa,apps`), which runs on any cPanel server.
+Use the static musl build (`--no-default-features --features store-nex,mfa,apps,push`, with `musl-tools` installed for the build), which runs on any cPanel server.

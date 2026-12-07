@@ -28,6 +28,10 @@ serve-net = { workspace = true }
 ws-net = { workspace = true }
 # The render engine: themes compiled at boot, values through the View trait.
 luminess = { workspace = true }
+# Outbound HTTPS (`outbound`): tls-net's client with Mozilla's roots, and
+# http-net for the request and the answer.
+tls-net = { workspace = true, optional = true, features = ["webpki-roots"] }
+http-net = { workspace = true, optional = true }
 # The first durable content store (embedded, first-party).
 bison-db = { workspace = true }
 
@@ -37,9 +41,8 @@ net-io = { workspace = true, optional = true }
 
 [features]
 default = ["gatekeeper", "tls"]
-# The gatekeeper (accounts and sessions in memory) as the site's gates. It
-# brings the only C dependency: a build without it links a static musl
-# binary without a C toolchain.
+# The gatekeeper (accounts and sessions in memory) as the site's gates. Its
+# crypto (AWS-LC) is C and needs musl's C compiler for a static build.
 gatekeeper = [
     "gateway-io/gatekeeper", "dep:gatekeeper-io", "dep:key-vault",
     "crypt-io/std", "crypt-io/zeroize", "crypt-io/aead-chacha20", "crypt-io/aead-aes-gcm",
@@ -64,6 +67,14 @@ mfa = ["store-nex", "nex-db/totp"]
 # Rust backend, so the static musl build has them too. Never `sign-ed25519`
 # here: that one brings AWS-LC (C) back.
 apps = ["store-nex", "crypt-io/sign-ed25519-pure", "crypt-io/hash-sha2"]
+# Outbound HTTPS (G-156): pushes to browsers' push services. tls-net's
+# client on ring, whose C needs musl's C compiler (`musl-tools`) for the
+# static build; the cPanel bundle has it.
+outbound = ["dep:tls-net", "dep:http-net"]
+# Notifications in a closed chat tab (Web Push, G-156): outbound HTTPS to the
+# browsers' push services, signed with a P-256 key from crypt-io's pure Rust
+# backend.
+push = ["store-nex", "outbound", "crypt-io/sign-p256-pure"]
 # An echo WebSocket route (`site.ws_echo`), for tests and trials: off by
 # default, so no build ships a WebSocket route it was not asked for.
 ws-echo = ["store-nex"]

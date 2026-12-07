@@ -38,7 +38,9 @@ Two-step sign-in (TOTP) for nex-db accounts is the `mfa` feature. It is pure Rus
 cargo build --release -p wasp --no-default-features --features store-nex,mfa
 ```
 
-HTTPS served by wasp itself is the `tls` feature, in the default build. It uses `ring`, which needs a C compiler, so the static musl build above leaves it out: on cPanel, Apache serves HTTPS in front of wasp.
+HTTPS served by wasp itself is the `tls` feature, in the default build. The static musl build leaves it out: on cPanel, Apache serves HTTPS in front of wasp.
+
+Notifications in a closed chat tab are the `push` feature: wasp makes HTTPS requests of its own to the browsers' push services (the `outbound` feature, which `push` brings) and signs them with a P-256 key derived from the master secret, so the key is kept and backed up with `gate.key`. Turn them off with `chat.push = false`. Outbound HTTPS uses `ring`, which has C in it, so a static musl build with it needs musl's C compiler (`musl-tools`, and `CC_x86_64_unknown_linux_musl=musl-gcc`); the binary stays fully static. See `deploy/README.md`.
 
 A build for glibc (the usual Linux target) should run with `MALLOC_ARENA_MAX=2`. Without it glibc keeps a memory pool for each thread that allocated and gives little back, so a busy site's memory grows over the day. The systemd service file and the cPanel `app.js` set it, and wasp warns at start and in `wasp check` when it is missing. The musl build doesn't need it.
 
@@ -290,7 +292,7 @@ deploy/app-bundle.sh ./wasp wchat maker.key dist
 
 A site runs the app it installed, not the theme in this repository, so a change to an app's folder or its theme reaches a site only as a new version. CI holds a pull request to that: `dev/ci/app-versions.sh` fails one that changes what an app carries without raising its `version`.
 
-Keep the key file to yourself: whoever holds it can make bundles every site that trusts it will install. App bundles are a cargo feature, `apps`. Their signatures are pure Rust, so the static musl build has them: `--no-default-features --features store-nex,mfa,apps`.
+Keep the key file to yourself: whoever holds it can make bundles every site that trusts it will install. App bundles are a cargo feature, `apps`. Their signatures are pure Rust, so the static musl build has them: `--no-default-features --features store-nex,mfa,apps,push`.
 
 ## Edit content
 
@@ -909,7 +911,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `nex.path` | `<data folder>/nex` | the nex-db database, shared by `auth.store = "nex"` and `content.store = "nex"`; one process at a time |
 | `nex.lock_wait` | `15s` | how long a boot waits for another process (a restart overlapping the old one's stop) to let go of the database; it warns when it starts waiting and names the process when it can. `0s` refuses at once |
 | `auth.admin` | none | an account made at boot (given the `member`, `editor` and `admin` roles with nex-db, at every start); its password from `WASP_ADMIN_PASSWORD`, needed with nex-db only until the account exists |
-| `auth.secret` | `gate.key` beside `nex.path` with nex-db, else `<data folder>/gate.key` | the site's 32-byte master secret, made on the first run (owner-only on Unix), kept with the site's database so it follows the site and its backups: the gatekeeper's keys and, with nex-db, the forms' CSRF key come from it, so a form opened before a restart still posts after it. Move the file away (while stopped) to change it; open forms are then refused once |
+| `auth.secret` | `gate.key` beside `nex.path` with nex-db, else `<data folder>/gate.key` | the site's 32-byte master secret, made on the first run (owner-only on Unix), kept with the site's database so it follows the site and its backups: the gatekeeper's keys and, with nex-db, the forms' CSRF key and the chat's notification key come from it, so a form opened before a restart still posts after it. Move the file away (while stopped) to change it; open forms are then refused once, and browsers that turned on chat notifications stop getting them until they next open the chat, which subscribes them again |
 | `auth.origin` | `https://<first site.hosts entry>` | the site's origin, for the CSRF origin check (none on a development site: the token decides) |
 | `api.enabled` | false | the JSON API, with nex-db accounts (none with the gatekeeper) |
 | `api.prefix` | `/api/v1` | where the API lives, under `site.base`; never a path the site uses (`/admin`, `/account`, `/posts`, ...) |

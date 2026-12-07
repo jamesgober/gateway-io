@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::{NexDb, StoreError, nex};
 use crate::blob::BlobId;
+use crate::chat::push::PushSub;
 use crate::chat::store::{ChatFile, ChatStore, Conversation, Report, Status, Thread, Usage};
 use crate::chat::{ConvId, Group, Message, Room};
 
@@ -52,6 +53,10 @@ const HUSH_KIND: &str = "chat_hush";
 const SAVE_KIND: &str = "chat_save";
 /// What an account says about itself for now (`/a/<account>/status`).
 const STATUS_KIND: &str = "chat_status";
+/// An account's Web Push subscriptions, at `/a/<account>/push`: one line
+/// each, when it was made, the site's public key it was made under, and
+/// its endpoint. A line with no key (two fields) reads as made under none.
+const PUSH_KIND: &str = "chat_push";
 const USAGE_KIND: &str = "chat_usage";
 const GROUP_KIND: &str = "chat_group";
 const INVITE_KIND: &str = "chat_invite";
@@ -926,6 +931,45 @@ impl ChatStore for NexChat {
         Ok(out)
     }
 
+    fn push_subs(&self, account: u128) -> Result<Vec<PushSub>, StoreError> {
+        let Some((_, e)) = self.entry(&format!("/a/{}/push", hex(account)))? else {
+            return Ok(Vec::new());
+        };
+        Ok(Self::text(&e, "subs")
+            .split(NEWLINE)
+            .filter_map(|line| {
+                let mut parts = line.split(' ');
+                let made = parts.next()?.parse().ok()?;
+                let (key, endpoint) = match (parts.next()?, parts.next()) {
+                    (key, Some(endpoint)) => (key, endpoint),
+                    (endpoint, None) => ("", endpoint),
+                };
+                Some(PushSub {
+                    endpoint: endpoint.to_owned(),
+                    key: key.to_owned(),
+                    made_ms: made,
+                })
+            })
+            .collect())
+    }
+
+    fn set_push_subs(&self, account: u128, subs: &[PushSub]) -> Result<(), StoreError> {
+        let path = format!("/a/{}/push", hex(account));
+        if subs.is_empty() {
+            return self.remove(&path);
+        }
+        let lines: Vec<String> = subs
+            .iter()
+            .map(|p| format!("{} {} {}", p.made_ms, p.key, p.endpoint))
+            .collect();
+        self.upsert(
+            PUSH_KIND,
+            &path,
+            Some(account),
+            &[("subs", lines.join(NEWLINE))],
+        )
+    }
+
     fn status(&self, account: u128) -> Result<Option<Status>, StoreError> {
         Ok(self
             .entry(&format!("/a/{}/status", hex(account)))?
@@ -1683,6 +1727,32 @@ mod tests {
         assert!(chat.edits(&id, 4).expect("gone").is_empty());
         chat.delete_messages(&id, 1, 3).expect("delete");
         assert!(chat.edits(&id, 3).expect("gone").is_empty());
+    }
+
+    #[test]
+    fn push_subscriptions_round_trip_and_clear() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        assert!(chat.push_subs(1).expect("none").is_empty());
+        let subs = vec![
+            PushSub {
+                endpoint: "https://fcm.googleapis.com/fcm/send/a".to_owned(),
+                key: "BKeyOne".to_owned(),
+                made_ms: 5,
+            },
+            PushSub {
+                endpoint: "https://web.push.apple.com/b".to_owned(),
+                key: "BKeyTwo".to_owned(),
+                made_ms: 9,
+            },
+        ];
+        chat.set_push_subs(1, &subs).expect("set");
+        assert_eq!(chat.push_subs(1).expect("read"), subs);
+        assert!(chat.push_subs(2).expect("other").is_empty());
+        chat.set_push_subs(1, &subs[1..]).expect("set");
+        assert_eq!(chat.push_subs(1).expect("read"), subs[1..].to_vec());
+        chat.set_push_subs(1, &[]).expect("clear");
+        assert!(chat.push_subs(1).expect("cleared").is_empty());
     }
 
     #[test]

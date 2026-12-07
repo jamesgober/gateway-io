@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use crate::content::StoreError;
 
+use super::push::PushSub;
 use super::{ConvId, Group, Message, Room, Span};
 use crate::blob::BlobId;
 
@@ -159,6 +160,12 @@ pub trait ChatStore: Send + Sync + 'static {
     /// What `account` saved: each conversation, message number, and when
     /// it was saved, in no set order (at most 1,000).
     fn saved_of(&self, account: u128) -> Result<Vec<(ConvId, u64, u64)>, StoreError>;
+    /// The browsers `account` asked to be notified in while away (Web
+    /// Push), the oldest first.
+    fn push_subs(&self, account: u128) -> Result<Vec<PushSub>, StoreError>;
+    /// Keeps `subs` as `account`'s list, in place of the one kept; empty
+    /// forgets it.
+    fn set_push_subs(&self, account: u128, subs: &[PushSub]) -> Result<(), StoreError>;
     /// `account`'s status as it was kept, ended or not.
     fn status(&self, account: u128) -> Result<Option<Status>, StoreError>;
     /// Keeps `account`'s status, or clears it with `None`.
@@ -362,6 +369,7 @@ struct Inner {
     blob_refs: HashMap<BlobId, u64>,
     unreferenced: HashMap<BlobId, u64>,
     edits: HashMap<(ConvId, u64), Vec<Version>>,
+    push: HashMap<u128, Vec<PushSub>>,
 }
 
 /// The most earlier versions kept of one edited message.
@@ -582,6 +590,21 @@ impl ChatStore for MemoryChat {
                 .take(1000)
                 .collect()
         }))
+    }
+
+    fn push_subs(&self, account: u128) -> Result<Vec<PushSub>, StoreError> {
+        Ok(self.with(|i| i.push.get(&account).cloned().unwrap_or_default()))
+    }
+
+    fn set_push_subs(&self, account: u128, subs: &[PushSub]) -> Result<(), StoreError> {
+        self.with(|i| {
+            if subs.is_empty() {
+                i.push.remove(&account);
+            } else {
+                i.push.insert(account, subs.to_vec());
+            }
+        });
+        Ok(())
     }
 
     fn status(&self, account: u128) -> Result<Option<Status>, StoreError> {

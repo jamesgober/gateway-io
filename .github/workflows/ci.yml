@@ -86,15 +86,22 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
-      - name: Build (nex-db with two-step sign-in and app bundles, no C toolchain)
-        run: GIT_COMMIT="$(git rev-parse --short=7 HEAD)" cargo build --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa,apps
+      - name: musl's C compiler (ring, under the outbound HTTPS client)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q musl-tools
+          musl-gcc --version | head -1
+      - name: Build (nex-db with two-step sign-in, app bundles and chat notifications)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: GIT_COMMIT="$(git rev-parse --short=7 HEAD)" cargo build --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa,apps,push
       - name: The binary names its commit
         run: |
           target/x86_64-unknown-linux-musl/release/wasp --version
           target/x86_64-unknown-linux-musl/release/wasp --version | grep -q "($(git rev-parse --short=7 HEAD))"
-      - name: No C crypto in it
+      - name: No AWS-LC in it
         run: |
-          out=$(cargo tree --locked --target x86_64-unknown-linux-musl -e normal,build -p wasp --no-default-features --features store-nex,mfa,apps -i aws-lc-sys 2>&1 || true)
+          out=$(cargo tree --locked --target x86_64-unknown-linux-musl -e normal,build -p wasp --no-default-features --features store-nex,mfa,apps,push -i aws-lc-sys 2>&1 || true)
           echo "$out"
           if echo "$out" | grep -q "^aws-lc-sys"; then exit 1; fi
       - name: Statically linked
@@ -102,6 +109,15 @@ jobs:
           BIN=target/x86_64-unknown-linux-musl/release/wasp
           file "$BIN"
           file "$BIN" | grep -E "static(ally|-pie) linked"
+          out=$(ldd "$BIN" 2>&1 || true)
+          echo "$out"
+          if echo "$out" | grep -q "=>"; then echo "dynamic libraries: not static"; exit 1; fi
+          echo "$out" | grep -Eq "not a dynamic executable|statically linked"
+      - name: Outbound TLS from the musl build (a handshake with a local server)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo test --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa,apps,push --lib -- outbound:: site_push::
       - name: Bundle (binary, theme, start shim, deploy notes, example configuration)
         run: deploy/bundle.sh target/x86_64-unknown-linux-musl/release/wasp "$(git rev-parse --short=7 HEAD)" dist
       - name: The bundle's checksum and contents
