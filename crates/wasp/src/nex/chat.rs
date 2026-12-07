@@ -54,7 +54,8 @@ const SAVE_KIND: &str = "chat_save";
 /// What an account says about itself for now (`/a/<account>/status`).
 const STATUS_KIND: &str = "chat_status";
 /// An account's Web Push subscriptions, at `/a/<account>/push`: one line
-/// each, when it was made and its endpoint.
+/// each, when it was made, the site's public key it was made under, and
+/// its endpoint. A line with no key (two fields) reads as made under none.
 const PUSH_KIND: &str = "chat_push";
 const USAGE_KIND: &str = "chat_usage";
 const GROUP_KIND: &str = "chat_group";
@@ -937,10 +938,16 @@ impl ChatStore for NexChat {
         Ok(Self::text(&e, "subs")
             .split(NEWLINE)
             .filter_map(|line| {
-                let (made, endpoint) = line.split_once(' ')?;
+                let mut parts = line.split(' ');
+                let made = parts.next()?.parse().ok()?;
+                let (key, endpoint) = match (parts.next()?, parts.next()) {
+                    (key, Some(endpoint)) => (key, endpoint),
+                    (endpoint, None) => ("", endpoint),
+                };
                 Some(PushSub {
                     endpoint: endpoint.to_owned(),
-                    made_ms: made.parse().ok()?,
+                    key: key.to_owned(),
+                    made_ms: made,
                 })
             })
             .collect())
@@ -953,7 +960,7 @@ impl ChatStore for NexChat {
         }
         let lines: Vec<String> = subs
             .iter()
-            .map(|p| format!("{} {}", p.made_ms, p.endpoint))
+            .map(|p| format!("{} {} {}", p.made_ms, p.key, p.endpoint))
             .collect();
         self.upsert(
             PUSH_KIND,
@@ -1730,10 +1737,12 @@ mod tests {
         let subs = vec![
             PushSub {
                 endpoint: "https://fcm.googleapis.com/fcm/send/a".to_owned(),
+                key: "BKeyOne".to_owned(),
                 made_ms: 5,
             },
             PushSub {
                 endpoint: "https://web.push.apple.com/b".to_owned(),
+                key: "BKeyTwo".to_owned(),
                 made_ms: 9,
             },
         ];

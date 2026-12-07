@@ -306,8 +306,16 @@ impl Chat {
         let Ok(subs) = self.store.push_subs(account) else {
             return 0;
         };
+        let current = key.public_key();
         let mut sent = 0;
         for sub in subs {
+            if sub.key != current {
+                // Made under a key the site no longer has: the push service
+                // would refuse it. The browser subscribes again when it is
+                // next on the chat page.
+                let _ = self.push_gone(account, &sub.endpoint);
+                continue;
+            }
             match pusher.push(key, &sub.endpoint, urgency) {
                 Sent::Done => sent += 1,
                 Sent::Gone => {
@@ -582,6 +590,77 @@ mod tests {
         chat.back(2);
         assert_eq!(chat.push_now(&seen, &*key, 2, Urgency::High), 0);
         assert_eq!(lock(&seen.0).len(), 2);
+    }
+
+    #[test]
+    fn a_browser_subscribed_under_an_old_key_is_dropped_until_it_subscribes_again() {
+        struct Key(&'static str);
+        impl PushKey for Key {
+            fn public_key(&self) -> String {
+                self.0.to_owned()
+            }
+            fn sign(&self, _: &[u8]) -> Option<[u8; 64]> {
+                Some([7; 64])
+            }
+        }
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<String>>);
+        impl Pusher for Seen {
+            fn push(&self, _: &dyn PushKey, endpoint: &str, _: Urgency) -> Sent {
+                lock(&self.0).push(endpoint.to_owned());
+                Sent::Done
+            }
+        }
+        let one = "https://fcm.googleapis.com/fcm/send/one";
+        let two = "https://fcm.googleapis.com/fcm/send/two";
+        let on = |e: &str| format!(r#"{{"op":"push_on","endpoint":"{e}"}}"#);
+        let store = Arc::new(MemoryChat::new());
+        let chat_on = |key: &'static str| {
+            let chat = Chat::new(
+                store.clone(),
+                Arc::new(Names),
+                "users",
+                ChatSettings::default(),
+            );
+            chat.use_push(Arc::new(Key(key)));
+            chat
+        };
+
+        // Two browsers, made under the old key.
+        let before = chat_on("BOld");
+        let bob = member(&before, 2);
+        for e in [one, two] {
+            let a = bob.handle(&on(e));
+            assert_eq!(str_of(&a, "op"), "push_on", "{a}");
+        }
+        let subs = before.push_subs(2).unwrap_or_default();
+        assert_eq!(subs.len(), 2);
+        assert!(subs.iter().all(|s| s.key == "BOld"));
+
+        // The master secret was replaced, so the site's key is new. The
+        // first browser is back on the page, sees the new key and
+        // subscribes again; the second is not.
+        let chat = chat_on("BNew");
+        let key = Key("BNew");
+        member(&chat, 2).handle(&on(one));
+        let subs = chat.push_subs(2).unwrap_or_default();
+        assert_eq!(subs.len(), 2, "the same browser again, not a third");
+        let first = subs.iter().find(|s| s.endpoint == one).expect("one");
+        assert_eq!(first.key, "BNew");
+
+        let ann = member(&chat, 1);
+        let to_bob = dm(&ann, 2);
+        say(&ann, &to_bob);
+        let seen = Seen::default();
+        assert_eq!(chat.push_now(&seen, &key, 2, Urgency::High), 1);
+        assert_eq!(
+            *lock(&seen.0),
+            vec![one.to_owned()],
+            "nothing goes out under a key a browser was not made with"
+        );
+        let left = chat.push_subs(2).unwrap_or_default();
+        assert_eq!(left.len(), 1, "the stale browser is dropped");
+        assert_eq!(left[0].endpoint, one);
     }
 
     #[test]

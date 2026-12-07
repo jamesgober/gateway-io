@@ -37,6 +37,20 @@ self.addEventListener('push', (e) => {
   })());
 });
 
+// The browser dropped or renewed the subscription. Subscribe again the same
+// way so pushes keep coming; the chat page tells the site the new endpoint
+// when it is next open. When the site's key changed, the page sees that on
+// load and subscribes again under the new one.
+self.addEventListener('pushsubscriptionchange', (e) => {
+  const options = e.oldSubscription && e.oldSubscription.options;
+  if (e.newSubscription || !options || !options.applicationServerKey) return;
+  e.waitUntil(
+    self.registration.pushManager
+      .subscribe({ userVisibleOnly: true, applicationServerKey: options.applicationServerKey })
+      .catch(() => {}),
+  );
+});
+
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();
   const url = (e.notification.data && e.notification.data.url) || new URL('chat', self.registration.scope).href;

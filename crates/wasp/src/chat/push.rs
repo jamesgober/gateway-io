@@ -41,6 +41,11 @@ pub const PUSH_HOSTS: &[&str] = &[
 pub struct PushSub {
     /// Where the push service takes pushes for it.
     pub endpoint: String,
+    /// The site's public key it was made under. A push service takes
+    /// pushes only under that key, so one made under another (the master
+    /// secret was replaced) is dropped, and the browser subscribes again on
+    /// its next visit.
+    pub key: String,
     /// When it was asked for (ms since 1970).
     pub made_ms: u64,
 }
@@ -172,6 +177,12 @@ impl ChatConn {
             return Err(no_push());
         }
         let endpoint = Self::endpoint_of(v, "push_on")?;
+        let key = self
+            .chat
+            .push_key
+            .get()
+            .map(|k| k.public_key())
+            .unwrap_or_default();
         let chat = &self.chat;
         chat.charge(self.account, 0).map_err(room::slow_down)?;
         let _account = super::lock(super::stripe(&chat.account_locks, self.account as u64));
@@ -179,9 +190,12 @@ impl ChatConn {
             .store
             .push_subs(self.account)
             .map_err(|_| unavailable())?;
-        if !subs.iter().any(|p| p.endpoint == endpoint) {
+        if !subs.iter().any(|p| p.endpoint == endpoint && p.key == key) {
+            // The same browser under a new key: made again.
+            subs.retain(|p| p.endpoint != endpoint);
             subs.push(PushSub {
                 endpoint: endpoint.to_owned(),
+                key,
                 made_ms: now_ms(),
             });
             if subs.len() > PUSH_MAX {
