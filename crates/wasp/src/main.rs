@@ -146,6 +146,13 @@ fn main() -> ExitCode {
         if let Some(why) = wasp::malloc_arenas_warning() {
             wasp::errln!("warning: memory: {why}");
         }
+        #[cfg(feature = "store-nex")]
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(config) = wasp_core::suite::config::Config::from_text(&text)
+            && let Some(why) = wasp::secret_export_warning(&config)
+        {
+            wasp::errln!("warning: secret: {why}");
+        }
         return match checked {
             Ok(()) => {
                 wasp::outln!("{path}: ok");
@@ -163,7 +170,7 @@ fn main() -> ExitCode {
     if let Some(first) = args.first() {
         let mut commands = vec!["check", "import"];
         if cfg!(feature = "store-nex") {
-            commands.extend(["password", "account", "restore", "db"]);
+            commands.extend(["password", "account", "restore", "db", "secret"]);
         }
         if cfg!(all(unix, feature = "store-nex")) {
             commands.extend(["install", "upgrade", "rollback", "uninstall", "pictures"]);
@@ -217,6 +224,34 @@ fn main() -> ExitCode {
             }
             Err(why) => {
                 wasp::errln!("database not upgraded: {why}");
+                ExitCode::from(REFUSED)
+            }
+        };
+    }
+
+    // `wasp secret export <file>`: the master secret into a new owner-only
+    // file, for keeping offline. The key goes to that file only, never to
+    // the terminal or a log.
+    #[cfg(feature = "store-nex")]
+    if args.first().map(String::as_str) == Some("secret") {
+        let (Some("export"), Some(to), None) =
+            (args.get(1).map(String::as_str), args.get(2), args.get(3))
+        else {
+            wasp::errln!("usage: wasp secret export <new file outside the data folder>");
+            return ExitCode::from(64);
+        };
+        let data = boot.foundation().paths().data().to_path_buf();
+        return match wasp::export_secret(
+            &boot.foundation().config(),
+            &data,
+            std::path::Path::new(to),
+        ) {
+            Ok(said) => {
+                wasp::outln!("{said}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                wasp::errln!("not exported: {why}");
                 ExitCode::from(REFUSED)
             }
         };

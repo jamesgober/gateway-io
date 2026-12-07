@@ -159,6 +159,104 @@ pub fn derive(master: &[u8; LEN], purpose: &str) -> Result<Zeroizing<[u8; LEN]>,
     Ok(key)
 }
 
+/// The file beside the secret that says when it was last exported: the
+/// time only, never anything of the key.
+#[cfg(feature = "store-nex")]
+fn export_mark(secret: &Path) -> std::path::PathBuf {
+    let mut name = secret.file_name().unwrap_or_default().to_owned();
+    name.push(".exported");
+    secret.with_file_name(name)
+}
+
+/// Writes the secret at `secret` to a new file at `to` (owner-only on Unix,
+/// synced), for keeping offline, and records the time of the export beside
+/// the secret. Refused when `to` exists, when it is inside one of `inside`
+/// (the data folder, the database's folder: a copy there travels with the
+/// data and its backups), or (on Unix) when others may read its folder.
+/// The key is never shown: only the file has it.
+///
+/// # Errors
+///
+/// As above, and when there is no secret yet or a file cannot be written.
+#[cfg(feature = "store-nex")]
+pub fn export(secret: &Path, to: &Path, inside: &[&Path]) -> Result<(), String> {
+    if !secret.exists() {
+        return Err(format!(
+            "there is no master secret at {} yet: start the site once to make it",
+            secret.display()
+        ));
+    }
+    let folder = match to.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(d) => d.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| format!("this folder: {e}"))?,
+    };
+    let folder = folder
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", folder.display()))?;
+    for data in inside {
+        if let Ok(data) = data.canonicalize()
+            && folder.starts_with(&data)
+        {
+            return Err(format!(
+                "{} is inside {}: an export there goes wherever the data and its backups go. Write it somewhere else and keep it offline",
+                to.display(),
+                data.display()
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&folder)
+            .map_err(|e| format!("{}: {e}", folder.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o007 != 0 {
+            return Err(format!(
+                "{} can be read or written by every user: export into a folder only you can open",
+                folder.display()
+            ));
+        }
+    }
+    let master = read_or_create(secret)?;
+    write_new(to, &master[..]).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            format!("{} already exists: name a new file", to.display())
+        }
+        _ => format!("{}: {e}", to.display()),
+    })?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mark = export_mark(secret);
+    std::fs::write(&mark, format!("{now}\n")).map_err(|e| format!("{}: {e}", mark.display()))
+}
+
+/// Why the secret at `secret` should be exported: never exported, or made
+/// (a new secret after a rotation) since the last export. `None` when an
+/// export is newer than the secret, or there is no secret yet.
+#[cfg(feature = "store-nex")]
+pub fn export_warning(secret: &Path) -> Option<String> {
+    let made = std::fs::metadata(secret).and_then(|m| m.modified()).ok()?;
+    let exported = std::fs::read_to_string(export_mark(secret))
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s));
+    let what = match exported {
+        None => "has never been exported",
+        // Seconds in the mark: a secret made in the same second counts as
+        // exported only when the export came after it.
+        Some(at) if at + std::time::Duration::from_secs(1) <= made => {
+            "is newer than its last export"
+        }
+        Some(_) => return None,
+    };
+    Some(format!(
+        "the master secret {} {what}. Without it the database can't be opened: run `wasp secret export <file>` and keep that file offline, apart from the backups",
+        secret.display()
+    ))
+}
+
 #[cfg(all(test, feature = "store-nex"))]
 mod tests {
     use super::*;
@@ -212,5 +310,81 @@ mod tests {
         std::fs::write(&path, b"short").expect("write");
         let err = read_or_create(&path).expect_err("not 32 bytes");
         assert!(err.contains("32-byte"), "{err}");
+    }
+
+    #[test]
+    fn an_export_is_a_new_owner_only_file_outside_the_data_and_only_its_time_is_kept() {
+        let dir = TempDir(std::env::temp_dir().join(format!("wasp-export-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let data = dir.0.join("data");
+        let away = dir.0.join("away");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&away).expect("away");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&away, std::fs::Permissions::from_mode(0o700)).expect("700");
+        }
+        let secret = data.join("gate.key");
+        let to = away.join("wasp-secret");
+
+        let none = export(&secret, &to, &[&data]).expect_err("no secret yet");
+        assert!(none.contains("start the site once"), "{none}");
+        let master = read_or_create(&secret).expect("made");
+        assert!(
+            export_warning(&secret)
+                .expect("warns")
+                .contains("never been exported")
+        );
+
+        let inside = export(&secret, &data.join("copy"), &[&data]).expect_err("inside the data");
+        assert!(inside.contains("inside"), "{inside}");
+        assert!(!data.join("copy").exists());
+
+        export(&secret, &to, &[&data]).expect("exported");
+        assert_eq!(
+            std::fs::read(&to).expect("read"),
+            master[..],
+            "the secret itself"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&to).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(export_warning(&secret), None, "exported");
+        // Beside the secret only the time: nothing of the key.
+        let mark = std::fs::read(export_mark(&secret)).expect("mark");
+        assert!(
+            mark.iter().all(|b| b.is_ascii_digit() || *b == b'\n'),
+            "{mark:?}"
+        );
+        for w in master.windows(4) {
+            assert!(!mark.windows(4).any(|m| m == w));
+        }
+
+        let again = export(&secret, &to, &[&data]).expect_err("never replaced");
+        assert!(again.contains("already exists"), "{again}");
+
+        // A new secret (a rotation) is newer than the export: warned again.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::remove_file(&secret).expect("rotate");
+        read_or_create(&secret).expect("new secret");
+        assert!(
+            export_warning(&secret)
+                .expect("warns")
+                .contains("newer than its last export")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let open = dir.0.join("open");
+            std::fs::create_dir_all(&open).expect("open");
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).expect("755");
+            let shared = export(&secret, &open.join("k"), &[&data]).expect_err("others can read");
+            assert!(shared.contains("every user"), "{shared}");
+        }
     }
 }

@@ -220,6 +220,47 @@ fn site_keys(
     })
 }
 
+/// `wasp secret export <file>`: the master secret written to a new
+/// owner-only file outside the data and database folders, for keeping
+/// offline; what to tell the operator (never the key).
+///
+/// # Errors
+///
+/// When the site has no master secret file, or the export is refused (see
+/// [`secret::export`]).
+#[cfg(feature = "store-nex")]
+pub fn export_secret(
+    config: &Config,
+    data: &std::path::Path,
+    to: &std::path::Path,
+) -> Result<String, String> {
+    let Some(path) = master_secret_path(config, Some(data))? else {
+        return Err("this site keeps no master secret file".to_owned());
+    };
+    let database: Option<std::path::PathBuf> = config.get("nex.path").map_err(|e| e.to_string())?;
+    let mut inside: Vec<&std::path::Path> = vec![data];
+    if let Some(db) = database.as_deref() {
+        inside.push(db);
+    }
+    if let Some(folder) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        inside.push(folder);
+    }
+    secret::export(&path, to, &inside)?;
+    Ok(format!(
+        "master secret exported to {} (owner-only). Keep it offline and apart from the backups: a restore needs it.",
+        to.display()
+    ))
+}
+
+/// For `wasp check`: why the master secret should be exported, when the
+/// configuration names where it is (`auth.secret`, or beside `nex.path`).
+#[cfg(feature = "store-nex")]
+#[must_use]
+pub fn secret_export_warning(config: &Config) -> Option<String> {
+    let path = master_secret_path(config, None).ok().flatten()?;
+    secret::export_warning(&path)
+}
+
 /// Where the master secret lives: `auth.secret`, else beside the database
 /// (`gate.key` next to `nex.path`), so it follows the site and its
 /// backups and two sites never share it, else in `secret_dir`.
