@@ -527,6 +527,9 @@ impl DbMemory {
 /// What an open refused for its key says.
 const KEY_REFUSED: &str = "the root key is missing or is not this database's";
 
+/// What an open refused for the master secret's key says.
+pub(crate) const SECRET_REFUSED: &str = "the master secret does not open the database";
+
 /// A folder removed when the last handle to its database is dropped.
 struct TemporaryFolder(std::path::PathBuf);
 
@@ -583,7 +586,7 @@ impl NexDb {
             }
             Err(e) if key.is_some() && e.message().contains(KEY_REFUSED) => {
                 Err(StoreError::unavailable(format!(
-                    "the master secret does not open the database {}: put back the master secret it was made with (from `wasp secret export`)",
+                    "{SECRET_REFUSED} {}: put back the master secret it was made with (from `wasp secret export`)",
                     dir.display()
                 )))
             }
@@ -697,6 +700,14 @@ impl NexDb {
         let mut db = NexDb::open(&dir)?;
         db.temporary = Some(Arc::new(guard));
         Ok(db)
+    }
+
+    /// Moves the database to the root key `key`: from now on only `key`
+    /// opens it. nex-db finishes the work at the checkpoint the call ends
+    /// with, or (after a crash) at the next open.
+    pub fn rekey(&self, key: &[u8; 32]) -> Result<(), StoreError> {
+        let mut copy = *key;
+        self.db.rekey(nex_db::Keys::secret(&mut copy)).map_err(nex)
     }
 
     /// Closes the database once this is its last handle, waiting at most

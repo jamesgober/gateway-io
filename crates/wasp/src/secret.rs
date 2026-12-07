@@ -243,6 +243,23 @@ fn export_mark(secret: &Path) -> std::path::PathBuf {
     secret.with_file_name(name)
 }
 
+/// Forgets the last export of the secret at `secret`, once a new secret
+/// has taken its place: the old export no longer opens anything.
+///
+/// # Errors
+///
+/// When the mark is there and can't be removed.
+#[cfg(feature = "store-nex")]
+pub fn forget_export(secret: &Path) -> Result<(), String> {
+    let mark = export_mark(secret);
+    match std::fs::remove_file(&mark) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{}: {e}", mark.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Writes the secret at `secret` to a new file at `to` (owner-only on Unix,
 /// synced), for keeping offline, and records the time of the export beside
 /// the secret. Refused when `to` exists, when it is inside one of `inside`

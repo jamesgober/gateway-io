@@ -599,3 +599,75 @@ fn a_database_on_its_own_key_file_moves_to_the_master_secret_once() {
     std::fs::rename(&kept, &secret).expect("back");
     drop(wire_again(&conf).expect("opens with its secret"));
 }
+
+#[test]
+fn a_rotated_master_secret_keeps_the_data_and_retires_the_old_export() {
+    let data = temp_dir("rotate");
+    let away = temp_dir("rotate-away");
+    let dir = data.0.join("nex");
+    let conf = config(&data.0);
+    let secret = data.0.join("gate.key");
+    drop(wire_again(&conf).expect("the first start"));
+    {
+        let db = reopen(&dir);
+        NexAuth::new(db.clone())
+            .ensure_account("kept@example.com", "a password to keep", &["member"])
+            .expect("account");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let old = away.0.join("old.key");
+    wasp::export_secret(&conf, &data.0, &old).expect("exported");
+    assert!(wasp::secret_export_warning(&conf).is_none(), "exported");
+    let before = std::fs::read(&secret).expect("secret");
+
+    let said = wasp::rotate_secret(&conf, &data.0, false).expect("rotated");
+    assert!(said.contains("Export it now"), "{said}");
+    let after = std::fs::read(&secret).expect("secret");
+    assert_ne!(before, after, "a new secret");
+    assert!(
+        !data.0.join("gate.key.next").exists(),
+        "nothing left halfway"
+    );
+    assert!(
+        wasp::secret_export_warning(&conf).is_some(),
+        "the old export no longer counts"
+    );
+    let signs_in = |dir: &Path| {
+        NexAuth::new(reopen(dir))
+            .sign_in("kept@example.com", "a password to keep")
+            .expect("sign in")
+            .is_some()
+    };
+    assert!(signs_in(&dir), "the account signs in after the rotation");
+
+    // The old export no longer opens the database.
+    std::thread::sleep(Duration::from_millis(100));
+    let master = wasp::secret::read_or_create(&old).expect("old");
+    let key = wasp::secret::derive(&master, wasp::secret::DATABASE_KEY).expect("key");
+    let err = NexDb::open_keyed(&dir, Duration::from_secs(5), Some(&key)).expect_err("old key");
+    assert!(err.message().contains("does not open"), "{err}");
+
+    // A rotation cut short after the re-key, before the new secret took
+    // the old one's place, is finished at the next start.
+    let next = data.0.join("gate.key.next");
+    wasp::secret::create(&next).expect("next");
+    {
+        let db = reopen(&dir);
+        let master = wasp::secret::read_or_create(&next).expect("next");
+        let key = wasp::secret::derive(&master, wasp::secret::DATABASE_KEY).expect("key");
+        db.rekey(&key).expect("re-keyed");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let new = std::fs::read(&next).expect("next");
+    drop(wire_again(&conf).expect("starts, finishing the rotation"));
+    assert!(!next.exists(), "finished");
+    assert_eq!(
+        std::fs::read(&secret).expect("secret"),
+        new,
+        "the new secret in place"
+    );
+    assert!(
+        signs_in(&dir),
+        "the account signs in after the finished rotation"
+    );
+}

@@ -249,28 +249,35 @@ fn main() -> ExitCode {
     }
 
     // `wasp secret export <file>`: the master secret into a new owner-only
-    // file, for keeping offline. The key goes to that file only, never to
-    // the terminal or a log.
+    // file, for keeping offline. `wasp secret rotate [--stop]`: a new
+    // master secret, the database re-keyed to it. The key goes to the
+    // export file only, never to the terminal or a log.
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("secret") {
-        let (Some("export"), Some(to), None) =
-            (args.get(1).map(String::as_str), args.get(2), args.get(3))
-        else {
-            wasp::errln!("usage: wasp secret export <new file outside the data folder>");
-            return ExitCode::from(64);
-        };
         let data = boot.foundation().paths().data().to_path_buf();
-        return match wasp::export_secret(
-            &boot.foundation().config(),
-            &data,
-            std::path::Path::new(to),
-        ) {
+        let config = boot.foundation().config();
+        let words: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        let (done, failed) = match words.as_slice() {
+            ["export", to] => (
+                wasp::export_secret(&config, &data, std::path::Path::new(to)),
+                "not exported",
+            ),
+            ["rotate"] => (wasp::rotate_secret(&config, &data, false), "not rotated"),
+            ["rotate", "--stop"] => (wasp::rotate_secret(&config, &data, true), "not rotated"),
+            _ => {
+                wasp::errln!(
+                    "usage: wasp secret export <new file outside the data folder>\n       wasp secret rotate [--stop]"
+                );
+                return ExitCode::from(64);
+            }
+        };
+        return match done {
             Ok(said) => {
                 wasp::outln!("{said}");
                 ExitCode::SUCCESS
             }
             Err(why) => {
-                wasp::errln!("not exported: {why}");
+                wasp::errln!("{failed}: {why}");
                 ExitCode::from(REFUSED)
             }
         };

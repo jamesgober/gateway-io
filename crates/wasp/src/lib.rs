@@ -379,20 +379,23 @@ fn bucket_messages(
 
 /// The nex-db database (`[nex] path`, default `<data_dir>/nex`), opened once
 /// and shared by everything kept in it.
-/// The database's root key, derived from the master secret ("wasp nex-db
-/// v1"), so neither the database folder nor its backups hold it. `None`
-/// when the site keeps no master secret file (tests and tools on a
-/// temporary database). A database that already exists and has moved off
-/// its own key file needs the secret it was moved with: a missing secret
-/// is refused, never made new.
+/// Opens the site's database in `db_dir` with its root key derived from
+/// the master secret ("wasp nex-db v1"), so neither the database folder
+/// nor its backups hold the key; without a master secret file (tests and
+/// tools on a temporary database), with nex-db's own key file. A database
+/// that already exists and has moved off its own key file needs the secret
+/// it was moved with: a missing secret is refused, never made new. A
+/// rotation cut short (`gate.key.next` beside the secret, the database
+/// already on its key) is finished here.
 #[cfg(feature = "store-nex")]
-fn database_key(
+fn open_site_db(
     config: &Config,
     secret_dir: Option<&std::path::Path>,
     db_dir: &std::path::Path,
-) -> Result<Option<crypt_io::Zeroizing<[u8; secret::LEN]>>, String> {
+    wait: std::time::Duration,
+) -> Result<nex::NexDb, String> {
     let Some(path) = settled_secret_path(config, secret_dir)? else {
-        return Ok(None);
+        return nex::NexDb::open_keyed(db_dir, wait, None).map_err(|e| e.to_string());
     };
     // An existing database (`core/`) no longer on its own key file.
     if !path.exists() && db_dir.join("core").is_dir() && !db_dir.join("auth").join("keys").exists()
@@ -403,8 +406,105 @@ fn database_key(
             db_dir.display()
         ));
     }
-    let master = secret::read_or_create(&path)?;
-    secret::derive(&master, secret::DATABASE_KEY).map(Some)
+    let key = secret::derive(&*secret::read_or_create(&path)?, secret::DATABASE_KEY)?;
+    match nex::NexDb::open_keyed(db_dir, wait, Some(&key)) {
+        Err(e) if e.message().contains(nex::SECRET_REFUSED) && next_secret(&path).exists() => {
+            let next = next_secret(&path);
+            let key = secret::derive(&*secret::read_or_create(&next)?, secret::DATABASE_KEY)?;
+            let db = nex::NexDb::open_keyed(db_dir, wait, Some(&key)).map_err(|e| e.to_string())?;
+            std::fs::rename(&next, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+            secret::forget_export(&path)?;
+            crate::events::warn(format!(
+                "finished a rotation of the master secret {} that stopped halfway: export the new one (`wasp secret export`)",
+                path.display()
+            ));
+            Ok(db)
+        }
+        other => other.map_err(|e| e.to_string()),
+    }
+}
+
+/// Where `wasp secret rotate` keeps the new secret until the database is
+/// on its key.
+#[cfg(feature = "store-nex")]
+fn next_secret(path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".next");
+    path.with_file_name(name)
+}
+
+/// `wasp secret rotate [--stop]`: a new master secret, with the site
+/// stopped (with `stop`, the running wasp is asked to stop first). The new
+/// one is written beside the old, the database is re-keyed to it, and only
+/// then does it take the old one's place: a rotation a crash cuts short is
+/// finished at the next start. What it did, never the key.
+///
+/// # Errors
+///
+/// When the site has no master secret or database, the database can't be
+/// opened (the site still runs), or a file can't be written.
+#[cfg(feature = "store-nex")]
+pub fn rotate_secret(
+    config: &Config,
+    data_dir: &std::path::Path,
+    stop: bool,
+) -> Result<String, String> {
+    let Some(path) = settled_secret_path(config, Some(data_dir))? else {
+        return Err("this site keeps no master secret file".to_owned());
+    };
+    if !path.exists() {
+        return Err(format!(
+            "there is no master secret at {} to rotate",
+            path.display()
+        ));
+    }
+    let db_path: Option<std::path::PathBuf> = config.get("nex.path").map_err(|e| e.to_string())?;
+    let dir = db_path.unwrap_or_else(|| data_dir.join("nex"));
+    if !dir.join("core").is_dir() {
+        return Err(format!("no nex-db database in {}", dir.display()));
+    }
+    let wait: std::time::Duration = config
+        .get_or("nex.lock_wait", nex::LOCK_WAIT)
+        .map_err(|e| e.to_string())?;
+    let mut said = Vec::new();
+    #[cfg(unix)]
+    if stop && let Some((pid, took)) = nex::stop_holder(&dir, wait)? {
+        said.push(format!(
+            "stopped the running wasp (pid {pid}) in {:.1} s",
+            took.as_secs_f64()
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = stop;
+    let next = next_secret(&path);
+    let resumed = next.exists();
+    // Opened with the old secret, or, after a rotation a crash cut short
+    // once the database was on the new key, with the new one (and that
+    // rotation finished).
+    let db = open_site_db(config, Some(data_dir), &dir, wait)?;
+    if resumed && !next.exists() {
+        db.close(std::time::Duration::from_secs(5))
+            .map_err(|n| format!("{n} handles to the database were still held"))?;
+        said.push(format!(
+            "finished the rotation that stopped halfway: the new master secret is in {}. Export it now (`wasp secret export <file>`)",
+            path.display()
+        ));
+        return Ok(said.join("; "));
+    }
+    if !next.exists() {
+        secret::create(&next)?;
+    }
+    let key = secret::derive(&*secret::read_or_create(&next)?, secret::DATABASE_KEY)?;
+    db.rekey(&key).map_err(|e| e.to_string())?;
+    db.close(std::time::Duration::from_secs(5))
+        .map_err(|n| format!("{n} handles to the database were still held"))?;
+    std::fs::rename(&next, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    secret::forget_export(&path)?;
+    said.push(format!(
+        "a new master secret in {}, and the database is on its key. Export it now (`wasp secret export <file>`) and keep it offline: the old export no longer opens the database. Open forms are refused once, and chat notifications come back when each browser next opens the chat",
+        path.display()
+    ));
+    Ok(said.join("; "))
 }
 
 #[cfg(feature = "store-nex")]
@@ -422,18 +522,10 @@ fn nex_db(
         .map_err(|e| e.to_string())?;
     let secret_dir = (!shared.temporary).then_some(data_dir);
     let db = match path {
-        Some(path) => {
-            let key = database_key(config, secret_dir, &path)?;
-            nex::NexDb::open_keyed(&path, wait, key.as_deref())
-        }
-        None if shared.temporary => nex::NexDb::open_temporary(),
-        None => {
-            let dir = data_dir.join("nex");
-            let key = database_key(config, secret_dir, &dir)?;
-            nex::NexDb::open_keyed(&dir, wait, key.as_deref())
-        }
-    }
-    .map_err(|e| e.to_string())?;
+        Some(path) => open_site_db(config, secret_dir, &path, wait)?,
+        None if shared.temporary => nex::NexDb::open_temporary().map_err(|e| e.to_string())?,
+        None => open_site_db(config, secret_dir, &data_dir.join("nex"), wait)?,
+    };
     shared.nex = Some(db.clone());
     Ok(db)
 }
@@ -594,8 +686,7 @@ pub fn upgrade_database(
     #[cfg(not(unix))]
     let _ = stop;
     let started = std::time::Instant::now();
-    let key = database_key(config, Some(data_dir), &dir)?;
-    let db = nex::NexDb::open_keyed(&dir, wait, key.as_deref()).map_err(|e| e.to_string())?;
+    let db = open_site_db(config, Some(data_dir), &dir, wait)?;
     let opened = started.elapsed();
     db.close(std::time::Duration::from_secs(5))
         .map_err(|n| format!("{n} handles to the database were still held"))?;
