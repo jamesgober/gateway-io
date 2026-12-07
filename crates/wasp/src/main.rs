@@ -166,7 +166,7 @@ fn main() -> ExitCode {
             commands.extend(["password", "account", "restore", "db"]);
         }
         if cfg!(all(unix, feature = "store-nex")) {
-            commands.extend(["install", "upgrade", "rollback", "uninstall"]);
+            commands.extend(["install", "upgrade", "rollback", "uninstall", "pictures"]);
         }
         if cfg!(all(unix, feature = "apps")) {
             commands.push("app");
