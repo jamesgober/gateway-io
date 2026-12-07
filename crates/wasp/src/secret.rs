@@ -30,6 +30,24 @@ pub fn fresh() -> Result<Zeroizing<[u8; LEN]>, String> {
     crypt_io::generate_key().map_err(|e| format!("random master secret: {e}"))
 }
 
+/// Makes `dir` and any folder missing on the way to it, each owner-only
+/// (0700 on Unix): the folder a secret is the first thing written to is
+/// often the site's data folder. Folders already there are left as they are.
+fn owner_only_dirs(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
 /// Writes a new secret to `path`, owner-only on Unix. Never replaces an
 /// existing file, and never shows a half-written one where it can help it:
 /// the secret is written to a file of its own first and linked into place,
@@ -41,7 +59,7 @@ pub fn create(path: &Path) -> Result<(), String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let fail = |e: std::io::Error| format!("auth.secret {}: {e}", path.display());
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(fail)?;
+        owner_only_dirs(dir).map_err(fail)?;
     }
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_owned();
@@ -191,13 +209,7 @@ pub fn settle(old: &Path, new: &Path) -> Result<Option<String>, String> {
         if let Some(dir) = new.parent().filter(|d| !d.as_os_str().is_empty())
             && !dir.exists()
         {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("{}: {e}", dir.display()))?;
-            }
+            owner_only_dirs(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         copy(old, new)?;
         // The same secret, made when it was made: an export taken before
@@ -357,6 +369,21 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folders_made_for_a_secret_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            TempDir(std::env::temp_dir().join(format!("wasp-secret-dirs-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let secret = dir.0.join("data").join("gate.key");
+        create(&secret).expect("made");
+        for d in [&dir.0, &dir.0.join("data")] {
+            let mode = std::fs::metadata(d).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", d.display());
         }
     }
 

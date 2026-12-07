@@ -677,3 +677,44 @@ fn a_rotated_master_secret_keeps_the_data_and_retires_the_old_export() {
         "the account signs in after the finished rotation"
     );
 }
+
+// The data folder stays owner-only, whether the first start makes it (the
+// master secret is written before the database) or a database from before
+// moves to the master secret.
+#[cfg(unix)]
+#[test]
+fn the_data_folder_stays_owner_only_on_a_fresh_start_and_after_the_move() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+    let root = temp_dir("modes");
+
+    // A fresh start: nothing there yet.
+    let fresh = root.0.join("fresh");
+    drop(wire_again(&config(&fresh)).expect("the first start"));
+    assert!(fresh.join("gate.key").is_file());
+    assert_eq!(mode(&fresh), 0o700, "data folder after a fresh start");
+    assert_eq!(
+        mode(&fresh.join("nex")),
+        0o700,
+        "database folder after a fresh start"
+    );
+
+    // A database from before, on its own key file, moved at the first start.
+    let before = root.0.join("before");
+    {
+        let db = NexDb::open(&before.join("nex")).expect("a database as before");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    assert!(before.join("nex").join("auth").join("keys").is_file());
+    drop(wire_again(&config(&before)).expect("the start that moves it"));
+    assert!(
+        !before.join("nex").join("auth").join("keys").exists(),
+        "moved"
+    );
+    assert_eq!(mode(&before), 0o700, "data folder after the move");
+    assert_eq!(
+        mode(&before.join("nex")),
+        0o700,
+        "database folder after the move"
+    );
+}
