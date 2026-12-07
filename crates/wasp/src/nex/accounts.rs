@@ -506,12 +506,14 @@ impl NexAuth {
         let auth = self.auth()?;
         let hashed = auth.hash_password(new).map_err(nex)?;
         let account = account_of(user);
+        // A key made by whoever had the old password goes with it, and so
+        // does everything open with the old sessions. The keys go first:
+        // when they cannot be listed now, nothing has changed yet and the
+        // person tries again, never left with a new password and old keys.
+        self.revoke_api_keys(user)?;
         auth.set_password(account, &hashed).map_err(nex)?;
         let _ = auth.revoke_all(account).map_err(nex)?;
         self.forget_devices(user)?;
-        // A key made by whoever had the old password goes with it, and so
-        // does everything open with the old sessions.
-        self.revoke_api_keys(user)?;
         self.revoker.account_sockets(user.0);
         self.open_session(user, from).map(Ok)
     }
@@ -648,9 +650,10 @@ impl NexAuth {
     /// remembered devices and revokes its API keys; how many sessions
     /// ended.
     pub fn sign_out_everywhere(&self, user: UserId) -> Result<u32, StoreError> {
+        // Keys first, as for a password change.
+        self.revoke_api_keys(user)?;
         let ended = self.auth()?.revoke_all(account_of(user)).map_err(nex)?;
         self.forget_devices(user)?;
-        self.revoke_api_keys(user)?;
         self.revoker.account_sockets(user.0);
         Ok(ended)
     }
@@ -756,6 +759,8 @@ impl NexAuth {
         let auth = self.auth()?;
         let hashed = auth.hash_password(new).map_err(nex)?;
         let account = account_of(user);
+        // Keys first, as for a password change.
+        self.revoke_api_keys(user)?;
         auth.set_password(account, &hashed).map_err(nex)?;
         let _ = auth.revoke_all(account).map_err(nex)?;
         if matches!(
@@ -767,7 +772,6 @@ impl NexAuth {
         }
         self.failures.clear(user);
         self.forget_devices(user)?;
-        self.revoke_api_keys(user)?;
         self.revoker.account_sockets(user.0);
         Ok(Ok(()))
     }

@@ -278,15 +278,22 @@ impl NexAuth {
         }))
     }
 
-    /// Revokes every key of `user`; how many.
+    /// Revokes every key of `user`; how many. The keys are listed once, so
+    /// an account with many keys costs one admin listing, not one per key.
     pub fn revoke_api_keys(&self, user: UserId) -> Result<usize, StoreError> {
-        let mut n = 0;
-        for key in self.api_keys(user)? {
-            if self.revoke_api_key(user, &key.id)?.is_some() {
-                n += 1;
-            }
+        let account = account_of(user);
+        let live: Vec<nex_db::ApiKeyId> = self
+            .auth()?
+            .api_keys(account)
+            .map_err(nex)?
+            .iter()
+            .filter(|k| k.revoked_at().is_none())
+            .map(nex_db::ApiKeyInfo::id)
+            .collect();
+        for &kid in &live {
+            self.drop_key(account, kid)?;
         }
-        Ok(n)
+        Ok(live.len())
     }
 
     /// Revokes `user`'s key `id` (32 hex digits) and drops it from the list:
@@ -308,6 +315,17 @@ impl NexAuth {
         if !own {
             return Ok(None);
         }
+        self.drop_key(account, kid).map(Some)
+    }
+
+    /// Revokes `account`'s key `kid`, ends what it opened and drops it from
+    /// the list; its label.
+    fn drop_key(
+        &self,
+        account: nex_db::AccountId,
+        kid: nex_db::ApiKeyId,
+    ) -> Result<String, StoreError> {
+        let auth = self.auth()?;
         let label = self.key_label(account, &kid.to_string())?;
         auth.revoke_api_key(kid).map_err(nex)?;
         // What the key opened (a WebSocket) ends with it.
@@ -317,7 +335,7 @@ impl NexAuth {
         if let Some(route) = content.resolve(&self.directory, &path).map_err(nex)? {
             let _ = content.delete(route.entity());
         }
-        Ok(Some(label))
+        Ok(label)
     }
 }
 
