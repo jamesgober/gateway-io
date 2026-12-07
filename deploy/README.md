@@ -11,12 +11,12 @@ A static Linux binary, so the host's C library does not matter:
 ```bash
 rustup target add x86_64-unknown-linux-musl
 sudo apt-get install musl-tools
-GIT_COMMIT="$(git rev-parse --short=7 HEAD)" CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa,apps,outbound
+GIT_COMMIT="$(git rev-parse --short=7 HEAD)" CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked --target x86_64-unknown-linux-musl -p wasp --no-default-features --features store-nex,mfa,apps,push
 ```
 
 `GIT_COMMIT` puts the commit in the binary, so `wasp --version` says what it is built from. `bundle.sh` and `wasp upgrade` both refuse a binary that names another commit than the bundle. Build releases from a clean checkout of that commit, in a target dir no other checkout builds into: a build of an older checkout in a shared target dir can reuse a newer one.
 
-`--no-default-features --features store-nex,mfa,apps,outbound` builds the site on nex-db alone (accounts with `auth.store = "nex"`, content with `content.store = "nex"`), with two-step sign-in, app bundles, and outbound HTTPS for notifications in closed tabs. Outbound HTTPS uses `ring`, which has C in it, so the build needs musl's C compiler: `sudo apt-get install musl-tools`, then build with `CC_x86_64_unknown_linux_musl=musl-gcc`. The binary is still fully static. The default build has the in-memory gatekeeper instead, whose crypto library needs a C compiler for musl (`musl-tools`).
+`--no-default-features --features store-nex,mfa,apps,push` builds the site on nex-db alone (accounts with `auth.store = "nex"`, content with `content.store = "nex"`), with two-step sign-in, app bundles, and notifications in closed chat tabs (`push`, which makes HTTPS requests to the browsers' push services). Those requests use `ring`, which has C in it, so the build needs musl's C compiler: `sudo apt-get install musl-tools`, then build with `CC_x86_64_unknown_linux_musl=musl-gcc`. The binary is still fully static. The default build has the in-memory gatekeeper instead, whose crypto library needs a C compiler for musl (`musl-tools`).
 
 Then pack it with the theme, the start shim, these notes and the example configuration:
 

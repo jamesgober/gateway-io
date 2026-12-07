@@ -811,6 +811,8 @@ fn random_hex() -> Result<String, web_net::Error> {
 pub struct SiteKeys {
     /// The forms' CSRF key.
     pub csrf: crypt_io::Zeroizing<[u8; 32]>,
+    /// The push key's scalar (VAPID, G-156), derived like the others.
+    pub push: crypt_io::Zeroizing<[u8; 32]>,
     /// The sealed sign-in cookies' keys.
     pub cookies: CookieKeys,
     /// The boot account (`auth.admin`), never disabled or removed from the
@@ -852,6 +854,8 @@ pub fn build(
             "/"
         },
     );
+    #[cfg(feature = "push")]
+    crate::site_push::start(chat.as_ref(), &keys.push, settings);
     // The key outlives a restart (`crate::secret`): a form opened before it
     // still posts after it.
     let csrf = web_net::csrf_sec::Csrf::new(*csrf_key).map_err(|e| format!("csrf: {e}"))?;

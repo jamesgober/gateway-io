@@ -489,6 +489,9 @@ pub struct ChatSettings {
     /// about it, in minutes (`chat.mail_after_minutes`, 15; 0 for never, at
     /// most 1,440: a day). Needs `[mail]`.
     pub mail_after_minutes: u64,
+    /// Whether browsers are notified in a closed tab (`chat.push`, on):
+    /// needs a build with `push` and a site on https (G-156).
+    pub push: bool,
     /// How often the counts of polls and reactions that changed go out, in
     /// milliseconds (500). Not read from `wasp.conf`.
     pub poll_push_ms: u64,
@@ -550,6 +553,7 @@ impl Default for ChatSettings {
             delete_minutes: 0,
             files: files::FileSettings::default(),
             mail_after_minutes: 15,
+            push: true,
             poll_push_ms: 500,
             member: Limits {
                 page: 50,
@@ -587,6 +591,7 @@ pub const KEYS: &[&str] = &[
     "max_length",
     "max_messages",
     "path",
+    "push",
     "rate",
     "role",
     "rooms",
@@ -643,6 +648,7 @@ impl ChatSettings {
         let edit_minutes = ranged("chat.edit_minutes", d.edit_minutes, 0, 10_080)?;
         let delete_minutes = ranged("chat.delete_minutes", d.delete_minutes, 0, 525_600)?;
         let mail_after_minutes = ranged("chat.mail_after_minutes", d.mail_after_minutes, 0, 1440)?;
+        let push: bool = config.get_or("chat.push", d.push).map_err(e)?;
         if let Some(k) = config
             .keys("chat.group")
             .into_iter()
@@ -719,6 +725,7 @@ impl ChatSettings {
             delete_minutes,
             files: files::FileSettings::from_config(config)?,
             mail_after_minutes,
+            push,
             poll_push_ms: d.poll_push_ms,
             member: limits("member", d.member)?,
             editor: limits("editor", d.editor)?,
