@@ -837,8 +837,18 @@ impl Subsystem for Gateway {
                 killed = u64::from(report.killed),
                 finished = report.requests_finished,
                 refused = report.refused_while_draining,
-                elapsed_ms = u64::try_from(report.elapsed.as_millis()).unwrap_or(u64::MAX)
+                elapsed_ms = u64::try_from(report.elapsed.as_millis()).unwrap_or(u64::MAX),
+                deadline_hit = u64::from(report.deadline_hit),
+                stuck = u64::from(report.stuck)
             );
+            if report.stuck {
+                // A worker never came back: its thread is left behind, and
+                // the process should exit rather than start again in place.
+                log::warn!(
+                    link.foundation().log(),
+                    "gateway drain left a stuck worker behind"
+                );
+            }
         }
         Ok(())
     }

@@ -96,9 +96,9 @@ dependencies = [
 
 [[package]]
 name = "auth-gate"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc48f23d1f8d53582c76b8676a3cc36a4024a69c95af5251304c066aaf9c2fc7"
+checksum = "7c7009dd32162acd460b5d4bb9287a800b9410b907e8d95ab14b2b1af2b75eb5"
 dependencies = [
  "crypt-io",
  "id-forge",
@@ -226,9 +226,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.12.0"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
+checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -430,19 +430,9 @@ dependencies = [
 
 [[package]]
 name = "csrf-sec"
-version = "0.9.4"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "274e6be0cdbd85384d6ab54d604f13ebbd7e78ed785bad74e9ed32241ccadab5"
-dependencies = [
- "crypt-io",
- "mod-rand",
-]
-
-[[package]]
-name = "csrf-sec"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74921e7516ed178c9065f3903a24ac58594f5f9f88d03f7acbac6256625a7065"
+checksum = "43515407515c5957ad0ac675be58d744d752cffc807dbe40a036fb9064ae10c0"
 dependencies = [
  "crypt-io",
  "mod-rand",
@@ -643,9 +633,9 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.16"
+version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
+checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "form-net"
@@ -665,16 +655,16 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "gatekeeper-io"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a3ead229fd01db2d1db18072e802e2142232a50c8026be3e680761b72f6b310"
+checksum = "b04465b531a768aa9bbd7f0d0316bb0e8febb534c68d9f3546542735f5177c95"
 dependencies = [
  "access-gate",
  "audit-trail",
  "auth-gate",
  "cookie-net",
  "crypt-io",
- "csrf-sec 0.9.4",
+ "csrf-sec",
  "key-vault",
  "mod-rand",
 ]
@@ -889,18 +879,18 @@ dependencies = [
 
 [[package]]
 name = "lsm-db"
-version = "1.10.0"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aab89c8dab482d35b91b241029c95586a3bc9f0e812356ed42cb07f69d252b3b"
+checksum = "4518953afc73ab3c7e37f4288c24f544426c2dba36a91c6e74a93175a08c8aa7"
 dependencies = [
  "error-forge",
 ]
 
 [[package]]
 name = "luminess"
-version = "0.10.3"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a851da4305640f5dfacb1b01eb6e8ff9489c134b66d03e4f54a427d82667ba9f"
+checksum = "eea34a4165c12d4ddae602e8ff2038d73d6ea733e78b413e68cd70d09be404ce"
 dependencies = [
  "web-net",
 ]
@@ -916,9 +906,9 @@ dependencies = [
 
 [[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mod-rand"
@@ -928,14 +918,14 @@ checksum = "dc1b4d8d7792dd9d5f59d9b7c45083646976950b3fb2b0b0fda0ebef71d0ec92"
 
 [[package]]
 name = "net-io"
-version = "0.7.3"
+version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bfe4a65fd91025b84c79bdcf60ef724789e32f7713f3f6fba54294d6f063f6c"
+checksum = "cdf6ea4ec2f3457f3313b734e563fb83ffd452315274896014400705849f90b4"
 
 [[package]]
 name = "nex-db"
-version = "0.9.11"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.11#cef5bf10144390a013c722fa50e909db465b8dd8"
+version = "0.9.12"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.12#48f48bd8c1beda26473d87811a46832f70aa6e20"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -1212,9 +1202,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.47"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "once_cell",
  "ring",
@@ -1323,9 +1313,9 @@ dependencies = [
 
 [[package]]
 name = "serve-net"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa98c28f8fca50879a0af90ce55ac452253fd1742e4f866700734a877ece543e"
+checksum = "17ba2b600b68a2006ca49b990048cd8749bbf88f7511f8c0944c102ed530a2ac"
 dependencies = [
  "h2-net",
  "http-net",
@@ -1382,9 +1372,9 @@ dependencies = [
 
 [[package]]
 name = "signal-hook-registry"
-version = "1.4.8"
+version = "1.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
 dependencies = [
  "errno",
  "libc",
@@ -1510,9 +1500,9 @@ dependencies = [
 
 [[package]]
 name = "tls-net"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3118121fc71550194c4ba5361c9b0b7a15742e4e67d60a9e90d5480f15752cce"
+checksum = "5854ecc73101e50e607c1bc1b5c7b91e81febe75ed7f965e761a3bc3fdf2969a"
 dependencies = [
  "crypt-io",
  "loom",
@@ -1619,9 +1609,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wal-db"
-version = "1.4.1"
+version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a88725280ccd178fd76f75a4847a02a5cdb0de5dd35283b5703852d26be9afc5"
+checksum = "74e8e4c3b7cb4309ffa359fcc779a6bee6e96735d9e396e702995d710b3d058c"
 dependencies = [
  "error-forge",
  "loom",
@@ -1664,13 +1654,13 @@ dependencies = [
 
 [[package]]
 name = "web-net"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14b3c7ff494f163d4e48f22f221903f71fa9ef7cd8d54c3413db413cc4a3faf5"
+checksum = "e64fcfb25bc2ecb1ad242f83c5c54475b3f7e0c0f4e36edc8f336a18f867d09d"
 dependencies = [
  "compress-lib",
  "cookie-net",
- "csrf-sec 0.10.0",
+ "csrf-sec",
  "form-net",
  "parse-net 0.9.3",
  "serve-net",
@@ -1805,9 +1795,9 @@ dependencies = [
 
 [[package]]
 name = "ws-net"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "192c40b13ec71be71c1c07d6d1b88eeebba154dc85d69b1609e2a979792e7bb2"
+checksum = "a6da391ca892e7ec841a61111057d70a3b7af1354fd9e6550527ede926ea048e"
 dependencies = [
  "mod-rand",
  "parse-net 0.9.3",

@@ -295,7 +295,8 @@ fn refused_sign_ins_say_the_same_thing() {
     assert_eq!(unknown.status, 401);
     assert_eq!(message(&unknown), message(&wrong), "no account enumeration");
 
-    // A token not bound to this visitor's pre-session cookie.
+    // A token not bound to this visitor's pre-session cookie: web-net's CSRF
+    // check refuses it before the sign-in runs.
     let other = get(addr, "/sign-in", &[]);
     let stolen = post(
         addr,
@@ -304,10 +305,10 @@ fn refused_sign_ins_say_the_same_thing() {
         "same-origin",
         &sign_in_body(EMAIL, PASSWORD, &other.csrf()),
     );
-    assert_eq!(stolen.status, 401, "{stolen:?}");
+    assert_eq!(stolen.status, 403, "{stolen:?}");
     assert!(stolen.cookie("__Host-sid").is_none());
 
-    // No pre-session cookie at all.
+    // No pre-session cookie at all: no binding, refused the same way.
     let bare = post(
         addr,
         "/sign-in",
@@ -315,10 +316,10 @@ fn refused_sign_ins_say_the_same_thing() {
         "same-origin",
         &sign_in_body(EMAIL, PASSWORD, &form.csrf()),
     );
-    assert_eq!(bare.status, 401);
+    assert_eq!(bare.status, 403, "{bare:?}");
     assert!(bare.cookie("__Host-sid").is_none());
 
-    // From another site.
+    // From another site: refused by the origin check, before the sign-in.
     let cross = post(
         addr,
         "/sign-in",
@@ -326,7 +327,7 @@ fn refused_sign_ins_say_the_same_thing() {
         "cross-site",
         &sign_in_body(EMAIL, PASSWORD, &form.csrf()),
     );
-    assert_eq!(cross.status, 401);
+    assert_eq!(cross.status, 403, "{cross:?}");
     assert!(cross.cookie("__Host-sid").is_none());
     let _ = door.close(Duration::from_secs(1));
 }

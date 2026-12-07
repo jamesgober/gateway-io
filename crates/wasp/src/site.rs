@@ -1046,7 +1046,11 @@ mod gatekeeper_site {
             .needs(gatekeeper.schema(), &[ACCOUNT_READ])
             .map_err(|e| format!("site rule: {e}"))?;
         let builder = configure(
-            App::with_gate(GatekeeperGate(gatekeeper.clone())).render(engine),
+            // One CSRF engine for web-net and the sign-in handlers: one key,
+            // one binding (the pre-session cookie, then the session).
+            App::with_gate(GatekeeperGate(gatekeeper.clone()))
+                .csrf_engine(gatekeeper.csrf().clone())
+                .render(engine),
             settings,
             ready,
         );
@@ -1159,7 +1163,6 @@ mod gatekeeper_site {
             }
         })
         .public()
-        .csrf_exempt("the gatekeeper checks its sign-in token and the origin itself")
         .template("sign-in")
         .name("sign-in-post")
     // Argon2id: answered on the gateway's CPU pool, off the worker.
@@ -1182,7 +1185,6 @@ mod gatekeeper_site {
             cx.redirect(303, "/")
         })
         .allow(Rule::signed_in())
-        .csrf_exempt("the gatekeeper checks the session-bound token and the origin itself")
         .name("sign-out");
 
         let [
