@@ -529,7 +529,7 @@ fn nex_db(
     // Content from before it was encrypted at rest, when `wasp db upgrade`
     // has not sealed it already. A failure is no reason to stop: the
     // checkpoints carry on with it.
-    match seal_stored_content(&db) {
+    match seal_stored_content(config, &db) {
         Ok(Some(said)) => crate::events::warn(format!("content: {said}")),
         Ok(None) => {}
         Err(e) => crate::events::warn(format!("content: {e}; the checkpoints carry on with it")),
@@ -540,20 +540,39 @@ fn nex_db(
 
 /// Seals the content a database still holds in plaintext (written before
 /// content was encrypted at rest), to the end: what it did, or `None` when
-/// there was nothing to seal.
+/// there was nothing to seal. The backup from before still holds that
+/// plaintext: it is put aside (`backup.path/before-sealing`) so the next
+/// backup begins a sealed one.
 #[cfg(feature = "store-nex")]
-fn seal_stored_content(db: &nex::NexDb) -> Result<Option<String>, String> {
+fn seal_stored_content(config: &Config, db: &nex::NexDb) -> Result<Option<String>, String> {
     let started = std::time::Instant::now();
     let sealed = db
         .seal_content()
         .map_err(|e| format!("sealing the content stored in plaintext: {e}"))?;
     // A new database records once that it holds no plaintext: nothing to say.
-    Ok(sealed.filter(|n| *n > 0).map(|n| {
-        format!(
-            "sealed the content stored in plaintext ({n} values) in {:.1} s",
-            started.elapsed().as_secs_f64()
-        )
-    }))
+    let Some(n) = sealed.filter(|n| *n > 0) else {
+        return Ok(None);
+    };
+    let mut said = format!(
+        "sealed the content stored in plaintext ({n} values) in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    if let Some(settings) = backup::BackupSettings::from_config(config)? {
+        match backup::set_aside_before_sealing(&settings.path) {
+            Ok(Some(aside)) => said.push_str(&format!(
+                "; the backup from before still holds it, so it is put aside in {} (restore from it to go back, and destroy it once you no longer need to) and the next backup begins a new one",
+                aside.display()
+            )),
+            Ok(None) => {}
+            Err(e) => {
+                return Err(format!(
+                    "{said}, but the backup from before, which still holds it, could not be put aside ({e}): move {} away yourself",
+                    settings.path.join("nex").display()
+                ));
+            }
+        }
+    }
+    Ok(Some(said))
 }
 
 /// The content store `[content]` names, opened.
@@ -714,7 +733,7 @@ pub fn upgrade_database(
     let started = std::time::Instant::now();
     let db = open_site_db(config, Some(data_dir), &dir, wait)?;
     let opened = started.elapsed();
-    let sealed = seal_stored_content(&db)?;
+    let sealed = seal_stored_content(config, &db)?;
     let closing = std::time::Instant::now();
     db.close(std::time::Duration::from_secs(5))
         .map_err(|n| format!("{n} handles to the database were still held"))?;
