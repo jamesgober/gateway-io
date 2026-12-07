@@ -121,14 +121,20 @@ pub fn watch(time: gateway_io::ServerTimeHandle) {
     let _ = std::thread::Builder::new()
         .name("wasp-status".into())
         .spawn(move || {
+            let mut quiet = Quiet::default();
             loop {
                 if let (Some(s), Some(t)) = (STATE.get(), time.get()) {
                     let count = t.summary().count;
-                    let mut samples = s.samples.lock().unwrap_or_else(PoisonError::into_inner);
-                    if samples.len() >= SAMPLES {
-                        samples.pop_front();
+                    {
+                        let mut samples = s.samples.lock().unwrap_or_else(PoisonError::into_inner);
+                        if samples.len() >= SAMPLES {
+                            samples.pop_front();
+                        }
+                        samples.push_back((Instant::now(), count));
                     }
-                    samples.push_back((Instant::now(), count));
+                    if quiet.release_now(count) {
+                        release_free_memory();
+                    }
                 }
                 std::thread::sleep(EVERY);
             }
@@ -136,6 +142,37 @@ pub fn watch(time: gateway_io::ServerTimeHandle) {
 }
 
 static TIME: OnceLock<gateway_io::ServerTimeHandle> = OnceLock::new();
+
+/// When the site has gone quiet: no request answered between two readings
+/// after some were. Freed heap is handed back to the system once then,
+/// never on a request's path and never again until the site has been busy.
+#[derive(Debug, Default)]
+struct Quiet {
+    /// The request count at the last reading.
+    last: Option<u64>,
+    /// The request count when freed heap was last handed back.
+    released_at: Option<u64>,
+}
+
+impl Quiet {
+    /// Whether to hand freed heap back now, at a reading of `count`.
+    fn release_now(&mut self, count: u64) -> bool {
+        let quiet = self.last == Some(count) && self.released_at != Some(count);
+        self.last = Some(count);
+        if quiet {
+            self.released_at = Some(count);
+        }
+        quiet
+    }
+}
+
+/// Hands the heap the process has freed back to the system: with glibc,
+/// memory freed after a busy spell otherwise stays counted as the
+/// process's. Nothing elsewhere (musl, macOS, other allocators).
+fn release_free_memory() {
+    #[cfg(unix)]
+    let _ = net_io::release_free_memory();
+}
 
 /// What the status page shows; `None` before [`began`].
 #[must_use]
@@ -314,6 +351,22 @@ mod tests {
         // One from long ago does not.
         let old = "1970-01-01T01:00:00Z upgrade: wasp-old serving";
         assert!(!reason(Some(&clean), Some(old), now).contains("wasp-old"));
+    }
+
+    #[test]
+    fn freed_heap_goes_back_once_per_quiet_spell() {
+        let mut q = Quiet::default();
+        // The first reading has nothing to compare with.
+        assert!(!q.release_now(0));
+        // Quiet from the start: once.
+        assert!(q.release_now(0));
+        assert!(!q.release_now(0));
+        // Busy, then quiet: once again.
+        assert!(!q.release_now(40));
+        assert!(!q.release_now(90));
+        assert!(q.release_now(90));
+        assert!(!q.release_now(90));
+        assert!(!q.release_now(90));
     }
 
     #[test]

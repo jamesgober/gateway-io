@@ -35,9 +35,10 @@ http-net = { workspace = true, optional = true }
 # The first durable content store (embedded, first-party).
 bison-db = { workspace = true }
 
-# The admin socket's listener: it reads who connected (`SO_PEERCRED`).
+# The admin socket's listener: it reads who connected (`SO_PEERCRED`). Also
+# hands freed heap back to the system when the site goes quiet (glibc).
 [target.'cfg(unix)'.dependencies]
-net-io = { workspace = true, optional = true }
+net-io = { workspace = true }
 
 [features]
 default = ["gatekeeper", "tls"]
@@ -55,7 +56,7 @@ tls = ["gateway-io/tls"]
 # nex-db as a store: `content.store = "nex"` and `auth.store = "nex"`.
 # Optional: no part of the process outside its adapter depends on it.
 store-nex = [
-    "dep:nex-db", "dep:net-io",
+    "dep:nex-db",
     "crypt-io/std", "crypt-io/zeroize", "crypt-io/aead-chacha20", "crypt-io/aead-aes-gcm",
     "crypt-io/hash-blake3", "crypt-io/hash-sha2", "crypt-io/mac-hmac", "crypt-io/mac-blake3",
     "crypt-io/kdf-hkdf", "crypt-io/kdf-argon2", "crypt-io/stream",
