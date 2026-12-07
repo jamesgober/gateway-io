@@ -714,7 +714,9 @@ mod members {
 /// database while the site is stopped.
 #[cfg(feature = "store-nex")]
 fn seed(dir: &str, file: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let auth = wasp::nex::NexAuth::new(wasp::nex::NexDb::open(std::path::Path::new(dir))?);
+    let auth = wasp::nex::NexAuth::new(wasp::nex::NexDb::open_beside_secret(
+        std::path::Path::new(dir),
+    )?);
     for (email, password) in read_members(file)? {
         auth.ensure_account(&email, &password, &[wasp::nex::MEMBER_ROLE])?;
         println!("member {email}");

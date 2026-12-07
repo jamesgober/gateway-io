@@ -718,3 +718,26 @@ fn the_data_folder_stays_owner_only_on_a_fresh_start_and_after_the_move() {
         "database folder after the move"
     );
 }
+
+// Tools open a site's database with the master secret beside it; nex-db's
+// own key file alone no longer opens it.
+#[test]
+fn a_tool_opens_the_site_database_with_the_secret_beside_it() {
+    let data = temp_dir("beside");
+    let dir = data.0.join("nex");
+    drop(wire_again(&config(&data.0)).expect("the first start"));
+    std::thread::sleep(Duration::from_millis(100));
+    let t = Instant::now();
+    let db = loop {
+        match NexDb::open_beside_secret(&dir) {
+            Ok(db) => break db,
+            Err(e) if t.elapsed() < Duration::from_secs(5) && e.message().contains("in use") => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    db.close(Duration::from_secs(5)).expect("closed");
+    let err = NexDb::open_keyed(&dir, Duration::from_secs(5), None).expect_err("own key file");
+    assert!(err.message().contains("root key"), "{err}");
+}

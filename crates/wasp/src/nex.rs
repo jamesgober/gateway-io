@@ -554,6 +554,25 @@ impl NexDb {
         NexDb::open_keyed(dir, wait, None)
     }
 
+    /// Opens a site's database in `dir` from outside the site (tools, the
+    /// soak), with its key from the master secret `gate.key` beside it, as
+    /// the site keeps it by default. With no `gate.key` there (a database
+    /// not yet moved, or a tool's own), with the database's own key file.
+    /// A site whose `auth.secret` is elsewhere opens through [`crate::wire`].
+    pub fn open_beside_secret(dir: &Path) -> Result<NexDb, StoreError> {
+        let secret = dir
+            .parent()
+            .map(|p| p.join("gate.key"))
+            .filter(|s| s.is_file());
+        let Some(secret) = secret else {
+            return NexDb::open(dir);
+        };
+        let master = crate::secret::read_or_create(&secret).map_err(StoreError::unavailable)?;
+        let key = crate::secret::derive(&master, crate::secret::DATABASE_KEY)
+            .map_err(StoreError::unavailable)?;
+        NexDb::open_keyed(dir, LOCK_WAIT, Some(&key))
+    }
+
     /// [`open_waiting`](Self::open_waiting) with the database's root key
     /// held by wasp (derived from the master secret) rather than in a file
     /// in the database folder. A database still on its own key file
