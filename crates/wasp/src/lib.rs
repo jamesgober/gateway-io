@@ -79,6 +79,8 @@ pub mod site_media;
 pub mod site_nex;
 #[cfg(feature = "store-nex")]
 mod site_profile;
+#[cfg(feature = "store-nex")]
+mod site_push;
 #[cfg_attr(
     not(any(feature = "gatekeeper", feature = "store-nex")),
     allow(dead_code)

@@ -1582,6 +1582,55 @@
     }
     drawAlerts();
   }
+
+  // Notifications in a closed tab (Web Push). With alerts on, and when the
+  // site sends pushes (it answers push_key), the browser is asked for a
+  // push subscription and the site keeps it. A push carries nothing: the
+  // worker asks the site what to say, with this browser's own cookie.
+  const canPush = canNotify && 'serviceWorker' in navigator && 'PushManager' in window;
+  const PUSH_ROOT = new URL('.', document.querySelector('.brand').href);
+  function keyBytes(key) {
+    const b64 = key.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (key.length % 4)) % 4);
+    return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  }
+  function sameKey(a, b) {
+    if (!a) return false;
+    const x = new Uint8Array(a);
+    return x.length === b.length && x.every((v, i) => v === b[i]);
+  }
+  function askPush() {
+    if (canPush && notifyOn) send({ op: 'push_key' });
+  }
+  async function pushWith(key) {
+    if (!canPush || !notifyOn || !key) return;
+    try {
+      const reg = await navigator.serviceWorker.register(new URL('chat-sw.js', PUSH_ROOT).pathname, { scope: PUSH_ROOT.pathname });
+      const want = keyBytes(key);
+      let sub = await reg.pushManager.getSubscription();
+      // Made under another key (the site's changed): made again.
+      if (sub && !sameKey(sub.options && sub.options.applicationServerKey, want)) {
+        await sub.unsubscribe();
+        sub = null;
+      }
+      if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want });
+      send({ op: 'push_on', endpoint: sub.endpoint });
+    } catch (_) {
+      // Refused, or not offered here: alerts still come while the tab is open.
+    }
+  }
+  async function pushOff() {
+    if (!canPush) return;
+    try {
+      const reg = await navigator.serviceWorker.getRegistration(PUSH_ROOT.pathname);
+      const sub = reg && await reg.pushManager.getSubscription();
+      if (sub) {
+        send({ op: 'push_off', endpoint: sub.endpoint });
+        await sub.unsubscribe();
+      }
+    } catch (_) {
+      // Nothing to take off.
+    }
+  }
   window.addEventListener('focus', recheckNotify);
   soundButton.addEventListener('click', () => {
     soundOn = !soundOn;
@@ -1596,13 +1645,14 @@
     drawTitle();
   });
   notifyButton.addEventListener('click', async () => {
-    if (notifyOn) { notifyOn = false; keep('chat.notify', false); drawAlerts(); return; }
+    if (notifyOn) { notifyOn = false; keep('chat.notify', false); drawAlerts(); pushOff(); return; }
     let p = Notification.permission;
     if (p === 'default') { try { p = await Notification.requestPermission(); } catch (_) { /* old browsers */ } }
     notifyOn = p === 'granted';
     keep('chat.notify', notifyOn);
     drawAlerts();
     if (notifyOn) {
+      askPush();
       try {
         const n = new Notification('Desktop alerts are on', {
           body: 'Private messages and mentions show here while this tab is in the background.',
@@ -3461,7 +3511,7 @@
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
     say(retry ? 'Reconnecting…' : 'Connecting…', 'wait');
     ws = new WebSocket(url);
-    ws.addEventListener('open', () => send({ op: 'status' }));
+    ws.addEventListener('open', () => { send({ op: 'status' }); askPush(); });
     ws.addEventListener('message', (e) => {
       let f;
       try { f = JSON.parse(e.data); } catch (_) { return; }
@@ -3729,6 +3779,9 @@
         break;
       case 'saves':
         drawSaved(f);
+        break;
+      case 'push_key':
+        pushWith(f.key);
         break;
       case 'save':
         wasSaved(f);

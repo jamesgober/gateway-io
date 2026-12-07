@@ -1094,6 +1094,9 @@ pub fn build(
             for route in crate::site_files::routes(chat) {
                 builder = builder.route(route);
             }
+            for route in crate::site_push::routes(chat) {
+                builder = builder.route(route);
+            }
         }
     }
     // The pictures entries show (G-155), swept of those none shows.

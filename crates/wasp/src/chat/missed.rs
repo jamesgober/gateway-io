@@ -57,7 +57,7 @@ pub(super) enum Kind {
     Mention,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Place {
     id: ConvId,
     kind: Kind,
@@ -80,6 +80,46 @@ pub(super) struct Waiting {
     pending: HashMap<u128, Pending>,
     /// When each account was last mailed, and whether it came back since.
     mailed: HashMap<u128, (u64, bool)>,
+    /// What each account missed since it was last here, for the
+    /// notification a push wakes its browser to show (G-156).
+    push: HashMap<u128, Vec<Place>>,
+}
+
+/// Notes message `number` from `from` in `id` among `places`: the place's
+/// newest, or a new place while there are fewer than [`PLACES_MAX`].
+fn note(places: &mut Vec<Place>, id: &ConvId, kind: Kind, number: u64, from: u128) {
+    if let Some(place) = places.iter_mut().find(|x| x.id == *id) {
+        place.number = place.number.max(number);
+        place.from = from;
+    } else if places.len() < PLACES_MAX {
+        places.push(Place {
+            id: *id,
+            kind,
+            number,
+            from,
+        });
+    }
+}
+
+/// What a notification says about `missed`: who wrote and where, never
+/// what, the first three places and how many more.
+#[must_use]
+pub fn push_words(missed: &[Missed]) -> String {
+    let mut lines: Vec<String> = missed
+        .iter()
+        .take(3)
+        .map(|m| match m {
+            Missed::Direct(who) => format!("{who} sent you a message"),
+            Missed::Group(group) => format!("New messages in the group {group}"),
+            Missed::Mention(room) => format!("You were mentioned in the room {room}"),
+        })
+        .collect();
+    match missed.len() {
+        0..=3 => {}
+        4 => lines.push("and 1 more place".to_owned()),
+        n => lines.push(format!("and {} more places", n - 3)),
+    }
+    lines.join("\n")
 }
 
 impl Chat {
@@ -110,11 +150,18 @@ impl Chat {
     /// Notes that `account`, if away, missed message `number` from `from`
     /// in conversation `id`.
     pub(super) fn missed(&self, account: u128, id: &ConvId, kind: Kind, number: u64, from: u128) {
-        if self.mailer.get().is_none() || lock(&self.live).contains_key(&account) {
+        let push = self.push_key.get().is_some();
+        if (self.mailer.get().is_none() && !push) || lock(&self.live).contains_key(&account) {
             return;
         }
         let now = now_ms();
         let mut w = lock(&self.waiting);
+        if push && (w.push.contains_key(&account) || w.push.len() < WAITING_MAX) {
+            note(w.push.entry(account).or_default(), id, kind, number, from);
+        }
+        if self.mailer.get().is_none() {
+            return;
+        }
         // Told already and not back since: the mail said to come and look.
         if w.mailed.get(&account).is_some_and(|(_, back)| !back) {
             return;
@@ -126,23 +173,14 @@ impl Chat {
             since: now,
             places: Vec::new(),
         });
-        if let Some(place) = p.places.iter_mut().find(|x| x.id == *id) {
-            place.number = place.number.max(number);
-            place.from = from;
-        } else if p.places.len() < PLACES_MAX {
-            p.places.push(Place {
-                id: *id,
-                kind,
-                number,
-                from,
-            });
-        }
+        note(&mut p.places, id, kind, number, from);
     }
 
     /// `account` opened a connection: what it missed is in front of it.
     pub(super) fn back(&self, account: u128) {
         let mut w = lock(&self.waiting);
         w.pending.remove(&account);
+        w.push.remove(&account);
         if let Some((_, back)) = w.mailed.get_mut(&account) {
             *back = true;
         }
@@ -156,7 +194,9 @@ impl Chat {
         let after = self.settings.mail_after_minutes.saturating_mul(60_000);
         let due: Vec<(u128, Vec<Place>)> = {
             let mut w = lock(&self.waiting);
-            let Waiting { pending, mailed } = &mut *w;
+            let Waiting {
+                pending, mailed, ..
+            } = &mut *w;
             mailed.retain(|_, (at, back)| {
                 let age = now.saturating_sub(*at);
                 age < MAIL_EVERY_MS || (!*back && age < MAILED_KEEP_MS)
@@ -192,6 +232,17 @@ impl Chat {
             }
         }
         sent
+    }
+
+    /// What `account` missed since it was last here and has still not
+    /// read, by name: what a push's notification says.
+    pub fn push_summary(&self, account: u128) -> Vec<Missed> {
+        let places = lock(&self.waiting)
+            .push
+            .get(&account)
+            .cloned()
+            .unwrap_or_default();
+        self.still_missed(account, &places)
     }
 
     /// Of `places`, the ones `account` has still not read, by name.
@@ -321,6 +372,65 @@ mod tests {
         let out = Arc::new(Outbox::default());
         chat.mail_missed(out.clone());
         (chat, out)
+    }
+
+    #[test]
+    fn a_push_summary_says_who_and_where_until_they_come_back() {
+        struct Key;
+        impl crate::chat::push::PushKey for Key {
+            fn public_key(&self) -> String {
+                String::new()
+            }
+        }
+        // No mailer: pushes alone keep what was missed.
+        let chat = Chat::new(
+            Arc::new(MemoryChat::new()),
+            Arc::new(Names),
+            "users",
+            ChatSettings::default(),
+        );
+        let ann = member(&chat, 1);
+        let to_bob = dm(&ann, 2);
+        say(&ann, &to_bob);
+        assert!(
+            chat.push_summary(2).is_empty(),
+            "nothing kept before push is on"
+        );
+        chat.use_push(Arc::new(Key));
+        say(&ann, &to_bob);
+        say(&ann, &to_bob);
+        let missed = chat.push_summary(2);
+        assert_eq!(missed, vec![Missed::Direct("P1".to_owned())]);
+        assert_eq!(push_words(&missed), "P1 sent you a message");
+        // Muted: not said.
+        let bob = member(&chat, 2);
+        bob.handle(&format!(
+            r#"{{"op":"mute","conversation":"{to_bob}","on":true}}"#
+        ));
+        assert!(chat.push_summary(2).is_empty(), "muted");
+        bob.handle(&format!(
+            r#"{{"op":"mute","conversation":"{to_bob}","on":false}}"#
+        ));
+        // Back: forgotten.
+        chat.back(2);
+        assert!(chat.push_summary(2).is_empty(), "back");
+    }
+
+    #[test]
+    fn push_words_name_three_places_and_count_the_rest() {
+        let m =
+            |n: usize| -> Vec<Missed> { (0..n).map(|i| Missed::Group(format!("G{i}"))).collect() };
+        assert_eq!(push_words(&m(0)), "");
+        assert_eq!(
+            push_words(&[
+                Missed::Direct("Bob".into()),
+                Missed::Mention("Lobby".into())
+            ]),
+            "Bob sent you a message\nYou were mentioned in the room Lobby"
+        );
+        assert!(push_words(&m(4)).ends_with("\nand 1 more place"));
+        assert!(push_words(&m(6)).ends_with("\nand 3 more places"));
+        assert_eq!(push_words(&m(6)).lines().count(), 4);
     }
 
     #[test]
