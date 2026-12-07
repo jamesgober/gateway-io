@@ -357,6 +357,38 @@ fn nex(e: nex_db::Error) -> StoreError {
     StoreError::new(kind_of(&e), format!("nex-db: {e}"))
 }
 
+/// Issues a session, again after a short wait when another sign-in of the
+/// same account won the commit. Two sign-ins under a session cap conflict
+/// by design (that is how the cap holds); a conflict never means the
+/// password was wrong. Still conflicting after the last try, the answer is
+/// "unavailable, try again shortly".
+fn issue_retrying<T>(mut issue: impl FnMut() -> nex_db::Result<T>) -> Result<T, StoreError> {
+    const WAITS_MS: [u64; 3] = [10, 40, 120];
+    let mut tries = 0;
+    loop {
+        match issue() {
+            Err(nex_db::Error::Conflict) if tries < WAITS_MS.len() => {
+                // Up to half the wait again, so the sign-ins that met do not
+                // meet again.
+                let jitter = u64::from(
+                    SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .map_or(0, |d| d.subsec_nanos()),
+                ) % (WAITS_MS[tries] / 2 + 1);
+                std::thread::sleep(Duration::from_millis(WAITS_MS[tries] + jitter));
+                tries += 1;
+            }
+            Err(nex_db::Error::Conflict) => {
+                return Err(StoreError::new(
+                    StoreErrorKind::Unavailable,
+                    "nex-db: sign-ins of one account kept meeting; try again shortly",
+                ));
+            }
+            other => return other.map_err(nex),
+        }
+    }
+}
+
 /// The backend-neutral kind of a nex-db error.
 fn kind_of(e: &nex_db::Error) -> StoreErrorKind {
     use nex_db::Error as E;
@@ -1398,28 +1430,19 @@ impl NexAuth {
         let policy = self.policy();
         let (perms, names) = self.roles_of(account)?;
         let rules = policy.rules_for(names.iter().map(String::as_str));
+        // Past the cap, nex-db ends the oldest sessions in the commit that
+        // issues this one, so the cap holds however many sign in at once.
         let spec = SessionSpec::new(rules.absolute)
             .map_err(nex)?
             .idle(rules.idle)
             .recheck_after(policy.recheck)
+            .max_per_account(rules.max_sessions)
             .payload(&perms.0.to_le_bytes())
             .map_err(nex)?;
         let auth = self.auth()?;
-        let token = auth.issue_session(account, spec).map_err(nex)?;
+        let token = issue_retrying(|| auth.issue_session(account, spec))?;
         if let Validation::Valid(s) = auth.validate(token.as_str()).map_err(nex)? {
             self.record_session(user, s.id(), session_id(token.as_str()), from)?;
-        }
-        if rules.max_sessions > 0 {
-            let mut sessions = auth.sessions(account).map_err(nex)?;
-            let cap = usize::try_from(rules.max_sessions).unwrap_or(usize::MAX);
-            if sessions.len() > cap {
-                // Oldest first; the one just issued is the newest.
-                sessions.sort_by_key(nex_db::SessionInfo::created_at);
-                let over = sessions.len() - cap;
-                for s in sessions.iter().take(over) {
-                    let _ = auth.revoke_session(account, s.id()).map_err(nex)?;
-                }
-            }
         }
         Ok(format!(
             "{SESSION_COOKIE}={}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={}",

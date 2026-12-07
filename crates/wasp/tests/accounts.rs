@@ -415,6 +415,51 @@ fn sign_out_everywhere_and_the_session_cap() {
     drop(door);
 }
 
+#[test]
+fn sign_ins_of_one_account_at_once_keep_the_cap_and_never_read_as_a_wrong_password() {
+    let data = temp_dir("session-cap-race");
+    let conf = config(&data.0, "[auth.session]\nmax_concurrent = 2\n");
+    let (door, addr, auth) = open_with_auth(&conf);
+    // The site's own sign-in settings, the cap among them.
+    let policy = wasp::policy::Policy::from_config(&conf, true).expect("policy");
+    let auth = auth.with_policy(wasp::policy::PolicyCell::new(policy));
+    let user = match auth.check_password(MEMBER, PASSWORD).expect("check") {
+        wasp::nex::PasswordStep::Done(user) => user,
+        other => panic!("{other:?}"),
+    };
+    // Eight sessions for one account at the same moment: they meet in the
+    // commit, and each either gets its session or is told to try again.
+    let gate = Arc::new(std::sync::Barrier::new(8));
+    let all: Vec<_> = (0..8)
+        .map(|_| {
+            let (auth, gate) = (auth.clone(), gate.clone());
+            std::thread::spawn(move || {
+                gate.wait();
+                auth.open_session(user, &wasp::nex::SignInFrom::default())
+            })
+        })
+        .collect();
+    let mut sessions = Vec::new();
+    for t in all {
+        match t.join().expect("thread") {
+            Ok(set) => sessions.push(set.split(';').next().expect("cookie").to_owned()),
+            Err(e) => assert_eq!(
+                e.kind(),
+                wasp::content::StoreErrorKind::Unavailable,
+                "a meeting is never anything but try again: {e}"
+            ),
+        }
+    }
+    assert!(!sessions.is_empty(), "none got a session");
+    let live = sessions.iter().filter(|s| signed_in(addr, s)).count();
+    assert!(
+        (1..=2).contains(&live),
+        "{live} of {} sessions live, past the cap of 2",
+        sessions.len()
+    );
+    drop(door);
+}
+
 /// The session ids a session's page offers to sign out (every one but its
 /// own).
 fn other_ids(addr: SocketAddr, session: &str) -> Vec<String> {
