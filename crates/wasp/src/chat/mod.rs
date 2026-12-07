@@ -934,6 +934,8 @@ pub struct Chat {
     /// The site's push identity, when it sends notifications to closed
     /// tabs (G-156).
     push_key: std::sync::OnceLock<Arc<dyn push::PushKey>>,
+    /// Who to push to, for the push thread (G-156).
+    push_queue: std::sync::OnceLock<std::sync::mpsc::SyncSender<(u128, push_send::Urgency)>>,
     /// When unreferenced blobs were last swept (ms since 1970).
     last_sweep: AtomicU64,
     /// Group records read or written in this process.
@@ -1098,6 +1100,7 @@ impl Chat {
             blob_locks: (0..64).map(|_| Mutex::new(())).collect(),
             blobs: std::sync::OnceLock::new(),
             push_key: std::sync::OnceLock::new(),
+            push_queue: std::sync::OnceLock::new(),
             last_sweep: AtomicU64::new(0),
             groups: Mutex::new(HashMap::new()),
             budgets: Mutex::new(HashMap::new()),

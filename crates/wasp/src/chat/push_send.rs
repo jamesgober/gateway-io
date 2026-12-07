@@ -188,6 +188,19 @@ fn host_of(endpoint: &str) -> &str {
     authority.split(':').next().unwrap_or(authority)
 }
 
+/// Sends one push: [`Sender`] on a site, something that only keeps them in
+/// tests.
+pub trait Pusher: Send + Sync + 'static {
+    /// Sends one push to `endpoint`, signed with `key`.
+    fn push(&self, key: &dyn PushKey, endpoint: &str, urgency: Urgency) -> Sent;
+}
+
+impl Pusher for Sender {
+    fn push(&self, key: &dyn PushKey, endpoint: &str, urgency: Urgency) -> Sent {
+        self.send(key, endpoint, urgency)
+    }
+}
+
 /// Sends pushes through `curl`.
 #[derive(Debug, Clone)]
 pub struct Sender {
