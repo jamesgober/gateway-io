@@ -853,10 +853,12 @@ pub fn build(
         },
     );
     // The key outlives a restart (`crate::secret`): a form opened before it
-    // still posts after it.
-    let csrf = web_net::csrf_sec::Csrf::new(*csrf_key).map_err(|e| format!("csrf: {e}"))?;
+    // still posts after it. web-net checks each request against the origin
+    // it came in on, one of the site's hosts.
     let builder = configure(
-        App::with_gate(NexGate { access }).render(engine).csrf(csrf),
+        App::with_gate(NexGate { access })
+            .render(engine)
+            .csrf(*csrf_key),
         settings,
         ready,
     );

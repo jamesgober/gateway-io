@@ -75,12 +75,12 @@ pub fn gatekeeper(
     admin_password: Option<&str>,
 ) -> Result<Arc<Gatekeeper>, String> {
     let keys = keys(settings.secret.as_deref())?;
-    let mut builder = Gatekeeper::builder(schema()?, keys)
+    let builder = Gatekeeper::builder(schema()?, keys)
         .map_err(|e| format!("gatekeeper: {e}"))?
-        .password_policy(PasswordPolicy::new());
-    if let Some(origin) = &settings.origin {
-        builder = builder.origin(origin);
-    }
+        .password_policy(PasswordPolicy::new())
+        // The origin forms must come from; a site with no host is a local
+        // one, as web-net takes it.
+        .origin(settings.origin.as_deref().unwrap_or("http://localhost"));
     let gk = builder.build().map_err(|e| format!("gatekeeper: {e}"))?;
     if let Some(admin) = &settings.admin {
         let password = admin_password.ok_or_else(|| {
