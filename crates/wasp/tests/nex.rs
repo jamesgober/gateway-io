@@ -819,64 +819,34 @@ fn config_with_backups(data: &Path, backups: &Path) -> Config {
 }
 
 #[test]
-fn store_keys_from_before_are_rewritten_once_and_their_backups_put_aside() {
-    use wasp::format::{KEYING, record};
+fn a_new_database_owes_nothing_and_an_old_record_goes() {
+    use wasp::format::{KEYING, SEALING, marker, record};
     let data = temp_dir("keying");
     let backups = data.0.join("backups");
     let dir = data.0.join("nex");
     let conf = config_with_backups(&data.0, &backups);
-    // A new database had nothing to move: recorded, nothing put aside.
+    // A new database has nothing to rewrite: nothing put aside, no record.
     drop(wire_again(&conf).expect("the first start"));
-    assert!(record(&dir, &KEYING).exists());
+    {
+        let db = reopen(&dir);
+        assert!(!db.compact_due().any());
+        wasp::backup::make(&db, &backups).expect("backup");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    assert!(!record(&dir, &KEYING).exists());
     assert!(!backups.join(KEYING.aside).exists());
-    // A database from before keyed store keys, with backups made then.
-    {
-        let db = reopen(&dir);
-        wasp::backup::make(&db, &backups).expect("backup");
-        db.close(Duration::from_secs(5)).expect("closed");
-    }
-    std::fs::create_dir_all(backups.join("nex.100.old")).expect("dir");
-    std::fs::write(backups.join("nex.100.old/BACKUP"), "older").expect("write");
-    std::fs::remove_file(record(&dir, &KEYING)).expect("forget");
+    assert!(!backups.join(SEALING.aside).exists());
+    // The record a build on nex-db 0.9.22 left goes at the next start, and
+    // nothing is put aside for it.
+    std::fs::write(record(&dir, &KEYING), "").expect("record");
     drop(wire_again(&conf).expect("the start after"));
-    let aside = backups.join(KEYING.aside);
-    assert!(aside.join("nex/BACKUP").exists(), "the backup put aside");
-    assert!(
-        aside.join("nex.100.old/BACKUP").exists(),
-        "the older one too"
-    );
-    assert!(!backups.join("nex").exists());
-    assert!(!backups.join("nex.100.old").exists());
-    assert!(backups.join(KEYING.at_file).exists());
-    assert_eq!(
-        std::fs::read_to_string(aside.join(wasp::backup::RESTORE))
-            .expect("RESTORE")
-            .trim(),
-        "nex"
-    );
-    assert!(record(&dir, &KEYING).exists());
-    assert!(!wasp::format::marker(&dir, &KEYING).exists());
-    let warned = wasp::backup::before_change_warning(&backups).expect("warned");
-    assert!(warned.contains(KEYING.aside), "{warned}");
-    // Once: the next start leaves the backups made since where they are.
-    {
-        let db = reopen(&dir);
-        wasp::backup::make(&db, &backups).expect("backup");
-        db.close(Duration::from_secs(5)).expect("closed");
-    }
-    drop(wire_again(&conf).expect("a later start"));
+    assert!(!record(&dir, &KEYING).exists());
+    assert!(!marker(&dir, &KEYING).exists());
     assert!(backups.join("nex/BACKUP").exists());
-    let inside: Vec<_> = std::fs::read_dir(&aside)
-        .expect("aside")
-        .flatten()
-        .collect();
-    assert_eq!(inside.len(), 3, "nex, nex.100.old and RESTORE only");
-    // A restore from a backup made since is keyed: recorded. One from
-    // before is not: the first start rewrites it again.
+    assert!(!backups.join(KEYING.aside).exists());
+    assert!(wasp::backup::before_change_warning(&backups).is_none());
+    // A restore writes no record: the backup says what is due.
     let since = data.0.join("since");
     wasp::backup::restore(&backups, &since, Some(&data.0.join("gate.key"))).expect("restore");
-    assert!(record(&since.join("nex"), &KEYING).exists());
-    let before = data.0.join("before");
-    wasp::backup::restore(&aside, &before, Some(&data.0.join("gate.key"))).expect("restore");
-    assert!(!record(&before.join("nex"), &KEYING).exists());
+    assert!(!record(&since.join("nex"), &KEYING).exists());
 }
