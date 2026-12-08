@@ -31,7 +31,7 @@ key-vault = { version = "1.1", features = ["fetcher-file"] }
 tls-net = { version = "0.11.1", default-features = false, features = ["ring", "net-io"] }
 # HTTP/1.1 without I/O: the client side of outbound requests (`outbound`).
 http-net = { version = "0.10", default-features = false, features = ["std"] }
-crypt-io = { version = "1.9", default-features = false }
+crypt-io = { version = "1.10", default-features = false }
 id-forge = { version = "1.0", default-features = false, features = ["ulid"] }
 
 [workspace.lints.rust]

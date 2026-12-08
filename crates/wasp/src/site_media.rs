@@ -701,9 +701,9 @@ pub(crate) fn routes(pictures: &Pictures) -> Vec<NexRoute> {
         let id: BlobId = id.parse().map_err(|()| none())?;
         let reader = p
             .store
-            .open(&id)
+            .open_at(&id)
             .map_err(|_| web_net::Error::internal("media: the store failed"))?;
-        let Some(mut reader) = reader else {
+        let Some((mut reader, size)) = reader else {
             return Err(none());
         };
         // Its type from its own bytes, and the address must say the same.
@@ -729,9 +729,11 @@ pub(crate) fn routes(pictures: &Pictures) -> Vec<NexRoute> {
         if cx.not_modified(&format!("{id}")) {
             return Ok(());
         }
-        let size = p.store.size(&id).ok().flatten();
-        let body = std::io::Cursor::new(head[..got].to_vec()).chain(reader);
-        cx.stream(200, media, Body::from_reader(body, size))
+        // From the start again; a Range request gets only its part.
+        reader
+            .seek(std::io::SeekFrom::Start(0))
+            .map_err(|_| web_net::Error::internal("media: the store failed"))?;
+        cx.stream(200, media, Body::from_seekable(reader, size))
     })
     .public()
     .name("media");
@@ -745,7 +747,7 @@ mod tests {
     fn pictures(name: &str, max: u64, quota: u64) -> (Pictures, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("wasp-pictures-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let store = crate::blob::LocalBlobs::open(&dir).expect("store");
+        let store = crate::blob::PlainBlobs::open(&dir).expect("store");
         (Pictures::new(Arc::new(store), max, quota), dir)
     }
 
@@ -829,7 +831,7 @@ mod tests {
 
     fn kept(dir: &std::path::Path, file: &str) -> Vec<u8> {
         let id: BlobId = file.split('.').next().expect("id").parse().expect("hash");
-        let store = crate::blob::LocalBlobs::open(dir).expect("store");
+        let store = crate::blob::PlainBlobs::open(dir).expect("store");
         crate::blob::read_all(&store, &id)
             .expect("read")
             .expect("there")
@@ -960,7 +962,7 @@ mod tests {
         );
         // A store opened again counts what is there.
         let again = Pictures::new(
-            Arc::new(crate::blob::LocalBlobs::open(&dir).expect("store")),
+            Arc::new(crate::blob::PlainBlobs::open(&dir).expect("store")),
             1 << 16,
             one.len() as u64 + 10,
         );
@@ -983,7 +985,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wasp-sweep-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store: Arc<dyn BlobStore> =
-            Arc::new(crate::blob::LocalBlobs::open(&dir).expect("store"));
+            Arc::new(crate::blob::PlainBlobs::open(&dir).expect("store"));
         let ahead = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (start, a) = (SystemTime::now(), ahead.clone());
         let sweep = PictureSweep::with_clock(
@@ -1204,7 +1206,7 @@ mod tests {
         // That server adds one of them again, through its own handle on the
         // same folder, with a sweep of its own: nothing here hears of it.
         let other: Arc<dyn BlobStore> =
-            Arc::new(crate::blob::LocalBlobs::open(&site.dir).expect("store"));
+            Arc::new(crate::blob::PlainBlobs::open(&site.dir).expect("store"));
         let other = Pictures::new(other, 1 << 16, 1 << 20);
         assert_eq!(other.keep(1, &again).expect("kept"), files[1]);
         // A sweep here, as just after a restart, judges by the store's time.

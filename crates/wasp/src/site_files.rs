@@ -159,12 +159,13 @@ pub(crate) fn routes(chat: &Arc<Chat>) -> Vec<NexRoute> {
             return Ok(());
         }
         // Sent as the client takes it, through one small buffer, never
-        // whole in memory.
+        // whole in memory; a Range request gets only its part (a video
+        // seeks, a download resumes), read from that point.
         let size = found.file.size;
         cx.stream(
             200,
             &found.file.media,
-            Body::from_reader(found.body, Some(size)),
+            Body::from_seekable(found.body, size),
         )
     })
     .allow(MEMBER_PAGE)

@@ -4149,7 +4149,7 @@ mod tests {
 
     #[test]
     fn a_forwarded_file_is_shared_and_read_by_the_new_place() {
-        use crate::blob::{BlobStore, LocalBlobs};
+        use crate::blob::{BlobStore, PlainBlobs};
         let m = crate::site_nex::MEMBER;
         for blobs in [false, true] {
             let chat = chat(room_settings());
@@ -4157,7 +4157,7 @@ mod tests {
                 std::env::temp_dir().join(format!("wasp-chat-fwd-{}-{blobs}", std::process::id()));
             if blobs {
                 let _ = std::fs::remove_dir_all(&dir);
-                let store: Arc<dyn BlobStore> = Arc::new(LocalBlobs::open(&dir).expect("blobs"));
+                let store: Arc<dyn BlobStore> = Arc::new(PlainBlobs::open(&dir).expect("blobs"));
                 chat.use_blobs(store);
             }
             let ann = member(&chat, 2);
@@ -5818,11 +5818,11 @@ mod tests {
 
     #[test]
     fn file_bytes_live_in_the_blob_store_counted_and_swept() {
-        use crate::blob::{BlobId, BlobStore, LocalBlobs};
+        use crate::blob::{BlobId, BlobStore, PlainBlobs};
         use files::{FileKind, FileSettings};
         let dir = std::env::temp_dir().join(format!("wasp-chat-blobs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let blobs: Arc<dyn BlobStore> = Arc::new(LocalBlobs::open(&dir).expect("blobs"));
+        let blobs: Arc<dyn BlobStore> = Arc::new(PlainBlobs::open(&dir).expect("blobs"));
         let chat = chat(ChatSettings {
             files: FileSettings {
                 max_bytes: 4096,

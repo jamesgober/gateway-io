@@ -371,9 +371,9 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crypt-io"
-version = "1.9.0"
+version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21e8082f3631b0e8c454ace9e6af8c9de790c7567d27aaf17570b9b756c4d8fc"
+checksum = "765f7fe7c1de53b7eccee59ee41a41237086948184aa919ea6b874174a1a6154"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -597,7 +597,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

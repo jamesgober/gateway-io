@@ -757,7 +757,7 @@ mod tests {
         assert!(!ok && why.contains("keeps no pictures"), "{why}");
         let dir = std::env::temp_dir().join(format!("wasp-admin-pictures-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let store = crate::blob::LocalBlobs::open(&dir).expect("store");
+        let store = crate::blob::PlainBlobs::open(&dir).expect("store");
         let sweep = crate::site_media::PictureSweep::new(Arc::new(store));
         let content = Arc::new(crate::content::Content::new(crate::content::Manifest::new()));
         sweep.watch(&content);

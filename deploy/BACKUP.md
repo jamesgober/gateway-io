@@ -32,10 +32,15 @@ wasp-backups/
 ├─ sealed-at         when content was sealed
 ├─ before-keying/    the backups from before store keys were keyed, once they were (never pruned)
 ├─ keyed-at          when store keys were keyed
+├─ before-file-sealing/  the backup's copies of the files from before they were sealed (never pruned)
+├─ files-sealed-at   when the files sent in chat and the pictures were sealed
+├─ blobs/            the files sent in chat and the pictures, by realm, sealed as they are kept
 └─ audit/            the audit files, owner-only
 ```
 
 When the upgrade seals the content stored in plaintext, every backup made before it still holds that plaintext: `nex` and each `nex.<time>.old`. All of them are moved into `before-sealing/`, which is the way back (`wasp restore <backup.path>/before-sealing`), and the next backup begins a new base. Keying the store keys (the paths, unique values and type names kept in the clear before) does the same with `before-keying/` and `keyed-at`. The `RESTORE` file in each folder names the backup in it that undoes the last upgrade, and `wasp restore` on the folder restores that one. `wasp check` and every backup warn while either folder is there, and name any backup put aside before the time in `sealed-at` or `keyed-at` that sits outside them. Destroy them once you no longer need to roll back.
+
+Sealing the files sent in chat and the pictures moves only `blobs/` into `before-file-sealing/`, where it still holds them in the clear; the database's backups stay, since they hold no files. The next backup copies the files again, sealed. Going back after that upgrade doesn't need this folder (`wasp rollback` unseals the files in place), so destroy it once you no longer need the backups from before. It can be large: as large as the files the site kept.
 
 `audit/` gets a copy of `audit.log` with every backup, and each older audit file once. wasp never removes anything there, so it holds the whole record even after the site has removed its own old files.
 

@@ -912,7 +912,22 @@ pub(crate) mod unix {
             mark();
             return Err(e);
         }
-        match database_from_before(site, change) {
+        // The database from before a change to it; the files sent in chat
+        // and the pictures unsealed in place after a change to them.
+        let back = if change.files {
+            Ok(None)
+        } else {
+            database_from_before(site, change).map(Some)
+        }
+        .and_then(|db| {
+            let files = if marked.iter().any(|c| c.files) {
+                Some(files_from_before(site)?)
+            } else {
+                None
+            };
+            Ok(db.into_iter().chain(files).collect::<Vec<_>>().join("; "))
+        });
+        match back {
             Ok(said) => {
                 site.journal.line(&said);
                 Ok(said)
@@ -932,6 +947,49 @@ pub(crate) mod unix {
                 })
             }
         }
+    }
+
+    /// Unseals the files sent in chat and the pictures in place, with any
+    /// wasp that starts waiting and the running one stopped, for the
+    /// previous build, which reads them only as they are: nothing is lost.
+    /// The backups' copies lose their mark too, so a restore later reads
+    /// the plain files the previous build's backups copy.
+    fn files_from_before(site: &Site<'_>) -> Result<String, String> {
+        let config = read_config(site.conf)?;
+        let data = data_of(site.dir);
+        let db: PathBuf = config
+            .get("nex.path")
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| data.join("nex"));
+        let wait: Duration = config
+            .get_or("nex.lock_wait", crate::nex::LOCK_WAIT)
+            .map_err(|e| e.to_string())?;
+        let owner = fs::metadata(&data).map_err(|e| format!("{}: {e}", data.display()))?;
+        let n = {
+            let _waiting = crate::nex::Upgrading::begin(&db)?;
+            crate::nex::stop_holder(&db, wait)?;
+            crate::unseal_files(&config, &data)?
+        };
+        let root = crate::blob_root(&config, &data)?;
+        if root.exists() {
+            own_tree(&root, owner.uid(), owner.gid())?;
+        }
+        if let Some(settings) = crate::backup::BackupSettings::from_config(&config)? {
+            use crate::blob::Objects as _;
+            let copies = settings.path.join("blobs");
+            for realm in fs::read_dir(&copies).into_iter().flatten().flatten() {
+                if realm.path().is_dir()
+                    && let Ok(files) = crate::blob::LocalFiles::open(&realm.path())
+                {
+                    let _ = files.set_sealed(false);
+                    let _ = own_tree(&realm.path(), owner.uid(), owner.gid());
+                }
+            }
+        }
+        crate::format::forget_from(&db, &crate::format::FILE_SEALING);
+        Ok(format!(
+            "the files sent in chat and the pictures are unsealed again for the previous build ({n} files; nothing is lost)"
+        ))
     }
 
     /// The one-way change the files in `previous/` came before, if any: the
@@ -1177,6 +1235,20 @@ pub(crate) mod unix {
                 };
                 let said = previous_on_before(&site, change)?;
                 crate::errln!("database  {said}");
+            }
+            // Files unsealed in place: nothing is lost, so no flag is
+            // needed.
+            (Some(change), false) if change.files => {
+                let site = Site {
+                    dir: &dir,
+                    conf: &config_of(&dir),
+                    uid: owner.uid(),
+                    gid: owner.gid(),
+                    names: &names,
+                    journal: &journal,
+                };
+                let said = previous_on_before(&site, change)?;
+                crate::errln!("files     {said}");
             }
             (None, true) => {
                 return Err(
