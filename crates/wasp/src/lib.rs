@@ -597,8 +597,8 @@ fn seal_stored_content(config: &Config, db: &nex::NexDb) -> Result<Option<String
             Ok(None) => {}
             Err(e) => {
                 return Err(format!(
-                    "{said}, but the backup from before, which still holds it, could not be put aside ({e}): move {} away yourself",
-                    settings.path.join("nex").display()
+                    "{said}, but the backups from before, which still hold it, could not be put aside ({e}): move nex and every nex.<time>.old in {} away yourself",
+                    settings.path.display()
                 ));
             }
         }
