@@ -660,7 +660,7 @@ impl Subsystem for Backups {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::SEALING;
+    use crate::format::{KEYING, SEALING};
 
     #[test]
     fn files_sent_in_chat_come_back_with_a_restore() {
@@ -793,6 +793,43 @@ mod tests {
         );
         std::fs::remove_dir_all(dir.join("nex.150.old")).expect("rm");
         assert_eq!(before_change_warning(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_kept_beside_a_new_base_after_keying_is_not_warned_about() {
+        let dir =
+            std::env::temp_dir().join(format!("wasp-backup-keyed-olds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("nex")).expect("dir");
+        std::fs::write(dir.join("nex/BACKUP"), "before keying").expect("write");
+        set_aside_before(&dir, &KEYING, &|_| Ok(()))
+            .expect("aside")
+            .expect("moved");
+        let keyed_at: u64 = std::fs::read_to_string(dir.join(KEYING.at_file))
+            .expect("read")
+            .trim()
+            .parse()
+            .expect("time");
+        // A later rewrite of the store files begins a new base, and the
+        // backup made since keying is kept beside it: it holds keyed names
+        // only, so only before-keying is warned about.
+        let after = format!("nex.{}.old", keyed_at + 1);
+        std::fs::create_dir_all(dir.join(&after)).expect("dir");
+        let why = before_change_warning(&dir).expect("warned");
+        assert!(
+            why.contains("before-keying") && !why.contains(&after),
+            "{why}"
+        );
+        // One put aside before keying, outside before-keying, still is.
+        let before = format!("nex.{}.old", keyed_at - 1);
+        std::fs::create_dir_all(dir.join(&before)).expect("dir");
+        let why = before_change_warning(&dir).expect("warned");
+        assert!(
+            why.contains(&before) && why.contains("before the database was keyed"),
+            "{why}"
+        );
+        assert!(!why.contains(&after), "{why}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
