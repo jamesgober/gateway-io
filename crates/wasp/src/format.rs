@@ -102,13 +102,29 @@ pub fn marker(db: &Path, change: &Change) -> PathBuf {
     beside(db, change.name)
 }
 
-/// The record beside the database `db` (`<db>.<name>.done`) that builds
-/// on nex-db 0.9.21 and 0.9.22 kept once `change` was made, since nex-db
-/// did not say then. Read once by the first start on a later nex-db, which
-/// says itself, and removed.
+/// The record beside the database `db` (`<db>.<name>.done`) that `change`
+/// was made. Builds on nex-db 0.9.21 and 0.9.22 go by it, since nex-db did
+/// not say then. Later builds ask nex-db, read the record only at the first
+/// start that asks (nex-db cannot know yet), and keep writing it so an
+/// older build put back finds it.
 #[must_use]
 pub fn record(db: &Path, change: &Change) -> PathBuf {
     beside(db, &format!("{}.done", change.name))
+}
+
+/// Records that `change` was made on the database `db`.
+///
+/// # Errors
+///
+/// When the record cannot be written.
+pub fn write_record(db: &Path, change: &Change) -> Result<(), String> {
+    let path = record(db, change);
+    if path.exists() {
+        return Ok(());
+    }
+    std::fs::File::create(&path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Forgets the records and markers of `from` and every change after it,

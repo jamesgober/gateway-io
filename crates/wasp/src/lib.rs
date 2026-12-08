@@ -602,7 +602,12 @@ fn finish_changes(config: &Config, db: &nex::NexDb) -> Result<Option<String>, St
             started.elapsed().as_secs_f64()
         ));
     }
-    let _ = std::fs::remove_file(&record);
+    // The record stays, and a database without one gets it, so a build
+    // that still goes by it (one put back by `wasp rollback`) finds the
+    // store keys moved and doesn't put the backups aside again.
+    if !db.compact_due().keyed() {
+        format::write_record(db.path(), &format::KEYING)?;
+    }
     Ok((!said.is_empty()).then(|| said.join("; ")))
 }
 

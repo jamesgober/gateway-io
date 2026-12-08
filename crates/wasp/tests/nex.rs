@@ -819,13 +819,14 @@ fn config_with_backups(data: &Path, backups: &Path) -> Config {
 }
 
 #[test]
-fn a_new_database_owes_nothing_and_an_old_record_goes() {
+fn a_new_database_owes_nothing_and_keeps_the_record_older_builds_go_by() {
     use wasp::format::{KEYING, SEALING, marker, record};
     let data = temp_dir("keying");
     let backups = data.0.join("backups");
     let dir = data.0.join("nex");
     let conf = config_with_backups(&data.0, &backups);
-    // A new database has nothing to rewrite: nothing put aside, no record.
+    // A new database has nothing to rewrite and nothing put aside. The
+    // record is written for a build on nex-db 0.9.22 put back by rollback.
     drop(wire_again(&conf).expect("the first start"));
     {
         let db = reopen(&dir);
@@ -833,14 +834,13 @@ fn a_new_database_owes_nothing_and_an_old_record_goes() {
         wasp::backup::make(&db, &backups).expect("backup");
         db.close(Duration::from_secs(5)).expect("closed");
     }
-    assert!(!record(&dir, &KEYING).exists());
+    assert!(record(&dir, &KEYING).exists());
     assert!(!backups.join(KEYING.aside).exists());
     assert!(!backups.join(SEALING.aside).exists());
-    // The record a build on nex-db 0.9.22 left goes at the next start, and
-    // nothing is put aside for it.
-    std::fs::write(record(&dir, &KEYING), "").expect("record");
+    // Gone, it comes back at the next start, and nothing is put aside.
+    std::fs::remove_file(record(&dir, &KEYING)).expect("record");
     drop(wire_again(&conf).expect("the start after"));
-    assert!(!record(&dir, &KEYING).exists());
+    assert!(record(&dir, &KEYING).exists());
     assert!(!marker(&dir, &KEYING).exists());
     assert!(backups.join("nex/BACKUP").exists());
     assert!(!backups.join(KEYING.aside).exists());
