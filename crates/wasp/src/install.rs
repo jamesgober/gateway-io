@@ -3135,6 +3135,107 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// After the upgrade that sealed the files sent in chat, a failed
+    /// restart puts the previous build back with the files unsealed in
+    /// place: the database stays as it is, and nothing is lost.
+    #[cfg(feature = "store-nex")]
+    #[test]
+    fn a_failed_restart_after_sealing_the_files_unseals_them_and_loses_nothing() {
+        use crate::blob::{BlobKeys, BlobStore as _, LocalFiles, Objects as _, PlainBlobs};
+        use crate::content::ContentStore as _;
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("wasp-files-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let nex = data.join("nex");
+        let blobs = data.join("blobs");
+        std::fs::create_dir_all(dir.join("previous")).expect("dir");
+        std::fs::create_dir_all(&data).expect("dir");
+        {
+            let db = crate::nex::NexDb::open(&nex).expect("open");
+            let store = crate::nex::NexStore::new(db.clone());
+            store.put(&post("kept")).expect("put");
+            drop(store);
+            db.close(std::time::Duration::from_secs(5)).expect("closed");
+        }
+        // A file sent after the files were sealed.
+        let master = crate::secret::read_or_create(&data.join("gate.key")).expect("secret");
+        let keys = std::sync::Arc::new(BlobKeys::from_master(&master).expect("keys"));
+        let files = std::sync::Arc::new(LocalFiles::open(&blobs.join("wchat")).expect("files"));
+        files.set_sealed(true).expect("mark");
+        let sealed = crate::blob::SealedBlobs::new(files, keys).expect("store");
+        let id = sealed
+            .put(&mut &b"sent after sealing"[..], 1024)
+            .expect("put")
+            .id;
+        let conf = dir.join("wasp.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "[nex]\npath = \"{}\"\nlock_wait = \"5s\"\n\n[blobs]\npath = \"{}\"\n",
+                nex.display(),
+                blobs.display()
+            ),
+        )
+        .expect("conf");
+        std::fs::write(dir.join("wasp"), "new").expect("write");
+        std::fs::write(dir.join("previous/wasp"), "old").expect("write");
+        std::fs::write(dir.join("previous/FILES_SEALED"), "files").expect("write");
+        let upgraded = format!("sealed {} (1 files)", crate::format::FILE_SEALING.says);
+        // The previous build reads the files only as they are.
+        let plain = || {
+            crate::blob::read_all(&PlainBlobs::open(&blobs.join("wchat")).expect("store"), &id)
+                .expect("read")
+        };
+        let serving = || {
+            std::fs::read_to_string(dir.join("wasp")).ok().as_deref() == Some("old")
+                && plain().as_deref() == Some(&b"sent after sealing"[..])
+        };
+        let check = || {
+            if serving() {
+                Vec::new()
+            } else {
+                vec![("example.test".to_owned(), 503)]
+            }
+        };
+        let meta = std::fs::metadata(&dir).expect("meta");
+        let journal = super::unix::Journal {
+            path: dir.join("install.log"),
+            what: "upgrade",
+        };
+        let names = vec!["example.test".to_owned()];
+        let site = super::unix::Site {
+            dir: &dir,
+            conf: &conf,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            names: &names,
+            journal: &journal,
+        };
+        let said = super::unix::serve_or_go_back(
+            &site,
+            "wasp-test",
+            Ok(upgraded),
+            &|| Ok("restarted".to_owned()),
+            &check,
+        )
+        .expect_err("the upgrade failed");
+        assert!(said.contains("back and serving"), "{said}");
+        assert!(serving(), "the previous build reads the file");
+        assert!(
+            !LocalFiles::open(&blobs.join("wchat"))
+                .expect("files")
+                .sealed()
+                .expect("mark")
+        );
+        // The database is the one the new build left: nothing restored.
+        assert_eq!(slugs(&nex), ["kept"]);
+        assert!(!dir.join("previous/FILES_SEALED").exists());
+        let log = std::fs::read_to_string(dir.join("install.log")).expect("log");
+        assert!(log.contains("nothing is lost"), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn files_from_before_the_content_was_sealed_are_never_put_back() {
         use std::os::unix::fs::MetadataExt;
