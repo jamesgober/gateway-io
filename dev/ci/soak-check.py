@@ -12,14 +12,18 @@ byte counts its admin socket reports, db-memory.csv); the shim's by at most
 8 MiB. Open files and threads may grow by at most 8. Mapped file pages
 (RssFile), shared memory and the total are shown but not judged.
 
-On a glibc build (malloc-stats-*.txt present) wasp's RssAnon is shown but
-not judged: glibc keeps freed memory for reuse and grows what it keeps in
-steps of a few MiB at any time in the run, so RssAnon there moves with the
-allocator rather than the program. What is judged is glibc's own count of
+On a glibc build (malloc-stats-*.txt present) wasp's RssAnon may grow by
+24 MiB instead (plus the database's growth), a backstop only: glibc keeps
+freed memory for reuse and grows what it keeps in steps of a few MiB at
+any time in the run, so RssAnon there moves with the allocator rather than
+the program. What is judged closely is glibc's own count of
 the bytes in use less the database's bounded memory read from the admin
 socket at the same moment (its write buffers fill and empty by several MiB
 within minutes), asked three times in minutes 60 to 70 and three times in
-the last 20 minutes: the medians may differ by at most 8 MiB.
+the last 20 minutes: the medians may differ by at most 8 MiB. Since that
+trusts the database's own count, every run also fails when the database
+reports holding more than its configured budget (budget_held_bytes over
+budget_bytes in any sample).
 
 Backups made while the driver ran are matched to the driver's 30 s
 windows (driver-start.txt and the "backup made" log lines, which say how
@@ -44,6 +48,8 @@ WARM_S = 3600
 BASE_S = 600
 LATE_S = 1200
 GROWTH_MARGIN_KB = 8 * 1024
+# wasp's RssAnon on a glibc build, a backstop over the heap count.
+GLIBC_ANON_KB = 24 * 1024
 WINDOW = "| | minutes 60-70 | last 20 minutes | change |"
 # The database's own memory, bounded by its settings (db-memory.csv, bytes).
 # store_held_bytes is the stores' write buffers, caches, indexes and
@@ -168,6 +174,21 @@ def main():
     if d_early and d_late:
         grew = sum(median(d_late, k) - median(d_early, k) for k in BOUNDED_BYTES if k in held[0])
         db_growth_kb = max(0, int(grew) // 1024)
+    # The database's own count is trusted below, so it must keep to its
+    # configured budget.
+    budgeted = [r for r in held if int(r.get("budget_bytes") or 0) > 0]
+    if budgeted:
+        most = max(budgeted, key=lambda r: int(r["budget_held_bytes"]))
+        lines += [
+            f"The database's memory budget: {int(most['budget_bytes']) // 1024} KiB; the most it held:"
+            f" {int(most['budget_held_bytes']) // 1024} KiB (at {most['seconds']} s).",
+            "",
+        ]
+        if int(most["budget_held_bytes"]) > int(most["budget_bytes"]):
+            problems.append(
+                f"the database held {most['budget_held_bytes']} bytes at {most['seconds']} s,"
+                f" over its budget of {most['budget_bytes']} bytes"
+            )
     # A glibc build: wasp's heap is judged by glibc's bytes in use.
     glibc = any(out.glob("malloc-stats-*.txt"))
     if not early or end < 2 * WARM_S:
@@ -195,12 +216,11 @@ def main():
         ]:
             if key not in rows[0]:
                 continue
-            if key == "wasp_anon_kb" and glibc:
-                limit = -1
             a, b = median(early, key), median(late, key)
             lines.append(f"| {key} | {a} {unit} | {b} {unit} | {b - a:+} |")
             if limit is None:
-                allowed = GROWTH_MARGIN_KB + (db_growth_kb if key.startswith("wasp_") else 0)
+                margin = GLIBC_ANON_KB if key == "wasp_anon_kb" and glibc else GROWTH_MARGIN_KB
+                allowed = margin + (db_growth_kb if key.startswith("wasp_") else 0)
                 if b - a > allowed:
                     problems.append(f"{key} grew from {a} to {b} KiB (at most {allowed} KiB allowed)")
             elif limit >= 0 and b - a > limit:
@@ -210,7 +230,8 @@ def main():
             "",
             f"wasp's peak memory: {peak} KiB. Only RssAnon (`*_anon_kb`) growth fails the run;"
             " RssFile is mapped file pages, which follow the data and which the kernel can reclaim.",
-            f"wasp's RssAnon may grow by {GROWTH_MARGIN_KB} KiB plus the database's bounded memory growth"
+            f"wasp's RssAnon may grow by {GLIBC_ANON_KB if glibc else GROWTH_MARGIN_KB} KiB plus the database's"
+            " bounded memory growth"
             f" ({db_growth_kb} KiB in this run).",
         ]
         if glibc:
@@ -222,8 +243,9 @@ def main():
             points = {n: glibc_heap(out, n, db_at) for n in STATS_BASE + STATS_LATE + STATS_AFTER}
             lines += [
                 "",
-                "This is a glibc build, so wasp's RssAnon is shown only. Judged instead: glibc's own count of"
-                " the bytes in use, less the database's bounded memory at the same moment. In KiB:",
+                "This is a glibc build, so wasp's RssAnon is held only to the wider limit above. Judged"
+                " closely instead: glibc's own count of the bytes in use, less the database's bounded memory"
+                " at the same moment. In KiB:",
                 "",
                 "| asked | taken from the system | in use | the database's bounded memory | in use outside it |",
                 "|---|---|---|---|---|",
