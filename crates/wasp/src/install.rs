@@ -888,12 +888,28 @@ pub(crate) mod unix {
     /// one. What was written since that backup is lost, and said so; the
     /// changed database is kept beside, never deleted. When the database
     /// can't be put back, the new build is put back too (it opens the
-    /// changed one).
+    /// changed one). An upgrade that made more than one change marks
+    /// previous/ for each, and the backup from before the first holds the
+    /// database from before them all, so every mark goes with it.
     fn previous_on_before(site: &Site<'_>, change: &Change) -> Result<String, String> {
-        let mark = site.dir.join("previous").join(change.mark);
-        let _ = fs::remove_file(&mark);
+        let previous = site.dir.join("previous");
+        let marked: Vec<&Change> = crate::format::CHANGES
+            .into_iter()
+            .filter(|c| previous.join(c.mark).exists())
+            .collect();
+        let unmark = || {
+            for c in &marked {
+                let _ = fs::remove_file(previous.join(c.mark));
+            }
+        };
+        let mark = || {
+            for c in &marked {
+                let _ = fs::write(previous.join(c.mark), c.why_not_previous());
+            }
+        };
+        unmark();
         if let Err(e) = swap_previous(site.dir, site.uid, site.gid) {
-            let _ = fs::write(&mark, change.why_not_previous());
+            mark();
             return Err(e);
         }
         match database_from_before(site, change) {
@@ -903,7 +919,7 @@ pub(crate) mod unix {
             }
             Err(e) => {
                 let back = swap_previous(site.dir, site.uid, site.gid);
-                let _ = fs::write(&mark, change.why_not_previous());
+                mark();
                 Err(match back {
                     Ok(()) => format!(
                         "the backup from before {} could not be put in ({e}): the new build is back in place",
@@ -2913,9 +2929,26 @@ mod tests {
     #[cfg(feature = "store-nex")]
     #[test]
     fn a_failed_restart_after_sealing_brings_the_previous_build_back_on_the_backup_from_before() {
+        recovers_on_the_backup_from_before_sealing(false);
+    }
+
+    /// An upgrade from before both changes seals and keys in one pass and
+    /// marks previous/ for each: the backup from before sealing still
+    /// undoes it, and both marks go.
+    #[cfg(feature = "store-nex")]
+    #[test]
+    fn a_failed_restart_after_sealing_and_keying_at_once_goes_back_on_the_first_backup() {
+        recovers_on_the_backup_from_before_sealing(true);
+    }
+
+    #[cfg(feature = "store-nex")]
+    fn recovers_on_the_backup_from_before_sealing(keyed_too: bool) {
         use crate::content::ContentStore as _;
         use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("wasp-sealed-recover-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "wasp-sealed-recover-{keyed_too}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let data = dir.join("data");
         let backups = dir.join("backups");
@@ -2949,6 +2982,18 @@ mod tests {
         std::fs::write(dir.join("wasp"), "new").expect("write");
         std::fs::write(dir.join("previous/wasp"), "old").expect("write");
         std::fs::write(dir.join("previous/SEALED"), "sealed").expect("write");
+        if keyed_too {
+            std::fs::write(dir.join("previous/KEYED"), "keyed").expect("write");
+        }
+        let upgraded = if keyed_too {
+            format!(
+                "sealed {} (1 values); moved {} to keyed digests",
+                crate::SEALED,
+                crate::format::KEYING.says
+            )
+        } else {
+            format!("sealed {} (1 values)", crate::SEALED)
+        };
 
         // The site answers only with the previous build on a database
         // that build can open (the one from before sealing).
@@ -2980,7 +3025,7 @@ mod tests {
         let said = super::unix::serve_or_go_back(
             &site,
             "wasp-test",
-            Ok(format!("sealed {} (1 values)", crate::SEALED)),
+            Ok(upgraded),
             &|| Ok("restarted".to_owned()),
             &check,
         )
@@ -3009,8 +3054,12 @@ mod tests {
             "new"
         );
         assert!(!dir.join("previous/SEALED").exists());
+        assert!(!dir.join("previous/KEYED").exists());
         let log = std::fs::read_to_string(dir.join("install.log")).expect("log");
-        assert!(log.contains("IS LOST"), "{log}");
+        assert!(
+            log.contains("THE UPGRADE THAT SEALED THE DATABASE IS LOST"),
+            "{log}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
