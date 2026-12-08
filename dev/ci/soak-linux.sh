@@ -150,14 +150,17 @@ cpu() {
 # the last 20 minutes, clear of the 15-minute backups, then once the
 # traffic ends and after the quiet. The difference is memory freed but kept
 # by the allocator, which glibc grows in steps of a few MiB at any time, so
-# on glibc soak-check.py judges the bytes in use instead of RssAnon. gdb
-# stops wasp for about 150 ms to ask.
+# on glibc soak-check.py judges the bytes in use (less the database's
+# bounded memory, read from the admin socket just before) instead of
+# RssAnon. gdb stops wasp for about 150 ms to ask.
 STATS_AT="3720:62min 3960:66min 4200:70min $((SECONDS_TO_RUN - 1080)):late-1 $((SECONDS_TO_RUN - 720)):late-2 $((SECONDS_TO_RUN - 360)):late-3"
 malloc_stats() {
     [ -n "${SOAK_MALLOC_STATS:-}" ] || return 0
     local mark
     mark="soak: malloc_stats $1 $(date +%s)"
     echo "$mark" >>"$LOG"
+    # The database's numbers at the same moment, to take its bounded memory out.
+    python3 "$here/db-memory.py" "$APP/run/admin.sock" "$1" "$OUT/db-memory-stats.csv" || true
     sudo -n gdb -p "$WASP_PID" -batch -nx -ex 'call (void) malloc_stats()' >"$OUT/gdb-$1.txt" 2>&1 || true
     sleep 1
     awk -v m="$mark" 'f && /^(Arena [0-9]+:|system bytes|in use bytes|Total|max mmap)/; $0 == m {f = 1}' "$LOG" >"$OUT/malloc-stats-$1.txt"
