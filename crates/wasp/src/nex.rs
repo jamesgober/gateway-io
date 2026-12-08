@@ -755,6 +755,14 @@ impl NexDb {
         self.db.compact().map_err(nex)
     }
 
+    /// Why nex-db asks for `compact`: content sealed from plaintext, and
+    /// store keys moved to keyed digests, whose older files still hold what
+    /// was there before. Right from the open on, and after a crash.
+    #[must_use]
+    pub fn compact_due(&self) -> nex_db::CompactDue {
+        self.db.compact_due()
+    }
+
     /// The database's folder.
     #[must_use]
     pub fn path(&self) -> &std::path::Path {

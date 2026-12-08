@@ -332,11 +332,11 @@ fn set_aside_backups(to: &Path) -> Vec<(u64, PathBuf)> {
 pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<String, String> {
     // A change's folder holds every backup from before it: the one that
     // undoes the last upgrade that made it is the one its RESTORE names.
-    let aside_of = backup
+    let is_aside = backup
         .file_name()
         .and_then(|n| n.to_str())
-        .and_then(crate::format::by_aside);
-    let is_aside = aside_of.is_some();
+        .and_then(crate::format::by_aside)
+        .is_some();
     let from = if is_aside {
         to_restore(backup).ok_or_else(|| {
             format!(
@@ -382,20 +382,6 @@ pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<Stri
     std::fs::create_dir_all(data).map_err(|e| format!("{}: {e}", data.display()))?;
     private(data);
     crate::nex::restore(&from, &into).map_err(|e| e.to_string())?;
-    // The one-way changes wasp keeps a record of: a backup in backup.path
-    // is from after each one made there (its backups were put aside), one
-    // put aside before a change is from before it and every later one.
-    let (base, upto) = match (aside_of, backup.parent()) {
-        (Some(change), Some(parent)) => (parent, Some(change.name)),
-        _ => (backup, None),
-    };
-    for change in CHANGES
-        .into_iter()
-        .take_while(|c| Some(c.name) != upto)
-        .filter(|c| base.join(c.at_file).exists())
-    {
-        crate::format::write_record(&into, change)?;
-    }
     // A database whose key comes from the master secret opens with nothing
     // else: without it the restore is no use.
     if key.is_none() && !key_to.exists() && !into.join("auth").join("keys").exists() {

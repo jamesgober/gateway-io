@@ -6,8 +6,6 @@
 //!
 //! - a marker beside the database (`<nex>.<name>`) while it is made, so a
 //!   pass cut short is finished by the next one;
-//! - where nex-db does not say whether it was made, a record beside the
-//!   database (`<nex>.<name>.done`) once it is, written by wasp;
 //! - the store files rewritten (`compact`), so no older file keeps a copy of
 //!   what the change hid;
 //! - every backup made before it (`nex`, `nex.<time>.old`) moved whole into
@@ -41,9 +39,6 @@ pub struct Change {
     /// The file in `previous/` that keeps the previous build from being put
     /// back.
     pub mark: &'static str,
-    /// nex-db makes it at the open and does not say whether it did: wasp
-    /// keeps its own record (`<nex>.<name>.done`) that the rest was done.
-    pub recorded: bool,
 }
 
 /// Content sealed at rest (nex-db 0.9.18 and later).
@@ -55,13 +50,11 @@ pub const SEALING: Change = Change {
     holds: "content from before it was sealed, unsealed",
     says: "the content stored in plaintext",
     mark: "SEALED",
-    recorded: false,
 };
 
 /// Store keys held as keyed digests (nex-db 0.9.20 and later): route paths,
 /// unique values and type names no longer readable in the files. nex-db
-/// moves a store over at its first open and says nothing, so wasp records
-/// that the store files were rewritten after it.
+/// moves a store over at its first open and says so in `compact_due`.
 pub const KEYING: Change = Change {
     name: "keying",
     done: "keyed",
@@ -70,7 +63,6 @@ pub const KEYING: Change = Change {
     holds: "record paths, unique values and type names in the clear",
     says: "the record paths, unique values and type names stored in the clear",
     mark: "KEYED",
-    recorded: true,
 };
 
 /// Every one-way change, in the order they came: a backup from before an
@@ -111,17 +103,13 @@ pub fn marker(db: &Path, change: &Change) -> PathBuf {
 }
 
 /// The record beside the database `db` (`<db>.<name>.done`) that `change`
-/// was made, for a change nex-db says nothing about.
+/// was made. Builds on nex-db 0.9.21 and 0.9.22 go by it, since nex-db did
+/// not say then. Later builds ask nex-db, read the record only at the first
+/// start that asks (nex-db cannot know yet), and keep writing it so an
+/// older build put back finds it.
 #[must_use]
 pub fn record(db: &Path, change: &Change) -> PathBuf {
     beside(db, &format!("{}.done", change.name))
-}
-
-/// Whether `change` still has to be made on the database `db`: `None` when
-/// nex-db says (the caller asks it), else whether wasp has no record of it.
-#[must_use]
-pub fn unrecorded(db: &Path, change: &Change) -> Option<bool> {
-    change.recorded.then(|| !record(db, change).exists())
 }
 
 /// Records that `change` was made on the database `db`.
@@ -130,18 +118,18 @@ pub fn unrecorded(db: &Path, change: &Change) -> Option<bool> {
 ///
 /// When the record cannot be written.
 pub fn write_record(db: &Path, change: &Change) -> Result<(), String> {
-    if !change.recorded {
+    let path = record(db, change);
+    if path.exists() {
         return Ok(());
     }
-    let path = record(db, change);
     std::fs::File::create(&path)
         .and_then(|f| f.sync_all())
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Forgets the records of `from` and every change after it, once the
-/// database `db` was put back to a backup from before `from`: the next
-/// start makes them again.
+/// Forgets the records and markers of `from` and every change after it,
+/// once the database `db` was put back to a backup from before `from`: a
+/// previous build that keeps such records makes them again.
 pub fn forget_from(db: &Path, from: &Change) {
     for change in CHANGES.into_iter().skip_while(|c| c.name != from.name) {
         let _ = std::fs::remove_file(record(db, change));

@@ -543,14 +543,11 @@ fn nex_db(
         shared.nex = Some(db.clone());
         return Ok(db);
     };
-    // Not `LOCK`: a database restored from a backup has none until its
-    // first open.
-    let fresh = !dir.join("core").is_dir();
     let db = open_site_db(config, secret_dir, &dir, wait)?;
     // A one-way change to the database's files `wasp db upgrade` has not
     // made already (content sealed at rest, say). A failure is no reason to
     // stop: the marker it leaves has the next start finish it.
-    match finish_changes(config, &db, fresh) {
+    match finish_changes(config, &db) {
         Ok(Some(said)) => crate::events::warn(format!("database files: {said}")),
         Ok(None) => {}
         Err(e) => crate::events::warn(format!("database files: {e}; the next start finishes it")),
@@ -563,8 +560,9 @@ fn nex_db(
 /// each to the end (see [`format`]): what was done, or `None` when there
 /// was nothing to do.
 #[cfg(feature = "store-nex")]
-fn finish_changes(config: &Config, db: &nex::NexDb, fresh: bool) -> Result<Option<String>, String> {
+fn finish_changes(config: &Config, db: &nex::NexDb) -> Result<Option<String>, String> {
     let mut said = Vec::new();
+    let due = db.compact_due();
     // Content stored in plaintext (written before content was encrypted at
     // rest): sealed, then the store files rewritten.
     let sealing = db.content_sealing();
@@ -577,13 +575,11 @@ fn finish_changes(config: &Config, db: &nex::NexDb, fresh: bool) -> Result<Optio
         said.push(s);
     }
     // Store keys held in the clear (written before nex-db keyed them):
-    // nex-db moved them to keyed digests at the open and says nothing, so
-    // what wasp did after is recorded beside the database. A database this
-    // open made had nothing to move.
-    if fresh {
-        format::write_record(db.path(), &format::KEYING)?;
-    }
-    let keying = format::unrecorded(db.path(), &format::KEYING).unwrap_or(false);
+    // nex-db moved them to keyed digests at the open. A build on nex-db
+    // 0.9.21 or 0.9.22 left a record once it had rewritten the files after
+    // that, which nex-db 0.9.23 cannot know at its first open.
+    let record = format::record(db.path(), &format::KEYING);
+    let keying = due.keyed() && !record.exists();
     if let Some(s) = finish_change(config, db, &format::KEYING, keying, || {
         db.compact()
             .map_err(|e| format!("rewriting the store files: {e}"))?;
@@ -593,6 +589,24 @@ fn finish_changes(config: &Config, db: &nex::NexDb, fresh: bool) -> Result<Optio
         )))
     })? {
         said.push(s);
+    }
+    // What is still due was done before, as far as wasp knows (a database
+    // nex-db 0.9.23 opens for the first time reports both): the files are
+    // rewritten so nex-db knows too, and no backup is put aside.
+    if db.compact_due().any() {
+        let started = std::time::Instant::now();
+        db.compact()
+            .map_err(|e| format!("rewriting the store files: {e}"))?;
+        said.push(format!(
+            "rewrote the store files once more, as nex-db asked, in {:.1} s",
+            started.elapsed().as_secs_f64()
+        ));
+    }
+    // The record stays, and a database without one gets it, so a build
+    // that still goes by it (one put back by `wasp rollback`) finds the
+    // store keys moved and doesn't put the backups aside again.
+    if !db.compact_due().keyed() {
+        format::write_record(db.path(), &format::KEYING)?;
     }
     Ok((!said.is_empty()).then(|| said.join("; ")))
 }
@@ -633,7 +647,6 @@ fn finish_change(
             )
         })
     }) else {
-        format::write_record(db.path(), change)?;
         let _ = std::fs::remove_file(&marker);
         return Ok(None);
     };
@@ -683,7 +696,6 @@ fn finish_change(
             }
         }
     }
-    format::write_record(db.path(), change)?;
     let _ = std::fs::remove_file(&marker);
     Ok(Some(said))
 }
@@ -852,7 +864,7 @@ pub fn upgrade_database(
     let started = std::time::Instant::now();
     let db = open_site_db(config, Some(data_dir), &dir, wait)?;
     let opened = started.elapsed();
-    let changed = finish_changes(config, &db, false)?;
+    let changed = finish_changes(config, &db)?;
     let closing = std::time::Instant::now();
     db.close(std::time::Duration::from_secs(5))
         .map_err(|n| format!("{n} handles to the database were still held"))?;
