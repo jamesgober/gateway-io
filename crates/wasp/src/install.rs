@@ -976,7 +976,7 @@ pub(crate) mod unix {
                 return Err(format!("moving the restored database in: {e}"));
             }
         }
-        let _ = fs::remove_file(beside(&db, change.name));
+        crate::format::forget_from(&db, change);
         Ok(format!(
             "WHAT WAS WRITTEN SINCE THE UPGRADE THAT {} THE DATABASE IS LOST: the database is back to the backup put aside in {}, for the previous build; the {} database is kept in {}",
             change.done.to_uppercase(),

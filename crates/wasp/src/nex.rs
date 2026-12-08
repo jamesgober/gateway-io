@@ -745,6 +745,16 @@ impl NexDb {
         Ok(sealed)
     }
 
+    /// Rewrites every store file and the log, so none keeps a value
+    /// deleted or overwritten before, nor a key in the form it had before.
+    ///
+    /// # Errors
+    ///
+    /// When nex-db fails.
+    pub fn compact(&self) -> Result<(), StoreError> {
+        self.db.compact().map_err(nex)
+    }
+
     /// The database's folder.
     #[must_use]
     pub fn path(&self) -> &std::path::Path {
