@@ -261,6 +261,15 @@ pub fn secret_export_warning(config: &Config) -> Option<String> {
     secret::export_warning(&path)
 }
 
+/// For `wasp check`: the backup put aside before content was sealed still
+/// holds that content unsealed, for as long as it is kept.
+#[cfg(feature = "store-nex")]
+#[must_use]
+pub fn before_sealing_warning(config: &Config) -> Option<String> {
+    let settings = backup::BackupSettings::from_config(config).ok().flatten()?;
+    backup::before_sealing_warning(&settings.path)
+}
+
 /// Where the master secret lives: `auth.secret`, else its default place
 /// (see [`default_secret_path`]).
 #[cfg(feature = "store-nex")]
@@ -526,8 +535,90 @@ fn nex_db(
         None if shared.temporary => nex::NexDb::open_temporary().map_err(|e| e.to_string())?,
         None => open_site_db(config, secret_dir, &data_dir.join("nex"), wait)?,
     };
+    // Content from before it was encrypted at rest, when `wasp db upgrade`
+    // has not sealed it already. A failure is no reason to stop: the
+    // checkpoints carry on with it.
+    match seal_stored_content(config, &db) {
+        Ok(Some(said)) => crate::events::warn(format!("content: {said}")),
+        Ok(None) => {}
+        Err(e) => crate::events::warn(format!("content: {e}; the checkpoints carry on with it")),
+    }
     shared.nex = Some(db.clone());
     Ok(db)
+}
+
+/// Seals the content a database still holds in plaintext (written before
+/// content was encrypted at rest), to the end: what it did, or `None` when
+/// there was nothing to seal. The backup from before still holds that
+/// plaintext: it is put aside (`backup.path/before-sealing`) so the next
+/// backup begins a sealed one.
+#[cfg(feature = "store-nex")]
+fn seal_stored_content(config: &Config, db: &nex::NexDb) -> Result<Option<String>, String> {
+    // Beside the database while a pass runs: a pass stopped after the
+    // sealing but before the store files were rewritten, or before the
+    // backup was put aside, is finished by the next one, though nex-db
+    // then has nothing left to seal.
+    let marker = sealing_marker(db.path());
+    let resumed = marker.exists();
+    if !resumed && !db.content_sealing() {
+        return Ok(None);
+    }
+    if !resumed {
+        std::fs::File::create(&marker)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("{}: {e}", marker.display()))?;
+    }
+    let started = std::time::Instant::now();
+    let n = db
+        .seal_content()
+        .map_err(|e| format!("sealing the content stored in plaintext: {e}"))?;
+    // A new database records once that it holds no plaintext: nothing to say.
+    if n == 0 && !resumed {
+        let _ = std::fs::remove_file(&marker);
+        return Ok(None);
+    }
+    let mut said = if n > 0 {
+        format!(
+            "sealed {SEALED} ({n} values) and rewrote the store files in {:.1} s",
+            started.elapsed().as_secs_f64()
+        )
+    } else {
+        format!(
+            "finished sealing {SEALED} (a pass stopped halfway): rewrote the store files in {:.1} s",
+            started.elapsed().as_secs_f64()
+        )
+    };
+    if let Some(settings) = backup::BackupSettings::from_config(config)? {
+        match backup::set_aside_before_sealing(&settings.path) {
+            Ok(Some(aside)) => said.push_str(&format!(
+                "; the backup from before still holds it, so it is put aside in {} (restore from it to go back, and destroy it once you no longer need to) and the next backup begins a new one",
+                aside.display()
+            )),
+            Ok(None) => {}
+            Err(e) => {
+                return Err(format!(
+                    "{said}, but the backup from before, which still holds it, could not be put aside ({e}): move {} away yourself",
+                    settings.path.join("nex").display()
+                ));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&marker);
+    Ok(Some(said))
+}
+
+/// Words that what `wasp db upgrade` says holds when its pass sealed
+/// content: from then on no build from before opens the database, so
+/// `wasp upgrade` reads it to keep the previous files from being put back.
+pub const SEALED: &str = "the content stored in plaintext";
+
+/// The file beside the database `db` (`<db>.sealing`) while its content is
+/// being sealed.
+#[cfg(feature = "store-nex")]
+fn sealing_marker(db: &std::path::Path) -> std::path::PathBuf {
+    let mut name = db.file_name().unwrap_or_default().to_os_string();
+    name.push(".sealing");
+    db.with_file_name(name)
 }
 
 /// The content store `[content]` names, opened.
@@ -688,14 +779,17 @@ pub fn upgrade_database(
     let started = std::time::Instant::now();
     let db = open_site_db(config, Some(data_dir), &dir, wait)?;
     let opened = started.elapsed();
+    let sealed = seal_stored_content(config, &db)?;
+    let closing = std::time::Instant::now();
     db.close(std::time::Duration::from_secs(5))
         .map_err(|n| format!("{n} handles to the database were still held"))?;
     drop(marker);
     said.push(format!(
         "opened the database in {:.1} s and closed it in {:.1} s",
         opened.as_secs_f64(),
-        (started.elapsed() - opened).as_secs_f64()
+        closing.elapsed().as_secs_f64()
     ));
+    said.extend(sealed);
     Ok(said.join("; "))
 }
 

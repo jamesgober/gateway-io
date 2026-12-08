@@ -741,3 +741,68 @@ fn a_tool_opens_the_site_database_with_the_secret_beside_it() {
     let err = NexDb::open_keyed(&dir, Duration::from_secs(5), None).expect_err("own key file");
     assert!(err.message().contains("root key"), "{err}");
 }
+
+/// Every file under `dir` that holds `needle`.
+fn files_holding(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).expect("read dir").flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else if std::fs::read(&p)
+                .map(|b| b.windows(needle.len()).any(|w| w == needle))
+                .unwrap_or(false)
+            {
+                found.push(p);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn content_reaches_the_disk_sealed() {
+    let data = temp_dir("sealed");
+    let dir = data.0.join("nex");
+    // Under the master secret, as a site keeps it.
+    let secret = data.0.join("gate.key");
+    let _ = wasp::secret::read_or_create(&secret).expect("secret");
+    let marker = "a sentence only this test writes, 7f3a91c2";
+    {
+        let db = open_db(&dir).expect("open");
+        // A new database has nothing stored in plaintext; the pass records
+        // that, and has nothing left to do after.
+        assert_eq!(db.seal_content().expect("seal"), 0);
+        assert!(!db.content_sealing());
+        assert_eq!(db.seal_content().expect("seal again"), 0);
+        let store = NexStore::new(db.clone());
+        store
+            .put(&Stored {
+                kind: "post".into(),
+                slug: "sealed".into(),
+                title: format!("Title {marker}"),
+                summary: String::new(),
+                body: format!("Body {marker}."),
+                date: "2026-12-07".into(),
+                meta: wasp::content::Meta::default(),
+                fields: Vec::new(),
+                publish: wasp::content::Publish::default(),
+            })
+            .expect("put");
+        drop(store);
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let found = files_holding(&dir, marker.as_bytes());
+    assert!(found.is_empty(), "plaintext on disk in {found:?}");
+    // And it reads back.
+    let store = NexStore::new(reopen(&dir));
+    let post = store
+        .load()
+        .expect("load")
+        .into_iter()
+        .find(|s| s.slug == "sealed")
+        .expect("the post");
+    assert_eq!(post.body, format!("Body {marker}."));
+}
