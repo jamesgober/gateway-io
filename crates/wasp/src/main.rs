@@ -171,7 +171,7 @@ fn main() -> ExitCode {
             {
                 wasp::errln!("warning: secret: {why}");
             }
-            if let Some(why) = wasp::before_sealing_warning(&config) {
+            if let Some(why) = wasp::before_change_warning(&config) {
                 wasp::errln!("warning: backup: {why}");
             }
         }

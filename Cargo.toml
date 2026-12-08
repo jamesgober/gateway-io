@@ -25,7 +25,7 @@ luminess = { version = "0.10.4", features = ["web-net"] }
 bison-db = { version = "1.1", default-features = false, features = ["std"] }
 gatekeeper-io = "0.8"
 # nex-db is not on crates.io: its git tag, never a path.
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.19" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.22" }
 key-vault = { version = "1.1", features = ["fetcher-file"] }
 # TLS termination (G-90): rustls, with ring as its provider.
 tls-net = { version = "0.11.1", default-features = false, features = ["ring", "net-io"] }

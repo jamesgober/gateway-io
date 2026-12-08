@@ -30,10 +30,12 @@ wasp-backups/
 ├─ nex.<time>.old/   an earlier backup the database had moved past (the two newest are kept)
 ├─ before-sealing/   the backups from before content was sealed, once it was (never pruned)
 ├─ sealed-at         when content was sealed
+├─ before-keying/    the backups from before store keys were keyed, once they were (never pruned)
+├─ keyed-at          when store keys were keyed
 └─ audit/            the audit files, owner-only
 ```
 
-When the upgrade seals the content stored in plaintext, every backup made before it still holds that plaintext: `nex` and each `nex.<time>.old`. All of them are moved into `before-sealing/`, which is the way back (`wasp restore <backup.path>/before-sealing`), and the next backup begins a new base. `wasp check` and every backup warn while `before-sealing/` is there, and name any backup put aside before the time in `sealed-at` that sits outside it. Destroy them once you no longer need to roll back.
+When the upgrade seals the content stored in plaintext, every backup made before it still holds that plaintext: `nex` and each `nex.<time>.old`. All of them are moved into `before-sealing/`, which is the way back (`wasp restore <backup.path>/before-sealing`), and the next backup begins a new base. Keying the store keys (the paths, unique values and type names kept in the clear before) does the same with `before-keying/` and `keyed-at`. The `RESTORE` file in each folder names the backup in it that undoes the last upgrade, and `wasp restore` on the folder restores that one. `wasp check` and every backup warn while either folder is there, and name any backup put aside before the time in `sealed-at` or `keyed-at` that sits outside them. Destroy them once you no longer need to roll back.
 
 `audit/` gets a copy of `audit.log` with every backup, and each older audit file once. wasp never removes anything there, so it holds the whole record even after the site has removed its own old files.
 

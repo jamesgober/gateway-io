@@ -21,6 +21,8 @@ pub mod content;
 #[cfg(all(unix, feature = "store-nex"))]
 pub mod cpanel;
 pub mod events;
+#[cfg(feature = "store-nex")]
+pub mod format;
 pub mod hosts;
 pub mod import;
 #[cfg(feature = "store-nex")]
@@ -261,13 +263,14 @@ pub fn secret_export_warning(config: &Config) -> Option<String> {
     secret::export_warning(&path)
 }
 
-/// For `wasp check`: the backup put aside before content was sealed still
-/// holds that content unsealed, for as long as it is kept.
+/// For `wasp check`: the backups put aside before a one-way change to the
+/// database's files (content sealed, say) still hold what it hid, for as
+/// long as they are kept.
 #[cfg(feature = "store-nex")]
 #[must_use]
-pub fn before_sealing_warning(config: &Config) -> Option<String> {
+pub fn before_change_warning(config: &Config) -> Option<String> {
     let settings = backup::BackupSettings::from_config(config).ok().flatten()?;
-    backup::before_sealing_warning(&settings.path)
+    backup::before_change_warning(&settings.path)
 }
 
 /// Where the master secret lives: `auth.secret`, else its default place
@@ -530,37 +533,88 @@ fn nex_db(
         .get_or("nex.lock_wait", nex::LOCK_WAIT)
         .map_err(|e| e.to_string())?;
     let secret_dir = (!shared.temporary).then_some(data_dir);
-    let db = match path {
-        Some(path) => open_site_db(config, secret_dir, &path, wait)?,
-        None if shared.temporary => nex::NexDb::open_temporary().map_err(|e| e.to_string())?,
-        None => open_site_db(config, secret_dir, &data_dir.join("nex"), wait)?,
+    let dir = match path {
+        Some(path) => Some(path),
+        None if shared.temporary => None,
+        None => Some(data_dir.join("nex")),
     };
-    // Content from before it was encrypted at rest, when `wasp db upgrade`
-    // has not sealed it already. A failure is no reason to stop: the
-    // checkpoints carry on with it.
-    match seal_stored_content(config, &db) {
-        Ok(Some(said)) => crate::events::warn(format!("content: {said}")),
+    let Some(dir) = dir else {
+        let db = nex::NexDb::open_temporary().map_err(|e| e.to_string())?;
+        shared.nex = Some(db.clone());
+        return Ok(db);
+    };
+    // Not `LOCK`: a database restored from a backup has none until its
+    // first open.
+    let fresh = !dir.join("core").is_dir();
+    let db = open_site_db(config, secret_dir, &dir, wait)?;
+    // A one-way change to the database's files `wasp db upgrade` has not
+    // made already (content sealed at rest, say). A failure is no reason to
+    // stop: the marker it leaves has the next start finish it.
+    match finish_changes(config, &db, fresh) {
+        Ok(Some(said)) => crate::events::warn(format!("database files: {said}")),
         Ok(None) => {}
-        Err(e) => crate::events::warn(format!("content: {e}; the checkpoints carry on with it")),
+        Err(e) => crate::events::warn(format!("database files: {e}; the next start finishes it")),
     }
     shared.nex = Some(db.clone());
     Ok(db)
 }
 
-/// Seals the content a database still holds in plaintext (written before
-/// content was encrypted at rest), to the end: what it did, or `None` when
-/// there was nothing to seal. The backup from before still holds that
-/// plaintext: it is put aside (`backup.path/before-sealing`) so the next
-/// backup begins a sealed one.
+/// Makes the one-way changes to the database's files its nex-db asks for,
+/// each to the end (see [`format`]): what was done, or `None` when there
+/// was nothing to do.
 #[cfg(feature = "store-nex")]
-fn seal_stored_content(config: &Config, db: &nex::NexDb) -> Result<Option<String>, String> {
-    // Beside the database while a pass runs: a pass stopped after the
-    // sealing but before the store files were rewritten, or before the
-    // backup was put aside, is finished by the next one, though nex-db
-    // then has nothing left to seal.
-    let marker = sealing_marker(db.path());
+fn finish_changes(config: &Config, db: &nex::NexDb, fresh: bool) -> Result<Option<String>, String> {
+    let mut said = Vec::new();
+    // Content stored in plaintext (written before content was encrypted at
+    // rest): sealed, then the store files rewritten.
+    let sealing = db.content_sealing();
+    if let Some(s) = finish_change(config, db, &format::SEALING, sealing, || {
+        let n = db
+            .seal_content()
+            .map_err(|e| format!("sealing {}: {e}", format::SEALING.says))?;
+        Ok((n > 0).then(|| format!("sealed {} ({n} values)", format::SEALING.says)))
+    })? {
+        said.push(s);
+    }
+    // Store keys held in the clear (written before nex-db keyed them):
+    // nex-db moved them to keyed digests at the open and says nothing, so
+    // what wasp did after is recorded beside the database. A database this
+    // open made had nothing to move.
+    if fresh {
+        format::write_record(db.path(), &format::KEYING)?;
+    }
+    let keying = format::unrecorded(db.path(), &format::KEYING).unwrap_or(false);
+    if let Some(s) = finish_change(config, db, &format::KEYING, keying, || {
+        db.compact()
+            .map_err(|e| format!("rewriting the store files: {e}"))?;
+        Ok(Some(format!(
+            "moved {} to keyed digests",
+            format::KEYING.says
+        )))
+    })? {
+        said.push(s);
+    }
+    Ok((!said.is_empty()).then(|| said.join("; ")))
+}
+
+/// Makes the one-way `change` when `needed` (or when a pass of it stopped
+/// halfway): `run` makes it and says what it did, `None` when it found
+/// nothing to change. Then every backup from before is put aside
+/// (`backup.path/<aside>`) so the next backup begins a new one. A marker
+/// beside the database (`<db>.<name>`) is there from the start to the end,
+/// so a pass stopped anywhere is finished by the next one, though `run`
+/// then finds nothing left.
+#[cfg(feature = "store-nex")]
+fn finish_change(
+    config: &Config,
+    db: &nex::NexDb,
+    change: &format::Change,
+    needed: bool,
+    run: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    let marker = format::marker(db.path(), change);
     let resumed = marker.exists();
-    if !resumed && !db.content_sealing() {
+    if !resumed && !needed {
         return Ok(None);
     }
     if !resumed {
@@ -569,40 +623,67 @@ fn seal_stored_content(config: &Config, db: &nex::NexDb) -> Result<Option<String
             .map_err(|e| format!("{}: {e}", marker.display()))?;
     }
     let started = std::time::Instant::now();
-    let n = db
-        .seal_content()
-        .map_err(|e| format!("sealing the content stored in plaintext: {e}"))?;
-    // A new database records once that it holds no plaintext: nothing to say.
-    if n == 0 && !resumed {
+    let did = run()?;
+    // A new database records once that there is nothing to change.
+    let Some(did) = did.or_else(|| {
+        resumed.then(|| {
+            format!(
+                "finished {} {} (a pass stopped halfway)",
+                change.name, change.says
+            )
+        })
+    }) else {
+        format::write_record(db.path(), change)?;
         let _ = std::fs::remove_file(&marker);
         return Ok(None);
-    }
-    let mut said = if n > 0 {
-        format!(
-            "sealed {SEALED} ({n} values) and rewrote the store files in {:.1} s",
-            started.elapsed().as_secs_f64()
-        )
-    } else {
-        format!(
-            "finished sealing {SEALED} (a pass stopped halfway): rewrote the store files in {:.1} s",
-            started.elapsed().as_secs_f64()
-        )
     };
+    let mut said = format!(
+        "{did} and rewrote the store files in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
     if let Some(settings) = backup::BackupSettings::from_config(config)? {
-        match backup::set_aside_before_sealing(&settings.path) {
+        // Where the backup made just before goes is noted in the marker
+        // first, so a pass stopped after moving it still knows.
+        let note = |into: &std::path::Path| {
+            let name = into.file_name().unwrap_or_default().to_string_lossy();
+            std::fs::File::create(&marker)
+                .and_then(|mut f| {
+                    std::io::Write::write_all(&mut f, name.as_bytes())?;
+                    f.sync_all()
+                })
+                .map_err(|e| format!("{}: {e}", marker.display()))
+        };
+        let moved = backup::set_aside_before(&settings.path, change, &note);
+        if let Ok(Some(aside)) = &moved {
+            // The backup that undoes this upgrade, for `wasp upgrade` and
+            // `wasp rollback --restore-before-upgrade`.
+            let noted = std::fs::read_to_string(&marker).unwrap_or_default();
+            let restore = if noted.trim().is_empty() {
+                "none"
+            } else {
+                noted.trim()
+            };
+            std::fs::write(aside.join(backup::RESTORE), format!("{restore}\n"))
+                .map_err(|e| format!("{}: {e}", aside.join(backup::RESTORE).display()))?;
+        }
+        match moved {
             Ok(Some(aside)) => said.push_str(&format!(
-                "; the backup from before still holds it, so it is put aside in {} (restore from it to go back, and destroy it once you no longer need to) and the next backup begins a new one",
+                "; the backups from before still hold {}, so they are put aside in {} (restore from it to go back, and destroy it once you no longer need to) and the next backup begins a new one",
+                change.holds,
                 aside.display()
             )),
             Ok(None) => {}
             Err(e) => {
                 return Err(format!(
-                    "{said}, but the backups from before, which still hold it, could not be put aside ({e}): move nex and every nex.<time>.old in {} away yourself",
-                    settings.path.display()
+                    "{said}, but the backups from before, which still hold {}, could not be put aside ({e}): move nex and every nex.<time>.old in {} into {} yourself",
+                    change.holds,
+                    settings.path.display(),
+                    settings.path.join(change.aside).display()
                 ));
             }
         }
     }
+    format::write_record(db.path(), change)?;
     let _ = std::fs::remove_file(&marker);
     Ok(Some(said))
 }
@@ -610,16 +691,8 @@ fn seal_stored_content(config: &Config, db: &nex::NexDb) -> Result<Option<String
 /// Words that what `wasp db upgrade` says holds when its pass sealed
 /// content: from then on no build from before opens the database, so
 /// `wasp upgrade` reads it to keep the previous files from being put back.
-pub const SEALED: &str = "the content stored in plaintext";
-
-/// The file beside the database `db` (`<db>.sealing`) while its content is
-/// being sealed.
 #[cfg(feature = "store-nex")]
-fn sealing_marker(db: &std::path::Path) -> std::path::PathBuf {
-    let mut name = db.file_name().unwrap_or_default().to_os_string();
-    name.push(".sealing");
-    db.with_file_name(name)
-}
+pub const SEALED: &str = format::SEALING.says;
 
 /// The content store `[content]` names, opened.
 fn open_store(
@@ -779,7 +852,7 @@ pub fn upgrade_database(
     let started = std::time::Instant::now();
     let db = open_site_db(config, Some(data_dir), &dir, wait)?;
     let opened = started.elapsed();
-    let sealed = seal_stored_content(config, &db)?;
+    let changed = finish_changes(config, &db, false)?;
     let closing = std::time::Instant::now();
     db.close(std::time::Duration::from_secs(5))
         .map_err(|n| format!("{n} handles to the database were still held"))?;
@@ -789,7 +862,7 @@ pub fn upgrade_database(
         opened.as_secs_f64(),
         closing.elapsed().as_secs_f64()
     ));
-    said.extend(sealed);
+    said.extend(changed);
     Ok(said.join("; "))
 }
 
