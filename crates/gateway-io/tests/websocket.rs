@@ -432,7 +432,7 @@ fn a_websocket_upgrades_over_the_unix_socket() {
 }
 
 #[test]
-fn over_http2_the_websocket_route_is_refused_and_http1_still_upgrades() {
+fn over_http2_a_websocket_opens_with_the_same_checks_and_http1_still_upgrades() {
     // Behind a trusted proxy, where the listener speaks cleartext HTTP/2.
     let (door, tokens) = open_ingress(
         WsSettings::default(),
@@ -446,25 +446,37 @@ fn over_http2_the_websocket_route_is_refused_and_http1_still_upgrades() {
     tokens.set("ann", 7, 1);
     let visitor = ("x-forwarded-for", "203.0.113.10");
     let bearer = ("authorization", "Bearer ann");
-    // WebSockets over HTTP/2 (RFC 8441, extended CONNECT) are not served:
-    // the stream is refused, never switched.
-    let extended = h2c::request(
+    let origin = ("origin", "https://example.com");
+    let refused = |a: &h2c::Answer| {
+        a.reset.is_some() || a.goaway.is_some() || a.status.is_some_and(|s| s >= 400)
+    };
+    // WebSockets over HTTP/2 (RFC 8441, extended CONNECT) pass the same
+    // checks as over HTTP/1.1: a foreign origin, no caller and the wrong
+    // path are refused, never switched.
+    let (foreign, _) = h2c::websocket(
         addr,
-        "CONNECT",
         "/ws",
-        &[(":protocol", "websocket"), visitor, bearer],
+        &[visitor, bearer, ("origin", "https://evil.example")],
+        "hi",
     );
-    assert!(extended.spoke_h2, "{extended:?}");
-    assert!(
-        extended.reset.is_some()
-            || extended.goaway.is_some()
-            || extended.status.is_some_and(|s| s >= 400),
-        "refused: {extended:?}"
-    );
+    assert!(foreign.spoke_h2 && refused(&foreign), "{foreign:?}");
+    let (anonymous, _) = h2c::websocket(addr, "/ws", &[visitor, origin], "hi");
+    assert!(refused(&anonymous), "{anonymous:?}");
+    let (elsewhere, _) = h2c::websocket(addr, "/nope", &[visitor, bearer, origin], "hi");
+    assert!(elsewhere.status != Some(200), "{elsewhere:?}");
+    assert_eq!(door.websockets(), 0);
     // A plain HTTP/2 GET of the route is an ordinary request, not a switch.
     let get = h2c::request(addr, "GET", "/ws", &[visitor, bearer]);
     assert!(get.status.is_some_and(|s| s != 101 && s != 200), "{get:?}");
     assert_eq!(door.websockets(), 0);
+    // A member with the site's origin gets the stream, and it talks.
+    let (open, echoed) = h2c::websocket(addr, "/ws", &[visitor, bearer, origin], "over h2");
+    assert_eq!(open.status, Some(200), "{open:?}");
+    assert_eq!(echoed.as_deref(), Some("over h2"), "{open:?}");
+    // Not a browser (no Origin): its credential decides, as over HTTP/1.1.
+    let (no_origin, echoed) = h2c::websocket(addr, "/ws", &[visitor, bearer], "hi");
+    assert_eq!(no_origin.status, Some(200), "{no_origin:?}");
+    assert_eq!(echoed.as_deref(), Some("hi"));
     // HTTP/1.1 on the same listener still upgrades.
     let mut ws = connect(
         addr,
