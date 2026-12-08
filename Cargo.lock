@@ -1313,9 +1313,9 @@ dependencies = [
 
 [[package]]
 name = "serve-net"
-version = "0.11.4"
+version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56838fee587462910a690f6cdbb125695cc689295a93dc400995e085f18ccf7b"
+checksum = "004dac1d66414705ebb387d611709dc5ce61e9c6d41b22f423d1b15a51d94d0a"
 dependencies = [
  "h2-net",
  "http-net",
