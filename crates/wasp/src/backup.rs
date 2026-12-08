@@ -132,12 +132,17 @@ pub fn make(db: &NexDb, to: &Path) -> Result<Made, String> {
 /// written over: a second one (a pass stopped halfway, then finished) goes
 /// beside it as `nex.<time>.old`. The backups put aside earlier
 /// (`nex.<time>.old`) go there too, under their own names. The time of the
-/// change goes to `to/<change.at_file>`. `None` when there was no backup.
+/// change goes to `to/<change.at_file>`. `note` is told where `nex` goes
+/// before it is moved there. `None` when there was no backup.
 ///
 /// # Errors
 ///
-/// When a backup cannot be moved.
-pub fn set_aside_before(to: &Path, change: &Change) -> Result<Option<PathBuf>, String> {
+/// When a backup cannot be moved, or `note` fails.
+pub fn set_aside_before(
+    to: &Path,
+    change: &Change,
+    note: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<Option<PathBuf>, String> {
     let from = to.join("nex");
     let olds = set_aside_backups(to);
     if !from.exists() && olds.is_empty() {
@@ -152,6 +157,7 @@ pub fn set_aside_before(to: &Path, change: &Change) -> Result<Option<PathBuf>, S
         } else {
             aside.join("nex")
         };
+        note(&into)?;
         std::fs::rename(&from, &into)
             .map_err(|e| format!("setting {} aside: {e}", from.display()))?;
     }
@@ -164,6 +170,23 @@ pub fn set_aside_before(to: &Path, change: &Change) -> Result<Option<PathBuf>, S
     // this time, wherever it is, still holds what the change hid.
     let _ = std::fs::write(to.join(change.at_file), format!("{}\n", now_secs()));
     Ok(Some(aside))
+}
+
+/// The file in a change's folder that names the backup in it to restore
+/// to undo the last upgrade that made the change: the one made just before
+/// it, or `none` when there was none.
+pub const RESTORE: &str = "RESTORE";
+
+/// The backup in the folder `aside` that undoes the last upgrade that made
+/// its change: the one its `RESTORE` file names, else `nex` (a folder from
+/// before there was one). `None` when the last upgrade had no backup.
+#[must_use]
+pub fn to_restore(aside: &Path) -> Option<PathBuf> {
+    match std::fs::read_to_string(aside.join(RESTORE)) {
+        Ok(name) if name.trim() == "none" => None,
+        Ok(name) => Some(aside.join(name.trim())),
+        Err(_) => Some(aside.join("nex")),
+    }
 }
 
 fn now_secs() -> u64 {
@@ -307,11 +330,28 @@ fn set_aside_backups(to: &Path) -> Vec<(u64, PathBuf)> {
 /// the one given, the database opens only with a master secret and none
 /// was given, or the backup fails nex-db's checks.
 pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<String, String> {
-    let from = backup.join("nex");
+    // A change's folder holds every backup from before it: the one that
+    // undoes the last upgrade that made it is the one its RESTORE names.
+    let is_aside = backup
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(crate::format::by_aside)
+        .is_some();
+    let from = if is_aside {
+        to_restore(backup).ok_or_else(|| {
+            format!(
+                "{}: the last upgrade found no backup to put there (RESTORE says none)",
+                backup.display()
+            )
+        })?
+    } else {
+        backup.join("nex")
+    };
     if !from.join("BACKUP").exists() {
         return Err(format!(
-            "{} holds no backup (no nex/BACKUP)",
-            backup.display()
+            "{} holds no backup (no {}/BACKUP)",
+            backup.display(),
+            from.file_name().unwrap_or_default().to_string_lossy()
         ));
     }
     let into = data.join("nex");
@@ -365,16 +405,7 @@ pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<Stri
     // the audit files and the files sent in chat come from the backups
     // beside it, which the change did not touch.
     let extras = match backup.parent() {
-        Some(parent)
-            if backup
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(crate::format::by_aside)
-                .is_some()
-                && !backup.join("blobs").exists() =>
-        {
-            parent
-        }
+        Some(parent) if is_aside && !backup.join("blobs").exists() => parent,
         _ => backup,
     };
     let audit = crate::audit::restore(extras, data)?;
@@ -679,7 +710,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wasp-backup-sealing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
-        assert_eq!(set_aside_before(&dir, &SEALING).expect("none"), None);
+        assert_eq!(
+            set_aside_before(&dir, &SEALING, &|_| Ok(())).expect("none"),
+            None
+        );
         assert_eq!(before_change_warning(&dir), None);
         std::fs::create_dir_all(dir.join("nex")).expect("dir");
         std::fs::write(dir.join("nex/BACKUP"), "first").expect("write");
@@ -688,7 +722,7 @@ mod tests {
             std::fs::create_dir_all(dir.join(format!("nex.{at}.old"))).expect("dir");
             std::fs::write(dir.join(format!("nex.{at}.old/BACKUP")), "older").expect("write");
         }
-        let aside = set_aside_before(&dir, &SEALING)
+        let aside = set_aside_before(&dir, &SEALING, &|_| Ok(()))
             .expect("aside")
             .expect("moved");
         assert_eq!(aside, dir.join(SEALING.aside));
@@ -711,7 +745,7 @@ mod tests {
         // A second pass (the first stopped halfway): the first stays.
         std::fs::create_dir_all(dir.join("nex")).expect("dir");
         std::fs::write(dir.join("nex/BACKUP"), "second").expect("write");
-        set_aside_before(&dir, &SEALING)
+        set_aside_before(&dir, &SEALING, &|_| Ok(()))
             .expect("aside")
             .expect("moved");
         assert_eq!(
@@ -737,7 +771,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("nex.300.old")).expect("dir");
         std::fs::create_dir_all(dir.join("audit")).expect("dir");
-        let aside = set_aside_before(&dir, &SEALING)
+        let aside = set_aside_before(&dir, &SEALING, &|_| Ok(()))
             .expect("aside")
             .expect("moved");
         assert!(aside.join("nex.300.old").exists());
@@ -759,6 +793,41 @@ mod tests {
         );
         std::fs::remove_dir_all(dir.join("nex.150.old")).expect("rm");
         assert_eq!(before_change_warning(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_backup_that_undoes_the_last_upgrade_is_the_one_restore_names() {
+        let dir = std::env::temp_dir().join(format!("wasp-backup-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let aside = dir.join(SEALING.aside);
+        std::fs::create_dir_all(aside.join("nex")).expect("dir");
+        // A folder from before RESTORE: its nex.
+        assert_eq!(to_restore(&aside), Some(aside.join("nex")));
+        // A later upgrade: the backup made just before it goes beside the
+        // first, and the note says where before it is moved.
+        std::fs::create_dir_all(dir.join("nex")).expect("dir");
+        let noted = std::cell::RefCell::new(None);
+        set_aside_before(&dir, &SEALING, &|into| {
+            assert!(dir.join("nex").exists(), "noted before the move");
+            *noted.borrow_mut() = Some(into.to_path_buf());
+            Ok(())
+        })
+        .expect("aside");
+        let noted = noted.into_inner().expect("noted");
+        assert!(noted.exists() && noted != aside.join("nex"), "{noted:?}");
+        std::fs::write(
+            aside.join(RESTORE),
+            noted
+                .file_name()
+                .expect("name")
+                .to_string_lossy()
+                .as_bytes(),
+        )
+        .expect("write");
+        assert_eq!(to_restore(&aside), Some(noted));
+        std::fs::write(aside.join(RESTORE), "none\n").expect("write");
+        assert_eq!(to_restore(&aside), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

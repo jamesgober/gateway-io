@@ -945,7 +945,12 @@ pub(crate) mod unix {
                 )
             })?
             .path;
-        let before = backups.join(change.aside).join("nex");
+        let before = crate::backup::to_restore(&backups.join(change.aside)).ok_or_else(|| {
+            format!(
+                "the upgrade that made it found no backup to put in {}",
+                change.aside
+            )
+        })?;
         if !before.join("BACKUP").is_file() {
             return Err(format!("{} holds no backup", before.display()));
         }
@@ -2928,7 +2933,7 @@ mod tests {
             drop(store);
             db.close(std::time::Duration::from_secs(5)).expect("closed");
         }
-        crate::backup::set_aside_before(&backups, &crate::format::SEALING)
+        crate::backup::set_aside_before(&backups, &crate::format::SEALING, &|_| Ok(()))
             .expect("aside")
             .expect("moved");
         let conf = dir.join("wasp.conf");

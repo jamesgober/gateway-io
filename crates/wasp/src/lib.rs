@@ -614,7 +614,28 @@ fn finish_change(
         started.elapsed().as_secs_f64()
     );
     if let Some(settings) = backup::BackupSettings::from_config(config)? {
-        match backup::set_aside_before(&settings.path, change) {
+        // Where the backup made just before goes is noted in the marker
+        // first, so a pass stopped after moving it still knows.
+        let note = |into: &std::path::Path| {
+            let name = into.file_name().unwrap_or_default().to_string_lossy();
+            std::fs::write(&marker, name.as_bytes())
+                .and_then(|()| std::fs::File::open(&marker)?.sync_all())
+                .map_err(|e| format!("{}: {e}", marker.display()))
+        };
+        let moved = backup::set_aside_before(&settings.path, change, &note);
+        if let Ok(Some(aside)) = &moved {
+            // The backup that undoes this upgrade, for `wasp upgrade` and
+            // `wasp rollback --restore-before-upgrade`.
+            let noted = std::fs::read_to_string(&marker).unwrap_or_default();
+            let restore = if noted.trim().is_empty() {
+                "none"
+            } else {
+                noted.trim()
+            };
+            std::fs::write(aside.join(backup::RESTORE), format!("{restore}\n"))
+                .map_err(|e| format!("{}: {e}", aside.join(backup::RESTORE).display()))?;
+        }
+        match moved {
             Ok(Some(aside)) => said.push_str(&format!(
                 "; the backups from before still hold {}, so they are put aside in {} (restore from it to go back, and destroy it once you no longer need to) and the next backup begins a new one",
                 change.holds,
