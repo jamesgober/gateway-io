@@ -772,7 +772,44 @@ fn finish_changes(
             said.push(s);
         }
     }
+    // Devices bound to sessions, on a site that asks for them: the change
+    // is made before the first device is bound, which no build from before
+    // can read, and nothing binds one until it is (`format::devices_ready`).
+    let devices: bool = config
+        .get_or("auth.devices.enabled", false)
+        .map_err(|e| e.to_string())?;
+    let ready = format::record(db.path(), &format::DEVICE_BINDING).exists();
+    if let Some(s) = finish_change(
+        config,
+        db,
+        &format::DEVICE_BINDING,
+        devices && !ready,
+        || {
+            db.compact()
+                .map_err(|e| format!("rewriting the store files: {e}"))?;
+            format::write_record(db.path(), &format::DEVICE_BINDING)?;
+            Ok(Some(format!("made {}", format::DEVICE_BINDING.says)))
+        },
+    )? {
+        said.push(s);
+    }
     Ok((!said.is_empty()).then(|| said.join("; ")))
+}
+
+/// Marks the build in `previous/` beside the running one so it is never
+/// put back by itself on what `change` made: a change a start makes, not
+/// `wasp upgrade` (which marks it too), such as one a setting turned on.
+#[cfg(feature = "store-nex")]
+fn mark_previous(change: &format::Change) {
+    let Some(previous) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("previous")))
+    else {
+        return;
+    };
+    if previous.is_dir() && !previous.join(change.mark).exists() {
+        let _ = std::fs::write(previous.join(change.mark), change.why_not_previous());
+    }
 }
 
 /// Makes the one-way `change` when `needed` (or when a pass of it stopped
@@ -881,6 +918,9 @@ fn finish_change(
             }
         }
     }
+    // Before the marker goes: a start stopped between the two makes the
+    // change again and marks it then.
+    mark_previous(change);
     let _ = std::fs::remove_file(&marker);
     Ok(Some(said))
 }

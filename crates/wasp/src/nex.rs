@@ -36,6 +36,8 @@ use crate::policy::{MfaMode, Policy, PolicyCell, Rules};
 mod accounts;
 pub mod chat;
 mod contact;
+#[cfg(feature = "devices")]
+pub mod devices;
 mod keys;
 mod pictures;
 pub use accounts::{

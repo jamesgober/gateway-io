@@ -396,6 +396,39 @@ fn main() -> ExitCode {
         return ExitCode::from(REFUSED);
     }
 
+    // `wasp account device bind <email> <key hex> [realm]`, `wasp account
+    // device list <email> [realm]` and `wasp account device remove <email>
+    // <device id> [realm]`: on a running site, through its admin socket. A
+    // device is bound only once the database was made ready for devices.
+    #[cfg(all(unix, feature = "store-nex"))]
+    if args.first().map(String::as_str) == Some("account")
+        && args.get(1).map(String::as_str) == Some("device")
+    {
+        let usage = "usage: wasp account device bind <email> <key hex> [realm], wasp account device list <email> [realm], or wasp account device remove <email> <device id> [realm]";
+        let (op, arg, realm) = match (args.get(2).map(String::as_str), args.get(3)) {
+            (Some("bind"), Some(_)) if args.len() >= 5 => ("device_bind", args.get(4), args.get(5)),
+            (Some("remove"), Some(_)) if args.len() >= 5 => {
+                ("device_remove", args.get(4), args.get(5))
+            }
+            (Some("list"), Some(_)) => ("device_list", None, args.get(4)),
+            _ => {
+                wasp::errln!("{usage}");
+                return ExitCode::from(64);
+            }
+        };
+        let request = wasp::admin_socket::device_request(
+            op,
+            &args[3],
+            arg.map(String::as_str),
+            realm.map(String::as_str),
+        );
+        if let Some(done) = ask_running(&boot.foundation().config(), &request, "not done") {
+            return done;
+        }
+        wasp::errln!("not done: no running site answered on its admin socket");
+        return ExitCode::from(REFUSED);
+    }
+
     // `wasp account add <email> [name] [realm] [level]`, `wasp account
     // remove <email> [realm]`, `wasp account held [realm]` and `wasp account
     // approve <email> [realm]`: on a running site, through its admin socket.
