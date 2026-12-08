@@ -167,20 +167,64 @@ pub fn set_aside_before_sealing(to: &Path) -> Result<Option<PathBuf>, String> {
         std::fs::rename(&old, &into)
             .map_err(|e| format!("setting {} aside: {e}", old.display()))?;
     }
+    // When it was sealed, kept outside before-sealing so it outlives it:
+    // a backup put aside before this time, wherever it is, holds plaintext.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let _ = std::fs::write(to.join(SEALED_AT), format!("{now}\n"));
     Ok(Some(aside))
 }
 
-/// Why the backup put aside before sealing should go, while it is kept in
-/// `to`: it still holds content unsealed.
+/// The file in `backup.path` that says when content was sealed (seconds).
+const SEALED_AT: &str = "sealed-at";
+
+/// When content was sealed, as far as `to` can tell: its `sealed-at` file,
+/// else the time the backup put aside in before-sealing was last written.
+fn sealed_at(to: &Path) -> Option<u64> {
+    if let Some(at) = std::fs::read_to_string(to.join(SEALED_AT))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+    {
+        return Some(at);
+    }
+    let written = std::fs::metadata(to.join(BEFORE_SEALING).join("nex"))
+        .and_then(|m| m.modified())
+        .ok()?;
+    written
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// Why the backups from before content was sealed should go, while any is
+/// kept in `to`: before-sealing, and any backup put aside before the seal
+/// that sits outside it. They still hold content unsealed.
 #[must_use]
 pub fn before_sealing_warning(to: &Path) -> Option<String> {
+    let mut why = Vec::new();
     let aside = to.join(BEFORE_SEALING);
-    aside.exists().then(|| {
-        format!(
+    if aside.exists() {
+        why.push(format!(
             "{} holds content from before it was sealed, unsealed: destroy it once you no longer need to roll back",
             aside.display()
-        )
-    })
+        ));
+    }
+    if let Some(sealed) = sealed_at(to) {
+        let mut olds: Vec<(u64, PathBuf)> = set_aside_backups(to)
+            .into_iter()
+            .filter(|(at, _)| *at <= sealed)
+            .collect();
+        olds.sort();
+        for (_, old) in olds {
+            why.push(format!(
+                "{} was put aside before content was sealed and holds it unsealed: move it into {} or destroy it",
+                old.display(),
+                aside.display()
+            ));
+        }
+    }
+    (!why.is_empty()).then(|| why.join("; "))
 }
 
 /// The backups put aside in `to` that still hold a key file of their own.
@@ -695,6 +739,22 @@ mod tests {
         assert!(aside.join("nex.300.old").exists());
         assert!(!dir.join("nex.300.old").exists());
         assert!(dir.join("audit").exists(), "only database backups move");
+        // One from before the seal outside before-sealing, wherever it came
+        // from, is warned about; one put aside after the seal is not.
+        std::fs::create_dir_all(dir.join("nex.150.old")).expect("dir");
+        std::fs::create_dir_all(dir.join("nex.99999999999.old")).expect("dir");
+        let why = before_sealing_warning(&dir).expect("warned");
+        assert!(why.contains("nex.150.old"), "{why}");
+        assert!(!why.contains("nex.99999999999.old"), "{why}");
+        // With before-sealing destroyed, the time it was sealed is still known.
+        std::fs::remove_dir_all(&aside).expect("rm");
+        let why = before_sealing_warning(&dir).expect("warned");
+        assert!(
+            why.contains("nex.150.old") && !why.contains("roll back"),
+            "{why}"
+        );
+        std::fs::remove_dir_all(dir.join("nex.150.old")).expect("rm");
+        assert_eq!(before_sealing_warning(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
