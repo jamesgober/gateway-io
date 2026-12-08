@@ -305,9 +305,9 @@ pub(crate) mod unix {
     }
 
     /// One line in the application folder's log of what was done to it.
-    struct Journal {
-        path: PathBuf,
-        what: &'static str,
+    pub(crate) struct Journal {
+        pub path: PathBuf,
+        pub what: &'static str,
     }
 
     impl Journal {
@@ -784,53 +784,190 @@ pub(crate) mod unix {
                 let _ = fs::write(dir.join("previous").join(SEALED_MARK), SEALED_WHY);
             }
         }
-        let restarted = upgraded
-            .and_then(|_| restart(&dir, service.as_deref()))
-            .and_then(|how| {
-                let failing = check_sites(&names, listen.as_deref(), Duration::from_secs(90));
-                if failing.is_empty() {
-                    Ok(how)
-                } else {
-                    Err(format!(
-                        "not answering after the restart: {}",
-                        said(&failing)
-                    ))
-                }
-            });
-        match restarted {
-            Ok(how) => {
-                journal.line(&format!(
-                    "{label} serving ({how}); checked {}",
-                    names.join(", ")
-                ));
-                audit(&data_of(&dir), "wasp_upgraded", &label);
-                Ok(format!(
-                    "upgraded to {label}: {} answer; `wasp rollback` goes back",
-                    names.join(", ")
+        let site = Site {
+            dir: &dir,
+            conf: &conf,
+            uid: owner.uid(),
+            gid: owner.gid(),
+            names: &names,
+            journal: &journal,
+        };
+        serve_or_go_back(
+            &site,
+            &label,
+            upgraded,
+            &|| restart(&dir, service.as_deref()),
+            &|| check_sites(&names, listen.as_deref(), Duration::from_secs(90)),
+        )
+    }
+
+    /// The install an upgrade or a rollback works on.
+    pub(crate) struct Site<'a> {
+        pub dir: &'a Path,
+        pub conf: &'a Path,
+        /// The application folder's owner.
+        pub uid: u32,
+        pub gid: u32,
+        pub names: &'a [String],
+        pub journal: &'a Journal,
+    }
+
+    /// The end of an upgrade: once the database step said `upgraded`, the
+    /// restart and the check of every site; when either fails, the previous
+    /// files back (and, when the upgrade sealed the database, the backup
+    /// from before sealing with them), restarted and checked again.
+    pub(crate) fn serve_or_go_back(
+        site: &Site<'_>,
+        label: &str,
+        upgraded: Result<String, String>,
+        restart: &dyn Fn() -> Result<String, String>,
+        check: &dyn Fn() -> Vec<(String, u16)>,
+    ) -> Result<String, String> {
+        let restarted = upgraded.and_then(|_| restart()).and_then(|how| {
+            let failing = check();
+            if failing.is_empty() {
+                Ok(how)
+            } else {
+                Err(format!(
+                    "not answering after the restart: {}",
+                    said(&failing)
                 ))
             }
-            Err(why) => {
-                journal.line(&format!("{label} failed: {why}; rolling back"));
-                crate::errln!("failed    {why}; putting the previous files back");
-                let back = swap_previous(&dir, owner.uid(), owner.gid())
-                    .and_then(|()| restart(&dir, service.as_deref()))
-                    .map(|_| check_sites(&names, listen.as_deref(), Duration::from_secs(90)));
-                match back {
-                    Ok(failing) if failing.is_empty() => {
-                        journal.line("rolled back, serving");
-                        audit(&data_of(&dir), "wasp_upgrade_rolled_back", &label);
-                        Err(format!("{why}. The previous files are back and serving."))
-                    }
-                    Ok(failing) => Err(format!(
-                        "{why}. The previous files are back but {} still do not answer",
-                        said(&failing)
-                    )),
-                    Err(e) => Err(format!(
-                        "{why}. Putting the previous files back failed too: {e}"
-                    )),
-                }
+        });
+        let why = match restarted {
+            Ok(how) => {
+                site.journal.line(&format!(
+                    "{label} serving ({how}); checked {}",
+                    site.names.join(", ")
+                ));
+                audit(&data_of(site.dir), "wasp_upgraded", label);
+                return Ok(format!(
+                    "upgraded to {label}: {} answer; `wasp rollback` goes back",
+                    site.names.join(", ")
+                ));
+            }
+            Err(why) => why,
+        };
+        site.journal
+            .line(&format!("{label} failed: {why}; rolling back"));
+        crate::errln!("failed    {why}; putting the previous files back");
+        let back = if site.dir.join("previous").join(SEALED_MARK).exists() {
+            previous_on_before_sealing(site).map(|said| {
+                crate::errln!("database  {said}");
+            })
+        } else {
+            swap_previous(site.dir, site.uid, site.gid)
+        };
+        match back.and_then(|()| restart()).map(|_| check()) {
+            Ok(failing) if failing.is_empty() => {
+                site.journal.line("rolled back, serving");
+                audit(&data_of(site.dir), "wasp_upgrade_rolled_back", label);
+                Err(format!("{why}. The previous files are back and serving."))
+            }
+            Ok(failing) => Err(format!(
+                "{why}. The previous files are back but {} still do not answer",
+                said(&failing)
+            )),
+            Err(e) => Err(format!(
+                "{why}. Putting the previous files back failed too: {e}"
+            )),
+        }
+    }
+
+    /// Puts the previous build back after the upgrade that sealed the
+    /// database, on the database as the backup put aside before sealing
+    /// holds it: the previous build can't open the sealed one. What was
+    /// written since that backup is lost, and said so; the sealed database
+    /// is kept beside, never deleted. When the database can't be put back,
+    /// the new build is put back too (it opens the sealed one).
+    #[cfg(feature = "store-nex")]
+    fn previous_on_before_sealing(site: &Site<'_>) -> Result<String, String> {
+        let mark = site.dir.join("previous").join(SEALED_MARK);
+        let _ = fs::remove_file(&mark);
+        if let Err(e) = swap_previous(site.dir, site.uid, site.gid) {
+            let _ = fs::write(&mark, SEALED_WHY);
+            return Err(e);
+        }
+        match database_from_before_sealing(site) {
+            Ok(said) => {
+                site.journal.line(&said);
+                Ok(said)
+            }
+            Err(e) => {
+                let back = swap_previous(site.dir, site.uid, site.gid);
+                let _ = fs::write(&mark, SEALED_WHY);
+                Err(match back {
+                    Ok(()) => format!(
+                        "the backup from before sealing could not be put in ({e}): the new build is back in place"
+                    ),
+                    Err(b) => format!(
+                        "the backup from before sealing could not be put in ({e}), and the new build could not be put back either ({b})"
+                    ),
+                })
             }
         }
+    }
+
+    #[cfg(not(feature = "store-nex"))]
+    fn previous_on_before_sealing(_site: &Site<'_>) -> Result<String, String> {
+        Err(SEALED_WHY.to_owned())
+    }
+
+    /// Replaces the database with the one the backup put aside before
+    /// sealing holds: restored beside it first, then, with any wasp that
+    /// starts waiting and the running one stopped, the sealed one moved
+    /// aside (`<nex>.sealed-<time>`) and the restored one moved in.
+    #[cfg(feature = "store-nex")]
+    fn database_from_before_sealing(site: &Site<'_>) -> Result<String, String> {
+        let config = read_config(site.conf)?;
+        let data = data_of(site.dir);
+        let db: PathBuf = config
+            .get("nex.path")
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| data.join("nex"));
+        let backups = crate::backup::BackupSettings::from_config(&config)?
+            .ok_or("backup.path is not set, so there is no backup from before sealing")?
+            .path;
+        let before = backups.join(crate::backup::BEFORE_SEALING).join("nex");
+        if !before.join("BACKUP").is_file() {
+            return Err(format!("{} holds no backup", before.display()));
+        }
+        let wait: Duration = config
+            .get_or("nex.lock_wait", crate::nex::LOCK_WAIT)
+            .map_err(|e| e.to_string())?;
+        let owner = fs::metadata(&data).map_err(|e| format!("{}: {e}", data.display()))?;
+        let restoring = beside(&db, "restoring");
+        remove(&restoring)?;
+        crate::nex::restore(&before, &restoring)
+            .map_err(|e| format!("restoring {}: {e}", before.display()))?;
+        own_tree(&restoring, owner.uid(), owner.gid())?;
+        let at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let aside = beside(&db, &format!("sealed-{at}"));
+        {
+            let _waiting = crate::nex::Upgrading::begin(&db)?;
+            crate::nex::stop_holder(&db, wait)?;
+            fs::rename(&db, &aside).map_err(|e| format!("moving {} aside: {e}", db.display()))?;
+            if let Err(e) = fs::rename(&restoring, &db) {
+                let _ = fs::rename(&aside, &db);
+                return Err(format!("moving the restored database in: {e}"));
+            }
+        }
+        let _ = fs::remove_file(beside(&db, "sealing"));
+        Ok(format!(
+            "WHAT WAS WRITTEN SINCE THE UPGRADE THAT SEALED THE DATABASE IS LOST: the database is back to the backup put aside before sealing, for the previous build; the sealed database is kept in {}",
+            aside.display()
+        ))
+    }
+
+    /// `<db>.<what>`, beside the database folder `db`.
+    #[cfg(feature = "store-nex")]
+    fn beside(db: &Path, what: &str) -> PathBuf {
+        let mut name = db.file_name().unwrap_or_default().to_os_string();
+        name.push(".");
+        name.push(what);
+        db.with_file_name(name)
     }
 
     /// Runs the new `wasp db upgrade --stop` as the account that owns the
@@ -953,9 +1090,12 @@ pub(crate) mod unix {
     const SEALED_MARK: &str = "SEALED";
 
     /// Why the files in `previous/` are not put back.
-    const SEALED_WHY: &str = "the files in previous/ are from before the database's content was sealed and cannot open it: to go back, restore the backup put aside before sealing (`wasp restore <backup.path>/before-sealing <new data folder> --secret <file>`) and run the previous build on that";
+    const SEALED_WHY: &str = "the files in previous/ are from before the database's content was sealed and cannot open it: `wasp rollback --restore-before-sealing` puts them back on the backup put aside before sealing (what was written since is lost; the sealed database is kept)";
 
-    /// `wasp rollback [--dir <folder>] [--service <unit>]`.
+    /// `wasp rollback [--dir <folder>] [--service <unit>]
+    /// [--restore-before-sealing]`. After the upgrade that sealed the
+    /// database, the previous build goes back only with
+    /// `--restore-before-sealing`, on the backup put aside before sealing.
     ///
     /// # Errors
     ///
@@ -963,11 +1103,13 @@ pub(crate) mod unix {
     pub fn rollback(args: &[String]) -> Result<String, String> {
         let mut dir = None;
         let mut service = None;
+        let mut before_sealing = false;
         let mut it = args.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--dir" => dir = it.next().map(PathBuf::from),
                 "--service" => service = it.next().cloned(),
+                "--restore-before-sealing" => before_sealing = true,
                 s => return Err(format!("unknown argument {s}")),
             }
         }
@@ -989,7 +1131,28 @@ pub(crate) mod unix {
             path: dir.join("install.log"),
             what: "rollback",
         };
-        swap_previous(&dir, owner.uid(), owner.gid())?;
+        let sealed = dir.join("previous").join(SEALED_MARK).exists();
+        match (sealed, before_sealing) {
+            (true, true) => {
+                let site = Site {
+                    dir: &dir,
+                    conf: &config_of(&dir),
+                    uid: owner.uid(),
+                    gid: owner.gid(),
+                    names: &names,
+                    journal: &journal,
+                };
+                let said = previous_on_before_sealing(&site)?;
+                crate::errln!("database  {said}");
+            }
+            (false, true) => {
+                return Err(
+                    "previous/ is not from before a sealing: `wasp rollback` alone puts it back"
+                        .to_owned(),
+                );
+            }
+            _ => swap_previous(&dir, owner.uid(), owner.gid())?,
+        }
         journal.line("previous files put back; the ones replaced are in previous/");
         let how = restart(&dir, service.as_deref())?;
         let failing = check_sites(&names, listen.as_deref(), Duration::from_secs(90));
@@ -2697,6 +2860,142 @@ mod tests {
         commit_of_label, commit_of_version, config_from_example, directives, nginx_include,
         passenger_include, swap_previous, userdata_value,
     };
+
+    /// A post with this slug and body.
+    #[cfg(feature = "store-nex")]
+    fn post(slug: &str) -> crate::content::Stored {
+        crate::content::Stored {
+            kind: "post".into(),
+            slug: slug.into(),
+            title: slug.into(),
+            summary: String::new(),
+            body: format!("Body of {slug}."),
+            date: "2026-12-08".into(),
+            meta: crate::content::Meta::default(),
+            fields: Vec::new(),
+            publish: crate::content::Publish::default(),
+        }
+    }
+
+    /// The slugs the database in `dir` holds.
+    #[cfg(feature = "store-nex")]
+    fn slugs(dir: &std::path::Path) -> Vec<String> {
+        use crate::content::ContentStore as _;
+        let db = crate::nex::NexDb::open(dir).expect("open");
+        let mut slugs: Vec<String> = crate::nex::NexStore::new(db.clone())
+            .load()
+            .expect("load")
+            .into_iter()
+            .map(|s| s.slug)
+            .collect();
+        slugs.sort();
+        db.close(std::time::Duration::from_secs(5)).expect("closed");
+        slugs
+    }
+
+    #[cfg(feature = "store-nex")]
+    #[test]
+    fn a_failed_restart_after_sealing_brings_the_previous_build_back_on_the_backup_from_before() {
+        use crate::content::ContentStore as _;
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("wasp-sealed-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let backups = dir.join("backups");
+        let nex = data.join("nex");
+        std::fs::create_dir_all(dir.join("previous")).expect("dir");
+        std::fs::create_dir_all(&data).expect("dir");
+        // The database before the upgrade, its backup, then a write the
+        // sealed build made after it.
+        {
+            let db = crate::nex::NexDb::open(&nex).expect("open");
+            let store = crate::nex::NexStore::new(db.clone());
+            store.put(&post("before")).expect("put");
+            crate::backup::make(&db, &backups).expect("backup");
+            store.put(&post("after")).expect("put");
+            drop(store);
+            db.close(std::time::Duration::from_secs(5)).expect("closed");
+        }
+        crate::backup::set_aside_before_sealing(&backups)
+            .expect("aside")
+            .expect("moved");
+        let conf = dir.join("wasp.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "[nex]\npath = \"{}\"\nlock_wait = \"5s\"\n\n[backup]\npath = \"{}\"\n",
+                nex.display(),
+                backups.display()
+            ),
+        )
+        .expect("conf");
+        std::fs::write(dir.join("wasp"), "new").expect("write");
+        std::fs::write(dir.join("previous/wasp"), "old").expect("write");
+        std::fs::write(dir.join("previous/SEALED"), "sealed").expect("write");
+
+        // The site answers only with the previous build on a database
+        // that build can open (the one from before sealing).
+        let serving = || {
+            std::fs::read_to_string(dir.join("wasp")).ok().as_deref() == Some("old")
+                && slugs(&nex) == ["before"]
+        };
+        let check = || {
+            if serving() {
+                Vec::new()
+            } else {
+                vec![("example.test".to_owned(), 503)]
+            }
+        };
+        let meta = std::fs::metadata(&dir).expect("meta");
+        let journal = super::unix::Journal {
+            path: dir.join("install.log"),
+            what: "upgrade",
+        };
+        let names = vec!["example.test".to_owned()];
+        let site = super::unix::Site {
+            dir: &dir,
+            conf: &conf,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            names: &names,
+            journal: &journal,
+        };
+        let said = super::unix::serve_or_go_back(
+            &site,
+            "wasp-test",
+            Ok(format!("sealed {} (1 values)", crate::SEALED)),
+            &|| Ok("restarted".to_owned()),
+            &check,
+        )
+        .expect_err("the upgrade failed");
+        assert!(said.contains("back and serving"), "{said}");
+        assert!(
+            serving(),
+            "the previous build serves the database from before"
+        );
+        // The sealed database is kept beside, with what was written after.
+        let kept: Vec<_> = std::fs::read_dir(&data)
+            .expect("read")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("nex.sealed-"))
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(slugs(&kept[0]), ["after", "before"]);
+        // The new build is in previous/, and nothing marks it.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("previous/wasp")).expect("read"),
+            "new"
+        );
+        assert!(!dir.join("previous/SEALED").exists());
+        let log = std::fs::read_to_string(dir.join("install.log")).expect("log");
+        assert!(log.contains("IS LOST"), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn files_from_before_the_content_was_sealed_are_never_put_back() {
