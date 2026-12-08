@@ -579,12 +579,12 @@ fn seal_stored_content(config: &Config, db: &nex::NexDb) -> Result<Option<String
     }
     let mut said = if n > 0 {
         format!(
-            "sealed the content stored in plaintext ({n} values) and rewrote the store files in {:.1} s",
+            "sealed {SEALED} ({n} values) and rewrote the store files in {:.1} s",
             started.elapsed().as_secs_f64()
         )
     } else {
         format!(
-            "finished sealing the content stored in plaintext (a pass stopped halfway): rewrote the store files in {:.1} s",
+            "finished sealing {SEALED} (a pass stopped halfway): rewrote the store files in {:.1} s",
             started.elapsed().as_secs_f64()
         )
     };
@@ -606,6 +606,11 @@ fn seal_stored_content(config: &Config, db: &nex::NexDb) -> Result<Option<String
     let _ = std::fs::remove_file(&marker);
     Ok(Some(said))
 }
+
+/// Words that what `wasp db upgrade` says holds when its pass sealed
+/// content: from then on no build from before opens the database, so
+/// `wasp upgrade` reads it to keep the previous files from being put back.
+pub const SEALED: &str = "the content stored in plaintext";
 
 /// The file beside the database `db` (`<db>.sealing`) while its content is
 /// being sealed.

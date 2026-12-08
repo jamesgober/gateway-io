@@ -778,6 +778,11 @@ pub(crate) mod unix {
         if let Ok(said) = &upgraded {
             journal.line(&format!("database: {said}"));
             crate::outln!("database  {said}");
+            // The previous build can't open the database once its content
+            // is sealed: never put it back by itself.
+            if said.contains(crate::SEALED) {
+                let _ = fs::write(dir.join("previous").join(SEALED_MARK), SEALED_WHY);
+            }
         }
         let restarted = upgraded
             .and_then(|_| restart(&dir, service.as_deref()))
@@ -913,10 +918,13 @@ pub(crate) mod unix {
 
     /// Swaps every item in `previous/` with the running one, so the running
     /// ones become the previous ones.
-    fn swap_previous(dir: &Path, uid: u32, gid: u32) -> Result<(), String> {
+    pub(crate) fn swap_previous(dir: &Path, uid: u32, gid: u32) -> Result<(), String> {
         let previous = dir.join("previous");
         if !previous.join("wasp").is_file() {
             return Err("there is nothing in previous/ to go back to".to_owned());
+        }
+        if previous.join(SEALED_MARK).exists() {
+            return Err(SEALED_WHY.to_owned());
         }
         let items = bundle_items(&previous)?;
         let swap = dir.join("previous.wasp-swap");
@@ -939,6 +947,13 @@ pub(crate) mod unix {
         chmod(&previous, 0o700)?;
         own_tree(&previous, uid, gid)
     }
+
+    /// In `previous/` once the upgrade from it sealed the database's
+    /// content: those files can't open it.
+    const SEALED_MARK: &str = "SEALED";
+
+    /// Why the files in `previous/` are not put back.
+    const SEALED_WHY: &str = "the files in previous/ are from before the database's content was sealed and cannot open it: to go back, restore the backup put aside before sealing (`wasp restore <backup.path>/before-sealing <new data folder> --secret <file>`) and run the previous build on that";
 
     /// `wasp rollback [--dir <folder>] [--service <unit>]`.
     ///
@@ -2680,8 +2695,27 @@ pub(crate) mod unix {
 mod tests {
     use super::unix::{
         commit_of_label, commit_of_version, config_from_example, directives, nginx_include,
-        passenger_include, userdata_value,
+        passenger_include, swap_previous, userdata_value,
     };
+
+    #[test]
+    fn files_from_before_the_content_was_sealed_are_never_put_back() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("wasp-sealed-previous-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("previous")).expect("dir");
+        std::fs::write(dir.join("wasp"), "new").expect("write");
+        std::fs::write(dir.join("previous/wasp"), "old").expect("write");
+        std::fs::write(dir.join("previous/SEALED"), "sealed").expect("write");
+        let meta = std::fs::metadata(&dir).expect("meta");
+        let refused = swap_previous(&dir, meta.uid(), meta.gid()).expect_err("refused");
+        assert!(refused.contains("before-sealing"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("wasp")).expect("read"),
+            "new"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_bundle_names_its_commit_and_the_binary_says_its_own() {
