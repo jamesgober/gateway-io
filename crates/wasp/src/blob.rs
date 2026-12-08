@@ -1835,6 +1835,260 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Where a sealed object's chunks start: the head, then the stream's
+    /// own salt.
+    const CHUNKS_AT: usize = HEAD_LEN + crypt_io::stream::SALT_LEN;
+    /// One full chunk as kept: 64 KiB and its tag.
+    const FRAME: usize = (64 << 10) + 16;
+
+    /// A sealed object's chunks.
+    fn frames(object: &[u8]) -> Vec<Vec<u8>> {
+        object[CHUNKS_AT..object.len() - TRAILER_LEN]
+            .chunks(FRAME)
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
+    /// `object` with its chunks replaced by `chunks`, head and trailer kept.
+    fn with_frames(object: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = object[..CHUNKS_AT].to_vec();
+        for c in chunks {
+            out.extend_from_slice(c);
+        }
+        out.extend_from_slice(&object[object.len() - TRAILER_LEN..]);
+        out
+    }
+
+    /// Blob `id` is refused: an error, never all of it and never a byte
+    /// that is not `want`'s (a read may give the true bytes before the
+    /// first bad chunk, then fail).
+    fn refused(s: &dyn BlobStore, id: &BlobId, want: &[u8], what: &str) {
+        let Some((mut r, _)) = s.open_at(id).unwrap_or(None) else {
+            return;
+        };
+        let mut got = Vec::new();
+        let read = r.read_to_end(&mut got);
+        assert!(read.is_err(), "{what}: read whole ({} bytes)", got.len());
+        assert!(want.starts_with(&got), "{what}: a wrong byte came out");
+    }
+
+    /// Bytes `from..from + len` of blob `id` are refused the same way.
+    fn range_refused(
+        s: &dyn BlobStore,
+        id: &BlobId,
+        want: &[u8],
+        from: usize,
+        len: usize,
+        what: &str,
+    ) {
+        let Some((mut r, _)) = s.open_at(id).unwrap_or(None) else {
+            return;
+        };
+        r.seek(SeekFrom::Start(from as u64)).expect("seek");
+        let mut got = Vec::new();
+        let read = (&mut r).take(len as u64).read_to_end(&mut got);
+        assert!(read.is_err(), "{what}: the range read whole");
+        assert!(
+            want[from..].starts_with(&got),
+            "{what}: a wrong byte came out"
+        );
+    }
+
+    #[test]
+    fn every_change_to_a_sealed_blob_is_refused() {
+        let dir = temp("every-change");
+        let (s, files) = sealed(&dir, 1);
+        let a_bytes = some_bytes(300_000);
+        let mut b_bytes = some_bytes(200_000);
+        b_bytes.reverse();
+        let a = s.put(&mut &a_bytes[..], 1 << 20).expect("a").id;
+        let b = s.put(&mut &b_bytes[..], 1 << 20).expect("b").id;
+        let (ours, theirs_keys) = (keys(1), keys(2));
+        let (pa, pb) = (files.path(&ours.name(&a)), files.path(&ours.name(&b)));
+        let (oa, ob) = (fs::read(&pa).expect("a"), fs::read(&pb).expect("b"));
+        // The layout the cases below rely on: four full chunks and a short
+        // last one.
+        assert_eq!(
+            oa.len(),
+            CHUNKS_AT + 4 * FRAME + (300_000 - 4 * 65_536 + 16) + TRAILER_LEN
+        );
+        let fa = frames(&oa);
+        assert_eq!(fa.len(), 5);
+        let put_back = || {
+            fs::write(&pa, &oa).expect("a back");
+            fs::write(&pb, &ob).expect("b back");
+            assert_eq!(read_all(&s, &a).expect("a"), Some(a_bytes.clone()));
+            assert_eq!(read_all(&s, &b).expect("b"), Some(b_bytes.clone()));
+        };
+        put_back();
+
+        // One byte flipped anywhere: the head (magic, salt, stream header),
+        // the stream's salt, every chunk, the trailer.
+        let mut at = vec![0, 8, 39, 40, 63, 64, 95];
+        at.extend((0..5).flat_map(|i| {
+            [
+                CHUNKS_AT + i * FRAME + 7,
+                CHUNKS_AT + i * FRAME + FRAME.min(oa.len() - TRAILER_LEN - CHUNKS_AT - i * FRAME)
+                    - 1,
+            ]
+        }));
+        at.extend([oa.len() - TRAILER_LEN, oa.len() - 40, oa.len() - 1]);
+        for i in at {
+            let mut o = oa.clone();
+            o[i] ^= 0x40;
+            fs::write(&pa, &o).expect("flip");
+            refused(&s, &a, &a_bytes, &format!("byte {i} flipped"));
+        }
+        put_back();
+
+        // A Range read over a changed chunk, and one that runs into it.
+        let mut o = oa.clone();
+        o[CHUNKS_AT + 2 * FRAME + 500] ^= 1;
+        fs::write(&pa, &o).expect("flip");
+        range_refused(
+            &s,
+            &a,
+            &a_bytes,
+            2 * 65_536 + 10,
+            100,
+            "a range over chunk 2",
+        );
+        range_refused(
+            &s,
+            &a,
+            &a_bytes,
+            2 * 65_536 - 50,
+            100,
+            "a range running into chunk 2",
+        );
+        put_back();
+
+        // Truncated, by a byte, by the trailer, into the last chunk, by
+        // whole chunks, to the head alone.
+        for cut in [
+            1,
+            TRAILER_LEN,
+            TRAILER_LEN + 1,
+            TRAILER_LEN + 100,
+            FRAME,
+            2 * FRAME + 5,
+            oa.len() - CHUNKS_AT,
+            oa.len() - HEAD_LEN,
+        ] {
+            fs::write(&pa, &oa[..oa.len() - cut]).expect("cut");
+            refused(&s, &a, &a_bytes, &format!("{cut} bytes cut off"));
+            range_refused(
+                &s,
+                &a,
+                &a_bytes,
+                0,
+                100,
+                &format!("a range of the start, {cut} bytes cut off"),
+            );
+        }
+        put_back();
+
+        // The last chunk dropped, or the last two, the trailer kept: what is
+        // left is never taken for the whole.
+        for keep in [4, 3, 1] {
+            fs::write(&pa, with_frames(&oa, &fa[..keep])).expect("drop");
+            refused(&s, &a, &a_bytes, &format!("only {keep} chunks kept"));
+            range_refused(
+                &s,
+                &a,
+                &a_bytes,
+                0,
+                100,
+                &format!("a range of the start, {keep} chunks kept"),
+            );
+        }
+        // The short last chunk put in place of a full one.
+        let mut moved = fa.clone();
+        moved.swap(3, 4);
+        fs::write(&pa, with_frames(&oa, &moved)).expect("move");
+        refused(&s, &a, &a_bytes, "the last chunk moved up");
+        put_back();
+
+        // Chunks reordered.
+        for (i, j) in [(0, 1), (1, 2), (2, 3)] {
+            let mut cs = fa.clone();
+            cs.swap(i, j);
+            fs::write(&pa, with_frames(&oa, &cs)).expect("swap");
+            refused(&s, &a, &a_bytes, &format!("chunks {i} and {j} swapped"));
+            range_refused(
+                &s,
+                &a,
+                &a_bytes,
+                i * 65_536 + 3,
+                100,
+                &format!("a range over swapped chunk {i}"),
+            );
+        }
+        // A chunk repeated in another's place.
+        let mut cs = fa.clone();
+        cs[2] = fa[1].clone();
+        fs::write(&pa, with_frames(&oa, &cs)).expect("repeat");
+        refused(&s, &a, &a_bytes, "chunk 1 repeated as chunk 2");
+        put_back();
+
+        // Another blob's chunks swapped in, at the same place.
+        let fb = frames(&ob);
+        for i in 0..3 {
+            let mut cs = fa.clone();
+            cs[i] = fb[i].clone();
+            fs::write(&pa, with_frames(&oa, &cs)).expect("graft");
+            refused(&s, &a, &a_bytes, &format!("b's chunk {i} in a"));
+            range_refused(
+                &s,
+                &a,
+                &a_bytes,
+                i * 65_536 + 3,
+                100,
+                &format!("a range over b's chunk {i} in a"),
+            );
+        }
+        // Another blob's head with this one's chunks, and the other way.
+        let mut o = ob[..CHUNKS_AT].to_vec();
+        o.extend_from_slice(&oa[CHUNKS_AT..]);
+        fs::write(&pa, &o).expect("head");
+        refused(&s, &a, &a_bytes, "b's head on a's chunks");
+        // Another blob's trailer on this one.
+        let mut o = oa[..oa.len() - TRAILER_LEN].to_vec();
+        o.extend_from_slice(&ob[ob.len() - TRAILER_LEN..]);
+        fs::write(&pa, &o).expect("trailer");
+        refused(&s, &a, &a_bytes, "b's trailer on a");
+        put_back();
+
+        // A blob copied to another's name.
+        fs::write(&pb, &oa).expect("copy");
+        refused(&s, &b, &b_bytes, "a under b's name");
+        put_back();
+
+        // The same blob sealed on another site (another master secret), put
+        // under this site's name for it.
+        let other_dir = temp("every-change-other");
+        let (other, other_files) = sealed(&other_dir, 2);
+        assert_eq!(other.put(&mut &a_bytes[..], 1 << 20).expect("other").id, a);
+        let theirs = fs::read(other_files.path(&theirs_keys.name(&a))).expect("theirs");
+        fs::write(&pa, &theirs).expect("theirs in");
+        refused(&s, &a, &a_bytes, "another site's copy");
+        range_refused(
+            &s,
+            &a,
+            &a_bytes,
+            70_000,
+            100,
+            "a range of another site's copy",
+        );
+        // And this site's copy put on the other site.
+        fs::write(other_files.path(&theirs_keys.name(&a)), &oa).expect("ours there");
+        refused(&other, &a, &a_bytes, "this site's copy on another");
+        put_back();
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&other_dir);
+    }
+
     #[test]
     fn plain_blobs_are_read_until_converted_and_then_sealed() {
         let dir = temp("convert");
