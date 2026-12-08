@@ -554,18 +554,40 @@ fn nex_db(
 /// backup begins a sealed one.
 #[cfg(feature = "store-nex")]
 fn seal_stored_content(config: &Config, db: &nex::NexDb) -> Result<Option<String>, String> {
+    // Beside the database while a pass runs: a pass stopped after the
+    // sealing but before the store files were rewritten, or before the
+    // backup was put aside, is finished by the next one, though nex-db
+    // then has nothing left to seal.
+    let marker = sealing_marker(db.path());
+    let resumed = marker.exists();
+    if !resumed && !db.content_sealing() {
+        return Ok(None);
+    }
+    if !resumed {
+        std::fs::File::create(&marker)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("{}: {e}", marker.display()))?;
+    }
     let started = std::time::Instant::now();
-    let sealed = db
+    let n = db
         .seal_content()
         .map_err(|e| format!("sealing the content stored in plaintext: {e}"))?;
     // A new database records once that it holds no plaintext: nothing to say.
-    let Some(n) = sealed.filter(|n| *n > 0) else {
+    if n == 0 && !resumed {
+        let _ = std::fs::remove_file(&marker);
         return Ok(None);
+    }
+    let mut said = if n > 0 {
+        format!(
+            "sealed the content stored in plaintext ({n} values) and rewrote the store files in {:.1} s",
+            started.elapsed().as_secs_f64()
+        )
+    } else {
+        format!(
+            "finished sealing the content stored in plaintext (a pass stopped halfway): rewrote the store files in {:.1} s",
+            started.elapsed().as_secs_f64()
+        )
     };
-    let mut said = format!(
-        "sealed the content stored in plaintext ({n} values) in {:.1} s",
-        started.elapsed().as_secs_f64()
-    );
     if let Some(settings) = backup::BackupSettings::from_config(config)? {
         match backup::set_aside_before_sealing(&settings.path) {
             Ok(Some(aside)) => said.push_str(&format!(
@@ -581,7 +603,17 @@ fn seal_stored_content(config: &Config, db: &nex::NexDb) -> Result<Option<String
             }
         }
     }
+    let _ = std::fs::remove_file(&marker);
     Ok(Some(said))
+}
+
+/// The file beside the database `db` (`<db>.sealing`) while its content is
+/// being sealed.
+#[cfg(feature = "store-nex")]
+fn sealing_marker(db: &std::path::Path) -> std::path::PathBuf {
+    let mut name = db.file_name().unwrap_or_default().to_os_string();
+    name.push(".sealing");
+    db.with_file_name(name)
 }
 
 /// The content store `[content]` names, opened.

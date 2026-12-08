@@ -774,9 +774,9 @@ fn content_reaches_the_disk_sealed() {
         let db = open_db(&dir).expect("open");
         // A new database has nothing stored in plaintext; the pass records
         // that, and has nothing left to do after.
-        assert_eq!(db.seal_content().expect("seal").unwrap_or(0), 0);
+        assert_eq!(db.seal_content().expect("seal"), 0);
         assert!(!db.content_sealing());
-        assert_eq!(db.seal_content().expect("seal"), None);
+        assert_eq!(db.seal_content().expect("seal again"), 0);
         let store = NexStore::new(db.clone());
         store
             .put(&Stored {

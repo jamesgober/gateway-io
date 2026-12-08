@@ -730,17 +730,25 @@ impl NexDb {
     }
 
     /// Seals, to the end now, the content stored in plaintext before
-    /// content was encrypted at rest: the number of values sealed, or
-    /// `None` when there was none left. Checkpoints do the same a few
-    /// thousand values at a time; this finishes it and checkpoints.
-    pub fn seal_content(&self) -> Result<Option<u64>, StoreError> {
-        if !self.content_sealing() {
-            return Ok(None);
+    /// content was encrypted at rest, then rewrites every store file and
+    /// overwrites the ones it replaces, so no file keeps the plaintext (the
+    /// log's too): the number of values sealed. Checkpoints seal a few
+    /// thousand values at a time but leave the old files to compaction;
+    /// this finishes both. Run again after a stop halfway, it does what is
+    /// left.
+    pub fn seal_content(&self) -> Result<u64, StoreError> {
+        if self.content_sealing() {
+            self.db.encrypt_content().map_err(nex)?;
         }
-        self.db.encrypt_content().map_err(nex)?;
-        Ok(Some(
-            self.db.key_status().map_or(0, |s| s.content_resealed()),
-        ))
+        let sealed = self.db.key_status().map_or(0, |s| s.content_resealed());
+        self.db.compact().map_err(nex)?;
+        Ok(sealed)
+    }
+
+    /// The database's folder.
+    #[must_use]
+    pub fn path(&self) -> &std::path::Path {
+        self.db.path()
     }
 
     /// Whether content stored in plaintext (from before content was
