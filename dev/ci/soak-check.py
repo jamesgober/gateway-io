@@ -12,6 +12,13 @@ byte counts its admin socket reports, db-memory.csv); the shim's by at most
 8 MiB. Open files and threads may grow by at most 8. Mapped file pages
 (RssFile), shared memory and the total are shown but not judged.
 
+On a glibc build (malloc-stats-*.txt present) wasp's RssAnon is shown but
+not judged: glibc keeps freed memory for reuse and grows what it keeps in
+steps of a few MiB at any time in the run, so RssAnon there moves with the
+allocator rather than the program. What the program holds is glibc's own
+count of the bytes in use, asked three times in minutes 60 to 70 and three
+times in the last 20 minutes: the median of each, with the same allowance.
+
 Backups made while the driver ran are matched to the driver's 30 s
 windows (driver-start.txt and the "backup made" log lines, which say how
 long writes waited): a backup's worst window p99 may be at most three
@@ -40,6 +47,26 @@ WINDOW = "| | minutes 60-70 | last 20 minutes | change |"
 # store_held_bytes is the stores' write buffers, caches, indexes and
 # compactions together.
 BOUNDED_BYTES = ("store_held_bytes", "snapshot_bytes", "ship_buffer_bytes", "feed_bytes")
+
+
+# glibc's account of wasp's heap (malloc-stats-<name>.txt, from
+# soak-linux.sh): the points in the two windows, then the ones after the
+# traffic, shown only.
+STATS_BASE = ("62min", "66min", "70min")
+STATS_LATE = ("late-1", "late-2", "late-3")
+STATS_AFTER = ("end", "quiet")
+
+
+def glibc_heap(out, name):
+    """glibc's (system, in use) bytes for all of wasp's heap at one point,
+    in KiB, or None when it was not asked or not answered."""
+    f = out / f"malloc-stats-{name}.txt"
+    if not f.exists():
+        return None
+    m = re.search(
+        r"Total \(incl\. mmap\):\s*system bytes\s*=\s*(\d+)\s*in use bytes\s*=\s*(\d+)", f.read_text(errors="replace")
+    )
+    return (int(m.group(1)) // 1024, int(m.group(2)) // 1024) if m else None
 
 
 def base_rows(rows):
@@ -134,6 +161,8 @@ def main():
     if d_early and d_late:
         grew = sum(median(d_late, k) - median(d_early, k) for k in BOUNDED_BYTES if k in held[0])
         db_growth_kb = max(0, int(grew) // 1024)
+    # A glibc build: wasp's heap is judged by glibc's bytes in use.
+    glibc = any(out.glob("malloc-stats-*.txt"))
     if not early or end < 2 * WARM_S:
         problems.append("too short to judge growth (needs two hours of samples)")
     else:
@@ -159,6 +188,8 @@ def main():
         ]:
             if key not in rows[0]:
                 continue
+            if key == "wasp_anon_kb" and glibc:
+                limit = -1
             a, b = median(early, key), median(late, key)
             lines.append(f"| {key} | {a} {unit} | {b} {unit} | {b - a:+} |")
             if limit is None:
@@ -175,6 +206,31 @@ def main():
             f"wasp's RssAnon may grow by {GROWTH_MARGIN_KB} KiB plus the database's bounded memory growth"
             f" ({db_growth_kb} KiB in this run).",
         ]
+        if glibc:
+            points = {n: glibc_heap(out, n) for n in STATS_BASE + STATS_LATE + STATS_AFTER}
+            lines += [
+                "",
+                "This is a glibc build, so wasp's RssAnon is shown only: glibc's own count of the bytes in use"
+                " is judged, with the same allowance. glibc's account of wasp's heap, in KiB:",
+                "",
+                "| asked | taken from the system | in use |",
+                "|---|---|---|",
+            ]
+            lines += [f"| {n} | {p[0]} | {p[1]} |" if p else f"| {n} | no answer | no answer |" for n, p in points.items()]
+            in_base = [points[n][1] for n in STATS_BASE if points[n]]
+            in_late = [points[n][1] for n in STATS_LATE if points[n]]
+            if len(in_base) < 2 or len(in_late) < 2:
+                problems.append("glibc did not say what wasp's heap holds in minutes 60-70 or in the last 20 minutes")
+            else:
+                a, b = statistics.median(in_base), statistics.median(in_late)
+                allowed = GROWTH_MARGIN_KB + db_growth_kb
+                lines += [
+                    "",
+                    f"In use: median {a} KiB in minutes 60-70, {b} KiB in the last 20 minutes ({b - a:+}),"
+                    f" at most {allowed} KiB of growth allowed.",
+                ]
+                if b - a > allowed:
+                    problems.append(f"wasp's heap in use grew from {a} to {b} KiB (at most {allowed} KiB allowed)")
         shim = out / "shim-memory.csv"
         if shim.exists():
             heap = list(csv.DictReader(open(shim)))
