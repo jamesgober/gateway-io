@@ -912,7 +912,22 @@ pub(crate) mod unix {
             mark();
             return Err(e);
         }
-        match database_from_before(site, change) {
+        // The database from before a change to it; the files sent in chat
+        // and the pictures unsealed in place after a change to them.
+        let back = if change.files {
+            Ok(None)
+        } else {
+            database_from_before(site, change).map(Some)
+        }
+        .and_then(|db| {
+            let files = if marked.iter().any(|c| c.files) {
+                Some(files_from_before(site)?)
+            } else {
+                None
+            };
+            Ok(db.into_iter().chain(files).collect::<Vec<_>>().join("; "))
+        });
+        match back {
             Ok(said) => {
                 site.journal.line(&said);
                 Ok(said)
@@ -932,6 +947,49 @@ pub(crate) mod unix {
                 })
             }
         }
+    }
+
+    /// Unseals the files sent in chat and the pictures in place, with any
+    /// wasp that starts waiting and the running one stopped, for the
+    /// previous build, which reads them only as they are: nothing is lost.
+    /// The backups' copies lose their mark too, so a restore later reads
+    /// the plain files the previous build's backups copy.
+    fn files_from_before(site: &Site<'_>) -> Result<String, String> {
+        let config = read_config(site.conf)?;
+        let data = data_of(site.dir);
+        let db: PathBuf = config
+            .get("nex.path")
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| data.join("nex"));
+        let wait: Duration = config
+            .get_or("nex.lock_wait", crate::nex::LOCK_WAIT)
+            .map_err(|e| e.to_string())?;
+        let owner = fs::metadata(&data).map_err(|e| format!("{}: {e}", data.display()))?;
+        let n = {
+            let _waiting = crate::nex::Upgrading::begin(&db)?;
+            crate::nex::stop_holder(&db, wait)?;
+            crate::unseal_files(&config, &data)?
+        };
+        let root = crate::blob_root(&config, &data)?;
+        if root.exists() {
+            own_tree(&root, owner.uid(), owner.gid())?;
+        }
+        if let Some(settings) = crate::backup::BackupSettings::from_config(&config)? {
+            use crate::blob::Objects as _;
+            let copies = settings.path.join("blobs");
+            for realm in fs::read_dir(&copies).into_iter().flatten().flatten() {
+                if realm.path().is_dir()
+                    && let Ok(files) = crate::blob::LocalFiles::open(&realm.path())
+                {
+                    let _ = files.set_sealed(false);
+                    let _ = own_tree(&realm.path(), owner.uid(), owner.gid());
+                }
+            }
+        }
+        crate::format::forget_from(&db, &crate::format::FILE_SEALING);
+        Ok(format!(
+            "the files sent in chat and the pictures are unsealed again for the previous build ({n} files; nothing is lost)"
+        ))
     }
 
     /// The one-way change the files in `previous/` came before, if any: the
@@ -1177,6 +1235,20 @@ pub(crate) mod unix {
                 };
                 let said = previous_on_before(&site, change)?;
                 crate::errln!("database  {said}");
+            }
+            // Files unsealed in place: nothing is lost, so no flag is
+            // needed.
+            (Some(change), false) if change.files => {
+                let site = Site {
+                    dir: &dir,
+                    conf: &config_of(&dir),
+                    uid: owner.uid(),
+                    gid: owner.gid(),
+                    names: &names,
+                    journal: &journal,
+                };
+                let said = previous_on_before(&site, change)?;
+                crate::errln!("files     {said}");
             }
             (None, true) => {
                 return Err(
@@ -3060,6 +3132,107 @@ mod tests {
             log.contains("THE UPGRADE THAT SEALED THE DATABASE IS LOST"),
             "{log}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After the upgrade that sealed the files sent in chat, a failed
+    /// restart puts the previous build back with the files unsealed in
+    /// place: the database stays as it is, and nothing is lost.
+    #[cfg(feature = "store-nex")]
+    #[test]
+    fn a_failed_restart_after_sealing_the_files_unseals_them_and_loses_nothing() {
+        use crate::blob::{BlobKeys, BlobStore as _, LocalFiles, Objects as _, PlainBlobs};
+        use crate::content::ContentStore as _;
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("wasp-files-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let nex = data.join("nex");
+        let blobs = data.join("blobs");
+        std::fs::create_dir_all(dir.join("previous")).expect("dir");
+        std::fs::create_dir_all(&data).expect("dir");
+        {
+            let db = crate::nex::NexDb::open(&nex).expect("open");
+            let store = crate::nex::NexStore::new(db.clone());
+            store.put(&post("kept")).expect("put");
+            drop(store);
+            db.close(std::time::Duration::from_secs(5)).expect("closed");
+        }
+        // A file sent after the files were sealed.
+        let master = crate::secret::read_or_create(&data.join("gate.key")).expect("secret");
+        let keys = std::sync::Arc::new(BlobKeys::from_master(&master).expect("keys"));
+        let files = std::sync::Arc::new(LocalFiles::open(&blobs.join("wchat")).expect("files"));
+        files.set_sealed(true).expect("mark");
+        let sealed = crate::blob::SealedBlobs::new(files, keys).expect("store");
+        let id = sealed
+            .put(&mut &b"sent after sealing"[..], 1024)
+            .expect("put")
+            .id;
+        let conf = dir.join("wasp.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "[nex]\npath = \"{}\"\nlock_wait = \"5s\"\n\n[blobs]\npath = \"{}\"\n",
+                nex.display(),
+                blobs.display()
+            ),
+        )
+        .expect("conf");
+        std::fs::write(dir.join("wasp"), "new").expect("write");
+        std::fs::write(dir.join("previous/wasp"), "old").expect("write");
+        std::fs::write(dir.join("previous/FILES_SEALED"), "files").expect("write");
+        let upgraded = format!("sealed {} (1 files)", crate::format::FILE_SEALING.says);
+        // The previous build reads the files only as they are.
+        let plain = || {
+            crate::blob::read_all(&PlainBlobs::open(&blobs.join("wchat")).expect("store"), &id)
+                .expect("read")
+        };
+        let serving = || {
+            std::fs::read_to_string(dir.join("wasp")).ok().as_deref() == Some("old")
+                && plain().as_deref() == Some(&b"sent after sealing"[..])
+        };
+        let check = || {
+            if serving() {
+                Vec::new()
+            } else {
+                vec![("example.test".to_owned(), 503)]
+            }
+        };
+        let meta = std::fs::metadata(&dir).expect("meta");
+        let journal = super::unix::Journal {
+            path: dir.join("install.log"),
+            what: "upgrade",
+        };
+        let names = vec!["example.test".to_owned()];
+        let site = super::unix::Site {
+            dir: &dir,
+            conf: &conf,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            names: &names,
+            journal: &journal,
+        };
+        let said = super::unix::serve_or_go_back(
+            &site,
+            "wasp-test",
+            Ok(upgraded),
+            &|| Ok("restarted".to_owned()),
+            &check,
+        )
+        .expect_err("the upgrade failed");
+        assert!(said.contains("back and serving"), "{said}");
+        assert!(serving(), "the previous build reads the file");
+        assert!(
+            !LocalFiles::open(&blobs.join("wchat"))
+                .expect("files")
+                .sealed()
+                .expect("mark")
+        );
+        // The database is the one the new build left: nothing restored.
+        assert_eq!(slugs(&nex), ["kept"]);
+        assert!(!dir.join("previous/FILES_SEALED").exists());
+        let log = std::fs::read_to_string(dir.join("install.log")).expect("log");
+        assert!(log.contains("nothing is lost"), "{log}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -116,8 +116,9 @@ pub struct Download {
     pub file: ChatFile,
     /// A picture, shown in place; anything else is only downloaded.
     pub image: bool,
-    /// The bytes, `file.size` of them.
-    pub body: Box<dyn std::io::Read + Send>,
+    /// The bytes, `file.size` of them, to read from any point (a Range
+    /// request).
+    pub body: Box<dyn crate::blob::ReadSeek>,
 }
 
 impl std::fmt::Debug for Download {
@@ -583,14 +584,19 @@ impl Chat {
                 .map(|(k, _)| k == FileKind::Image)
         };
         if let (Some(blob), Some(blobs)) = (file.blob, self.blobs.get()) {
-            let Some(mut rest) = blobs.open(&blob).map_err(|_| Refused::Unavailable)? else {
+            let Some((mut body, len)) = blobs.open_at(&blob).map_err(|_| Refused::Unavailable)?
+            else {
                 return Ok(None);
             };
-            let head = head_of(&mut rest).map_err(|_| Refused::Unavailable)?;
+            if len != file.size {
+                return Err(Refused::Unavailable);
+            }
+            let head = head_of(&mut body).map_err(|_| Refused::Unavailable)?;
             let Some(image) = fits(sniff_start(&head, head.len() < HEAD)) else {
                 return Ok(None);
             };
-            let body = Box::new(std::io::Read::chain(std::io::Cursor::new(head), rest));
+            body.seek(std::io::SeekFrom::Start(0))
+                .map_err(|_| Refused::Unavailable)?;
             return Ok(Some(Download { file, image, body }));
         }
         let Some(bytes) = self.bytes_of(&file)? else {

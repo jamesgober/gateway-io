@@ -321,6 +321,123 @@ fn settled_secret_path(
     Ok(Some(path))
 }
 
+/// Where files sent in chat and pictures are kept (G-113): `[blobs]
+/// path`, else `blobs` in the audit folder of `data_dir`.
+///
+/// # Errors
+///
+/// When `blobs.path` is not a path.
+#[cfg(feature = "store-nex")]
+pub fn blob_root(
+    config: &Config,
+    data_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let named: Option<std::path::PathBuf> = config
+        .get("blobs.path")
+        .map_err(|e| format!("blobs.path: {e}"))?;
+    Ok(named.unwrap_or_else(|| audit::folder(config, data_dir).join("blobs")))
+}
+
+/// Each blob store's folder in `root`: one per realm for its files sent in
+/// chat (`<realm>`), one per realm for its pictures (`<realm>.pictures`).
+#[cfg(feature = "store-nex")]
+fn blob_folders(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut folders: Vec<std::path::PathBuf> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    folders.sort();
+    folders
+}
+
+/// Each blob store in `root`, opened.
+#[cfg(feature = "store-nex")]
+fn blob_stores_in(root: &std::path::Path) -> Result<Vec<blob::LocalFiles>, String> {
+    blob_folders(root)
+        .iter()
+        .map(|f| blob::LocalFiles::open(f).map_err(|e| e.to_string()))
+        .collect()
+}
+
+/// The keys files sent in chat and pictures are sealed with, from the
+/// master secret at `path`.
+#[cfg(feature = "store-nex")]
+fn blob_keys_at(path: &std::path::Path) -> Result<blob::BlobKeys, String> {
+    blob::BlobKeys::from_master(&*secret::read_or_create(path)?)
+}
+
+/// A blob store's files in `dir`, opened; a new one (nothing in it yet)
+/// is marked sealed at once when its blobs are sealed (`keys`), so it
+/// never reads a plain one.
+#[cfg(feature = "store-nex")]
+fn open_blob_files(
+    dir: &std::path::Path,
+    keys: Option<&Arc<blob::BlobKeys>>,
+) -> Result<Arc<blob::LocalFiles>, String> {
+    use blob::Objects as _;
+    let files = blob::LocalFiles::open(dir).map_err(|e| e.to_string())?;
+    if keys.is_some()
+        && !files.sealed().map_err(|e| e.to_string())?
+        && files.list().map_err(|e| e.to_string())?.is_empty()
+    {
+        files.set_sealed(true).map_err(|e| e.to_string())?;
+    }
+    Ok(Arc::new(files))
+}
+
+/// Seals the files sent in chat and the pictures again, from the master
+/// secret at `from` to the one at `to` (a rotation): what was done, if
+/// anything.
+#[cfg(feature = "store-nex")]
+fn reseal_files(
+    config: &Config,
+    data_dir: &std::path::Path,
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> Result<Option<String>, String> {
+    let stores = blob_stores_in(&blob_root(config, data_dir)?)?;
+    if stores.is_empty() {
+        return Ok(None);
+    }
+    let (old, new) = (blob_keys_at(from)?, blob_keys_at(to)?);
+    let mut n = 0;
+    for store in &stores {
+        n += blob::convert(store, Some(&old), &new, false)
+            .map_err(|e| format!("sealing {} again: {e}", store.root().display()))?
+            .resealed;
+    }
+    Ok((n > 0)
+        .then(|| format!("the {n} files sent in chat and pictures are sealed again under it")))
+}
+
+/// Unseals the files sent in chat and the pictures in place, for going
+/// back to a build from before they were sealed (`wasp rollback`): how
+/// many.
+///
+/// # Errors
+///
+/// When there is no master secret, or a store fails.
+#[cfg(feature = "store-nex")]
+pub fn unseal_files(config: &Config, data_dir: &std::path::Path) -> Result<usize, String> {
+    let stores = blob_stores_in(&blob_root(config, data_dir)?)?;
+    if stores.is_empty() {
+        return Ok(0);
+    }
+    let path = master_secret_path(config, Some(data_dir))?
+        .filter(|p| p.exists())
+        .ok_or("the files are sealed with the master secret, and there is none")?;
+    let keys = blob_keys_at(&path)?;
+    let mut n = 0;
+    for store in &stores {
+        n += blob::unseal_all(store, &keys)
+            .map_err(|e| format!("unsealing {}: {e}", store.root().display()))?;
+    }
+    Ok(n)
+}
+
 /// For `wasp check`: why the master secret's place is a poor one, when it
 /// is inside the database's folder (a copy of the folder, or a backup of
 /// it, carries the key with the data).
@@ -424,6 +541,9 @@ fn open_site_db(
             let next = next_secret(&path);
             let key = secret::derive(&*secret::read_or_create(&next)?, secret::DATABASE_KEY)?;
             let db = nex::NexDb::open_keyed(db_dir, wait, Some(&key)).map_err(|e| e.to_string())?;
+            if let Some(dir) = secret_dir {
+                reseal_files(config, dir, &path, &next)?;
+            }
             std::fs::rename(&next, &path).map_err(|e| format!("{}: {e}", path.display()))?;
             secret::forget_export(&path)?;
             crate::events::warn(format!(
@@ -447,7 +567,8 @@ fn next_secret(path: &std::path::Path) -> std::path::PathBuf {
 
 /// `wasp secret rotate [--stop]`: a new master secret, with the site
 /// stopped (with `stop`, the running wasp is asked to stop first). The new
-/// one is written beside the old, the database is re-keyed to it, and only
+/// one is written beside the old, the database is re-keyed to it and the
+/// files sent in chat and the pictures are sealed again under it, and only
 /// then does it take the old one's place: a rotation a crash cuts short is
 /// finished at the next start. What it did, never the key.
 ///
@@ -510,8 +631,12 @@ pub fn rotate_secret(
     db.rekey(&key).map_err(|e| e.to_string())?;
     db.close(std::time::Duration::from_secs(5))
         .map_err(|n| format!("{n} handles to the database were still held"))?;
+    // While both secrets are there: a rotation stopped here is finished at
+    // the next start, files and all.
+    let resealed = reseal_files(config, data_dir, &path, &next)?;
     std::fs::rename(&next, &path).map_err(|e| format!("{}: {e}", path.display()))?;
     secret::forget_export(&path)?;
+    said.extend(resealed);
     said.push(format!(
         "a new master secret in {}, and the database is on its key. Export it now (`wasp secret export <file>`) and keep it offline: the old export no longer opens the database. Open forms are refused once, and chat notifications come back when each browser next opens the chat",
         path.display()
@@ -547,7 +672,7 @@ fn nex_db(
     // A one-way change to the database's files `wasp db upgrade` has not
     // made already (content sealed at rest, say). A failure is no reason to
     // stop: the marker it leaves has the next start finish it.
-    match finish_changes(config, &db) {
+    match finish_changes(config, &db, secret_dir) {
         Ok(Some(said)) => crate::events::warn(format!("database files: {said}")),
         Ok(None) => {}
         Err(e) => crate::events::warn(format!("database files: {e}; the next start finishes it")),
@@ -557,10 +682,15 @@ fn nex_db(
 }
 
 /// Makes the one-way changes to the database's files its nex-db asks for,
-/// each to the end (see [`format`]): what was done, or `None` when there
-/// was nothing to do.
+/// and to the files sent in chat and the pictures in `data_dir` (a site
+/// with a master secret), each to the end (see [`format`]): what was done,
+/// or `None` when there was nothing to do.
 #[cfg(feature = "store-nex")]
-fn finish_changes(config: &Config, db: &nex::NexDb) -> Result<Option<String>, String> {
+fn finish_changes(
+    config: &Config,
+    db: &nex::NexDb,
+    data_dir: Option<&std::path::Path>,
+) -> Result<Option<String>, String> {
     let mut said = Vec::new();
     let due = db.compact_due();
     // Content stored in plaintext (written before content was encrypted at
@@ -608,6 +738,40 @@ fn finish_changes(config: &Config, db: &nex::NexDb) -> Result<Option<String>, St
     if !db.compact_due().keyed() {
         format::write_record(db.path(), &format::KEYING)?;
     }
+    // Files sent in chat and pictures kept in the clear (put before files
+    // were sealed at rest): sealed, store by store.
+    if let Some(dir) = data_dir
+        && let Some(path) = master_secret_path(config, Some(dir))?
+        && path.exists()
+    {
+        use blob::Objects as _;
+        let stores = blob_stores_in(&blob_root(config, dir)?)?;
+        let unmarked = stores.iter().any(|s| !s.sealed().unwrap_or(false));
+        let keys = blob_keys_at(&path)?;
+        if let Some(s) = finish_change(config, db, &format::FILE_SEALING, unmarked, || {
+            let mut did = blob::Converted::default();
+            for store in &stores {
+                let d = blob::convert(store, None, &keys, true)
+                    .map_err(|e| format!("sealing {}: {e}", store.root().display()))?;
+                did.sealed += d.sealed;
+                did.left += d.left;
+            }
+            let left = if did.left > 0 {
+                format!(", and left {} files that are not ones wasp kept", did.left)
+            } else {
+                String::new()
+            };
+            Ok((did.sealed > 0).then(|| {
+                format!(
+                    "sealed {} ({} files{left})",
+                    format::FILE_SEALING.says,
+                    did.sealed
+                )
+            }))
+        })? {
+            said.push(s);
+        }
+    }
     Ok((!said.is_empty()).then(|| said.join("; ")))
 }
 
@@ -650,11 +814,32 @@ fn finish_change(
         let _ = std::fs::remove_file(&marker);
         return Ok(None);
     };
-    let mut said = format!(
-        "{did} and rewrote the store files in {:.1} s",
-        started.elapsed().as_secs_f64()
-    );
-    if let Some(settings) = backup::BackupSettings::from_config(config)? {
+    let took = started.elapsed().as_secs_f64();
+    let mut said = if change.files {
+        format!("{did} in {took:.1} s")
+    } else {
+        format!("{did} and rewrote the store files in {took:.1} s")
+    };
+    if change.files
+        && let Some(settings) = backup::BackupSettings::from_config(config)?
+    {
+        match backup::set_aside_files_before(&settings.path, change) {
+            Ok(Some(aside)) => said.push_str(&format!(
+                "; the backups' copies of the files still hold {}, so they are put aside in {} (destroy it once you no longer need the backups from before) and the next backup copies the files again, sealed",
+                change.holds,
+                aside.display()
+            )),
+            Ok(None) => {}
+            Err(e) => {
+                return Err(format!(
+                    "{said}, but the backups' copies of the files, which still hold {}, could not be put aside ({e}): move {} into {} yourself",
+                    change.holds,
+                    settings.path.join("blobs").display(),
+                    settings.path.join(change.aside).display()
+                ));
+            }
+        }
+    } else if let Some(settings) = backup::BackupSettings::from_config(config)? {
         // Where the backup made just before goes is noted in the marker
         // first, so a pass stopped after moving it still knows.
         let note = |into: &std::path::Path| {
@@ -864,7 +1049,7 @@ pub fn upgrade_database(
     let started = std::time::Instant::now();
     let db = open_site_db(config, Some(data_dir), &dir, wait)?;
     let opened = started.elapsed();
-    let changed = finish_changes(config, &db)?;
+    let changed = finish_changes(config, &db, Some(data_dir))?;
     let closing = std::time::Instant::now();
     db.close(std::time::Duration::from_secs(5))
         .map_err(|n| format!("{n} handles to the database were still held"))?;
@@ -1834,6 +2019,16 @@ fn wire_with(
         Some(p) => Some(p),
         None => secret_dir.map(|d| audit::folder(config, d).join("blobs")),
     };
+    // What they are sealed with (a site with a master secret: every site
+    // but a temporary one).
+    #[cfg(feature = "store-nex")]
+    let blob_keys: Option<Arc<blob::BlobKeys>> = match (&blob_root, secret_dir) {
+        (Some(_), Some(dir)) => match master_secret_path(config, Some(dir))? {
+            Some(path) if path.exists() => Some(Arc::new(blob_keys_at(&path)?)),
+            _ => None,
+        },
+        _ => None,
+    };
     #[cfg(feature = "store-nex")]
     let mut blob_stores: backup::Blobs = Vec::new();
     // The largest picture any site's editor takes (G-155).
@@ -1975,11 +2170,12 @@ fn wire_with(
                                 "realm `{realm_name}` can't name a folder for its files"
                             ));
                         }
-                        let store = blob::LocalBlobs::open(&root.join(&realm_name))
+                        let files = open_blob_files(&root.join(&realm_name), blob_keys.as_ref())
                             .map_err(|e| format!("the files of realm `{realm_name}`: {e}"))?;
-                        let store: Arc<dyn blob::BlobStore> = Arc::new(store);
-                        chat.use_blobs(store.clone());
-                        blob_stores.push((realm_name.clone(), store));
+                        let store = blob::over(files.clone(), blob_keys.as_ref())
+                            .map_err(|e| format!("the files of realm `{realm_name}`: {e}"))?;
+                        chat.use_blobs(store);
+                        blob_stores.push((realm_name.clone(), files));
                     }
                 }
                 if let (Some(lobby), Some(chat)) = (&s.lobby, chats.get(&realm_name)) {
@@ -2017,12 +2213,15 @@ fn wire_with(
                             .sharing(&sweep),
                             None => {
                                 let dir = format!("{realm_name}.pictures");
+                                let files = open_blob_files(&root.join(&dir), blob_keys.as_ref())
+                                    .map_err(|e| {
+                                    format!("the pictures of realm `{realm_name}`: {e}")
+                                })?;
                                 let store =
-                                    blob::LocalBlobs::open(&root.join(&dir)).map_err(|e| {
+                                    blob::over(files.clone(), blob_keys.as_ref()).map_err(|e| {
                                         format!("the pictures of realm `{realm_name}`: {e}")
                                     })?;
-                                let store: Arc<dyn blob::BlobStore> = Arc::new(store);
-                                blob_stores.push((dir, store.clone()));
+                                blob_stores.push((dir, files));
                                 let pictures = site_media::Pictures::new(
                                     store,
                                     s.picture_max_bytes,

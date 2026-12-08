@@ -850,3 +850,94 @@ fn a_new_database_owes_nothing_and_keeps_the_record_older_builds_go_by() {
     wasp::backup::restore(&backups, &since, Some(&data.0.join("gate.key"))).expect("restore");
     assert!(!record(&since.join("nex"), &KEYING).exists());
 }
+
+#[test]
+fn files_kept_in_the_clear_are_sealed_once_and_their_backup_copies_put_aside() {
+    use wasp::blob::{BlobKeys, BlobStore, LocalFiles, Objects, PlainBlobs, SealedBlobs};
+    use wasp::format::FILE_SEALING;
+    let data = temp_dir("file-sealing");
+    let backups = data.0.join("backups");
+    let blobs = data.0.join("blobs");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let conf = Config::from_text(&format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\nlock_wait = \"0s\"\n\n[backup]\npath = \"{}\"\n\n[blobs]\npath = \"{}\"\n",
+        slash(&theme),
+        slash(&data.0.join("nex")),
+        slash(&backups),
+        slash(&blobs)
+    ))
+    .expect("config");
+    drop(wire_again(&conf).expect("the first start"));
+    let secret = data.0.join("gate.key");
+    let keys = |path: &Path| {
+        Arc::new(
+            BlobKeys::from_master(&wasp::secret::read_or_create(path).expect("secret"))
+                .expect("keys"),
+        )
+    };
+
+    // A file sent before files were sealed, kept as it is, and its backup.
+    let marker = b"a file only this test sends, 5c1e0b77";
+    let chat = blobs.join("wchat");
+    let id = PlainBlobs::open(&chat)
+        .expect("store")
+        .put(&mut &marker[..], 1 << 20)
+        .expect("put")
+        .id;
+    {
+        let db = reopen(&data.0.join("nex"));
+        wasp::backup::make(&db, &backups).expect("backup");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let copy = LocalFiles::open(&backups.join("blobs/wchat")).expect("copy");
+    wasp::blob::mirror_files(&LocalFiles::open(&chat).expect("files"), &copy).expect("mirror");
+    assert!(!files_holding(&backups.join("blobs"), marker).is_empty());
+
+    let said = wasp::upgrade_database(&conf, &data.0, false).expect("upgraded");
+    assert!(said.contains(FILE_SEALING.says), "{said}");
+    assert!(files_holding(&blobs, marker).is_empty(), "sealed");
+    assert!(
+        LocalFiles::open(&chat)
+            .expect("files")
+            .sealed()
+            .expect("mark")
+    );
+    // The backup's copies go aside whole; the database's backup stays.
+    assert!(!backups.join("blobs").exists());
+    assert!(!files_holding(&backups.join(FILE_SEALING.aside), marker).is_empty());
+    assert!(backups.join("nex/BACKUP").exists());
+    assert!(backups.join(FILE_SEALING.at_file).exists());
+    let warned = wasp::backup::before_change_warning(&backups).expect("warned");
+    assert!(warned.contains(FILE_SEALING.holds), "{warned}");
+    assert!(!warned.contains("was put aside before"), "{warned}");
+    let read = |keys: Arc<BlobKeys>| {
+        let files: Arc<dyn Objects> = Arc::new(LocalFiles::open(&chat).expect("files"));
+        wasp::blob::read_all(&SealedBlobs::new(files, keys).expect("store"), &id).expect("read")
+    };
+    assert_eq!(read(keys(&secret)).as_deref(), Some(&marker[..]));
+
+    // Once only.
+    let said = wasp::upgrade_database(&conf, &data.0, false).expect("again");
+    assert!(!said.contains(FILE_SEALING.says), "{said}");
+
+    // A new master secret seals them again under it.
+    let before = keys(&secret);
+    let said = wasp::rotate_secret(&conf, &data.0, false).expect("rotated");
+    assert!(said.contains("sealed again"), "{said}");
+    assert_eq!(read(keys(&secret)).as_deref(), Some(&marker[..]));
+    assert_eq!(read(before), None, "the old secret opens nothing");
+
+    // Going back unseals them in place.
+    assert_eq!(wasp::unseal_files(&conf, &data.0), Ok(1));
+    let plain = PlainBlobs::open(&chat).expect("store");
+    assert_eq!(
+        wasp::blob::read_all(&plain, &id).expect("read").as_deref(),
+        Some(&marker[..])
+    );
+    assert!(
+        !LocalFiles::open(&chat)
+            .expect("files")
+            .sealed()
+            .expect("mark")
+    );
+}

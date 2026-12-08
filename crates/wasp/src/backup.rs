@@ -9,6 +9,10 @@
 //!  └─ blobs/      each realm's files, by realm: only new ones are copied
 //! ```
 //!
+//! Files sent in chat and pictures are copied as they are kept: sealed,
+//! so the backup holds none in the clear and opens them only with the
+//! master secret, like the database.
+//!
 //! A backup holds no key: the database opens only with the master secret,
 //! which stays out of it. A restore takes the secret from the file `wasp
 //! secret export` wrote (`wasp restore --secret <file>`), so keep that file
@@ -172,6 +176,35 @@ pub fn set_aside_before(
     Ok(Some(aside))
 }
 
+/// Moves the backups' copies of the files sent in chat and the pictures
+/// (`blobs`) whole into `to/<aside>` before `change`, a change to the
+/// files: they still hold them as they were. The next backup copies the
+/// files again as they are kept now. The database's backups stay: they
+/// hold no files. The time of the change goes in `to/<at_file>`. `None`
+/// when there were no copies.
+///
+/// # Errors
+///
+/// When the folder can't be made or the copies moved.
+pub fn set_aside_files_before(to: &Path, change: &Change) -> Result<Option<PathBuf>, String> {
+    let from = to.join("blobs");
+    if !from.exists() {
+        return Ok(None);
+    }
+    let aside = to.join(change.aside);
+    std::fs::create_dir_all(&aside).map_err(|e| format!("{}: {e}", aside.display()))?;
+    private(&aside);
+    let mut into = aside.join("blobs");
+    let mut at = now_secs();
+    while into.exists() {
+        into = aside.join(format!("blobs.{at}"));
+        at += 1;
+    }
+    std::fs::rename(&from, &into).map_err(|e| format!("setting {} aside: {e}", from.display()))?;
+    let _ = std::fs::write(to.join(change.at_file), now_secs().to_string() + "\n");
+    Ok(Some(aside))
+}
+
 /// The file in a change's folder that names the backup in it to restore
 /// to undo the last upgrade that made the change: the one made just before
 /// it, or `none` when there was none.
@@ -224,22 +257,31 @@ pub fn before_change_warning(to: &Path) -> Option<String> {
         let aside = to.join(change.aside);
         if aside.exists() {
             why.push(format!(
-                "{} holds {}: destroy it once you no longer need to roll back",
+                "{} holds {}: destroy it once you no longer need {}",
                 aside.display(),
-                change.holds
+                change.holds,
+                if change.files {
+                    "the backups from before"
+                } else {
+                    "to roll back"
+                }
             ));
         }
     }
     let mut olds = set_aside_backups(to);
     olds.sort();
     for (at, old) in olds {
+        // The database's backups hold no files: a change to the files
+        // leaves them be.
         if let Some(change) = CHANGES
             .into_iter()
+            .filter(|c| !c.files)
             .find(|c| changed_at(to, c).is_some_and(|when| at <= when))
         {
             why.push(format!(
-                "{} was put aside before the database was {} and holds {}: move it into {} or destroy it",
+                "{} was put aside before {} was {} and holds {}: move it into {} or destroy it",
                 old.display(),
+                change.subject,
                 change.done,
                 change.holds,
                 to.join(change.aside).display()
@@ -401,15 +443,17 @@ pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<Stri
             "without a master secret (none was given: open forms and remembered devices start again)"
         }
     };
-    // A backup put aside before a one-way change holds the database only:
-    // the audit files and the files sent in chat come from the backups
-    // beside it, which the change did not touch.
-    let extras = match backup.parent() {
-        Some(parent) if is_aside && !backup.join("blobs").exists() => parent,
-        _ => backup,
+    // A backup put aside before a one-way change holds the database only,
+    // or the files sent in chat with it: the audit files, and the files
+    // when it has none, come from the backups beside it, which the change
+    // did not touch.
+    let beside = backup.parent().filter(|_| is_aside).unwrap_or(backup);
+    let audit = crate::audit::restore(beside, data)?;
+    let blobs = if backup.join("blobs").exists() {
+        restore_blobs(backup, data)?
+    } else {
+        restore_blobs(beside, data)?
     };
-    let audit = crate::audit::restore(extras, data)?;
-    let blobs = restore_blobs(extras, data)?;
     Ok(format!(
         "restored {} into {}, {said}, with {audit} audit file(s) and {blobs} file(s) sent in chat",
         backup.display(),
@@ -417,11 +461,12 @@ pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<Stri
     ))
 }
 
-/// Each realm's blob store with its realm's name, for backups.
-pub type Blobs = Vec<(String, Arc<dyn crate::blob::BlobStore>)>;
+/// Each realm's files (its blob store's objects, sealed) with its realm's
+/// name, for backups.
+pub type Blobs = Vec<(String, Arc<dyn crate::blob::Objects>)>;
 
-/// Puts each realm's blobs from `<backup>/blobs/<realm>` into
-/// `<data>/blobs/<realm>` (the default place); how many.
+/// Puts each realm's files from `<backup>/blobs/<realm>` into
+/// `<data>/blobs/<realm>` (the default place), as they are kept; how many.
 fn restore_blobs(backup: &Path, data: &Path) -> Result<usize, String> {
     let Ok(realms) = std::fs::read_dir(backup.join("blobs")) else {
         return Ok(0);
@@ -431,10 +476,10 @@ fn restore_blobs(backup: &Path, data: &Path) -> Result<usize, String> {
         if !realm.path().is_dir() {
             continue;
         }
-        let from = crate::blob::LocalBlobs::open(&realm.path()).map_err(|e| e.to_string())?;
-        let into = crate::blob::LocalBlobs::open(&data.join("blobs").join(realm.file_name()))
+        let from = crate::blob::LocalFiles::open(&realm.path()).map_err(|e| e.to_string())?;
+        let into = crate::blob::LocalFiles::open(&data.join("blobs").join(realm.file_name()))
             .map_err(|e| e.to_string())?;
-        count += crate::blob::mirror(&from, &into).map_err(|e| e.to_string())?;
+        count += crate::blob::mirror_files(&from, &into).map_err(|e| e.to_string())?;
     }
     Ok(count)
 }
@@ -517,8 +562,8 @@ impl Backups {
             .iter()
             .filter_map(|(realm, store)| {
                 let into = to.join("blobs").join(realm);
-                crate::blob::LocalBlobs::open(&into)
-                    .and_then(|local| crate::blob::mirror(store.as_ref(), &local))
+                crate::blob::LocalFiles::open(&into)
+                    .and_then(|local| crate::blob::mirror_files(store.as_ref(), &local))
                     .err()
                     .map(|e| (realm.clone(), e.to_string()))
             })
@@ -664,16 +709,21 @@ mod tests {
 
     #[test]
     fn files_sent_in_chat_come_back_with_a_restore() {
-        use crate::blob::{BlobStore, LocalBlobs};
+        use crate::blob::{BlobKeys, BlobStore, LocalFiles, Objects, SealedBlobs};
         let root = std::env::temp_dir().join(format!("wasp-restore-blobs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let kept = LocalBlobs::open(&root.join("backup/blobs/wchat")).expect("backup");
+        let keys = Arc::new(BlobKeys::from_master(&[3; 32]).expect("keys"));
+        let files = Arc::new(LocalFiles::open(&root.join("backup/blobs/wchat")).expect("backup"));
+        files.set_sealed(true).expect("mark");
+        let kept = SealedBlobs::new(files, keys.clone()).expect("store");
         let one = kept.put(&mut &b"a file"[..], 100).expect("put");
         assert_eq!(
             restore_blobs(&root.join("backup"), &root.join("data")),
             Ok(1)
         );
-        let back = LocalBlobs::open(&root.join("data/blobs/wchat")).expect("data");
+        let back = Arc::new(LocalFiles::open(&root.join("data/blobs/wchat")).expect("data"));
+        assert!(back.sealed().expect("mark"), "restored sealed");
+        let back = SealedBlobs::new(back, keys).expect("store");
         assert!(back.exists(&one.id).expect("exists"));
         assert_eq!(
             restore_blobs(&root.join("nothing"), &root.join("data")),

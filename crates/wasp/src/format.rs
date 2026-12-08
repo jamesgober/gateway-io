@@ -15,6 +15,11 @@
 //!   it sits;
 //! - the previous build marked (`previous/<mark>`) so it is never put back
 //!   on the changed database: going back restores the backup from before.
+//!
+//! Files sent in chat and pictures sealed at rest are the same kind of
+//! change to the blob stores beside the database ([`Change::files`]): the
+//! backups' copies of the files (`blobs`) go aside, not the database's,
+//! and going back unseals the files in place, so nothing is lost.
 
 use std::path::{Path, PathBuf};
 
@@ -24,7 +29,9 @@ pub struct Change {
     /// What making it is called: the marker beside the database is
     /// `<nex>.<name>`.
     pub name: &'static str,
-    /// What the database is once it is made ("sealed").
+    /// What the change is made to ("the database").
+    pub subject: &'static str,
+    /// What it is once it is made ("sealed").
     pub done: &'static str,
     /// The folder in `backup.path` the backups from before go to.
     pub aside: &'static str,
@@ -39,17 +46,23 @@ pub struct Change {
     /// The file in `previous/` that keeps the previous build from being put
     /// back.
     pub mark: &'static str,
+    /// Made to the files sent in chat and the pictures (the blob stores),
+    /// not to the database: the backups' copies of the files go aside, and
+    /// going back unseals the files in place, with nothing lost.
+    pub files: bool,
 }
 
 /// Content sealed at rest (nex-db 0.9.18 and later).
 pub const SEALING: Change = Change {
     name: "sealing",
+    subject: "the database",
     done: "sealed",
     aside: "before-sealing",
     at_file: "sealed-at",
     holds: "content from before it was sealed, unsealed",
     says: "the content stored in plaintext",
     mark: "SEALED",
+    files: false,
 };
 
 /// Store keys held as keyed digests (nex-db 0.9.20 and later): route paths,
@@ -57,22 +70,45 @@ pub const SEALING: Change = Change {
 /// moves a store over at its first open and says so in `compact_due`.
 pub const KEYING: Change = Change {
     name: "keying",
+    subject: "the database",
     done: "keyed",
     aside: "before-keying",
     at_file: "keyed-at",
     holds: "record paths, unique values and type names in the clear",
     says: "the record paths, unique values and type names stored in the clear",
     mark: "KEYED",
+    files: false,
+};
+
+/// Files sent in chat and pictures sealed at rest (see [`crate::blob`]):
+/// each one encrypted, under a name that says nothing of it.
+pub const FILE_SEALING: Change = Change {
+    name: "file-sealing",
+    subject: "the files sent in chat and the pictures",
+    done: "sealed",
+    aside: "before-file-sealing",
+    at_file: "files-sealed-at",
+    holds: "files sent in chat and pictures in the clear",
+    says: "the files sent in chat and the pictures kept in the clear",
+    mark: "FILES_SEALED",
+    files: true,
 };
 
 /// Every one-way change, in the order they came: a backup from before an
 /// earlier one is from before the later ones too.
-pub const CHANGES: [&Change; 2] = [&SEALING, &KEYING];
+pub const CHANGES: [&Change; 3] = [&SEALING, &KEYING, &FILE_SEALING];
 
 impl Change {
     /// Why the files in `previous/` are not put back on their own.
     #[must_use]
     pub fn why_not_previous(&self) -> String {
+        if self.files {
+            return format!(
+                "the files in previous/ are from before {subject} were {done} and cannot read them: `wasp rollback` unseals them and puts the previous files back (nothing is lost)",
+                subject = self.subject,
+                done = self.done,
+            );
+        }
         format!(
             "the files in previous/ are from before the database was {done} and cannot open it: `wasp rollback --restore-before-upgrade` puts them back on the backup put aside in {aside} (what was written since is lost; the {done} database is kept)",
             done = self.done,

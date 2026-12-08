@@ -3,24 +3,60 @@
 //!
 //! Callers know a blob only by its [`BlobId`] (BLAKE3-256 of its bytes),
 //! never by a path, so a shared store can stand behind [`BlobStore`]
-//! without them changing. [`LocalBlobs`] is the first store: files on
-//! disk beside the database.
+//! without them changing.
+//!
+//! A store is two layers. Below, [`Objects`] keeps bytes under names the
+//! layer above picks, and knows nothing of blobs: [`LocalFiles`] is files
+//! on disk beside the database, and a remote store is a plain key-value
+//! store. Above, a [`BlobStore`] turns blobs into objects:
+//!
+//! - [`SealedBlobs`], on every site with a master secret: each blob
+//!   encrypted under a key of its own, under a name that says nothing of
+//!   it, so the objects below (and every backup and remote copy of them)
+//!   are ciphertext only;
+//! - [`PlainBlobs`], with no master secret (a temporary site): each blob as
+//!   it is, under its id.
 //!
 //! ```text
-//!  <data>/blobs/
+//!  <data>/blobs/<realm>/
+//!  ├─ SEALED        there once every blob here is sealed
 //!  ├─ tmp/          bytes being written, renamed into place when whole
-//!  └─ ab/cd/<id>    one file per blob, owner-only, never changed
+//!  └─ ab/cd/<name>  one file per blob, owner-only, never changed
 //! ```
 //!
 //! What points at a blob, and how many things do, is the caller's to keep
 //! (the messenger keeps a count per blob in the database); the store only
-//! keeps bytes, so a remote one can be a plain key-value store.
+//! keeps bytes.
+//!
+//! # A sealed blob
+//!
+//! ```text
+//!  magic (8) | salt (32) | stream (crypt-io STREAM, 64 KiB chunks) | id sealed (72)
+//! ```
+//!
+//! The blob's key is HKDF-SHA256 of the store's sealing key with the
+//! blob's own random salt, so no two blobs share a key. The bytes are
+//! crypt-io's STREAM construction (ChaCha20-Poly1305 in authenticated
+//! chunks), which reads from any point without the chunks before it: a
+//! Range request decrypts only the chunks it covers. The last 72 bytes are
+//! the blob's id, sealed (XChaCha20-Poly1305) under the same key with the
+//! first 64 bytes as associated data: a blob opened by its id is the one
+//! asked for, and the id comes back without the names key (for
+//! [`BlobStore::list`]). The object's name is the id under a keyed BLAKE3
+//! of its own key, so the same bytes put twice are kept once, and nothing
+//! outside learns which files are the same as a file it has.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
+
+use crypt_io::Zeroizing;
+use crypt_io::stream::{StreamEncryptor, StreamReader};
 
 /// A blob's id: the BLAKE3-256 hash of its bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -36,10 +72,7 @@ impl BlobId {
 
 impl fmt::Display for BlobId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for b in self.0 {
-            write!(f, "{b:02x}")?;
-        }
-        Ok(())
+        hex(&self.0, f)
     }
 }
 
@@ -54,19 +87,56 @@ impl std::str::FromStr for BlobId {
 
     /// 64 lowercase hex digits.
     fn from_str(s: &str) -> Result<BlobId, ()> {
-        if s.len() != 64
-            || !s
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(());
-        }
-        let mut id = [0u8; 32];
-        for (i, out) in id.iter_mut().enumerate() {
-            *out = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| ())?;
-        }
-        Ok(BlobId(id))
+        unhex(s).map(BlobId)
     }
+}
+
+/// The name an object is kept under in [`Objects`]: 32 bytes, shown as 64
+/// hex digits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Name(pub [u8; 32]);
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        hex(&self.0, f)
+    }
+}
+
+impl fmt::Debug for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Name({self})")
+    }
+}
+
+impl std::str::FromStr for Name {
+    type Err = ();
+
+    /// 64 lowercase hex digits.
+    fn from_str(s: &str) -> Result<Name, ()> {
+        unhex(s).map(Name)
+    }
+}
+
+fn hex(bytes: &[u8; 32], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    for b in bytes {
+        write!(f, "{b:02x}")?;
+    }
+    Ok(())
+}
+
+fn unhex(s: &str) -> Result<[u8; 32], ()> {
+    if s.len() != 64
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(());
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| ())?;
+    }
+    Ok(out)
 }
 
 /// A blob as put: its id and size.
@@ -98,6 +168,14 @@ impl fmt::Display for BlobError {
 
 impl std::error::Error for BlobError {}
 
+/// Something to read from any point.
+pub trait ReadSeek: Read + Seek + Send {}
+
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// A blob opened to read from any point, with its size.
+pub type Opened = (Box<dyn ReadSeek>, u64);
+
 /// Where blobs are kept. Every method is safe to call from many threads
 /// (and, for a shared store, many processes) at once.
 pub trait BlobStore: Send + Sync {
@@ -109,12 +187,24 @@ pub trait BlobStore: Send + Sync {
     /// [`BlobError::TooBig`] past `max` (nothing is kept), or the store's.
     fn put(&self, from: &mut dyn Read, max: u64) -> Result<Stored, BlobError>;
 
+    /// Blob `id`'s bytes, to read from any point (a Range request), with
+    /// its size; `None` when it is not here.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn open_at(&self, id: &BlobId) -> Result<Option<Opened>, BlobError>;
+
     /// Blob `id`'s bytes, to read in pieces; `None` when it is not here.
     ///
     /// # Errors
     ///
     /// The store's.
-    fn open(&self, id: &BlobId) -> Result<Option<Box<dyn Read + Send>>, BlobError>;
+    fn open(&self, id: &BlobId) -> Result<Option<Box<dyn Read + Send>>, BlobError> {
+        Ok(self
+            .open_at(id)?
+            .map(|(r, _)| Box::new(io::BufReader::new(r)) as Box<dyn Read + Send>))
+    }
 
     /// Whether blob `id` is here.
     ///
@@ -170,8 +260,8 @@ pub trait BlobStore: Send + Sync {
     /// removed keeps it. `true` when it is gone. A store that can't promise
     /// that removes nothing (the default); a remote store keeps it with a
     /// delete conditional on the object's last-modified time.
-    /// [`LocalBlobs`] is the reference: it renames the file aside, reads its
-    /// time again, and puts it back when it was touched.
+    /// [`LocalFiles`] is the reference: it renames the file aside, reads
+    /// its time again, and puts it back when it was touched.
     ///
     /// # Errors
     ///
@@ -181,14 +271,15 @@ pub trait BlobStore: Send + Sync {
         Ok(false)
     }
 
-    /// Every blob here, in no order (for backups).
+    /// Every blob here, in no order.
     ///
     /// # Errors
     ///
     /// The store's.
     fn list(&self) -> Result<Vec<BlobId>, BlobError>;
 
-    /// How many blobs are here and their bytes in all (for the admin page).
+    /// How many blobs are here and their bytes in all, as kept (for the
+    /// admin page and quotas).
     ///
     /// # Errors
     ///
@@ -220,40 +311,147 @@ pub fn read_all(store: &dyn BlobStore, id: &BlobId) -> Result<Option<Vec<u8>>, B
     Ok(Some(out))
 }
 
-/// Copies every blob `from` has that `to` does not, and deletes from `to`
-/// the ones `from` no longer has. A blob never changes, so what is there
-/// already is never copied again. Returns how many were copied.
+/// Bytes kept under names the caller picks: what a [`BlobStore`] keeps its
+/// blobs in. Every method is safe to call from many threads (and, for a
+/// shared store, many processes) at once. What is kept under a name never
+/// changes.
+pub trait Objects: Send + Sync {
+    /// Somewhere to write a new object, kept by [`Pending::keep`]; dropped
+    /// before that, nothing is kept.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn create(&self) -> Result<Box<dyn Pending>, BlobError>;
+
+    /// The object `name`, to read from any point; `None` when it is not
+    /// here.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn open(&self, name: &Name) -> Result<Option<Box<dyn ReadSeek>>, BlobError>;
+
+    /// Object `name`'s size in bytes; `None` when it is not here.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn size(&self, name: &Name) -> Result<Option<u64>, BlobError>;
+
+    /// When object `name` was last kept or touched; `None` when it is not
+    /// here.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn touched(&self, name: &Name) -> Result<Option<SystemTime>, BlobError>;
+
+    /// Object `name`'s [`touched`](Self::touched) time made now; `false`
+    /// when it is not here.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn touch(&self, name: &Name) -> Result<bool, BlobError>;
+
+    /// Deletes object `name`; nothing when it is not here.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn delete(&self, name: &Name) -> Result<(), BlobError>;
+
+    /// See [`BlobStore::remove_untouched`].
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn remove_untouched(&self, name: &Name, cutoff: SystemTime) -> Result<bool, BlobError>;
+
+    /// Every object here, in no order.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn list(&self) -> Result<Vec<Name>, BlobError>;
+
+    /// How many objects are here and their bytes in all.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn usage(&self) -> Result<BlobUsage, BlobError>;
+
+    /// Whether every blob here is sealed ([`convert`] marks it once it
+    /// is): a [`SealedBlobs`] then never reads a plain one.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn sealed(&self) -> Result<bool, BlobError>;
+
+    /// Marks the store sealed, or not (a copy of a store's objects carries
+    /// its mark: [`mirror_files`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn set_sealed(&self, sealed: bool) -> Result<(), BlobError>;
+}
+
+/// An object being written (see [`Objects::create`]).
+pub trait Pending: Write + Send {
+    /// Keeps what was written under `name`: `true` when it is new, `false`
+    /// when an object was there already (that one is kept, its time made
+    /// now, and what was written goes).
+    ///
+    /// # Errors
+    ///
+    /// The store's (nothing is kept).
+    fn keep(self: Box<Self>, name: &Name) -> Result<bool, BlobError>;
+}
+
+/// Copies every object `from` has that `to` does not, deletes from `to` the
+/// ones `from` no longer has, and gives `to` the mark `from` has (for
+/// backups, and restoring them). What is kept under a name never changes,
+/// so what is there already is never copied again; sealed objects are
+/// copied as they are, never opened. Returns how many were copied.
 ///
 /// # Errors
 ///
 /// Either store's.
-pub fn mirror(from: &dyn BlobStore, to: &dyn BlobStore) -> Result<usize, BlobError> {
-    let have: std::collections::HashSet<BlobId> = from.list()?.into_iter().collect();
+pub fn mirror_files(from: &dyn Objects, to: &dyn Objects) -> Result<usize, BlobError> {
+    let have: HashSet<Name> = from.list()?.into_iter().collect();
+    let there: HashSet<Name> = to.list()?.into_iter().collect();
     let mut copied = 0;
-    for id in &have {
-        if to.exists(id)? {
+    for name in &have {
+        if there.contains(name) {
             continue;
         }
-        let Some(mut r) = from.open(id)? else {
+        let Some(mut r) = from.open(name)? else {
             continue;
         };
-        let got = to.put(&mut r, u64::MAX)?;
-        if got.id != *id {
-            to.delete(&got.id)?;
-            return Err(BlobError::Store(format!("blob {id} does not match its id")));
-        }
+        let mut into = to.create()?;
+        io::copy(&mut r, &mut into)
+            .map_err(|e| BlobError::Store(format!("copying {name}: {e}")))?;
+        into.keep(name)?;
         copied += 1;
     }
-    for id in to.list()? {
-        if !have.contains(&id) {
-            to.delete(&id)?;
+    for name in there {
+        if !have.contains(&name) {
+            to.delete(&name)?;
         }
+    }
+    let sealed = from.sealed()?;
+    if to.sealed()? != sealed {
+        to.set_sealed(sealed)?;
     }
     Ok(copied)
 }
 
-/// Blobs as files under one folder on this machine.
-pub struct LocalBlobs {
+/// Objects as files under one folder on this machine.
+pub struct LocalFiles {
     root: PathBuf,
     /// Called with the file set aside, between setting it aside and reading
     /// its time again (for tests).
@@ -265,9 +463,9 @@ pub struct LocalBlobs {
 #[cfg(test)]
 type AsideHook = Box<dyn Fn(&Path) + Send + Sync>;
 
-impl fmt::Debug for LocalBlobs {
+impl fmt::Debug for LocalFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LocalBlobs")
+        f.debug_struct("LocalFiles")
             .field("root", &self.root)
             .finish()
     }
@@ -276,16 +474,18 @@ impl fmt::Debug for LocalBlobs {
 /// The ending of a blob's file while it is being removed.
 const ASIDE: &str = "sweeping";
 
-impl LocalBlobs {
+/// The file in a store's folder that marks it sealed.
+const SEALED_MARK: &str = "SEALED";
+
+impl LocalFiles {
     /// The store in `root`, made (owner-only) when it is not there.
     ///
     /// # Errors
     ///
     /// When the folder can't be made.
-    pub fn open(root: &Path) -> Result<LocalBlobs, BlobError> {
+    pub fn open(root: &Path) -> Result<LocalFiles, BlobError> {
         let tmp = root.join("tmp");
-        fs::create_dir_all(&tmp)
-            .map_err(|e| BlobError::Store(format!("{}: {e}", tmp.display())))?;
+        fs::create_dir_all(&tmp).map_err(|e| fail(&tmp, &e))?;
         private_dir(root);
         private_dir(&tmp);
         // A put cut short by a crash leaves a temporary file; nothing points
@@ -295,13 +495,19 @@ impl LocalBlobs {
                 let _ = fs::remove_file(f.path());
             }
         }
-        let store = LocalBlobs {
+        let store = LocalFiles {
             root: root.to_path_buf(),
             #[cfg(test)]
             aside: std::sync::Mutex::new(None),
         };
         store.restore_aside();
         Ok(store)
+    }
+
+    /// The folder.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Puts back the files a removal cut short left set aside: a sweep
@@ -339,18 +545,79 @@ impl LocalBlobs {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(f));
     }
 
-    fn path(&self, id: &BlobId) -> PathBuf {
-        let hex = id.to_string();
-        self.root.join(&hex[..2]).join(&hex[2..4]).join(hex)
-    }
-
-    fn fail(path: &Path, e: &io::Error) -> BlobError {
-        BlobError::Store(format!("{}: {e}", path.display()))
+    fn path(&self, name: &Name) -> PathBuf {
+        object_path(&self.root, name)
     }
 }
 
-impl BlobStore for LocalBlobs {
-    fn put(&self, from: &mut dyn Read, max: u64) -> Result<Stored, BlobError> {
+/// Where object `name` is kept in the folder `root`: `ab/cd/<name>`.
+fn object_path(root: &Path, name: &Name) -> PathBuf {
+    let hex = name.to_string();
+    root.join(&hex[..2]).join(&hex[2..4]).join(hex)
+}
+
+fn fail(path: &Path, e: &io::Error) -> BlobError {
+    BlobError::Store(format!("{}: {e}", path.display()))
+}
+
+/// A file being written in a [`LocalFiles`]' `tmp/`.
+struct LocalPending {
+    file: Option<File>,
+    tmp: PathBuf,
+    root: PathBuf,
+}
+
+impl Write for LocalPending {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &mut self.file {
+            Some(f) => f.write(buf),
+            None => Err(io::Error::other("kept already")),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.file {
+            Some(f) => f.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Pending for LocalPending {
+    fn keep(mut self: Box<Self>, name: &Name) -> Result<bool, BlobError> {
+        let Some(file) = self.file.take() else {
+            return Err(BlobError::Store("kept already".to_owned()));
+        };
+        file.sync_all().map_err(|e| fail(&self.tmp, &e))?;
+        drop(file);
+        let to = object_path(&self.root, name);
+        if to.exists() {
+            // Kept already: the same blob put again now.
+            let _ = touch_file(&to);
+            return Ok(false);
+        }
+        let dir = to.parent().unwrap_or(&self.root);
+        fs::create_dir_all(dir).map_err(|e| fail(dir, &e))?;
+        if let Some(mid) = dir.parent() {
+            private_dir(mid);
+        }
+        private_dir(dir);
+        fs::rename(&self.tmp, &to).map_err(|e| fail(&to, &e))?;
+        sync_dir(dir);
+        Ok(true)
+    }
+}
+
+impl Drop for LocalPending {
+    fn drop(&mut self) {
+        // Not kept, or kept elsewhere already: the temporary file goes.
+        self.file = None;
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+
+impl Objects for LocalFiles {
+    fn create(&self) -> Result<Box<dyn Pending>, BlobError> {
         let name = crypt_io::generate_key()
             .map(|k| {
                 k.iter()
@@ -360,116 +627,64 @@ impl BlobStore for LocalBlobs {
             })
             .map_err(|e| BlobError::Store(format!("no randomness for a temporary name: {e}")))?;
         let tmp = self.root.join("tmp").join(name);
-        let result = (|| {
-            let mut out = new_private_file(&tmp).map_err(|e| Self::fail(&tmp, &e))?;
-            let mut hasher = crypt_io::hash::Blake3Hasher::new();
-            let mut size = 0u64;
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                let n = match from.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(BlobError::Store(format!("reading the blob: {e}"))),
-                };
-                size += n as u64;
-                if size > max {
-                    return Err(BlobError::TooBig);
-                }
-                hasher.update(&buf[..n]);
-                out.write_all(&buf[..n]).map_err(|e| Self::fail(&tmp, &e))?;
-            }
-            out.sync_all().map_err(|e| Self::fail(&tmp, &e))?;
-            Ok(Stored {
-                id: BlobId(hasher.finalize()),
-                size,
-            })
-        })();
-        let stored = match result {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
-        let to = self.path(&stored.id);
-        if to.exists() {
-            // Kept already: the same bytes, by their hash, put again now.
-            let _ = fs::remove_file(&tmp);
-            let _ = touch_file(&to);
-            return Ok(stored);
-        }
-        let dir = to.parent().unwrap_or(&self.root);
-        if let Err(e) = fs::create_dir_all(dir) {
-            let _ = fs::remove_file(&tmp);
-            return Err(Self::fail(dir, &e));
-        }
-        if let Some(mid) = dir.parent() {
-            private_dir(mid);
-        }
-        private_dir(dir);
-        if let Err(e) = fs::rename(&tmp, &to) {
-            let _ = fs::remove_file(&tmp);
-            return Err(Self::fail(&to, &e));
-        }
-        sync_dir(dir);
-        Ok(stored)
+        let file = new_private_file(&tmp).map_err(|e| fail(&tmp, &e))?;
+        Ok(Box::new(LocalPending {
+            file: Some(file),
+            tmp,
+            root: self.root.clone(),
+        }))
     }
 
-    fn open(&self, id: &BlobId) -> Result<Option<Box<dyn Read + Send>>, BlobError> {
-        let path = self.path(id);
+    fn open(&self, name: &Name) -> Result<Option<Box<dyn ReadSeek>>, BlobError> {
+        let path = self.path(name);
         match File::open(&path) {
-            Ok(f) => Ok(Some(Box::new(io::BufReader::new(f)))),
+            Ok(f) => Ok(Some(Box::new(f))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(Self::fail(&path, &e)),
+            Err(e) => Err(fail(&path, &e)),
         }
     }
 
-    fn exists(&self, id: &BlobId) -> Result<bool, BlobError> {
-        Ok(self.path(id).is_file())
-    }
-
-    fn size(&self, id: &BlobId) -> Result<Option<u64>, BlobError> {
-        let path = self.path(id);
+    fn size(&self, name: &Name) -> Result<Option<u64>, BlobError> {
+        let path = self.path(name);
         match fs::metadata(&path) {
             Ok(m) if m.is_file() => Ok(Some(m.len())),
             Ok(_) => Ok(None),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(Self::fail(&path, &e)),
+            Err(e) => Err(fail(&path, &e)),
         }
     }
 
-    fn touched(&self, id: &BlobId) -> Result<Option<SystemTime>, BlobError> {
-        let path = self.path(id);
+    fn touched(&self, name: &Name) -> Result<Option<SystemTime>, BlobError> {
+        let path = self.path(name);
         match fs::metadata(&path) {
-            Ok(m) if m.is_file() => m.modified().map(Some).map_err(|e| Self::fail(&path, &e)),
+            Ok(m) if m.is_file() => m.modified().map(Some).map_err(|e| fail(&path, &e)),
             Ok(_) => Ok(None),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(Self::fail(&path, &e)),
+            Err(e) => Err(fail(&path, &e)),
         }
     }
 
-    fn touch(&self, id: &BlobId) -> Result<bool, BlobError> {
-        let path = self.path(id);
+    fn touch(&self, name: &Name) -> Result<bool, BlobError> {
+        let path = self.path(name);
         match touch_file(&path) {
             // Still under its name after the touch: a removal that set it
             // aside meanwhile reads the new time or finds it gone, and then
             // the caller puts it again.
             Ok(()) => Ok(path.is_file()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(Self::fail(&path, &e)),
+            Err(e) => Err(fail(&path, &e)),
         }
     }
 
-    fn remove_untouched(&self, id: &BlobId, cutoff: SystemTime) -> Result<bool, BlobError> {
-        let path = self.path(id);
+    fn remove_untouched(&self, name: &Name, cutoff: SystemTime) -> Result<bool, BlobError> {
+        let path = self.path(name);
         let aside = path.with_extension(ASIDE);
         // Set aside in one step: a put from here on finds no file and
         // writes a new one, and a touch finds none and says so.
         match fs::rename(&path, &aside) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(Self::fail(&path, &e)),
+            Err(e) => return Err(fail(&path, &e)),
         }
         #[cfg(test)]
         if let Some(f) = self
@@ -484,10 +699,10 @@ impl BlobStore for LocalBlobs {
             Ok(at) => at,
             // Put back by a store opening meanwhile.
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(Self::fail(&aside, &e)),
+            Err(e) => return Err(fail(&aside, &e)),
         };
         if at <= cutoff {
-            fs::remove_file(&aside).map_err(|e| Self::fail(&aside, &e))?;
+            fs::remove_file(&aside).map_err(|e| fail(&aside, &e))?;
             // A put since it was set aside wrote it again.
             return Ok(!path.exists());
         }
@@ -496,23 +711,23 @@ impl BlobStore for LocalBlobs {
         if path.exists() {
             let _ = fs::remove_file(&aside);
         } else {
-            fs::rename(&aside, &path).map_err(|e| Self::fail(&path, &e))?;
+            fs::rename(&aside, &path).map_err(|e| fail(&path, &e))?;
         }
         Ok(false)
     }
 
-    fn delete(&self, id: &BlobId) -> Result<(), BlobError> {
-        let path = self.path(id);
+    fn delete(&self, name: &Name) -> Result<(), BlobError> {
+        let path = self.path(name);
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Self::fail(&path, &e)),
+            Err(e) => Err(fail(&path, &e)),
         }
     }
 
-    fn list(&self) -> Result<Vec<BlobId>, BlobError> {
+    fn list(&self) -> Result<Vec<Name>, BlobError> {
         let mut out = Vec::new();
-        let read = |p: &Path| fs::read_dir(p).map_err(|e| Self::fail(p, &e));
+        let read = |p: &Path| fs::read_dir(p).map_err(|e| fail(p, &e));
         for a in read(&self.root)?.flatten() {
             let name = a.file_name();
             let name = name.to_string_lossy();
@@ -524,8 +739,8 @@ impl BlobStore for LocalBlobs {
                     continue;
                 }
                 for f in read(&b.path())?.flatten() {
-                    if let Ok(id) = f.file_name().to_string_lossy().parse::<BlobId>() {
-                        out.push(id);
+                    if let Ok(name) = f.file_name().to_string_lossy().parse::<Name>() {
+                        out.push(name);
                     }
                 }
             }
@@ -535,15 +750,700 @@ impl BlobStore for LocalBlobs {
 
     fn usage(&self) -> Result<BlobUsage, BlobError> {
         let mut usage = BlobUsage::default();
-        for id in self.list()? {
+        for name in self.list()? {
             // One deleted since it was listed is simply not counted.
-            if let Ok(m) = fs::metadata(self.path(&id)) {
+            if let Ok(m) = fs::metadata(self.path(&name)) {
                 usage.blobs += 1;
                 usage.bytes += m.len();
             }
         }
         Ok(usage)
     }
+
+    fn sealed(&self) -> Result<bool, BlobError> {
+        Ok(self.root.join(SEALED_MARK).is_file())
+    }
+
+    fn set_sealed(&self, sealed: bool) -> Result<(), BlobError> {
+        let mark = self.root.join(SEALED_MARK);
+        if sealed {
+            File::create(&mark)
+                .and_then(|mut f| {
+                    f.write_all(
+                        b"Every file here is sealed: wasp opens them only with the site's master secret.\n",
+                    )?;
+                    f.sync_all()
+                })
+                .map_err(|e| fail(&mark, &e))?;
+        } else {
+            match fs::remove_file(&mark) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(fail(&mark, &e)),
+            }
+        }
+        sync_dir(&self.root);
+        Ok(())
+    }
+}
+
+/// Hashes what `from` gives into `out`, at most `max` bytes.
+fn copy_hashed(from: &mut dyn Read, max: u64, out: &mut dyn Write) -> Result<Stored, BlobError> {
+    let mut hasher = crypt_io::hash::Blake3Hasher::new();
+    let mut size = 0u64;
+    let mut buf = Zeroizing::new(vec![0u8; 64 * 1024]);
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(BlobError::Store(format!("reading the blob: {e}"))),
+        };
+        size += n as u64;
+        if size > max {
+            return Err(BlobError::TooBig);
+        }
+        hasher.update(&buf[..n]);
+        out.write_all(&buf[..n])
+            .map_err(|e| BlobError::Store(format!("writing the blob: {e}")))?;
+    }
+    Ok(Stored {
+        id: BlobId(hasher.finalize()),
+        size,
+    })
+}
+
+/// Blobs as they are, each under its id: for a site with no master secret.
+#[derive(Clone)]
+pub struct PlainBlobs {
+    files: Arc<dyn Objects>,
+}
+
+impl fmt::Debug for PlainBlobs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PlainBlobs")
+    }
+}
+
+impl PlainBlobs {
+    /// Blobs kept in `files`.
+    #[must_use]
+    pub fn new(files: Arc<dyn Objects>) -> PlainBlobs {
+        PlainBlobs { files }
+    }
+
+    /// Blobs kept as files in `root` ([`LocalFiles`]).
+    ///
+    /// # Errors
+    ///
+    /// When the folder can't be made.
+    pub fn open(root: &Path) -> Result<PlainBlobs, BlobError> {
+        Ok(PlainBlobs::new(Arc::new(LocalFiles::open(root)?)))
+    }
+}
+
+impl BlobStore for PlainBlobs {
+    fn put(&self, from: &mut dyn Read, max: u64) -> Result<Stored, BlobError> {
+        let mut into = self.files.create()?;
+        let stored = copy_hashed(from, max, &mut into)?;
+        into.keep(&Name(stored.id.0))?;
+        Ok(stored)
+    }
+
+    fn open_at(&self, id: &BlobId) -> Result<Option<Opened>, BlobError> {
+        let Some(mut r) = self.files.open(&Name(id.0))? else {
+            return Ok(None);
+        };
+        let len = r
+            .seek(SeekFrom::End(0))
+            .and_then(|len| r.seek(SeekFrom::Start(0)).map(|_| len))
+            .map_err(|e| BlobError::Store(format!("blob {id}: {e}")))?;
+        Ok(Some((r, len)))
+    }
+
+    fn exists(&self, id: &BlobId) -> Result<bool, BlobError> {
+        Ok(self.files.size(&Name(id.0))?.is_some())
+    }
+
+    fn size(&self, id: &BlobId) -> Result<Option<u64>, BlobError> {
+        self.files.size(&Name(id.0))
+    }
+
+    fn touched(&self, id: &BlobId) -> Result<Option<SystemTime>, BlobError> {
+        self.files.touched(&Name(id.0))
+    }
+
+    fn touch(&self, id: &BlobId) -> Result<bool, BlobError> {
+        self.files.touch(&Name(id.0))
+    }
+
+    fn delete(&self, id: &BlobId) -> Result<(), BlobError> {
+        self.files.delete(&Name(id.0))
+    }
+
+    fn remove_untouched(&self, id: &BlobId, cutoff: SystemTime) -> Result<bool, BlobError> {
+        self.files.remove_untouched(&Name(id.0), cutoff)
+    }
+
+    fn list(&self) -> Result<Vec<BlobId>, BlobError> {
+        Ok(self
+            .files
+            .list()?
+            .into_iter()
+            .map(|n| BlobId(n.0))
+            .collect())
+    }
+
+    fn usage(&self) -> Result<BlobUsage, BlobError> {
+        self.files.usage()
+    }
+}
+
+/// What a sealed blob begins with.
+const MAGIC: [u8; 8] = [0x89, b'W', b'B', b'L', b'O', b'B', b'0', b'1'];
+/// The blob's own salt, after the magic.
+const SALT_LEN: usize = 32;
+/// Where the stream begins: after the magic and the salt.
+const STREAM_AT: u64 = (MAGIC.len() + SALT_LEN) as u64;
+/// The magic, the salt and the stream's header: what the id is sealed
+/// with.
+const HEAD_LEN: usize = MAGIC.len() + SALT_LEN + crypt_io::stream::HEADER_LEN;
+/// The id sealed: nonce, id, tag.
+const TRAILER_LEN: usize = 24 + 32 + 16;
+/// What a blob's key is derived for.
+const BLOB_KEY_INFO: &[u8] = b"wasp blob v1";
+/// The purposes the two keys of [`BlobKeys`] are derived from the master
+/// secret for.
+const SEAL_PURPOSE: &str = "wasp blobs v1";
+const NAMES_PURPOSE: &str = "wasp blob names v1";
+
+/// The keys a [`SealedBlobs`] seals and names blobs with, from the site's
+/// master secret.
+pub struct BlobKeys {
+    seal: Zeroizing<[u8; 32]>,
+    names: Zeroizing<[u8; 32]>,
+}
+
+impl fmt::Debug for BlobKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BlobKeys(..)")
+    }
+}
+
+impl BlobKeys {
+    /// The keys of the master secret `master`.
+    ///
+    /// # Errors
+    ///
+    /// When a key can't be derived.
+    pub fn from_master(master: &[u8; crate::secret::LEN]) -> Result<BlobKeys, String> {
+        Ok(BlobKeys {
+            seal: crate::secret::derive(master, SEAL_PURPOSE)?,
+            names: crate::secret::derive(master, NAMES_PURPOSE)?,
+        })
+    }
+
+    /// The name blob `id` is kept under.
+    fn name(&self, id: &BlobId) -> Name {
+        Name(crypt_io::mac::blake3_keyed(&self.names, &id.0))
+    }
+
+    /// The key of the blob with the salt `salt`.
+    fn key(&self, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, BlobError> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        crypt_io::kdf::hkdf_sha256_into(&self.seal[..], Some(salt), BLOB_KEY_INFO, &mut key[..])
+            .map_err(|e| BlobError::Store(format!("deriving a blob's key: {e}")))?;
+        Ok(key)
+    }
+}
+
+fn crypto(e: &crypt_io::Error) -> BlobError {
+    BlobError::Store(format!("sealing the blob: {e}"))
+}
+
+/// Seals what `from` gives into `out`, at most `max` bytes, under `keys`.
+fn seal_into(
+    keys: &BlobKeys,
+    from: &mut dyn Read,
+    max: u64,
+    out: &mut dyn Write,
+) -> Result<Stored, BlobError> {
+    let salt = crypt_io::generate_key().map_err(|e| crypto(&e))?;
+    let key = keys.key(&salt[..])?;
+    let (enc, header) = StreamEncryptor::new(&key[..], crypt_io::Algorithm::ChaCha20Poly1305)
+        .map_err(|e| crypto(&e))?;
+    let mut head = Vec::with_capacity(HEAD_LEN);
+    head.extend_from_slice(&MAGIC);
+    head.extend_from_slice(&salt[..]);
+    head.extend_from_slice(&header);
+    let write = |out: &mut dyn Write, bytes: &[u8]| {
+        out.write_all(bytes)
+            .map_err(|e| BlobError::Store(format!("writing the blob: {e}")))
+    };
+    write(out, &head)?;
+    let mut sealing = Sealing {
+        enc: Some(enc),
+        out,
+        sealed: Vec::with_capacity(80 * 1024),
+    };
+    let stored = copy_hashed(from, max, &mut sealing)?;
+    let Sealing {
+        enc, out, sealed, ..
+    } = sealing;
+    let mut sealed = sealed;
+    sealed.clear();
+    enc.ok_or_else(|| BlobError::Store("sealed twice".to_owned()))?
+        .finalize_into(&mut sealed)
+        .map_err(|e| crypto(&e))?;
+    write(out, &sealed)?;
+    let trailer = crypt_io::Crypt::xchacha20_poly1305()
+        .encrypt_with_aad(&key[..], &stored.id.0, &head)
+        .map_err(|e| crypto(&e))?;
+    debug_assert_eq!(trailer.len(), TRAILER_LEN);
+    write(out, &trailer)?;
+    Ok(stored)
+}
+
+/// Plaintext in, sealed chunks out.
+struct Sealing<'a> {
+    enc: Option<StreamEncryptor>,
+    out: &'a mut dyn Write,
+    sealed: Vec<u8>,
+}
+
+impl Write for Sealing<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let Some(enc) = self.enc.as_mut() else {
+            return Err(io::Error::other("sealed already"));
+        };
+        self.sealed.clear();
+        enc.update_into(buf, &mut self.sealed)
+            .map_err(io::Error::other)?;
+        self.out.write_all(&self.sealed)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// What the start and end of a sealed object say.
+struct Seal {
+    id: BlobId,
+    key: Zeroizing<[u8; 32]>,
+    head: [u8; HEAD_LEN],
+    len: u64,
+}
+
+impl Seal {
+    /// The stream's length in the object.
+    fn stream_len(&self) -> u64 {
+        self.len - STREAM_AT - TRAILER_LEN as u64
+    }
+
+    /// The blob's size, from the stream's header and length.
+    fn size(&self) -> Result<u64, BlobError> {
+        crypt_io::stream::plaintext_len(&self.head[STREAM_AT as usize..], self.stream_len())
+            .map_err(|e| BlobError::Store(format!("blob {}: {e}", self.id)))
+    }
+}
+
+/// The blob `r` holds when it is sealed under `keys`; `None` when it is
+/// not (plain, under other keys, or not a blob).
+fn read_seal(keys: &BlobKeys, r: &mut dyn ReadSeek) -> Result<Option<Seal>, BlobError> {
+    let io = |e: io::Error| BlobError::Store(format!("reading a blob: {e}"));
+    let len = r.seek(SeekFrom::End(0)).map_err(io)?;
+    // The head, a final chunk (its tag at least) and the trailer.
+    if len < (HEAD_LEN + crypt_io::stream::SALT_LEN + 16 + TRAILER_LEN) as u64 {
+        return Ok(None);
+    }
+    let mut head = [0u8; HEAD_LEN];
+    r.seek(SeekFrom::Start(0)).map_err(io)?;
+    r.read_exact(&mut head).map_err(io)?;
+    if head[..MAGIC.len()] != MAGIC {
+        return Ok(None);
+    }
+    let key = keys.key(&head[MAGIC.len()..STREAM_AT as usize])?;
+    let mut trailer = [0u8; TRAILER_LEN];
+    r.seek(SeekFrom::Start(len - TRAILER_LEN as u64))
+        .map_err(io)?;
+    r.read_exact(&mut trailer).map_err(io)?;
+    let Ok(id) = crypt_io::Crypt::xchacha20_poly1305().decrypt_with_aad(&key[..], &trailer, &head)
+    else {
+        return Ok(None);
+    };
+    let Ok(id) = <[u8; 32]>::try_from(id.as_slice()) else {
+        return Ok(None);
+    };
+    Ok(Some(Seal {
+        id: BlobId(id),
+        key,
+        head,
+        len,
+    }))
+}
+
+/// The blob in `r`, sealed as `seal` says, to read from any point.
+fn unseal(seal: &Seal, r: Box<dyn ReadSeek>) -> Result<Opened, BlobError> {
+    let end = STREAM_AT + seal.stream_len();
+    let window = Window::new(r, STREAM_AT, end)
+        .map_err(|e| BlobError::Store(format!("blob {}: {e}", seal.id)))?;
+    let reader = StreamReader::new(&seal.key[..], window)
+        .map_err(|e| BlobError::Store(format!("blob {} is damaged: {e}", seal.id)))?;
+    let size = reader.plaintext_len();
+    Ok((Box::new(reader), size))
+}
+
+/// The part `start..end` of an object, read and sought as if it were all
+/// of it.
+struct Window {
+    inner: Box<dyn ReadSeek>,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl Window {
+    fn new(mut inner: Box<dyn ReadSeek>, start: u64, end: u64) -> io::Result<Window> {
+        inner.seek(SeekFrom::Start(start))?;
+        Ok(Window {
+            inner,
+            start,
+            len: end.saturating_sub(start),
+            pos: 0,
+        })
+    }
+}
+
+impl Read for Window {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.len.saturating_sub(self.pos);
+        let want = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+        if want == 0 {
+            return Ok(0);
+        }
+        let n = self.inner.read(&mut buf[..want])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Window {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => self.len.checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "before the start"))?;
+        self.inner.seek(SeekFrom::Start(self.start + pos))?;
+        self.pos = pos;
+        Ok(pos)
+    }
+}
+
+/// Blobs sealed at rest: each under a key of its own, in an object named
+/// by a keyed hash of its id (see the module's notes). The objects below
+/// are ciphertext only, so the folder, its backups and any remote store
+/// behind [`Objects`] never hold a file in the clear.
+///
+/// A store not yet marked sealed (blobs from before sealing, being
+/// converted) still reads its plain blobs, under their ids; once
+/// [`convert`] has sealed them all and marked it, only sealed ones.
+pub struct SealedBlobs {
+    files: Arc<dyn Objects>,
+    keys: Arc<BlobKeys>,
+    sealed: AtomicBool,
+}
+
+impl fmt::Debug for SealedBlobs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedBlobs")
+            .field("sealed", &self.sealed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl SealedBlobs {
+    /// Blobs in `files`, sealed under `keys`.
+    ///
+    /// # Errors
+    ///
+    /// When the store can't say whether it is marked sealed.
+    pub fn new(files: Arc<dyn Objects>, keys: Arc<BlobKeys>) -> Result<SealedBlobs, BlobError> {
+        let sealed = files.sealed()?;
+        Ok(SealedBlobs {
+            files,
+            keys,
+            sealed: AtomicBool::new(sealed),
+        })
+    }
+
+    /// Plain blobs may still be here: not marked sealed, as far as this
+    /// store has seen (it reads the mark again when it finds none).
+    fn plain_too(&self) -> Result<bool, BlobError> {
+        if self.sealed.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let sealed = self.files.sealed()?;
+        if sealed {
+            self.sealed.store(true, Ordering::Relaxed);
+        }
+        Ok(!sealed)
+    }
+
+    /// Blob `id`'s sealed object, opened and checked: `None` when there is
+    /// none, an error when the one under its name is not it.
+    #[allow(clippy::type_complexity)]
+    fn open_sealed(&self, id: &BlobId) -> Result<Option<(Seal, Box<dyn ReadSeek>)>, BlobError> {
+        let Some(mut r) = self.files.open(&self.keys.name(id))? else {
+            return Ok(None);
+        };
+        match read_seal(&self.keys, r.as_mut())? {
+            Some(seal) if seal.id == *id => Ok(Some((seal, r))),
+            _ => Err(BlobError::Store(format!(
+                "blob {id}: the file under its name is not it"
+            ))),
+        }
+    }
+}
+
+impl BlobStore for SealedBlobs {
+    fn put(&self, from: &mut dyn Read, max: u64) -> Result<Stored, BlobError> {
+        let mut into = self.files.create()?;
+        let stored = seal_into(&self.keys, from, max, &mut into)?;
+        into.keep(&self.keys.name(&stored.id))?;
+        Ok(stored)
+    }
+
+    fn open_at(&self, id: &BlobId) -> Result<Option<Opened>, BlobError> {
+        if let Some((seal, r)) = self.open_sealed(id)? {
+            return unseal(&seal, r).map(Some);
+        }
+        if self.plain_too()? {
+            return PlainBlobs::new(self.files.clone()).open_at(id);
+        }
+        Ok(None)
+    }
+
+    fn exists(&self, id: &BlobId) -> Result<bool, BlobError> {
+        if self.files.size(&self.keys.name(id))?.is_some() {
+            return Ok(true);
+        }
+        Ok(self.plain_too()? && self.files.size(&Name(id.0))?.is_some())
+    }
+
+    fn size(&self, id: &BlobId) -> Result<Option<u64>, BlobError> {
+        if let Some((seal, _)) = self.open_sealed(id)? {
+            return seal.size().map(Some);
+        }
+        if self.plain_too()? {
+            return self.files.size(&Name(id.0));
+        }
+        Ok(None)
+    }
+
+    fn touched(&self, id: &BlobId) -> Result<Option<SystemTime>, BlobError> {
+        match self.files.touched(&self.keys.name(id))? {
+            Some(at) => Ok(Some(at)),
+            None if self.plain_too()? => self.files.touched(&Name(id.0)),
+            None => Ok(None),
+        }
+    }
+
+    fn touch(&self, id: &BlobId) -> Result<bool, BlobError> {
+        if self.files.touch(&self.keys.name(id))? {
+            return Ok(true);
+        }
+        Ok(self.plain_too()? && self.files.touch(&Name(id.0))?)
+    }
+
+    fn delete(&self, id: &BlobId) -> Result<(), BlobError> {
+        self.files.delete(&self.keys.name(id))?;
+        if self.plain_too()? {
+            self.files.delete(&Name(id.0))?;
+        }
+        Ok(())
+    }
+
+    fn remove_untouched(&self, id: &BlobId, cutoff: SystemTime) -> Result<bool, BlobError> {
+        let mut removed = self.files.remove_untouched(&self.keys.name(id), cutoff)?;
+        if self.plain_too()? {
+            removed |= self.files.remove_untouched(&Name(id.0), cutoff)?;
+        }
+        Ok(removed && !self.exists(id)?)
+    }
+
+    fn list(&self) -> Result<Vec<BlobId>, BlobError> {
+        let plain_too = self.plain_too()?;
+        let mut out = Vec::new();
+        for name in self.files.list()? {
+            let Some(mut r) = self.files.open(&name)? else {
+                continue;
+            };
+            match read_seal(&self.keys, r.as_mut())? {
+                Some(seal) if self.keys.name(&seal.id) == name => out.push(seal.id),
+                Some(_) => {}
+                // A plain blob, by its name.
+                None if plain_too => out.push(BlobId(name.0)),
+                None => {}
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+
+    fn usage(&self) -> Result<BlobUsage, BlobError> {
+        self.files.usage()
+    }
+}
+
+/// The blob store over `files`: sealed under `keys` when there are keys
+/// (a site with a master secret), else plain.
+///
+/// # Errors
+///
+/// The store's.
+pub fn over(
+    files: Arc<dyn Objects>,
+    keys: Option<&Arc<BlobKeys>>,
+) -> Result<Arc<dyn BlobStore>, BlobError> {
+    Ok(match keys {
+        Some(keys) => Arc::new(SealedBlobs::new(files, keys.clone())?),
+        None => Arc::new(PlainBlobs::new(files)),
+    })
+}
+
+/// What [`convert`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Converted {
+    /// Plain blobs sealed.
+    pub sealed: usize,
+    /// Blobs sealed under the keys before, sealed under the new ones.
+    pub resealed: usize,
+    /// Files that are not blobs this store can read (left as they are).
+    pub left: usize,
+}
+
+/// Seals every blob in `files` under `to`: with `plain`, the plain ones
+/// (kept before blobs were sealed, only while the store is not marked
+/// sealed), and the ones sealed under `from` (the keys of the master secret
+/// before a new one). Each is sealed under its new name before its old file goes, so a
+/// pass cut short anywhere is finished by the next, and a blob is read
+/// whole and checked against its id before it is kept. Then, with `plain`,
+/// the store is marked sealed. A file that is neither (not a blob, or
+/// sealed under other keys) is left as it is and counted; without `plain`,
+/// so is a plain blob.
+///
+/// # Errors
+///
+/// The store's, or a blob that does not open.
+pub fn convert(
+    files: &dyn Objects,
+    from: Option<&BlobKeys>,
+    to: &BlobKeys,
+    plain: bool,
+) -> Result<Converted, BlobError> {
+    let plain_too = plain && !files.sealed()?;
+    let mut did = Converted::default();
+    for name in files.list()? {
+        let Some(mut r) = files.open(&name)? else {
+            continue;
+        };
+        if let Some(seal) = read_seal(to, r.as_mut())? {
+            if to.name(&seal.id) == name {
+                continue;
+            }
+            // Sealed under these keys but kept under another name.
+            let (blob, _) = unseal(&seal, r)?;
+            if reseal(files, to, blob, seal.id)? {
+                files.delete(&name)?;
+                did.resealed += 1;
+            } else {
+                did.left += 1;
+            }
+            continue;
+        }
+        if let Some(from) = from
+            && let Some(seal) = read_seal(from, r.as_mut())?
+        {
+            let (blob, _) = unseal(&seal, r)?;
+            if reseal(files, to, blob, seal.id)? {
+                files.delete(&name)?;
+                did.resealed += 1;
+            } else {
+                did.left += 1;
+            }
+            continue;
+        }
+        if plain_too {
+            r.seek(SeekFrom::Start(0))
+                .map_err(|e| BlobError::Store(format!("reading {name}: {e}")))?;
+            if reseal(files, to, r, BlobId(name.0))? {
+                files.delete(&name)?;
+                did.sealed += 1;
+                continue;
+            }
+        }
+        did.left += 1;
+    }
+    if plain_too {
+        files.set_sealed(true)?;
+    }
+    Ok(did)
+}
+
+/// Puts every blob sealed under `keys` in `files` back as it is, under its
+/// id, and takes the store's mark off: for going back to a build from
+/// before blobs were sealed. Each is kept plain before its sealed object
+/// goes, so a pass cut short is finished by the next. How many.
+///
+/// # Errors
+///
+/// The store's, or a blob that does not open.
+pub fn unseal_all(files: &dyn Objects, keys: &BlobKeys) -> Result<usize, BlobError> {
+    let mut n = 0;
+    for name in files.list()? {
+        let Some(mut r) = files.open(&name)? else {
+            continue;
+        };
+        let Some(seal) = read_seal(keys, r.as_mut())? else {
+            continue;
+        };
+        if keys.name(&seal.id) != name {
+            continue;
+        }
+        let id = seal.id;
+        let (mut blob, _) = unseal(&seal, r)?;
+        let mut into = files.create()?;
+        if copy_hashed(&mut blob, u64::MAX, &mut into)?.id != id {
+            return Err(BlobError::Store(format!("blob {id} does not match its id")));
+        }
+        into.keep(&Name(id.0))?;
+        files.delete(&name)?;
+        n += 1;
+    }
+    files.set_sealed(false)?;
+    Ok(n)
+}
+
+/// Seals the blob `from` reads into `files` under `keys`, when its bytes
+/// are `id`'s: `false` (nothing kept) when they are not.
+fn reseal(
+    files: &dyn Objects,
+    keys: &BlobKeys,
+    mut from: Box<dyn ReadSeek>,
+    id: BlobId,
+) -> Result<bool, BlobError> {
+    let mut into = files.create()?;
+    let stored = seal_into(keys, &mut from, u64::MAX, &mut into)?;
+    if stored.id != id {
+        return Ok(false);
+    }
+    into.keep(&keys.name(&id))?;
+    Ok(true)
 }
 
 /// A new file only its owner can read or write.
@@ -591,7 +1491,6 @@ fn touch_file(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("wasp-blob-{name}-{}", std::process::id()));
@@ -599,31 +1498,53 @@ mod tests {
         d
     }
 
+    fn keys(n: u8) -> BlobKeys {
+        BlobKeys::from_master(&[n; 32]).expect("keys")
+    }
+
+    /// A plain store and its files.
+    fn plain(dir: &Path) -> (PlainBlobs, Arc<LocalFiles>) {
+        let files = Arc::new(LocalFiles::open(dir).expect("open"));
+        (PlainBlobs::new(files.clone()), files)
+    }
+
+    /// A sealed store under `keys(n)` and its files.
+    fn sealed(dir: &Path, n: u8) -> (SealedBlobs, Arc<LocalFiles>) {
+        let files = Arc::new(LocalFiles::open(dir).expect("open"));
+        let store = SealedBlobs::new(files.clone(), Arc::new(keys(n))).expect("sealed");
+        (store, files)
+    }
+
+    /// The file blob `id` is kept in, plain.
+    fn plain_path(files: &LocalFiles, id: &BlobId) -> PathBuf {
+        files.path(&Name(id.0))
+    }
+
     #[test]
     fn putting_the_same_bytes_again_makes_their_time_now() {
         let dir = temp("touched");
-        let s = LocalBlobs::open(&dir).expect("open");
+        let (s, files) = plain(&dir);
         let id = s.put(&mut &b"a picture"[..], 1024).expect("put").id;
         let long_ago = SystemTime::now() - std::time::Duration::from_secs(86_400);
-        let back = |s: &LocalBlobs| {
+        let back = || {
             OpenOptions::new()
                 .write(true)
-                .open(s.path(&id))
+                .open(plain_path(&files, &id))
                 .expect("open")
                 .set_modified(long_ago)
                 .expect("back-dated");
         };
-        let recent = |s: &LocalBlobs| {
+        let recent = |s: &PlainBlobs| {
             let at = s.touched(&id).expect("time").expect("there");
             at.elapsed().unwrap_or_default() < std::time::Duration::from_secs(3_600)
         };
-        back(&s);
+        back();
         assert!(!recent(&s));
         // Put again, by another handle on the same folder.
-        let other = LocalBlobs::open(&dir).expect("open");
+        let (other, _) = plain(&dir);
         assert_eq!(other.put(&mut &b"a picture"[..], 1024).expect("put").id, id);
         assert!(recent(&s));
-        back(&s);
+        back();
         assert!(other.touch(&id).expect("touch"));
         assert!(recent(&s));
         let missing = BlobId::of(b"never put");
@@ -632,11 +1553,11 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// `id`'s file in `s`, put an hour ago.
-    fn an_hour_old(s: &LocalBlobs, id: &BlobId) {
+    /// `path`, put an hour ago.
+    fn an_hour_old(path: &Path) {
         OpenOptions::new()
             .write(true)
-            .open(s.path(id))
+            .open(path)
             .expect("open")
             .set_modified(SystemTime::now() - std::time::Duration::from_secs(3_600))
             .expect("back-dated");
@@ -649,10 +1570,10 @@ mod tests {
     #[test]
     fn an_untouched_blob_is_removed_and_a_recent_one_stays() {
         let dir = temp("untouched");
-        let s = LocalBlobs::open(&dir).expect("open");
+        let (s, files) = plain(&dir);
         let old = s.put(&mut &b"old"[..], 64).expect("put").id;
         let new = s.put(&mut &b"new"[..], 64).expect("put").id;
-        an_hour_old(&s, &old);
+        an_hour_old(&plain_path(&files, &old));
         assert!(
             s.remove_untouched(&old, half_an_hour_ago())
                 .expect("removed")
@@ -668,14 +1589,15 @@ mod tests {
     #[test]
     fn a_put_or_touch_on_another_server_during_a_removal_keeps_the_blob() {
         let dir = temp("aside");
-        let s = LocalBlobs::open(&dir).expect("open");
-        let other = Arc::new(LocalBlobs::open(&dir).expect("open"));
+        let (s, files) = plain(&dir);
+        let other = Arc::new(plain(&dir).0);
         let id = s.put(&mut &b"a picture"[..], 64).expect("put").id;
+        let path = plain_path(&files, &id);
 
         // Put again by the other server after it was set aside: a new file.
-        an_hour_old(&s, &id);
+        an_hour_old(&path);
         let o = other.clone();
-        s.on_aside(move |_| {
+        files.on_aside(move |_| {
             assert_eq!(o.put(&mut &b"a picture"[..], 64).expect("put").id, id);
         });
         assert!(!s.remove_untouched(&id, half_an_hour_ago()).expect("kept"));
@@ -686,9 +1608,9 @@ mod tests {
 
         // Touched there after it was set aside: the touch says it is not
         // there, so that server puts it again.
-        an_hour_old(&s, &id);
+        an_hour_old(&path);
         let o = other.clone();
-        s.on_aside(move |_| {
+        files.on_aside(move |_| {
             assert!(!o.touch(&id).expect("touch"), "not under its name");
             o.put(&mut &b"a picture"[..], 64).expect("put");
         });
@@ -697,8 +1619,8 @@ mod tests {
 
         // Touched just before it was set aside (the time lands on the file
         // set aside): put back under its name.
-        an_hour_old(&s, &id);
-        s.on_aside(|aside| {
+        an_hour_old(&path);
+        files.on_aside(|aside| {
             OpenOptions::new()
                 .write(true)
                 .open(aside)
@@ -711,8 +1633,8 @@ mod tests {
         assert_eq!(s.list().expect("list"), vec![id]);
 
         // Nothing comes along: removed.
-        an_hour_old(&s, &id);
-        s.on_aside(|_| {});
+        an_hour_old(&path);
+        files.on_aside(|_| {});
         assert!(
             s.remove_untouched(&id, half_an_hour_ago())
                 .expect("removed")
@@ -724,28 +1646,33 @@ mod tests {
     #[test]
     fn a_blob_left_aside_is_put_back_when_the_store_opens() {
         let dir = temp("left-aside");
-        let s = LocalBlobs::open(&dir).expect("open");
+        let (s, files) = plain(&dir);
         let left = s.put(&mut &b"left"[..], 64).expect("put").id;
         let both = s.put(&mut &b"both"[..], 64).expect("put").id;
-        fs::rename(s.path(&left), s.path(&left).with_extension(ASIDE)).expect("aside");
-        fs::copy(s.path(&both), s.path(&both).with_extension(ASIDE)).expect("copy");
+        let (lp, bp) = (plain_path(&files, &left), plain_path(&files, &both));
+        fs::rename(&lp, lp.with_extension(ASIDE)).expect("aside");
+        fs::copy(&bp, bp.with_extension(ASIDE)).expect("copy");
         assert_eq!(s.list().expect("list"), vec![both]);
-        let again = LocalBlobs::open(&dir).expect("open");
+        let (again, _) = plain(&dir);
         let mut listed = again.list().expect("list");
         listed.sort();
         let mut want = vec![left, both];
         want.sort();
         assert_eq!(listed, want);
-        assert!(!s.path(&left).with_extension(ASIDE).exists());
-        assert!(!s.path(&both).with_extension(ASIDE).exists());
+        assert!(!lp.with_extension(ASIDE).exists());
+        assert!(!bp.with_extension(ASIDE).exists());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    fn some_bytes(n: u32) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
     }
 
     #[test]
     fn bytes_go_in_and_come_out_by_their_hash() {
         let dir = temp("roundtrip");
-        let s = LocalBlobs::open(&dir).expect("open");
-        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let (s, files) = plain(&dir);
+        let bytes = some_bytes(300_000);
         let got = s.put(&mut &bytes[..], 1 << 20).expect("put");
         assert_eq!(got.id, BlobId::of(&bytes));
         assert_eq!(got.size, bytes.len() as u64);
@@ -757,12 +1684,14 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(s.path(&got.id))
+            let mode = fs::metadata(plain_path(&files, &got.id))
                 .expect("meta")
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        #[cfg(not(unix))]
+        let _ = files;
         s.delete(&got.id).expect("delete");
         assert!(!s.exists(&got.id).expect("exists"));
         assert_eq!(read_all(&s, &got.id).expect("read"), None);
@@ -773,27 +1702,40 @@ mod tests {
     #[test]
     fn too_much_is_refused_and_leaves_nothing() {
         let dir = temp("toobig");
-        let s = LocalBlobs::open(&dir).expect("open");
-        let err = s.put(&mut &[7u8; 1000][..], 999).expect_err("too big");
-        assert!(matches!(err, BlobError::TooBig));
-        assert!(s.list().expect("list").is_empty());
-        assert_eq!(fs::read_dir(dir.join("tmp")).expect("tmp").count(), 0);
+        for n in [0u8, 1] {
+            let store: Box<dyn BlobStore> = if n == 0 {
+                Box::new(plain(&dir).0)
+            } else {
+                Box::new(sealed(&dir, 1).0)
+            };
+            let err = store.put(&mut &[7u8; 1000][..], 999).expect_err("too big");
+            assert!(matches!(err, BlobError::TooBig));
+            assert!(store.list().expect("list").is_empty());
+            assert_eq!(fs::read_dir(dir.join("tmp")).expect("tmp").count(), 0);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_mirror_copies_only_what_is_new_and_drops_what_is_gone() {
         let (a, b) = (temp("mirror-a"), temp("mirror-b"));
-        let from = LocalBlobs::open(&a).expect("a");
-        let to = LocalBlobs::open(&b).expect("b");
+        let (from, from_files) = sealed(&a, 1);
+        let to = LocalFiles::open(&b).expect("b");
         let one = from.put(&mut &b"one"[..], 10).expect("one");
         let two = from.put(&mut &b"two"[..], 10).expect("two");
-        assert_eq!(mirror(&from, &to).expect("mirror"), 2);
-        assert_eq!(mirror(&from, &to).expect("again"), 0);
+        from_files.set_sealed(true).expect("mark");
+        assert_eq!(mirror_files(from_files.as_ref(), &to).expect("mirror"), 2);
+        assert_eq!(mirror_files(from_files.as_ref(), &to).expect("again"), 0);
+        assert!(to.sealed().expect("mark"), "the mark comes too");
         from.delete(&one.id).expect("delete");
-        assert_eq!(mirror(&from, &to).expect("after"), 0);
-        assert!(!to.exists(&one.id).expect("gone"));
-        assert_eq!(read_all(&to, &two.id).expect("read"), Some(b"two".to_vec()));
+        assert_eq!(mirror_files(from_files.as_ref(), &to).expect("after"), 0);
+        // The copy opens with the same keys, and holds no file in the clear.
+        let copy = SealedBlobs::new(Arc::new(to), Arc::new(keys(1))).expect("copy");
+        assert!(!copy.exists(&one.id).expect("gone"));
+        assert_eq!(
+            read_all(&copy, &two.id).expect("read"),
+            Some(b"two".to_vec())
+        );
         let _ = fs::remove_dir_all(&a);
         let _ = fs::remove_dir_all(&b);
     }
@@ -804,5 +1746,488 @@ mod tests {
         assert_eq!(id.to_string().parse::<BlobId>(), Ok(id));
         assert!("ABC".parse::<BlobId>().is_err());
         assert!("g".repeat(64).parse::<BlobId>().is_err());
+    }
+
+    /// Whether any file under `dir` holds `needle`.
+    fn anywhere(dir: &Path, needle: &[u8]) -> bool {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).expect("read").flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if fs::read(&p)
+                    .expect("read")
+                    .windows(needle.len())
+                    .any(|w| w == needle)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn a_sealed_blob_holds_nothing_of_it_in_the_clear_and_reads_back() {
+        let dir = temp("sealed");
+        let (s, files) = sealed(&dir, 1);
+        let mut bytes = some_bytes(200_000);
+        bytes.extend_from_slice(b"a sentence only this file holds");
+        let got = s.put(&mut &bytes[..], 1 << 20).expect("put");
+        assert_eq!(got.id, BlobId::of(&bytes));
+        assert_eq!(read_all(&s, &got.id).expect("read"), Some(bytes.clone()));
+        assert_eq!(s.size(&got.id).expect("size"), Some(bytes.len() as u64));
+        assert_eq!(s.list().expect("list"), vec![got.id]);
+        assert!(!anywhere(&dir, b"a sentence only this file holds"));
+        // Neither the id nor its hex names the file.
+        let hex = got.id.to_string();
+        assert!(!files.path(&Name(got.id.0)).exists());
+        assert!(!anywhere(&dir, hex.as_bytes()) && !anywhere(&dir, &got.id.0));
+        // The same bytes again: one copy.
+        assert_eq!(s.put(&mut &bytes[..], 1 << 20).expect("again"), got);
+        assert_eq!(files.list().expect("list").len(), 1);
+        // Another master secret opens nothing.
+        files.set_sealed(true).expect("mark");
+        let (other, _) = sealed(&dir, 2);
+        assert!(!other.exists(&got.id).expect("exists"));
+        assert_eq!(other.list().expect("list"), vec![]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sealed_blob_reads_from_any_point() {
+        let dir = temp("range");
+        let (s, _) = sealed(&dir, 1);
+        let bytes = some_bytes(300_000);
+        let id = s.put(&mut &bytes[..], 1 << 20).expect("put").id;
+        let (mut r, size) = s.open_at(&id).expect("open").expect("there");
+        assert_eq!(size, 300_000);
+        for (from, len) in [(200_000u64, 100usize), (0, 10), (65_530, 20), (299_990, 10)] {
+            r.seek(SeekFrom::Start(from)).expect("seek");
+            let mut part = vec![0u8; len];
+            r.read_exact(&mut part).expect("read");
+            let at = usize::try_from(from).expect("fits");
+            assert_eq!(part, &bytes[at..at + len]);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sealed_blob_changed_or_swapped_is_refused() {
+        let dir = temp("tampered");
+        let (s, files) = sealed(&dir, 1);
+        let a = s.put(&mut &some_bytes(100_000)[..], 1 << 20).expect("a").id;
+        let b = s.put(&mut &b"another"[..], 1 << 20).expect("b").id;
+        let keys = keys(1);
+        let (pa, pb) = (files.path(&keys.name(&a)), files.path(&keys.name(&b)));
+        // One file in the place of another: refused, never served as it.
+        let kept = fs::read(&pb).expect("read");
+        fs::copy(&pa, &pb).expect("swap");
+        assert!(s.open_at(&b).is_err());
+        fs::write(&pb, kept).expect("back");
+        assert_eq!(read_all(&s, &b).expect("read"), Some(b"another".to_vec()));
+        // A byte changed in the middle: the read that reaches it fails.
+        let mut bytes = fs::read(&pa).expect("read");
+        bytes[100] ^= 1;
+        fs::write(&pa, &bytes).expect("write");
+        assert!(read_all(&s, &a).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Where a sealed object's chunks start: the head, then the stream's
+    /// own salt.
+    const CHUNKS_AT: usize = HEAD_LEN + crypt_io::stream::SALT_LEN;
+    /// One full chunk as kept: 64 KiB and its tag.
+    const FRAME: usize = (64 << 10) + 16;
+
+    /// A sealed object's chunks.
+    fn frames(object: &[u8]) -> Vec<Vec<u8>> {
+        object[CHUNKS_AT..object.len() - TRAILER_LEN]
+            .chunks(FRAME)
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
+    /// `object` with its chunks replaced by `chunks`, head and trailer kept.
+    fn with_frames(object: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = object[..CHUNKS_AT].to_vec();
+        for c in chunks {
+            out.extend_from_slice(c);
+        }
+        out.extend_from_slice(&object[object.len() - TRAILER_LEN..]);
+        out
+    }
+
+    /// Blob `id` is refused: an error, never all of it and never a byte
+    /// that is not `want`'s (a read may give the true bytes before the
+    /// first bad chunk, then fail).
+    fn refused(s: &dyn BlobStore, id: &BlobId, want: &[u8], what: &str) {
+        let Some((mut r, _)) = s.open_at(id).unwrap_or(None) else {
+            return;
+        };
+        let mut got = Vec::new();
+        let read = r.read_to_end(&mut got);
+        assert!(read.is_err(), "{what}: read whole ({} bytes)", got.len());
+        assert!(want.starts_with(&got), "{what}: a wrong byte came out");
+    }
+
+    /// Bytes `from..from + len` of blob `id` are refused the same way.
+    fn range_refused(
+        s: &dyn BlobStore,
+        id: &BlobId,
+        want: &[u8],
+        from: usize,
+        len: usize,
+        what: &str,
+    ) {
+        let Some((mut r, _)) = s.open_at(id).unwrap_or(None) else {
+            return;
+        };
+        r.seek(SeekFrom::Start(from as u64)).expect("seek");
+        let mut got = Vec::new();
+        let read = (&mut r).take(len as u64).read_to_end(&mut got);
+        assert!(read.is_err(), "{what}: the range read whole");
+        assert!(
+            want[from..].starts_with(&got),
+            "{what}: a wrong byte came out"
+        );
+    }
+
+    #[test]
+    fn every_change_to_a_sealed_blob_is_refused() {
+        let dir = temp("every-change");
+        let (s, files) = sealed(&dir, 1);
+        let a_bytes = some_bytes(300_000);
+        let mut b_bytes = some_bytes(200_000);
+        b_bytes.reverse();
+        let a = s.put(&mut &a_bytes[..], 1 << 20).expect("a").id;
+        let b = s.put(&mut &b_bytes[..], 1 << 20).expect("b").id;
+        let (ours, theirs_keys) = (keys(1), keys(2));
+        let (pa, pb) = (files.path(&ours.name(&a)), files.path(&ours.name(&b)));
+        let (oa, ob) = (fs::read(&pa).expect("a"), fs::read(&pb).expect("b"));
+        // The layout the cases below rely on: four full chunks and a short
+        // last one.
+        assert_eq!(
+            oa.len(),
+            CHUNKS_AT + 4 * FRAME + (300_000 - 4 * 65_536 + 16) + TRAILER_LEN
+        );
+        let fa = frames(&oa);
+        assert_eq!(fa.len(), 5);
+        let put_back = || {
+            fs::write(&pa, &oa).expect("a back");
+            fs::write(&pb, &ob).expect("b back");
+            assert_eq!(read_all(&s, &a).expect("a"), Some(a_bytes.clone()));
+            assert_eq!(read_all(&s, &b).expect("b"), Some(b_bytes.clone()));
+        };
+        put_back();
+
+        // One byte flipped anywhere: the head (magic, salt, stream header),
+        // the stream's salt, every chunk, the trailer.
+        let mut at = vec![0, 8, 39, 40, 63, 64, 95];
+        at.extend((0..5).flat_map(|i| {
+            [
+                CHUNKS_AT + i * FRAME + 7,
+                CHUNKS_AT + i * FRAME + FRAME.min(oa.len() - TRAILER_LEN - CHUNKS_AT - i * FRAME)
+                    - 1,
+            ]
+        }));
+        at.extend([oa.len() - TRAILER_LEN, oa.len() - 40, oa.len() - 1]);
+        for i in at {
+            let mut o = oa.clone();
+            o[i] ^= 0x40;
+            fs::write(&pa, &o).expect("flip");
+            refused(&s, &a, &a_bytes, &format!("byte {i} flipped"));
+        }
+        put_back();
+
+        // A Range read over a changed chunk, and one that runs into it.
+        let mut o = oa.clone();
+        o[CHUNKS_AT + 2 * FRAME + 500] ^= 1;
+        fs::write(&pa, &o).expect("flip");
+        range_refused(
+            &s,
+            &a,
+            &a_bytes,
+            2 * 65_536 + 10,
+            100,
+            "a range over chunk 2",
+        );
+        range_refused(
+            &s,
+            &a,
+            &a_bytes,
+            2 * 65_536 - 50,
+            100,
+            "a range running into chunk 2",
+        );
+        put_back();
+
+        // Truncated, by a byte, by the trailer, into the last chunk, by
+        // whole chunks, to the head alone.
+        for cut in [
+            1,
+            TRAILER_LEN,
+            TRAILER_LEN + 1,
+            TRAILER_LEN + 100,
+            FRAME,
+            2 * FRAME + 5,
+            oa.len() - CHUNKS_AT,
+            oa.len() - HEAD_LEN,
+        ] {
+            fs::write(&pa, &oa[..oa.len() - cut]).expect("cut");
+            refused(&s, &a, &a_bytes, &format!("{cut} bytes cut off"));
+            range_refused(
+                &s,
+                &a,
+                &a_bytes,
+                0,
+                100,
+                &format!("a range of the start, {cut} bytes cut off"),
+            );
+        }
+        put_back();
+
+        // The last chunk dropped, or the last two, the trailer kept: what is
+        // left is never taken for the whole.
+        for keep in [4, 3, 1] {
+            fs::write(&pa, with_frames(&oa, &fa[..keep])).expect("drop");
+            refused(&s, &a, &a_bytes, &format!("only {keep} chunks kept"));
+            range_refused(
+                &s,
+                &a,
+                &a_bytes,
+                0,
+                100,
+                &format!("a range of the start, {keep} chunks kept"),
+            );
+        }
+        // The short last chunk put in place of a full one.
+        let mut moved = fa.clone();
+        moved.swap(3, 4);
+        fs::write(&pa, with_frames(&oa, &moved)).expect("move");
+        refused(&s, &a, &a_bytes, "the last chunk moved up");
+        put_back();
+
+        // Chunks reordered.
+        for (i, j) in [(0, 1), (1, 2), (2, 3)] {
+            let mut cs = fa.clone();
+            cs.swap(i, j);
+            fs::write(&pa, with_frames(&oa, &cs)).expect("swap");
+            refused(&s, &a, &a_bytes, &format!("chunks {i} and {j} swapped"));
+            range_refused(
+                &s,
+                &a,
+                &a_bytes,
+                i * 65_536 + 3,
+                100,
+                &format!("a range over swapped chunk {i}"),
+            );
+        }
+        // A chunk repeated in another's place.
+        let mut cs = fa.clone();
+        cs[2] = fa[1].clone();
+        fs::write(&pa, with_frames(&oa, &cs)).expect("repeat");
+        refused(&s, &a, &a_bytes, "chunk 1 repeated as chunk 2");
+        put_back();
+
+        // Another blob's chunks swapped in, at the same place.
+        let fb = frames(&ob);
+        for i in 0..3 {
+            let mut cs = fa.clone();
+            cs[i] = fb[i].clone();
+            fs::write(&pa, with_frames(&oa, &cs)).expect("graft");
+            refused(&s, &a, &a_bytes, &format!("b's chunk {i} in a"));
+            range_refused(
+                &s,
+                &a,
+                &a_bytes,
+                i * 65_536 + 3,
+                100,
+                &format!("a range over b's chunk {i} in a"),
+            );
+        }
+        // Another blob's head with this one's chunks, and the other way.
+        let mut o = ob[..CHUNKS_AT].to_vec();
+        o.extend_from_slice(&oa[CHUNKS_AT..]);
+        fs::write(&pa, &o).expect("head");
+        refused(&s, &a, &a_bytes, "b's head on a's chunks");
+        // Another blob's trailer on this one.
+        let mut o = oa[..oa.len() - TRAILER_LEN].to_vec();
+        o.extend_from_slice(&ob[ob.len() - TRAILER_LEN..]);
+        fs::write(&pa, &o).expect("trailer");
+        refused(&s, &a, &a_bytes, "b's trailer on a");
+        put_back();
+
+        // A blob copied to another's name.
+        fs::write(&pb, &oa).expect("copy");
+        refused(&s, &b, &b_bytes, "a under b's name");
+        put_back();
+
+        // The same blob sealed on another site (another master secret), put
+        // under this site's name for it.
+        let other_dir = temp("every-change-other");
+        let (other, other_files) = sealed(&other_dir, 2);
+        assert_eq!(other.put(&mut &a_bytes[..], 1 << 20).expect("other").id, a);
+        let theirs = fs::read(other_files.path(&theirs_keys.name(&a))).expect("theirs");
+        fs::write(&pa, &theirs).expect("theirs in");
+        refused(&s, &a, &a_bytes, "another site's copy");
+        range_refused(
+            &s,
+            &a,
+            &a_bytes,
+            70_000,
+            100,
+            "a range of another site's copy",
+        );
+        // And this site's copy put on the other site.
+        fs::write(other_files.path(&theirs_keys.name(&a)), &oa).expect("ours there");
+        refused(&other, &a, &a_bytes, "this site's copy on another");
+        put_back();
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&other_dir);
+    }
+
+    #[test]
+    fn plain_blobs_are_read_until_converted_and_then_sealed() {
+        let dir = temp("convert");
+        let (p, files) = plain(&dir);
+        let one = p
+            .put(&mut &b"plain one, in the clear"[..], 64)
+            .expect("one")
+            .id;
+        let two = p
+            .put(&mut &some_bytes(150_000)[..], 1 << 20)
+            .expect("two")
+            .id;
+        // A file that is no blob.
+        let mut junk = files.create().expect("create");
+        junk.write_all(b"not a blob").expect("write");
+        junk.keep(&Name([9; 32])).expect("keep");
+
+        let (s, _) = sealed(&dir, 1);
+        assert_eq!(
+            read_all(&s, &one).expect("read").as_deref(),
+            Some(&b"plain one, in the clear"[..])
+        );
+        let three = s.put(&mut &b"sealed three"[..], 64).expect("three").id;
+        let mut listed = s.list().expect("list");
+        listed.sort();
+        let mut want = vec![one, two, three, BlobId([9; 32])];
+        want.sort();
+        assert_eq!(
+            listed, want,
+            "the plain ones by their names, until converted"
+        );
+
+        let did = convert(files.as_ref(), None, &keys(1), true).expect("convert");
+        assert_eq!(
+            did,
+            Converted {
+                sealed: 2,
+                resealed: 0,
+                left: 1
+            }
+        );
+        assert!(files.sealed().expect("mark"));
+        assert!(!anywhere(&dir, b"plain one, in the clear"));
+        // A pass again finds nothing to do.
+        assert_eq!(
+            convert(files.as_ref(), None, &keys(1), true).expect("again"),
+            Converted {
+                left: 1,
+                ..Converted::default()
+            }
+        );
+        // The store sees the mark and reads only sealed blobs.
+        let mut listed = s.list().expect("list");
+        listed.sort();
+        let mut want = vec![one, two, three];
+        want.sort();
+        assert_eq!(listed, want);
+        assert_eq!(read_all(&s, &two).expect("read"), Some(some_bytes(150_000)));
+        // A plain file put in afterwards is never read.
+        let planted = p.put(&mut &b"planted"[..], 64).expect("planted").id;
+        assert!(!s.exists(&planted).expect("exists"));
+        assert_eq!(read_all(&s, &planted).expect("read"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsealing_puts_every_blob_back_as_it_was() {
+        let dir = temp("unseal");
+        let (s, files) = sealed(&dir, 1);
+        let one = s.put(&mut &b"one, sealed"[..], 64).expect("one").id;
+        let two = s
+            .put(&mut &some_bytes(90_000)[..], 1 << 20)
+            .expect("two")
+            .id;
+        files.set_sealed(true).expect("mark");
+        assert_eq!(unseal_all(files.as_ref(), &keys(1)).expect("unseal"), 2);
+        assert!(!files.sealed().expect("mark"));
+        let (p, _) = plain(&dir);
+        let mut listed = p.list().expect("list");
+        listed.sort();
+        let mut want = vec![one, two];
+        want.sort();
+        assert_eq!(listed, want);
+        assert_eq!(
+            read_all(&p, &one).expect("read"),
+            Some(b"one, sealed".to_vec())
+        );
+        assert_eq!(unseal_all(files.as_ref(), &keys(1)).expect("again"), 0);
+        // Without `plain`, a plain blob is left, and the store not marked.
+        let did = convert(files.as_ref(), Some(&keys(2)), &keys(1), false).expect("convert");
+        assert_eq!(did.left, 2);
+        assert!(!files.sealed().expect("mark"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_master_secret_seals_every_blob_again() {
+        let dir = temp("rotate");
+        let (s, files) = sealed(&dir, 1);
+        let one = s.put(&mut &b"one"[..], 64).expect("one").id;
+        let two = s
+            .put(&mut &some_bytes(70_000)[..], 1 << 20)
+            .expect("two")
+            .id;
+        files.set_sealed(true).expect("mark");
+        let before: Vec<Vec<u8>> = files
+            .list()
+            .expect("list")
+            .iter()
+            .map(|n| fs::read(files.path(n)).expect("read"))
+            .collect();
+        // Cut short after one blob: the next pass finishes it.
+        let first = files.list().expect("list")[0];
+        let mut r = files.open(&first).expect("open").expect("there");
+        let seal = read_seal(&keys(1), r.as_mut())
+            .expect("seal")
+            .expect("ours");
+        let (blob, _) = unseal(&seal, r).expect("unseal");
+        assert!(reseal(files.as_ref(), &keys(2), blob, seal.id).expect("reseal"));
+        let did = convert(files.as_ref(), Some(&keys(1)), &keys(2), false).expect("convert");
+        assert_eq!(
+            did.resealed, 2,
+            "the half-done one again, its copy kept once"
+        );
+        assert_eq!(did.left, 0);
+        let (after, _) = sealed(&dir, 2);
+        assert_eq!(read_all(&after, &one).expect("read"), Some(b"one".to_vec()));
+        assert_eq!(
+            read_all(&after, &two).expect("read"),
+            Some(some_bytes(70_000))
+        );
+        assert_eq!(files.list().expect("list").len(), 2);
+        let (old, _) = sealed(&dir, 1);
+        assert_eq!(old.list().expect("list"), vec![]);
+        for bytes in before {
+            for n in files.list().expect("list") {
+                assert_ne!(fs::read(files.path(&n)).expect("read"), bytes);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
