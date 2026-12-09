@@ -195,7 +195,16 @@ pub(crate) fn routes(auth: &NexAuth) -> Vec<NexRoute> {
         };
         let from = from(cx);
         match a.prove_device(&token, &form.challenge, &form.signature, &from) {
-            Ok(crate::nex::devices::Proof::Proved { .. } | crate::nex::devices::Proof::Holds) => {
+            Ok(crate::nex::devices::Proof::Proved { renewed, .. }) => {
+                // The session's new token: the old one is refused from now.
+                if let Some(cookie) = renewed {
+                    cx.set_header("set-cookie", cookie);
+                    cx.set_header("x-wasp-session", "renewed");
+                }
+                cx.set_header("set-cookie", clear(PROVE_COOKIE));
+                cx.bytes(204, "text/plain", b"")
+            }
+            Ok(crate::nex::devices::Proof::Holds) => {
                 cx.set_header("set-cookie", clear(PROVE_COOKIE));
                 cx.bytes(204, "text/plain", b"")
             }
@@ -208,7 +217,9 @@ pub(crate) fn routes(auth: &NexAuth) -> Vec<NexRoute> {
                 cx.set_header("set-cookie", clear(BOUND_COOKIE));
                 cx.bytes(403, "text/plain", b"")
             }
-            Ok(crate::nex::devices::Proof::NoSession) => cx.bytes(403, "text/plain", b""),
+            // No live session: most often a token another tab's proof just
+            // replaced, so nothing is ended and the script tries again later.
+            Ok(crate::nex::devices::Proof::NoSession) => cx.bytes(404, "text/plain", b""),
             Err(_) => Err(web_net::Error::unavailable("auth.unavailable")),
         }
     })

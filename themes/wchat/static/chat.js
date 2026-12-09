@@ -3521,6 +3521,7 @@
       room = null;
       for (const r of rooms.values()) r.entered = false;
       for (const [nonce, p] of pending) if (p.sent) failed(nonce, 'Not sent.');
+      if (renewing) { renewing = false; retry = 0; connect(); return; }
       if (e.code === 1008 || e.code === 4401 || e.code === 4403) {
         say('Signed out', 'bad');
         location.href = '/sign-in?next=/chat';
@@ -3535,6 +3536,13 @@
   function soon() {
     if (!ws || ws.readyState === 3) { retry = 0; connect(); }
   }
+  // The session's token was just replaced (a device's proof). This
+  // connection still carries the old one, which the server will end: move
+  // to a new connection now, without the offline notice.
+  let renewing = false;
+  window.addEventListener('wasp-session-renewed', () => {
+    if (ws && ws.readyState === 1) { renewing = true; ws.close(1000); }
+  });
   window.addEventListener('online', soon);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) soon(); });
 

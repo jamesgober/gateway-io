@@ -154,6 +154,13 @@ impl NexAuth {
     /// session `token`, sent `from` a device and address. The first proof
     /// of a session keeps where it signed in from, for the account page.
     ///
+    /// A proof that holds replaces the session's token with a new one
+    /// (nex-db refuses the old one from then on, and the proof carries
+    /// over), so a copy of the cookie taken somewhere else stops working at
+    /// the browser's next proof, a few minutes at most, even while the
+    /// browser stays open. Forms already open keep working: they are bound
+    /// to the session's lasting id, not to its token.
+    ///
     /// A proof that fails while another proof of the same session still
     /// holds (a second tab's, with an older challenge) changes nothing. One
     /// that fails with none holding ends the session: whoever sent it does
@@ -180,10 +187,29 @@ impl NexAuth {
         {
             nex_db::Validation::Valid(s) => {
                 let user = super::user_of(s.account());
-                self.record_session(user, s.id(), super::session_id(token), from)?;
+                let id = super::identity_id(&s, token);
+                self.record_session(user, s.id(), id, from)?;
+                // Only a session with a lasting id is replaced: one from
+                // before it would lose its open forms.
+                let renewed = if super::lasting_id(&s).is_some() {
+                    let new = auth.rotate(token).map_err(nex)?;
+                    if let nex_db::Validation::Valid(n) =
+                        auth.validate(new.as_str()).map_err(nex)?
+                    {
+                        self.move_session_record(user, s.id(), n.id())?;
+                    }
+                    let left = s
+                        .expires_at()
+                        .duration_since(std::time::SystemTime::now())
+                        .unwrap_or_default();
+                    Some(super::session_cookie(new.as_str(), left))
+                } else {
+                    None
+                };
                 Ok(Proof::Proved {
                     user,
                     session: s.id(),
+                    renewed,
                 })
             }
             nex_db::Validation::ProofNeeded => {
@@ -205,14 +231,16 @@ impl NexAuth {
 const MAX_DEVICES: usize = 32;
 
 /// What a device's proof did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Proof {
     /// It held: the session is good for the next interval.
     Proved {
         /// The session's account.
         user: UserId,
-        /// The session.
+        /// The session, as nex-db knew it before the proof.
         session: nex_db::SessionId,
+        /// The cookie with the session's new token, when it was replaced.
+        renewed: Option<String>,
     },
     /// It failed, while another proof of the session still holds: nothing
     /// changed.
