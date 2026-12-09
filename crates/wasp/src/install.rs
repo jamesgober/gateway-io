@@ -1223,6 +1223,25 @@ pub(crate) mod unix {
             path: dir.join("install.log"),
             what: "rollback",
         };
+        // The build put back reads the configuration first, as an upgrade
+        // has the new one do: a setting added for the newer build, which
+        // the older one doesn't know, stops here, not at its start.
+        let previous = dir.join("previous").join("wasp");
+        if previous.is_file() {
+            let checked = Command::new(&previous)
+                .arg("check")
+                .current_dir(&dir)
+                .env("WASP_CONFIG", config_of(&dir))
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("the wasp in previous/: {e}"))?;
+            if !checked.status.success() {
+                return Err(format!(
+                    "the wasp in previous/ refuses this configuration, nothing changed (take out what it doesn't know, then roll back): {}",
+                    last_lines(&String::from_utf8_lossy(&checked.stderr), 2)
+                ));
+            }
+        }
         match (previous_change(&dir), restore_before) {
             (Some(change), true) => {
                 let site = Site {
