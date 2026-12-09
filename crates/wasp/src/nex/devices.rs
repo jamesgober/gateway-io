@@ -4,9 +4,9 @@
 //!
 //! The first device bound on a database is a one-way change to its files:
 //! no build from before can open it after. So a device is bound only once
-//! the database was made ready for it ([`format::DEVICE_BINDING`], on a
-//! site with `auth.devices.enabled`), which put the backups from before
-//! aside and marked the build in `previous/`.
+//! the database was made ready for it ([`format::DEVICE_BINDING`], by
+//! `wasp db devices`), which put the backups from before aside and marked
+//! the build in `previous/`.
 
 use wasp_core::UserId;
 
@@ -14,7 +14,7 @@ use super::{NexAuth, StoreError, StoreErrorKind, account_of, nex};
 use crate::format;
 
 /// What `bind_device` says when the database was not made ready.
-pub const NOT_READY: &str = "this database was not made ready for devices: set auth.devices.enabled = true and restart (or run `wasp db upgrade`), which puts the backups from before aside first";
+pub const NOT_READY: &str = "this database was not made ready for devices: run `wasp db devices --stop` first, which puts the backups from before aside";
 
 impl NexAuth {
     /// Whether a device may be bound here: the database was made ready.

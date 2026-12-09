@@ -968,27 +968,20 @@ fn a_device_is_bound_only_once_the_database_was_made_ready_for_it() {
             .expect("new");
         // Not ready: refused, and nothing written.
         let err = auth.bind_device(user, &DEVICE_KEY).expect_err("not ready");
-        assert!(err.to_string().contains("auth.devices.enabled"), "{err}");
+        assert!(err.to_string().contains("wasp db devices"), "{err}");
         assert!(auth.devices(user).expect("devices").is_empty());
         wasp::backup::make(&db, &backups).expect("backup");
         drop(auth);
         db.close(Duration::from_secs(5)).expect("closed");
     }
-    // Off, an upgrade makes no change.
+    // An upgrade and a start never make it.
     let said = wasp::upgrade_database(&off, &data.0, false).expect("upgraded");
     assert!(!said.contains(DEVICE_BINDING.says), "{said}");
+    drop(wire_again(&off).expect("a start"));
     assert!(!devices_ready(&dir));
 
-    // On, the upgrade makes it: the backups from before go aside first.
-    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
-    let on = Config::from_text(&format!(
-        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\nlock_wait = \"0s\"\n\n[backup]\npath = \"{}\"\n\n[auth.devices]\nenabled = true\n",
-        slash(&theme),
-        slash(&dir),
-        slash(&backups)
-    ))
-    .expect("config");
-    let said = wasp::upgrade_database(&on, &data.0, false).expect("upgraded");
+    // `wasp db devices` makes it: the backups from before go aside first.
+    let said = wasp::ready_devices(&off, &data.0, false).expect("made ready");
     assert!(said.contains(DEVICE_BINDING.says), "{said}");
     assert!(said.contains(DEVICE_BINDING.aside), "{said}");
     assert!(devices_ready(&dir));
@@ -1007,9 +1000,19 @@ fn a_device_is_bound_only_once_the_database_was_made_ready_for_it() {
     let warned = wasp::backup::before_change_warning(&backups).expect("warned");
     assert!(warned.contains(DEVICE_BINDING.holds), "{warned}");
 
-    // Once only.
-    let said = wasp::upgrade_database(&on, &data.0, false).expect("again");
+    // Once only; an upgrade after it finds nothing to do and keeps it.
+    let said = wasp::ready_devices(&off, &data.0, false).expect("again");
+    assert!(said.contains("already"), "{said}");
+    let said = wasp::upgrade_database(&off, &data.0, false).expect("upgraded");
     assert!(!said.contains(DEVICE_BINDING.says), "{said}");
+    assert!(devices_ready(&dir));
+
+    // A pass stopped halfway (its marker left) is finished by the next
+    // start, and binding waits until it is.
+    std::fs::write(marker(&dir, &DEVICE_BINDING), "").expect("marker");
+    assert!(!devices_ready(&dir));
+    drop(wire_again(&off).expect("a start"));
+    assert!(devices_ready(&dir));
 
     // Ready: bound, listed, removed.
     {

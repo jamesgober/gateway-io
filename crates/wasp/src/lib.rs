@@ -772,28 +772,80 @@ fn finish_changes(
             said.push(s);
         }
     }
-    // Devices bound to sessions, on a site that asks for them: the change
-    // is made before the first device is bound, which no build from before
-    // can read, and nothing binds one until it is (`format::devices_ready`).
-    let devices: bool = config
-        .get_or("auth.devices.enabled", false)
-        .map_err(|e| e.to_string())?;
-    let ready = format::record(db.path(), &format::DEVICE_BINDING).exists();
-    if let Some(s) = finish_change(
-        config,
-        db,
-        &format::DEVICE_BINDING,
-        devices && !ready,
-        || {
-            db.compact()
-                .map_err(|e| format!("rewriting the store files: {e}"))?;
-            format::write_record(db.path(), &format::DEVICE_BINDING)?;
-            Ok(Some(format!("made {}", format::DEVICE_BINDING.says)))
-        },
-    )? {
+    // Devices bound to accounts: made only by `wasp db devices`, but a pass
+    // of it stopped halfway is finished here.
+    if let Some(s) = finish_change(config, db, &format::DEVICE_BINDING, false, || {
+        ready_for_devices(db)
+    })? {
         said.push(s);
     }
     Ok((!said.is_empty()).then(|| said.join("; ")))
+}
+
+/// The pass that makes the database ready for devices: the store files
+/// rewritten, then the record nothing binds a device without.
+#[cfg(feature = "store-nex")]
+fn ready_for_devices(db: &nex::NexDb) -> Result<Option<String>, String> {
+    db.compact()
+        .map_err(|e| format!("rewriting the store files: {e}"))?;
+    format::write_record(db.path(), &format::DEVICE_BINDING)?;
+    Ok(Some(format!("made {}", format::DEVICE_BINDING.says)))
+}
+
+/// `wasp db devices [--stop]`: makes the database ready for devices bound
+/// to accounts (see [`format::DEVICE_BINDING`]), offline, as `wasp db
+/// upgrade` opens it: what it did. The first device bound is what no build
+/// from before can read, so this comes first, puts the backups from before
+/// aside, and marks the build in `previous/`. A step of its own, never
+/// made by an upgrade or a start, so no setting is left that a build put
+/// back by `wasp rollback` would not know.
+///
+/// # Errors
+///
+/// When the database cannot be opened or the change made.
+#[cfg(feature = "store-nex")]
+pub fn ready_devices(
+    config: &Config,
+    data_dir: &std::path::Path,
+    stop: bool,
+) -> Result<String, String> {
+    if !cfg!(feature = "devices") {
+        return Err("this build cannot bind devices: build wasp with the `devices` feature".into());
+    }
+    let path: Option<std::path::PathBuf> = config.get("nex.path").map_err(|e| e.to_string())?;
+    let dir = path.unwrap_or_else(|| data_dir.join("nex"));
+    if format::devices_ready(&dir) {
+        return Ok("the database is ready for devices already: nothing to do".to_owned());
+    }
+    let wait: std::time::Duration = config
+        .get_or("nex.lock_wait", nex::LOCK_WAIT)
+        .map_err(|e| e.to_string())?;
+    if !dir.join("core").is_dir() {
+        return Err(format!("no nex-db database in {}", dir.display()));
+    }
+    let marker = nex::Upgrading::begin(&dir)?;
+    let mut said = Vec::new();
+    #[cfg(unix)]
+    if stop && let Some((pid, took)) = nex::stop_holder(&dir, wait)? {
+        said.push(format!(
+            "stopped the running wasp (pid {pid}) in {:.1} s",
+            took.as_secs_f64()
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = stop;
+    let db = open_site_db(config, Some(data_dir), &dir, wait)?;
+    // Anything owed first, as an upgrade would.
+    let owed = finish_changes(config, &db, Some(data_dir))?;
+    let made = finish_change(config, &db, &format::DEVICE_BINDING, true, || {
+        ready_for_devices(&db)
+    })?;
+    db.close(std::time::Duration::from_secs(5))
+        .map_err(|n| format!("{n} handles to the database were still held"))?;
+    drop(marker);
+    said.extend(owed);
+    said.extend(made);
+    Ok(said.join("; "))
 }
 
 /// Marks the build in `previous/` beside the running one so it is never
@@ -2434,6 +2486,13 @@ mod tests {
             ))
             .is_ok()
         );
+        // Every table the policy reads is a known one.
+        for table in crate::policy::TABLES {
+            assert!(
+                check_keys(&conf(&format!("[auth.{table}]\n"))).is_ok(),
+                "auth.{table}"
+            );
+        }
     }
 
     #[test]

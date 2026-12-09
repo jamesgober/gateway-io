@@ -16,10 +16,10 @@
 //! - the previous build marked (`previous/<mark>`) so it is never put back
 //!   on the changed database: going back restores the backup from before.
 //!
-//! Devices bound to sessions are a change of this kind made ahead of what
-//! makes it one-way: the first device bound. It is made only on a site that
-//! asks for it (`auth.devices.enabled`), and nothing binds a device before
-//! it is made ([`devices_ready`]).
+//! Devices bound to accounts are a change of this kind made ahead of what
+//! makes it one-way, the first device bound: only by `wasp db devices`,
+//! never by an upgrade or a start, and nothing binds a device before it is
+//! made ([`devices_ready`]).
 //!
 //! Files sent in chat and pictures sealed at rest are the same kind of
 //! change to the blob stores beside the database ([`Change::files`]): the
@@ -99,7 +99,7 @@ pub const FILE_SEALING: Change = Change {
     files: true,
 };
 
-/// Devices bound to sessions (nex-db 0.9.25 and later, `auth.devices`): the
+/// Devices bound to accounts (nex-db 0.9.25 and later, `wasp db devices`): the
 /// first `bind_device` writes what no build from before can read, so the
 /// change is made before it, and nothing binds a device until it is
 /// ([`devices_ready`]).

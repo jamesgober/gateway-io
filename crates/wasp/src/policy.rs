@@ -452,14 +452,7 @@ impl Policy {
         known(config, "auth.mfa", MFA_KEYS)?;
         known(config, "auth.session", SESSION_KEYS)?;
         known(config, "auth.lockout", LOCKOUT_KEYS)?;
-        known(config, "auth.devices", &["enabled"])?;
         let r = Reader(config);
-        if r.bool("auth.devices.enabled", false)? && !cfg!(feature = "devices") {
-            return Err(
-                "auth.devices.enabled is true, but this build cannot bind devices: build wasp with the `devices` feature"
-                    .to_owned(),
-            );
-        }
         let mfa_enabled = r.bool("auth.mfa.enabled", false)?;
         if mfa_enabled && !mfa_built {
             return Err(

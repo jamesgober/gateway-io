@@ -230,15 +230,31 @@ fn main() -> ExitCode {
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("db") {
         let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
-        let stop = match rest.as_slice() {
-            ["upgrade"] => false,
-            ["upgrade", "--stop"] => true,
+        let (devices, stop) = match rest.as_slice() {
+            ["upgrade"] => (false, false),
+            ["upgrade", "--stop"] => (false, true),
+            ["devices"] => (true, false),
+            ["devices", "--stop"] => (true, true),
             _ => {
-                wasp::errln!("usage: wasp db upgrade [--stop]");
+                wasp::errln!("usage: wasp db upgrade [--stop], or wasp db devices [--stop]");
                 return ExitCode::from(64);
             }
         };
         let data = boot.foundation().paths().data().to_path_buf();
+        // `wasp db devices [--stop]`: the database made ready for devices
+        // bound to accounts, a one-way step of its own.
+        if devices {
+            return match wasp::ready_devices(&boot.foundation().config(), &data, stop) {
+                Ok(said) => {
+                    wasp::outln!("{said}");
+                    ExitCode::SUCCESS
+                }
+                Err(why) => {
+                    wasp::errln!("not made ready for devices: {why}");
+                    ExitCode::from(REFUSED)
+                }
+            };
+        }
         return match wasp::upgrade_database(&boot.foundation().config(), &data, stop) {
             Ok(said) => {
                 wasp::outln!("{said}");
