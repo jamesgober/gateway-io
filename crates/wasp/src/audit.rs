@@ -103,7 +103,7 @@ pub fn line(realm: &str, by: &str, action: &str, account: &str, detail: &str) ->
     line_from(realm, by, action, account, detail, "")
 }
 
-/// [`line`], with the address of the client that did it (empty for none).
+/// [`line()`], with the address of the client that did it (empty for none).
 #[must_use]
 pub fn line_from(
     realm: &str,
