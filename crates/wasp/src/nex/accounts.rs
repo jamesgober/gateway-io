@@ -520,8 +520,9 @@ impl NexAuth {
         self.open_session_on(user, from, device).map(Ok)
     }
 
-    /// Keeps where session `id` of `user` signed in from, and the digest of
-    /// its token (to tell "this one" on the account page).
+    /// Keeps where session `id` of `user` signed in from, when, and the id
+    /// wasp knows it by (to tell "this one" on the account page, and to
+    /// close what it opened when it is revoked).
     pub(super) fn record_session(
         &self,
         user: UserId,
@@ -534,6 +535,13 @@ impl NexAuth {
             .site(self.directory.as_ref())
             .path(format!("/{}/s/{id}", hex_of(account_of(user))))
             .field("token", format!("{:032x}", token.0))
+            .field(
+                "signed_in",
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs())
+                    .to_string(),
+            )
             .field("device", from.device.as_str())
             .field(
                 "address",
@@ -543,6 +551,41 @@ impl NexAuth {
             Ok(_) | Err(nex_db::Error::AlreadyExists { .. }) => Ok(()),
             Err(e) => Err(nex(e)),
         }
+    }
+
+    /// Moves `user`'s record of session `old` to `new`, the id nex-db gave
+    /// the session when its token was replaced: the same sign-in, so where
+    /// and when it signed in stay.
+    #[cfg(feature = "devices")]
+    pub(super) fn move_session_record(
+        &self,
+        user: UserId,
+        old: nex_db::SessionId,
+        new: nex_db::SessionId,
+    ) -> Result<(), StoreError> {
+        let account = account_of(user);
+        let content = self.db.db().content();
+        let at = |id: nex_db::SessionId| format!("/{}/s/{id}", hex_of(account));
+        let Some(route) = content.resolve(&self.directory, &at(old)).map_err(nex)? else {
+            return Ok(());
+        };
+        let Some(record) = content.get(route.entity()).map_err(nex)? else {
+            return Ok(());
+        };
+        let mut entity = nex_db::Entity::new(SESSION_KIND)
+            .site(self.directory.as_ref())
+            .path(at(new));
+        for name in ["token", "signed_in", "device", "address"] {
+            if let Some(v) = record.field(name).and_then(nex_db::Value::as_text) {
+                entity = entity.field(name, v);
+            }
+        }
+        match content.put(entity) {
+            Ok(_) | Err(nex_db::Error::AlreadyExists { .. }) => {}
+            Err(e) => return Err(nex(e)),
+        }
+        let _ = content.delete(route.entity());
+        Ok(())
     }
 
     /// Every live session of `user`, newest first, `current` marking the
@@ -576,7 +619,12 @@ impl NexAuth {
                 current: field("token") == format!("{:032x}", this.0),
                 device: field("device"),
                 address: field("address"),
-                signed_in: s.created_at(),
+                // nex-db's time is the newest token's; the record keeps when
+                // the session signed in.
+                signed_in: field("signed_in").parse::<u64>().ok().map_or_else(
+                    || s.created_at(),
+                    |t| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(t),
+                ),
                 last_used: s.last_used_at(),
             });
         }

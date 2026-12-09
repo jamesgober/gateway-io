@@ -265,20 +265,22 @@ fn unhex(text: &str) -> Vec<u8> {
 }
 
 /// What the device script does for a bound session: fetch a challenge, sign
-/// it with `key`, send the proof. The proof's status.
+/// it with `key`, send the proof. The proof's status, and the session's new
+/// cookie when the proof replaced its token.
 #[cfg(feature = "devices")]
 fn prove(
     addr: SocketAddr,
     session: &str,
     key: Option<&crypt_io::sign::EcdsaP256SigningKey>,
-) -> u16 {
+) -> (u16, Option<String>) {
     let challenge = from_script(addr, "/_device/challenge", session, None);
     assert_eq!(challenge.status, 200, "{challenge:?}");
     let signature = key.map_or_else(String::new, |k| {
         hex(&k.sign_sha256_fixed(&unhex(challenge.body.trim())))
     });
     let body = format!("challenge={}&signature={signature}", challenge.body.trim());
-    from_script(addr, "/_device/prove", session, Some(&body)).status
+    let proof = from_script(addr, "/_device/prove", session, Some(&body));
+    (proof.status, proof.cookie("__Host-nex"))
 }
 
 #[cfg(feature = "devices")]
@@ -367,13 +369,45 @@ fn a_session_bound_to_the_browser_holds_only_while_the_browser_proves_its_key() 
 
     // Only the script asks for a challenge.
     assert_eq!(get(addr, "/_device/challenge", &[&session]).status, 400);
-    assert_eq!(prove(addr, &session, Some(&key)), 204);
+    let (status, renewed) = prove(addr, &session, Some(&key));
+    assert_eq!(status, 204);
+
+    // The proof replaced the token. The old one is refused at once: a
+    // guest told to prove, its cookie left alone (it may be the browser's
+    // own request, sent just before the new token came). A copy of it
+    // can't get a challenge to prove with.
+    let old = session;
+    let session = renewed.expect("a new token");
+    assert_ne!(old, session);
+    let replay = get(addr, "/account", &[&old]);
+    assert_eq!(replay.status, 303, "{replay:?}");
+    assert_eq!(
+        replay.cookie("__Host-nexprove").as_deref(),
+        Some("__Host-nexprove=1")
+    );
+    assert!(replay.cookie("__Host-nex").is_none(), "{replay:?}");
+    assert_eq!(
+        from_script(addr, "/_device/challenge", &old, None).status,
+        204
+    );
     assert_eq!(get(addr, "/account", &[&session]).status, 200);
+
+    // A form open across the next proof still goes through: it is bound to
+    // the session, not to its token. The session is still "this one".
+    let page = get(addr, "/account/security", &[&session]);
+    assert_eq!(page.status, 200, "{page:?}");
+    let open_form = page.csrf();
+    assert!(page.body.contains("(this one)"), "{}", page.body);
+    let (status, renewed) = prove(addr, &session, Some(&key));
+    assert_eq!(status, 204);
+    let session = renewed.expect("a new token");
+    let page = get(addr, "/account/security", &[&session]);
+    assert_eq!(page.body.matches("(this one)").count(), 1, "{}", page.body);
 
     // A proof that fails while another holds (a second tab's old
     // challenge) changes nothing.
     let wrong = crypt_io::sign::EcdsaP256SigningKey::from_bytes(&[6; 32]).expect("key");
-    assert_eq!(prove(addr, &session, Some(&wrong)), 204);
+    assert_eq!(prove(addr, &session, Some(&wrong)), (204, None));
     assert_eq!(get(addr, "/account", &[&session]).status, 200);
 
     // Signing in again from this browser keeps its device.
@@ -396,7 +430,7 @@ fn a_session_bound_to_the_browser_holds_only_while_the_browser_proves_its_key() 
     // A copy of that session cookie on a client without the key can't
     // prove it: the session ends, and the cookie is refused after.
     let stolen = prove(addr, &second, None);
-    assert_eq!(stolen, 403);
+    assert_eq!(stolen, (403, Some("__Host-nex=".to_owned())));
     let after = get(addr, "/account", &[&second]);
     assert_eq!(after.status, 303, "{after:?}");
     assert_eq!(
@@ -431,6 +465,20 @@ fn a_session_bound_to_the_browser_holds_only_while_the_browser_proves_its_key() 
     );
     let plain = done.cookie("__Host-nex").expect("session");
     assert_eq!(get(addr, "/account", &[&plain]).status, 200);
+
+    // The form opened two proofs ago: signing the others out keeps this
+    // one, the session it was opened in.
+    let rest = post(
+        addr,
+        "/account/sessions/revoke-others",
+        &[&session],
+        "same-origin",
+        &format!("csrf_token={}", encode(&open_form)),
+    );
+    assert_eq!(rest.status, 200, "{rest:?}");
+    assert!(rest.body.contains("signed out"), "{}", rest.body);
+    assert_eq!(get(addr, "/account", &[&session]).status, 200);
+    assert_ne!(get(addr, "/account", &[&plain]).status, 200);
     let _ = door.close(Duration::from_secs(2));
 }
 

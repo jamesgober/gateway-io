@@ -265,10 +265,18 @@
       if (h) h(f);
     });
     ws.addEventListener('close', () => {
+      if (renewing) { renewing = false; connect(); return; }
       say('Disconnected. Trying again…');
       setTimeout(connect, 3000);
     });
   }
+  // The session's token was just replaced (a device's proof). This
+  // connection still carries the old one, which the server will end: move
+  // to a new connection now.
+  let renewing = false;
+  window.addEventListener('wasp-session-renewed', () => {
+    if (ws && ws.readyState === 1) { renewing = true; ws.close(1000); }
+  });
 
   function outOfRoom(id, why) {
     if (room !== id) return;

@@ -111,6 +111,7 @@
                 body: 'challenge=' + challenge + '&signature=' + signature
               });
             }).then(function (r) {
+              if (r.status === 204 && r.headers.get('X-Wasp-Session') === 'renewed') renewed();
               if (r.status === 204) return 'ok';
               if (r.status === 403) return 'ended';
               return 'later';
@@ -129,6 +130,17 @@
     });
     return busy;
   }
+
+  // The proof replaced the session's token. Pages holding a connection
+  // made with the old one (chat) move to a new one; other tabs hear it
+  // through storage.
+  function renewed() {
+    try { localStorage.setItem('wasp-session-renewed', String(Date.now())); } catch (e) {}
+    window.dispatchEvent(new Event('wasp-session-renewed'));
+  }
+  window.addEventListener('storage', function (e) {
+    if (e.key === 'wasp-session-renewed') window.dispatchEvent(new Event('wasp-session-renewed'));
+  });
 
   function ended() {
     setCookie(PROVE, '', 0);

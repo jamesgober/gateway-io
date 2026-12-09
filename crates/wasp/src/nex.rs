@@ -1610,7 +1610,7 @@ impl NexAuth {
             .idle(rules.idle)
             .recheck_after(policy.recheck)
             .max_per_account(rules.max_sessions)
-            .payload(&perms.0.to_le_bytes())
+            .payload(&session_payload(perms)?)
             .map_err(nex)?;
         #[cfg(feature = "devices")]
         let spec = match device {
@@ -1622,13 +1622,9 @@ impl NexAuth {
         let auth = self.auth()?;
         let token = issue_retrying(|| auth.issue_session(account, spec))?;
         if let Validation::Valid(s) = auth.validate(token.as_str()).map_err(nex)? {
-            self.record_session(user, s.id(), session_id(token.as_str()), from)?;
+            self.record_session(user, s.id(), identity_id(&s, token.as_str()), from)?;
         }
-        Ok(format!(
-            "{SESSION_COOKIE}={}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={}",
-            token.as_str(),
-            rules.absolute.as_secs()
-        ))
+        Ok(session_cookie(token.as_str(), rules.absolute))
     }
 
     /// Signs `identifier` in with `password`, when no second step is
@@ -1705,6 +1701,44 @@ fn session_id(token: &str) -> SessionId {
     SessionId(u128::from_le_bytes(b))
 }
 
+/// What a new session carries inside nex-db: its permissions (8 bytes),
+/// then 16 random bytes that are its id for the life of the session.
+fn session_payload(perms: PermSet) -> Result<[u8; 24], StoreError> {
+    let random = crypt_io::generate_key().map_err(|e| {
+        StoreError::new(
+            StoreErrorKind::Unavailable,
+            format!("random session id: {e}"),
+        )
+    })?;
+    let mut payload = [0u8; 24];
+    payload[..8].copy_from_slice(&perms.0.to_le_bytes());
+    payload[8..].copy_from_slice(&random[..16]);
+    Ok(payload)
+}
+
+/// The id wasp knows session `s` by: the random one in its payload, which
+/// stays when the token is replaced, never leaves the server, and can't be
+/// worked out from the cookie. A session issued before it was there is
+/// known by its token's digest, as it always was (such a session is never
+/// replaced).
+fn identity_id(s: &nex_db::Session, token: &str) -> SessionId {
+    lasting_id(s).unwrap_or_else(|| session_id(token))
+}
+
+/// The random id in session `s`'s payload, when it has one.
+fn lasting_id(s: &nex_db::Session) -> Option<SessionId> {
+    let b = <[u8; 16]>::try_from(s.payload().get(8..24)?).ok()?;
+    Some(SessionId(u128::from_le_bytes(b)))
+}
+
+/// The session cookie for `token`, for `life`.
+fn session_cookie(token: &str, life: Duration) -> String {
+    format!(
+        "{SESSION_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={}",
+        life.as_secs()
+    )
+}
+
 fn unix(t: SystemTime) -> Option<u64> {
     t.duration_since(SystemTime::UNIX_EPOCH)
         .ok()
@@ -1747,6 +1781,19 @@ impl Authenticator for NexAuth {
                 out.set_cookie(prove_cookie().as_bytes());
                 return a;
             }
+            // Replaced by a newer token at a device's proof. The cookie is
+            // left alone: this may be the browser's own request, sent just
+            // before the new token arrived, and clearing it here could undo
+            // the new one. A guest, and the page's script told to prove,
+            // which shows it again with the new token. A copy elsewhere
+            // can't prove, and stays a guest.
+            Ok(Validation::Revoked {
+                reason: nex_db::RevokeReason::Rotated,
+            }) => {
+                let a = guest(out);
+                out.set_cookie(prove_cookie().as_bytes());
+                return a;
+            }
             Ok(_) => {
                 let a = guest(out);
                 out.set_cookie(clear_cookie().as_bytes());
@@ -1757,7 +1804,7 @@ impl Authenticator for NexAuth {
             Err(_) => return Authentication::Unavailable,
         };
         let account = session.account();
-        let id = session_id(token);
+        let id = identity_id(&session, token);
         // The permissions written at sign-in, until the first recheck; from
         // then on the account's roles and standing as read at most a minute
         // ago, so a removed role or a suspension reaches open sessions.
