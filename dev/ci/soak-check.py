@@ -27,8 +27,11 @@ budget_bytes in any sample).
 
 Backups made while the driver ran are matched to the driver's 30 s
 windows (driver-start.txt and the "backup made" log lines, which say how
-long writes waited): a backup's worst window p99 may be at most three
-times the other windows' 95th percentile, and never fails under 20 ms.
+long writes waited): the windows that overlap the backup or the 5 s after
+it, while the writes it held drain. A backup's worst window p99 may be at
+most three times the other windows' 95th percentile, and never fails under
+20 ms. The summary also counts the slow windows across the whole run (p99
+over 5 ms, max over 100 ms), so a noisy runner shows.
 
     soak-check.py <output folder> <driver exit code> <stop exit code>
 """
@@ -94,6 +97,18 @@ def late_rows(rows, end):
 # percentile of the other windows' p99, and never fail under this.
 BACKUP_TIMES = 3
 BACKUP_FLOOR_US = 20_000
+# A backup's windows run this long past its end, while the writes it held
+# drain.
+BACKUP_DRAIN_S = 5
+# The slow windows counted across the run, to show a noisy runner.
+NOISE_P99_US = 5_000
+NOISE_MAX_US = 100_000
+
+
+def during(s, began, done):
+    """Whether the driver window named by second `s` (the 30 s before it)
+    overlaps the backup from `began` to `done` or its drain."""
+    return s > began and s - 30 < done + BACKUP_DRAIN_S
 
 
 def backups_under_load(out, driver, log):
@@ -128,7 +143,7 @@ def backups_under_load(out, driver, log):
     near = set()
     for began, done, _, _ in made:
         for s, _, _ in windows:
-            if s > began and s - 30 <= done + 30:
+            if during(s, began, done):
                 near.add(s)
     rest = sorted(p for s, p, _ in windows if s not in near)
     if not rest:
@@ -145,7 +160,7 @@ def backups_under_load(out, driver, log):
     ]
     problem = None
     for began, done, ms, incremental in made:
-        mine = [(p, mx) for s, p, mx in windows if s > began and s - 30 <= done + 30]
+        mine = [(p, mx) for s, p, mx in windows if during(s, began, done)]
         worst = max((p for p, _ in mine), default=0)
         worst_max = max((mx for _, mx in mine), default=0)
         kind = "append" if incremental else "base"
@@ -303,11 +318,18 @@ def main():
                 lines.append(f"| {key} | {a} | {b} | {b - a:+} |")
 
     driver = (out / "driver.log").read_text(errors="replace")
-    p99 = [int(m) for m in re.findall(r"p99 (\d+) us max", driver)]
+    tails = [(int(p), int(mx)) for p, mx in re.findall(r"p99 (\d+) us max (\d+) us", driver)]
+    p99 = [p for p, _ in tails]
     total = [l for l in driver.splitlines() if l.startswith("total:")]
     if p99:
         lines.append(
             f"Guest p99 by 30 s window: median {statistics.median(p99)} us, worst {max(p99)} us."
+        )
+        slow = sum(1 for p, _ in tails if p > NOISE_P99_US)
+        stalls = sum(1 for _, mx in tails if mx > NOISE_MAX_US)
+        lines.append(
+            f"Slow windows across the run: {slow} of {len(tails)} with p99 over {NOISE_P99_US} us,"
+            f" {stalls} with a max over {NOISE_MAX_US} us."
         )
     lines += ["", "```", *(total or ["(no total line)"]), "```"]
     if driver_code != 0:
