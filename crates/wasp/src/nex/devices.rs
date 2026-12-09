@@ -109,7 +109,7 @@ impl NexAuth {
         &self,
         user: UserId,
         sent: &str,
-    ) -> Result<Option<nex_db::DeviceId>, StoreError> {
+    ) -> Result<Option<(nex_db::DeviceId, bool)>, StoreError> {
         if !self.devices_ready() {
             return Ok(None);
         }
@@ -123,7 +123,7 @@ impl NexAuth {
         if let Ok(id) = id.parse::<nex_db::DeviceId>()
             && have.iter().any(|d| d.id() == id)
         {
-            return Ok(Some(id));
+            return Ok(Some((id, false)));
         }
         if have.len() >= MAX_DEVICES {
             have.sort_by_key(nex_db::DeviceInfo::created_at);
@@ -132,7 +132,9 @@ impl NexAuth {
                 self.revoker.account_sockets(user.0);
             }
         }
-        auth.bind_device(account, &key).map(Some).map_err(nex)
+        auth.bind_device(account, &key)
+            .map(|id| Some((id, true)))
+            .map_err(nex)
     }
 
     /// A challenge for the device the session `token` is bound to, in hex:
@@ -193,6 +195,8 @@ impl NexAuth {
                 // before it would lose its open forms.
                 let renewed = if super::lasting_id(&s).is_some() {
                     let new = auth.rotate(token).map_err(nex)?;
+                    self.owners.forget(super::session_id(token));
+                    self.owners.put(super::session_id(new.as_str()), user);
                     if let nex_db::Validation::Valid(n) =
                         auth.validate(new.as_str()).map_err(nex)?
                     {
@@ -220,10 +224,40 @@ impl NexAuth {
                     return Ok(Proof::Holds);
                 }
                 let _ = auth.revoke(token).map_err(nex)?;
-                Ok(Proof::Ended)
+                Ok(Proof::Ended {
+                    user: self.owners.forget(super::session_id(token)),
+                })
             }
             _ => Ok(Proof::NoSession),
         }
+    }
+}
+
+/// Whose bound sessions are open, by their token's digest.
+#[derive(Debug, Default)]
+pub struct Owners(std::sync::Mutex<std::collections::HashMap<wasp_core::SessionId, UserId>>);
+
+/// Bound sessions whose owner is kept at once; past it the map starts over
+/// (a failed proof then names no account).
+const OWNERS: usize = 100_000;
+
+impl Owners {
+    pub(super) fn put(&self, token: wasp_core::SessionId, user: UserId) {
+        let mut map = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= OWNERS {
+            map.clear();
+        }
+        map.insert(token, user);
+    }
+
+    pub(super) fn forget(&self, token: wasp_core::SessionId) -> Option<UserId> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&token)
     }
 }
 
@@ -246,7 +280,10 @@ pub enum Proof {
     /// changed.
     Holds,
     /// It failed with no proof holding: the session is ended.
-    Ended,
+    Ended {
+        /// Whose it was, when this process saw it opened or proved.
+        user: Option<UserId>,
+    },
     /// The token names no live session.
     NoSession,
 }

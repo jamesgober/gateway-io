@@ -989,6 +989,7 @@ pub fn build(
         pages: pages.clone(),
         keys: keys.cookies,
         attempts: Arc::new(Attempts::default()),
+        failures: Arc::default(),
         hashing: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         boot,
         show: Arc::new(sign_in_form),
@@ -1022,6 +1023,21 @@ pub fn build(
             let clear = a
                 .sign_out(&token)
                 .map_err(|_| web_net::Error::unavailable("auth.unavailable"))?;
+            if let wasp_core::Subject::User(user) = cx.identity().identity.subject() {
+                let who = a
+                    .identifier_of(user)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| format!("{:032x}", user.0));
+                crate::events::audit_from(
+                    a.realm(),
+                    &who,
+                    "signed_out",
+                    &who,
+                    "",
+                    cx.request().client().addr(),
+                );
+            }
             cx.set_header("set-cookie", clear);
             cx.set_header(
                 "set-cookie",

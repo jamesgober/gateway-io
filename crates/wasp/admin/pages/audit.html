@@ -11,12 +11,12 @@
 </select></label> <button type="submit">Show</button>
 </form>
 <table class="entries">
-<thead><tr><th>When</th><th>By</th><th>Action</th><th>Account</th><th>Detail</th></tr></thead>
+<thead><tr><th>When</th><th>By</th><th>Action</th><th>Account</th><th>Detail</th><th>From</th></tr></thead>
 <tbody>
 {%- for l in page.security.audit %}
-<tr><td>{{ l.when }}</td><td>{{ l.by }}</td><td>{{ l.action }}</td><td>{{ l.account }}</td><td>{{ l.detail }}</td></tr>
+<tr><td>{{ l.when }}</td><td>{{ l.by }}</td><td>{{ l.action }}</td><td>{{ l.account }}</td><td>{{ l.detail }}</td><td>{{ l.from }}</td></tr>
 {%- else %}
-<tr><td colspan="5">Nothing{% if page.security.audit_user or page.security.audit_action %} that matches{% endif %}{% if page.security.audit_older %} here{% endif %}.</td></tr>
+<tr><td colspan="6">Nothing{% if page.security.audit_user or page.security.audit_action %} that matches{% endif %}{% if page.security.audit_older %} here{% endif %}.</td></tr>
 {%- endfor %}
 </tbody>
 </table>

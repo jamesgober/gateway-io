@@ -1108,6 +1108,11 @@ pub struct NexAuth {
     revoker: gateway_io::Revoker,
     /// The realm's profile fields (`[account]`, or a host profile's own).
     profile: Arc<crate::profile::ProfileFields>,
+    /// Whose bound sessions are open, by token, for the audit line of a
+    /// failed proof (nex-db doesn't say whose a token is before it is
+    /// proved).
+    #[cfg(feature = "devices")]
+    owners: Arc<devices::Owners>,
 }
 
 /// What a session's last recheck read (its account's permissions and
@@ -1189,6 +1194,8 @@ impl NexAuth {
             directory: Arc::from(DIRECTORY),
             revoker: gateway_io::Revoker::new(),
             profile: Arc::default(),
+            #[cfg(feature = "devices")]
+            owners: Arc::default(),
         }
     }
 
@@ -1621,6 +1628,10 @@ impl NexAuth {
         let _ = device;
         let auth = self.auth()?;
         let token = issue_retrying(|| auth.issue_session(account, spec))?;
+        #[cfg(feature = "devices")]
+        if device.is_some() {
+            self.owners.put(session_id(token.as_str()), user);
+        }
         if let Validation::Valid(s) = auth.validate(token.as_str()).map_err(nex)? {
             self.record_session(user, s.id(), identity_id(&s, token.as_str()), from)?;
         }
