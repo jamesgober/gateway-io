@@ -231,6 +231,209 @@ fn sign_in_as(addr: SocketAddr, email: &str) -> String {
     done.cookie("__Host-nex").expect("session")
 }
 
+/// A request the device script sends: its header, and a form body when it
+/// posts.
+#[cfg(feature = "devices")]
+fn from_script(addr: SocketAddr, target: &str, session: &str, body: Option<&str>) -> Got {
+    let head = "Host: localhost\r\nX-Wasp-Device: 1\r\nConnection: close\r\n";
+    match body {
+        None => send(
+            addr,
+            &format!("GET {target} HTTP/1.1\r\n{head}Cookie: {session}\r\n\r\n"),
+        ),
+        Some(b) => send(
+            addr,
+            &format!(
+                "POST {target} HTTP/1.1\r\n{head}Cookie: {session}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{b}",
+                b.len()
+            ),
+        ),
+    }
+}
+
+#[cfg(feature = "devices")]
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(feature = "devices")]
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// What the device script does for a bound session: fetch a challenge, sign
+/// it with `key`, send the proof. The proof's status.
+#[cfg(feature = "devices")]
+fn prove(
+    addr: SocketAddr,
+    session: &str,
+    key: Option<&crypt_io::sign::EcdsaP256SigningKey>,
+) -> u16 {
+    let challenge = from_script(addr, "/_device/challenge", session, None);
+    assert_eq!(challenge.status, 200, "{challenge:?}");
+    let signature = key.map_or_else(String::new, |k| {
+        hex(&k.sign_sha256_fixed(&unhex(challenge.body.trim())))
+    });
+    let body = format!("challenge={}&signature={signature}", challenge.body.trim());
+    from_script(addr, "/_device/prove", session, Some(&body)).status
+}
+
+#[cfg(feature = "devices")]
+#[test]
+fn a_session_bound_to_the_browser_holds_only_while_the_browser_proves_its_key() {
+    let data = temp_dir("devices");
+    let conf = config(&data.0);
+    let key = crypt_io::sign::EcdsaP256SigningKey::from_bytes(&[5; 32]).expect("key");
+    let offer = format!("__Host-nexdevice={}", hex(&key.public_key_sec1()));
+
+    // Before the database is ready for devices, pages load no script and a
+    // key sent with a sign-in binds nothing.
+    {
+        let (door, addr) = open(&conf);
+        let (pre, csrf) = form(addr);
+        let page = get(addr, "/sign-in", &[&pre]);
+        assert!(!page.body.contains("_device.js"), "{}", page.body);
+        let done = post(
+            addr,
+            "/sign-in",
+            &[&pre, &offer],
+            "same-origin",
+            &sign_in_body(EMAIL, PASSWORD, &csrf),
+        );
+        assert_eq!(done.status, 303, "{done:?}");
+        assert!(
+            done.cookie("__Host-nexbound")
+                .is_none_or(|c| c == "__Host-nexbound="),
+            "{done:?}"
+        );
+        let session = done.cookie("__Host-nex").expect("session");
+        assert_eq!(get(addr, "/account", &[&session]).status, 200);
+        assert_eq!(get(addr, "/_device.js", &[]).status, 404);
+        let _ = door.close(Duration::from_secs(2));
+    }
+    wasp::ready_devices(&conf, &data.0, false).expect("made ready");
+
+    let (door, addr) = open(&conf);
+    let (pre, csrf) = form(addr);
+    let page = get(addr, "/sign-in", &[&pre]);
+    assert!(
+        page.body
+            .contains("<script src=\"/_device.js\" defer></script></head>"),
+        "{}",
+        page.body
+    );
+    let script = get(addr, "/_device.js", &[]);
+    assert_eq!(script.status, 200);
+    assert!(script.body.contains("extractable") || script.body.contains("generateKey"));
+
+    // A sign-in that sends the browser's key is bound to it, and goes
+    // through /_device so the browser proves it before the first page.
+    let done = post(
+        addr,
+        "/sign-in",
+        &[&pre, &offer],
+        "same-origin",
+        &sign_in_body(EMAIL, PASSWORD, &csrf),
+    );
+    assert_eq!(done.status, 303, "{done:?}");
+    assert!(
+        done.field("location")
+            .is_some_and(|l| l.contains("/_device?next=")),
+        "{done:?}"
+    );
+    let session = done.cookie("__Host-nex").expect("session");
+    let bound = done.cookie("__Host-nexbound").expect("bound");
+    let id = bound.trim_start_matches("__Host-nexbound=").to_owned();
+    assert_eq!(id.len(), 32, "{bound}");
+    assert_eq!(
+        done.cookie("__Host-nexprove").as_deref(),
+        Some("__Host-nexprove=0")
+    );
+    let check = get(addr, done.field("location").expect("location"), &[&session]);
+    assert_eq!(check.status, 200, "{check:?}");
+    assert!(check.body.contains("wasp-device-next"), "{}", check.body);
+
+    // Not proved yet: a guest for now, told to prove, the cookie kept.
+    let before = get(addr, "/account", &[&session]);
+    assert_eq!(before.status, 303, "{before:?}");
+    assert_eq!(
+        before.cookie("__Host-nexprove").as_deref(),
+        Some("__Host-nexprove=1")
+    );
+    assert!(before.cookie("__Host-nex").is_none(), "{before:?}");
+
+    // Only the script asks for a challenge.
+    assert_eq!(get(addr, "/_device/challenge", &[&session]).status, 400);
+    assert_eq!(prove(addr, &session, Some(&key)), 204);
+    assert_eq!(get(addr, "/account", &[&session]).status, 200);
+
+    // A proof that fails while another holds (a second tab's old
+    // challenge) changes nothing.
+    let wrong = crypt_io::sign::EcdsaP256SigningKey::from_bytes(&[6; 32]).expect("key");
+    assert_eq!(prove(addr, &session, Some(&wrong)), 204);
+    assert_eq!(get(addr, "/account", &[&session]).status, 200);
+
+    // Signing in again from this browser keeps its device.
+    let (pre, csrf) = form(addr);
+    let again = format!("{offer}.{id}");
+    let done = post(
+        addr,
+        "/sign-in",
+        &[&pre, &again],
+        "same-origin",
+        &sign_in_body(EMAIL, PASSWORD, &csrf),
+    );
+    assert_eq!(
+        done.cookie("__Host-nexbound"),
+        Some(bound.clone()),
+        "{done:?}"
+    );
+    let second = done.cookie("__Host-nex").expect("session");
+
+    // A copy of that session cookie on a client without the key can't
+    // prove it: the session ends, and the cookie is refused after.
+    let stolen = prove(addr, &second, None);
+    assert_eq!(stolen, 403);
+    let after = get(addr, "/account", &[&second]);
+    assert_eq!(after.status, 303, "{after:?}");
+    assert_eq!(
+        after.cookie("__Host-nex").as_deref(),
+        Some("__Host-nex="),
+        "{after:?}"
+    );
+    // The first session, proved, is untouched.
+    assert_eq!(get(addr, "/account", &[&session]).status, 200);
+
+    // A browser that sends no key (no WebCrypto) signs in unbound, as
+    // before: straight on, its own session good at once.
+    let (pre, csrf) = form(addr);
+    let done = post(
+        addr,
+        "/sign-in",
+        &[&pre],
+        "same-origin",
+        &sign_in_body(EMAIL, PASSWORD, &csrf),
+    );
+    assert_eq!(done.status, 303, "{done:?}");
+    assert!(
+        !done
+            .field("location")
+            .unwrap_or_default()
+            .contains("/_device"),
+        "{done:?}"
+    );
+    assert_eq!(
+        done.cookie("__Host-nexbound").as_deref(),
+        Some("__Host-nexbound=")
+    );
+    let plain = done.cookie("__Host-nex").expect("session");
+    assert_eq!(get(addr, "/account", &[&plain]).status, 200);
+    let _ = door.close(Duration::from_secs(2));
+}
+
 #[test]
 fn sign_in_account_and_sign_out_through_nex_db() {
     let data = temp_dir("flow");
@@ -1541,5 +1744,27 @@ fn a_picture_added_in_the_editor_shows_in_the_post_and_is_served_by_its_hash() {
     let r = slowed.expect("the budget runs out");
     assert!(r.field("retry-after").is_some(), "{r:?}");
     assert!(r.body.contains("Too many pictures at once"), "{}", r.body);
+    let _ = door.close(Duration::from_secs(2));
+}
+
+/// A site with devices on, left running for a browser to try by hand:
+/// `WASP_TRY_SECS=900 cargo test --features devices --test nex_site
+/// a_site_to_try_devices_in_a_browser -- --ignored --nocapture`.
+#[cfg(feature = "devices")]
+#[test]
+#[ignore = "by hand, in a browser"]
+fn a_site_to_try_devices_in_a_browser() {
+    let data = temp_dir("try-devices");
+    let conf = config(&data.0);
+    let (door, _) = open(&conf);
+    let _ = door.close(Duration::from_secs(2));
+    wasp::ready_devices(&conf, &data.0, false).expect("made ready");
+    let (door, addr) = open(&conf);
+    println!("TRY http://localhost:{}/sign-in", addr.port());
+    let secs = std::env::var("WASP_TRY_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(600);
+    std::thread::sleep(Duration::from_secs(secs));
     let _ = door.close(Duration::from_secs(2));
 }

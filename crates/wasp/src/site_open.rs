@@ -146,9 +146,9 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         {
             let _ = s.auth.sign_out(&old);
         }
-        s.finish(cx, user, false)?;
+        let device = s.finish(cx, user, false)?;
         crate::events::audit(&realm, &from, "admin_opened", &s.who(user));
-        cx.redirect(303, "/admin")
+        crate::site_device::go_on(cx, &device, "/admin")
     })
     .public()
     .csrf_exempt("the one-time token from the hosting panel is the credential")

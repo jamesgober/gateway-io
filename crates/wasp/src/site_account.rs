@@ -695,17 +695,36 @@ impl Accounts {
             .unwrap_or_else(|| format!("{:032x}", user.0))
     }
 
-    /// The end of a sign-in: the session, the half-done sign-in and the
-    /// pre-session cookies cleared, the device remembered when asked, then
-    /// `next`.
+    /// The end of a sign-in: the session (bound to this browser's key when
+    /// devices are on here and it sent one), the half-done sign-in and the
+    /// pre-session cookies cleared, the device remembered when asked. What
+    /// the session is bound to, for [`crate::site_device::go_on`].
     pub(crate) fn finish(
         &self,
         cx: &mut NexCx<'_>,
         user: UserId,
         remember: bool,
-    ) -> Result<(), web_net::Error> {
-        let set = self.auth.open_session(user, &from(cx)).map_err(store)?;
+    ) -> Result<crate::nex::BoundTo, web_net::Error> {
+        let (device, unbound) = crate::site_device::sign_in_device(&self.auth, cx, user);
+        if unbound {
+            let who = self.who(user);
+            crate::events::audit_with(
+                self.auth.realm(),
+                &who,
+                "device_unbound",
+                &who,
+                "signed in without a device key from this browser",
+            );
+        }
+        let set = self
+            .auth
+            .open_session_on(user, &from(cx), device)
+            .map_err(store)?;
         cx.set_header("set-cookie", set);
+        let rules = self.auth.rules(user).map_err(store)?;
+        for c in crate::site_device::cookies_for(&device, rules.absolute.as_secs()) {
+            cx.set_header("set-cookie", c);
+        }
         cx.set_header("set-cookie", clear(PRE_COOKIE));
         cx.set_header("set-cookie", clear(STEP_COOKIE));
         if remember {
@@ -717,7 +736,7 @@ impl Accounts {
                 cx.set_header("set-cookie", c);
             }
         }
-        Ok(())
+        Ok(device)
     }
 
     /// `path`, keeping this request's `next`.
@@ -775,8 +794,8 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
             .map_err(store)?
         {
             PasswordStep::Done(user) => {
-                s.finish(cx, user, false)?;
-                cx.redirect(303, &next)
+                let device = s.finish(cx, user, false)?;
+                crate::site_device::go_on(cx, &device, &next)
             }
             PasswordStep::Code(user) => {
                 let rules = s.auth.rules(user).map_err(store)?;
@@ -784,8 +803,8 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
                     && who == user
                     && s.auth.remembered(user, at, &rules).map_err(store)?
                 {
-                    s.finish(cx, user, false)?;
-                    return cx.redirect(303, &next);
+                    let device = s.finish(cx, user, false)?;
+                    return crate::site_device::go_on(cx, &device, &next);
                 }
                 let set = step_cookie(&s.keys, Step::Code, user, &binding)
                     .ok_or_else(|| web_net::Error::internal("sign_in.seal"))?;
@@ -872,15 +891,15 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
         }
         match check {
             CodeCheck::Code => {
-                s.finish(cx, user, form.remember)?;
+                let device = s.finish(cx, user, form.remember)?;
                 let next = cx.next_path()?.unwrap_or_else(|| "/account".to_owned());
-                cx.redirect(303, &next)
+                crate::site_device::go_on(cx, &device, &next)
             }
             CodeCheck::Recovery => {
-                s.finish(cx, user, form.remember)?;
+                let device = s.finish(cx, user, form.remember)?;
                 let who = s.who(user);
                 crate::events::audit(s.auth.realm(), &who, "recovery_code_used", &who);
-                cx.redirect(303, "/account/security?used=recovery")
+                crate::site_device::go_on(cx, &device, "/account/security?used=recovery")
             }
             CodeCheck::Wrong => {
                 cx.status(401);
@@ -1049,13 +1068,24 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
             cx.set_header("retry-after", "2");
             return Err(web_net::Error::unavailable("auth.busy"));
         };
+        let (device, _) = crate::site_device::sign_in_device(&s.auth, cx, user);
         match s
             .auth
-            .change_password(user, form.current.expose(), form.new.expose(), &from(cx))
+            .change_password(
+                user,
+                form.current.expose(),
+                form.new.expose(),
+                &from(cx),
+                device,
+            )
             .map_err(store)?
         {
             Ok(set) => {
                 cx.set_header("set-cookie", set);
+                let rules = s.auth.rules(user).map_err(store)?;
+                for c in crate::site_device::cookies_for(&device, rules.absolute.as_secs()) {
+                    cx.set_header("set-cookie", c);
+                }
                 let who = s.who(user);
                 crate::events::audit(s.auth.realm(), &who, "password_changed", &who);
                 s.security_page(
