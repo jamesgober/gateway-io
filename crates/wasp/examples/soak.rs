@@ -23,6 +23,16 @@
 //! cargo run --release -p wasp --features store-nex --example soak -- seed data/nex members.txt
 //! ```
 //!
+//! Sessions bound to a device, for a site made ready with `wasp db devices`
+//! and a driver built with `--features devices`: with `SOAK_BOUND` naming
+//! another file of accounts, made the same way, each signs in offering a
+//! P-256 key of its own, as the device script does, and proves it at once.
+//! From then on it opens the account page every 30 seconds and proves again
+//! every four minutes. Each proof replaces the session's token, and the old
+//! one is tried right after and must be refused. Every `SOAK_BOUND_RENEW`
+//! seconds (1800) it signs out and in again, keeping its device. The first
+//! sign-ins spread over five minutes.
+//!
 //! Behind a front end: `SOAK_HOST` is the Host every request names
 //! (`localhost`), and `SOAK_FORWARDED=1` adds `X-Forwarded-For` (64 visitors
 //! a connection, each with its own address) and `X-Forwarded-Proto: https`,
@@ -69,6 +79,7 @@ struct Window {
     unexpected: u64,
     failed: u64,
     members: Members,
+    bound: BoundStats,
     /// Large replies read slowly to the end, and those cut short.
     slow_read: u64,
     slow_failed: u64,
@@ -88,6 +99,24 @@ struct Members {
     pushed: u64,
     /// Anything that went wrong: a refused sign-in, a socket that would not
     /// open or closed early, an error frame, a message never answered.
+    errors: u64,
+    last_error: Option<String>,
+}
+
+/// What the sessions bound to a device did in a window.
+#[derive(Default)]
+struct BoundStats {
+    sign_ins: u64,
+    sign_outs: u64,
+    /// Proofs that held, and of those the ones that replaced the token.
+    proofs: u64,
+    renewed: u64,
+    /// Account pages opened with the current token.
+    pages: u64,
+    /// Old tokens tried right after a proof replaced them, and refused.
+    copies_refused: u64,
+    /// A challenge and its proof, end to end.
+    proof_latencies: Vec<Duration>,
     errors: u64,
     last_error: Option<String>,
 }
@@ -349,13 +378,86 @@ mod members {
     use ws_net::{CloseCode, Connection, Event};
 
     /// One answer to a request on its own connection.
-    struct Answer {
-        status: u16,
-        cookies: HashMap<String, String>,
-        body: String,
+    pub(super) struct Answer {
+        pub(super) status: u16,
+        pub(super) cookies: HashMap<String, String>,
+        /// Every header field, the name in lower case (read by the bound
+        /// sessions).
+        #[cfg_attr(not(feature = "devices"), allow(dead_code))]
+        pub(super) headers: Vec<(String, String)>,
+        pub(super) body: String,
     }
 
-    fn encode(s: &str) -> String {
+    impl Answer {
+        /// The first header field `name` (lower case).
+        #[cfg_attr(not(feature = "devices"), allow(dead_code))]
+        pub(super) fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    /// `method path` on a connection of its own, with the fields `fields`
+    /// (the host's and a proxy's), the cookies, any `extra` fields (each
+    /// ending in CRLF), and a form body for a POST.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send(
+        addr: &str,
+        fields: &str,
+        host: &str,
+        method: &str,
+        path: &str,
+        cookies: &str,
+        extra: &str,
+        body: &str,
+    ) -> Option<Answer> {
+        let mut s = TcpStream::connect(addr).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(15))).ok()?;
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\n{fields}User-Agent: soak-member\r\nAccept: text/html\r\nConnection: close\r\n{extra}"
+        );
+        if !cookies.is_empty() {
+            req.push_str(&format!("Cookie: {cookies}\r\n"));
+        }
+        if method == "POST" {
+            req.push_str(&format!(
+                "Origin: https://{host}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
+                body.len()
+            ));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        s.write_all(req.as_bytes()).ok()?;
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw);
+        let (head, body) = text.split_once("\r\n\r\n")?;
+        let status = head.get(9..12)?.parse().ok()?;
+        let mut cookies = HashMap::new();
+        let mut headers = Vec::new();
+        for l in head.lines().skip(1) {
+            let Some((n, v)) = l.split_once(':') else {
+                continue;
+            };
+            let (n, v) = (n.trim().to_ascii_lowercase(), v.trim());
+            if n == "set-cookie"
+                && let Some((name, value)) = v.split(';').next().and_then(|c| c.split_once('='))
+            {
+                cookies.insert(name.to_owned(), value.to_owned());
+            }
+            headers.push((n, v.to_owned()));
+        }
+        Some(Answer {
+            status,
+            cookies,
+            headers,
+            body: body.to_owned(),
+        })
+    }
+
+    pub(super) fn encode(s: &str) -> String {
         s.bytes()
             .map(|b| {
                 if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
@@ -368,7 +470,7 @@ mod members {
     }
 
     /// The value of `name="csrf_token" value="..."` in a page.
-    fn csrf(body: &str) -> Option<String> {
+    pub(super) fn csrf(body: &str) -> Option<String> {
         let at = body.find("name=\"csrf_token\" value=\"")? + 25;
         let rest = &body[at..];
         Some(rest[..rest.find('"')?].to_owned())
@@ -403,44 +505,16 @@ mod members {
 
     impl Member {
         fn request(&self, method: &str, path: &str, cookies: &str, body: &str) -> Option<Answer> {
-            let mut s = TcpStream::connect(&self.addr).ok()?;
-            s.set_read_timeout(Some(Duration::from_secs(15))).ok()?;
-            let mut req = format!(
-                "{method} {path} HTTP/1.1\r\n{}User-Agent: soak-member\r\nAccept: text/html\r\nConnection: close\r\n",
-                self.front.fields(0xf000 + self.number)
-            );
-            if !cookies.is_empty() {
-                req.push_str(&format!("Cookie: {cookies}\r\n"));
-            }
-            if method == "POST" {
-                req.push_str(&format!(
-                    "Origin: https://{}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
-                    self.front.host,
-                    body.len()
-                ));
-            }
-            req.push_str("\r\n");
-            req.push_str(body);
-            s.write_all(req.as_bytes()).ok()?;
-            let mut raw = Vec::new();
-            let _ = s.read_to_end(&mut raw);
-            let text = String::from_utf8_lossy(&raw);
-            let (head, body) = text.split_once("\r\n\r\n")?;
-            let status = head.get(9..12)?.parse().ok()?;
-            let mut cookies = HashMap::new();
-            for l in head.lines().skip(1) {
-                if let Some((n, v)) = l.split_once(':')
-                    && n.eq_ignore_ascii_case("set-cookie")
-                    && let Some((name, value)) = v.trim().split(';').next()?.split_once('=')
-                {
-                    cookies.insert(name.to_owned(), value.to_owned());
-                }
-            }
-            Some(Answer {
-                status,
+            send(
+                &self.addr,
+                &self.front.fields(0xf000 + self.number),
+                &self.front.host,
+                method,
+                path,
                 cookies,
-                body: body.to_owned(),
-            })
+                "",
+                body,
+            )
         }
 
         fn error(&self, what: String) {
@@ -710,6 +784,314 @@ mod members {
     }
 }
 
+/// Sessions bound to a device: what the device script does in a browser.
+#[cfg(feature = "devices")]
+mod bound {
+    use super::members::{Answer, csrf, encode, send};
+    use super::{Front, Window, lock};
+    use crypt_io::sign::EcdsaP256SigningKey;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const SESSION: &str = "__Host-nex";
+    const BOUND: &str = "__Host-nexbound";
+    const PROVE: &str = "__Host-nexprove";
+    /// The script's own header: the device routes refuse a request without it.
+    const FROM_SCRIPT: &str = "X-Wasp-Device: 1\r\n";
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn unhex(t: &str) -> Option<Vec<u8>> {
+        if !t.len().is_multiple_of(2) {
+            return None;
+        }
+        (0..t.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(t.get(i..i + 2)?, 16).ok())
+            .collect()
+    }
+
+    pub(super) struct Bound {
+        pub(super) addr: String,
+        pub(super) front: Front,
+        pub(super) number: usize,
+        pub(super) email: String,
+        pub(super) password: String,
+        /// How long after the start this one signs in first, so the sign-ins
+        /// spread out.
+        pub(super) first_after: Duration,
+        /// How long a session lasts before it signs out and in again.
+        pub(super) renew: Duration,
+        /// How often it proves (the script's four minutes).
+        pub(super) prove_every: Duration,
+        /// How often it opens the account page.
+        pub(super) page_every: Duration,
+        pub(super) stop: Arc<AtomicBool>,
+        pub(super) window: Arc<Mutex<Window>>,
+    }
+
+    /// The browser: its key, and the device id the server gave it.
+    struct Device {
+        key: EcdsaP256SigningKey,
+        id: Option<String>,
+    }
+
+    impl Bound {
+        fn request(
+            &self,
+            method: &str,
+            path: &str,
+            cookies: &str,
+            extra: &str,
+            body: &str,
+        ) -> Option<Answer> {
+            send(
+                &self.addr,
+                &self.front.fields(0xc000 + self.number),
+                &self.front.host,
+                method,
+                path,
+                cookies,
+                extra,
+                body,
+            )
+        }
+
+        fn error(&self, what: String) {
+            let mut w = lock(&self.window);
+            w.bound.errors += 1;
+            w.bound.last_error = Some(format!("{}: {what}", self.email));
+        }
+
+        /// Sleeps `d`, a second at a time; false once the run is stopping.
+        fn wait(&self, d: Duration) -> bool {
+            let until = Instant::now() + d;
+            while Instant::now() < until {
+                if self.stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                std::thread::sleep(
+                    until
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(1)),
+                );
+            }
+            !self.stop.load(Ordering::Relaxed)
+        }
+
+        /// Signs in offering the device's key: the session cookie, bound.
+        fn sign_in(&self, device: &mut Device) -> Result<String, String> {
+            let first = self
+                .request("GET", "/sign-in", "", "", "")
+                .ok_or("no answer to GET /sign-in")?;
+            let pre = first
+                .cookies
+                .get("__Host-nexpre")
+                .ok_or(format!("no pre-session cookie ({})", first.status))?;
+            let pre = format!("__Host-nexpre={pre}");
+            let page = self
+                .request("GET", "/sign-in", &pre, "", "")
+                .ok_or("no answer to the sign-in form")?;
+            if !page.body.contains("_device.js") {
+                return Err("the sign-in page loads no device script".into());
+            }
+            let token = csrf(&page.body).ok_or(format!("no form token ({})", page.status))?;
+            let offer = format!(
+                "__Host-nexdevice={}{}",
+                hex(&device.key.public_key_sec1()),
+                device
+                    .id
+                    .as_deref()
+                    .map(|i| format!(".{i}"))
+                    .unwrap_or_default()
+            );
+            let done = self
+                .request(
+                    "POST",
+                    "/sign-in",
+                    &format!("{pre}; {offer}"),
+                    "",
+                    &format!(
+                        "email={}&password={}&csrf_token={}",
+                        encode(&self.email),
+                        encode(&self.password),
+                        encode(&token)
+                    ),
+                )
+                .ok_or("no answer to the sign-in")?;
+            let session = match done.cookies.get(SESSION) {
+                Some(s) if done.status == 303 => format!("{SESSION}={s}"),
+                _ => return Err(format!("sign-in answered {}", done.status)),
+            };
+            if !done
+                .header("location")
+                .is_some_and(|l| l.contains("/_device"))
+            {
+                return Err(format!(
+                    "a bound sign-in went to {:?}",
+                    done.header("location")
+                ));
+            }
+            let id = done
+                .cookies
+                .get(BOUND)
+                .filter(|v| !v.is_empty())
+                .ok_or("the sign-in bound nothing")?;
+            if device.id.as_deref().is_some_and(|known| known != id) {
+                return Err("signing in again from the same browser made a new device".into());
+            }
+            device.id = Some(id.clone());
+            Ok(session)
+        }
+
+        /// The script's proof: a challenge, signed. The session's cookie
+        /// after it, a new one when the proof replaced the token.
+        fn prove(&self, device: &Device, session: &str) -> Result<String, String> {
+            let t = Instant::now();
+            let challenge = self
+                .request("GET", "/_device/challenge", session, FROM_SCRIPT, "")
+                .ok_or("no answer to the challenge")?;
+            if challenge.status != 200 {
+                return Err(format!("the challenge answered {}", challenge.status));
+            }
+            let text = challenge.body.trim();
+            let bytes = unhex(text).ok_or("the challenge is not hex")?;
+            let signature = hex(&device.key.sign_sha256_fixed(&bytes));
+            let proof = self
+                .request(
+                    "POST",
+                    "/_device/prove",
+                    session,
+                    FROM_SCRIPT,
+                    &format!("challenge={text}&signature={signature}"),
+                )
+                .ok_or("no answer to the proof")?;
+            if proof.status != 204 {
+                return Err(format!("the proof answered {}", proof.status));
+            }
+            let took = t.elapsed();
+            let renewed = proof.header("x-wasp-session") == Some("renewed");
+            let next = match proof.cookies.get(SESSION) {
+                Some(new) if renewed => format!("{SESSION}={new}"),
+                None if !renewed => session.to_owned(),
+                _ => {
+                    return Err(
+                        "a renewed proof without a new session cookie, or the other way round"
+                            .into(),
+                    );
+                }
+            };
+            let mut w = lock(&self.window);
+            w.bound.proofs += 1;
+            w.bound.proof_latencies.push(took);
+            if renewed {
+                w.bound.renewed += 1;
+            }
+            Ok(next)
+        }
+
+        /// The account page with `session`: its status, and whether it
+        /// asked for a proof.
+        fn account(&self, session: &str) -> Result<(u16, bool), String> {
+            let a = self
+                .request("GET", "/account", session, "", "")
+                .ok_or("no answer to GET /account")?;
+            Ok((a.status, a.cookies.get(PROVE).is_some_and(|v| v == "1")))
+        }
+
+        fn sign_out(&self, session: &str) -> Result<(), String> {
+            let page = self
+                .request("GET", "/account", session, "", "")
+                .ok_or("no answer to GET /account")?;
+            let token = csrf(&page.body).ok_or(format!("no account form ({})", page.status))?;
+            let done = self
+                .request(
+                    "POST",
+                    "/sign-out",
+                    session,
+                    "",
+                    &format!("csrf_token={}", encode(&token)),
+                )
+                .ok_or("no answer to the sign-out")?;
+            if done.status == 303 {
+                Ok(())
+            } else {
+                Err(format!("sign-out answered {}", done.status))
+            }
+        }
+
+        /// One session: a bound sign-in and its first proof, the account
+        /// page now and then, a proof every few minutes (each one replacing
+        /// the token, the old one refused at once), then a sign-out.
+        fn session(&self, device: &mut Device) -> Result<(), String> {
+            let mut session = self.sign_in(device)?;
+            lock(&self.window).bound.sign_ins += 1;
+            // Before the proof the session is a guest's, told to prove.
+            let (status, asked) = self.account(&session)?;
+            if status == 200 || !asked {
+                return Err(format!(
+                    "before its first proof a bound session got {status}, asked to prove: {asked}"
+                ));
+            }
+            session = self.prove(device, &session)?;
+            let started = Instant::now();
+            let mut proved = Instant::now();
+            while started.elapsed() < self.renew {
+                if !self.wait(self.page_every) {
+                    break;
+                }
+                if proved.elapsed() >= self.prove_every {
+                    let old = session.clone();
+                    session = self.prove(device, &session)?;
+                    proved = Instant::now();
+                    if session != old {
+                        // A copy of the old cookie is refused from now on.
+                        let (status, asked) = self.account(&old)?;
+                        if status == 200 || !asked {
+                            return Err(format!(
+                                "the replaced token still got {status}, asked to prove: {asked}"
+                            ));
+                        }
+                        lock(&self.window).bound.copies_refused += 1;
+                    }
+                }
+                match self.account(&session)? {
+                    (200, _) => lock(&self.window).bound.pages += 1,
+                    // After a restart a proof is due again: as the script does.
+                    (_, true) => {
+                        session = self.prove(device, &session)?;
+                        proved = Instant::now();
+                    }
+                    (status, false) => return Err(format!("the account page answered {status}")),
+                }
+            }
+            self.sign_out(&session)?;
+            lock(&self.window).bound.sign_outs += 1;
+            Ok(())
+        }
+
+        pub(super) fn run(self) {
+            if !self.wait(self.first_after) {
+                return;
+            }
+            let mut device = match EcdsaP256SigningKey::generate() {
+                Ok(key) => Device { key, id: None },
+                Err(e) => return self.error(format!("no key: {e}")),
+            };
+            while !self.stop.load(Ordering::Relaxed) {
+                if let Err(e) = self.session(&mut device) {
+                    self.error(e);
+                    // A refusal is not retried at once.
+                    let _ = self.wait(Duration::from_secs(5));
+                }
+            }
+        }
+    }
+}
+
 /// `seed <nex folder> <members file>`: the members' accounts, made in the
 /// database while the site is stopped.
 #[cfg(feature = "store-nex")]
@@ -788,6 +1170,26 @@ fn report(label: &str, w: &mut Window) {
                 .unwrap_or_default()
         );
     }
+    let b = &mut w.bound;
+    if b.sign_ins > 0 || b.proofs > 0 || b.errors > 0 {
+        b.proof_latencies.sort();
+        println!(
+            "{label}: bound: sign-ins {} sign-outs {}, proofs {} renewed {}, old tokens refused {}, pages {}, proof p50 {:.0} us p99 {:.0} us, errors {}{}",
+            b.sign_ins,
+            b.sign_outs,
+            b.proofs,
+            b.renewed,
+            b.copies_refused,
+            b.pages,
+            q(&b.proof_latencies, 0.50),
+            q(&b.proof_latencies, 0.99),
+            b.errors,
+            b.last_error
+                .as_deref()
+                .map(|e| format!(" (last: {e})"))
+                .unwrap_or_default()
+        );
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -860,9 +1262,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             threads.push(std::thread::spawn(move || m.run()));
         }
     }
+    if let Ok(file) = std::env::var("SOAK_BOUND") {
+        #[cfg(not(feature = "devices"))]
+        return Err(format!("sessions bound to devices ({file}) need --features devices").into());
+        #[cfg(feature = "devices")]
+        {
+            let list = read_members(&file)?;
+            let renew = Duration::from_secs(
+                std::env::var("SOAK_BOUND_RENEW")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1800),
+            );
+            // The first sign-ins spread over five minutes.
+            let spread = Duration::from_secs(300) / u32::try_from(list.len().max(1))?;
+            for (number, (email, password)) in list.into_iter().enumerate() {
+                let b = bound::Bound {
+                    addr: addr.clone(),
+                    front: front.clone(),
+                    number,
+                    email,
+                    password,
+                    first_after: spread * u32::try_from(number)?,
+                    renew,
+                    prove_every: Duration::from_secs(240),
+                    page_every: Duration::from_secs(30),
+                    stop: stop.clone(),
+                    window: window.clone(),
+                };
+                threads.push(std::thread::spawn(move || b.run()));
+            }
+        }
+    }
     let started = Instant::now();
     let (mut answered, mut fivexx, mut unexpected, mut failed) = (0u64, 0u64, 0u64, 0u64);
     let (mut sent, mut acked, mut member_errors) = (0u64, 0u64, 0u64);
+    let (mut bound_proofs, mut bound_renewed, mut bound_refused, mut bound_errors) =
+        (0u64, 0u64, 0u64, 0u64);
     let (mut slow_read, mut slow_failed) = (0u64, 0u64);
     let total_p99 = AtomicU64::new(0);
     while started.elapsed() < Duration::from_secs(seconds) {
@@ -879,6 +1315,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sent += w.members.sent;
         acked += w.members.acked;
         member_errors += w.members.errors;
+        bound_proofs += w.bound.proofs;
+        bound_renewed += w.bound.renewed;
+        bound_refused += w.bound.copies_refused;
+        bound_errors += w.bound.errors;
         slow_read += w.slow_read;
         slow_failed += w.slow_failed;
         let p99 = w
@@ -892,13 +1332,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = t.join();
     }
     println!(
-        "total: {answered} answered in {} s, 5xx {fivexx}, unexpected {unexpected}, no answer {failed}, worst window p99 {} us, member messages {sent} sent {acked} answered, member errors {member_errors}, slow replies {slow_read} read {slow_failed} cut short",
+        "total: {answered} answered in {} s, 5xx {fivexx}, unexpected {unexpected}, no answer {failed}, worst window p99 {} us, member messages {sent} sent {acked} answered, member errors {member_errors}, slow replies {slow_read} read {slow_failed} cut short, bound proofs {bound_proofs} renewed {bound_renewed} old tokens refused {bound_refused} errors {bound_errors}",
         started.elapsed().as_secs(),
         total_p99.load(Ordering::Relaxed)
     );
-    if unexpected > 0 || failed > 0 || member_errors > 0 || slow_failed > 0 {
+    if unexpected > 0 || failed > 0 || member_errors > 0 || slow_failed > 0 || bound_errors > 0 {
         return Err(
-            "unexpected statuses, unanswered requests, member errors or slow replies cut short"
+            "unexpected statuses, unanswered requests, member or bound-session errors, or slow replies cut short"
                 .into(),
         );
     }

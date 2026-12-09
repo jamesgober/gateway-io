@@ -8,6 +8,11 @@ name: Soak
 # binary the bundle ships, or gnu (glibc), to tell the allocator's share of
 # any memory growth from the program's. A glibc run asks glibc for its own
 # account of wasp's heap (through gdb) and judges the bytes in use.
+#
+# The bundle is built with the features the release bundle has. `devices`
+# on makes the database ready for devices before the run and adds 300
+# sessions bound to a key, each proving every four minutes, every proof
+# replacing its token.
 on:
   workflow_dispatch:
     inputs:
@@ -19,6 +24,11 @@ on:
         type: choice
         options: [musl, gnu]
         default: musl
+      devices:
+        description: Sessions bound to devices (the database made ready for them first)
+        type: choice
+        options: ["off", "on"]
+        default: "off"
       malloc_arena_max:
         description: MALLOC_ARENA_MAX for a glibc build (empty for the start file's own, 2)
         default: ""
@@ -29,7 +39,7 @@ env:
 
 jobs:
   soak:
-    name: Soak (${{ inputs.seconds }} s, ${{ inputs.target }})
+    name: Soak (${{ inputs.seconds }} s, ${{ inputs.target }}${{ inputs.devices == 'on' && ', devices' || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 355
     env:
@@ -40,13 +50,19 @@ jobs:
         with:
           targets: ${{ env.TARGET }}
       - uses: Swatinem/rust-cache@v2
+      - name: musl's C compiler (ring, under the outbound HTTPS client)
+        if: inputs.target == 'musl'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q musl-tools
+          echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
       - name: Build the bundle (as CI does)
         run: |
-          GIT_COMMIT="$(git rev-parse --short=7 HEAD)" cargo build --release --locked --target "$TARGET" -p wasp --no-default-features --features store-nex,mfa
+          GIT_COMMIT="$(git rev-parse --short=7 HEAD)" cargo build --release --locked --target "$TARGET" -p wasp --no-default-features --features store-nex,mfa,apps,push,devices
           deploy/bundle.sh "target/$TARGET/release/wasp" "$(git rev-parse --short=7 HEAD)" dist
           file "target/$TARGET/release/wasp"
       - name: Build the soak driver
-        run: cargo build --release --locked -p wasp --no-default-features --features store-nex --example soak
+        run: cargo build --release --locked -p wasp --no-default-features --features store-nex,devices --example soak
       - name: Install gdb
         if: inputs.target == 'gnu'
         run: command -v gdb || { sudo apt-get update -qq && sudo apt-get install -y -qq gdb; }
@@ -54,14 +70,15 @@ jobs:
         env:
           SOAK_MALLOC_ARENA_MAX: ${{ inputs.malloc_arena_max }}
           SOAK_MALLOC_STATS: ${{ inputs.target == 'gnu' && '1' || '' }}
+          SOAK_DEVICES: ${{ inputs.devices == 'on' && '1' || '' }}
         run: bash dev/ci/soak-linux.sh dist target/release/examples/soak "${{ inputs.seconds }}" soak-out
       - name: Summary
         if: always()
         run: |
-          echo "Built for $TARGET${{ inputs.malloc_arena_max && format(', MALLOC_ARENA_MAX={0}', inputs.malloc_arena_max) || '' }}." >> "$GITHUB_STEP_SUMMARY"
+          echo "Built for $TARGET${{ inputs.malloc_arena_max && format(', MALLOC_ARENA_MAX={0}', inputs.malloc_arena_max) || '' }}${{ inputs.devices == 'on' && ', sessions bound to devices' || '' }}." >> "$GITHUB_STEP_SUMMARY"
           cat soak-out/summary.md >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: soak-results-${{ inputs.target }}
+          name: soak-results-${{ inputs.target }}${{ inputs.devices == 'on' && '-devices' || '' }}
           path: soak-out/
