@@ -72,6 +72,26 @@ pub const SESSION_COOKIE: &str = "__Host-nex";
 /// to before there is a session.
 pub const PRE_COOKIE: &str = "__Host-nexpre";
 
+/// Set on a request whose session is bound to a device and needs a fresh
+/// proof of the device's key: the page's script proves it and loads the
+/// page again. Not a secret, and readable by the page's script.
+pub const PROVE_COOKIE: &str = "__Host-nexprove";
+
+/// What a request carries when its session is bound to a device whose proof
+/// is not fresh: nothing in it is a secret.
+fn prove_cookie() -> String {
+    format!("{PROVE_COOKIE}=1; Path=/; Secure; SameSite=Lax; Max-Age=600")
+}
+
+/// The device a new session is bound to, when it is bound to one (only
+/// with the `devices` feature).
+#[cfg(feature = "devices")]
+pub type BoundTo = Option<nex_db::DeviceId>;
+/// The device a new session is bound to: never, without the `devices`
+/// feature.
+#[cfg(not(feature = "devices"))]
+pub type BoundTo = Option<std::convert::Infallible>;
+
 /// The role every account that may use the site holds.
 pub const MEMBER_ROLE: &str = "member";
 
@@ -1566,6 +1586,19 @@ impl NexAuth {
     /// device and address are kept with the right session whatever else signs
     /// in at the same moment.
     pub fn open_session(&self, user: UserId, from: &SignInFrom) -> Result<String, StoreError> {
+        self.open_session_on(user, from, None)
+    }
+
+    /// As [`open_session`](Self::open_session), bound to `device` when it
+    /// names one: the session then holds only while the device proves it
+    /// has its key, and is kept with where it signed in from at its first
+    /// proof.
+    pub fn open_session_on(
+        &self,
+        user: UserId,
+        from: &SignInFrom,
+        device: BoundTo,
+    ) -> Result<String, StoreError> {
         let account = account_of(user);
         let policy = self.policy();
         let (perms, names) = self.roles_of(account)?;
@@ -1579,6 +1612,13 @@ impl NexAuth {
             .max_per_account(rules.max_sessions)
             .payload(&perms.0.to_le_bytes())
             .map_err(nex)?;
+        #[cfg(feature = "devices")]
+        let spec = match device {
+            Some(d) => spec.device(d),
+            None => spec,
+        };
+        #[cfg(not(feature = "devices"))]
+        let _ = device;
         let auth = self.auth()?;
         let token = issue_retrying(|| auth.issue_session(account, spec))?;
         if let Validation::Valid(s) = auth.validate(token.as_str()).map_err(nex)? {
@@ -1606,6 +1646,11 @@ impl NexAuth {
         let _ = self.auth()?.revoke(token).map_err(nex)?;
         Ok(clear_cookie())
     }
+}
+
+/// The value that clears the session cookie.
+pub fn clear_session_cookie() -> String {
+    clear_cookie()
 }
 
 fn clear_cookie() -> String {
@@ -1695,6 +1740,13 @@ impl Authenticator for NexAuth {
         };
         let session = match auth.validate(token) {
             Ok(Validation::Valid(s)) => s,
+            // Bound to a device whose proof is not fresh: a guest for now,
+            // the cookie kept, and the page's script told to prove it.
+            Ok(Validation::ProofNeeded) => {
+                let a = guest(out);
+                out.set_cookie(prove_cookie().as_bytes());
+                return a;
+            }
             Ok(_) => {
                 let a = guest(out);
                 out.set_cookie(clear_cookie().as_bytes());

@@ -42,6 +42,8 @@ mod site_confirm;
 #[cfg(feature = "store-nex")]
 mod site_contact;
 #[cfg(feature = "store-nex")]
+mod site_device;
+#[cfg(feature = "store-nex")]
 mod site_email;
 #[cfg(feature = "store-nex")]
 mod site_forgot;
@@ -2214,8 +2216,16 @@ fn wire_with(
         let purge = guest_pages.clone();
         let manifest = content::Content::new(manifest).on_change(move || purge.purge());
         let admin = theme::load_admin(&s.admin_theme).map_err(|e| e.0)?;
+        // Once the database was made ready for devices, every page loads
+        // the script that keeps a session bound to its browser.
+        #[cfg(feature = "devices")]
+        let device_script = matches!(&gates, Gates::Nex(a) if a.devices_ready());
+        #[cfg(not(feature = "devices"))]
+        let device_script = false;
         let engine = theme::Timed::new(
-            theme::SiteRender::new(theme, admin).with_rules(error_rules),
+            theme::SiteRender::new(theme, admin)
+                .with_rules(error_rules)
+                .with_device_script(device_script),
             stages.clone(),
         );
         if renders.is_none() {

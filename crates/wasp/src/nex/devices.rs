@@ -10,7 +10,7 @@
 
 use wasp_core::UserId;
 
-use super::{NexAuth, StoreError, StoreErrorKind, account_of, nex};
+use super::{NexAuth, SignInFrom, StoreError, StoreErrorKind, account_of, nex};
 use crate::format;
 
 /// What `bind_device` says when the database was not made ready.
@@ -92,4 +92,153 @@ impl NexAuth {
         }
         Ok(removed)
     }
+
+    /// The device a browser's sign-in is bound to, from what its page's
+    /// script sent (`key` in hex, then `.` and the id it was bound under
+    /// before, when it was): that device when it is still `user`'s, else
+    /// the key bound now. `None` until the database was made ready, and for
+    /// a key that isn't one (the sign-in goes on, unbound).
+    ///
+    /// An account holds 32 devices at most: past that, its oldest device
+    /// goes, and with it the sessions bound to it.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors.
+    pub fn device_for_sign_in(
+        &self,
+        user: UserId,
+        sent: &str,
+    ) -> Result<Option<nex_db::DeviceId>, StoreError> {
+        if !self.devices_ready() {
+            return Ok(None);
+        }
+        let (key, id) = sent.split_once('.').unwrap_or((sent, ""));
+        let Some(key) = unhex(key).and_then(|k| nex_db::DeviceKey::p256(&k).ok()) else {
+            return Ok(None);
+        };
+        let auth = self.auth()?;
+        let account = account_of(user);
+        let mut have = auth.devices(account).map_err(nex)?;
+        if let Ok(id) = id.parse::<nex_db::DeviceId>()
+            && have.iter().any(|d| d.id() == id)
+        {
+            return Ok(Some(id));
+        }
+        if have.len() >= MAX_DEVICES {
+            have.sort_by_key(nex_db::DeviceInfo::created_at);
+            if let Some(oldest) = have.first() {
+                let _ = auth.remove_device(account, oldest.id()).map_err(nex)?;
+                self.revoker.account_sockets(user.0);
+            }
+        }
+        auth.bind_device(account, &key).map(Some).map_err(nex)
+    }
+
+    /// A challenge for the device the session `token` is bound to, in hex:
+    /// `None` when the token names no live session bound to a device.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors.
+    pub fn device_challenge(&self, token: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .auth()?
+            .device_challenge(token)
+            .map_err(nex)?
+            .map(|c| hex(c.as_bytes())))
+    }
+
+    /// Checks the device's signature (`signature`, hex) of `challenge`
+    /// (hex, from [`device_challenge`](Self::device_challenge)) for the
+    /// session `token`, sent `from` a device and address. The first proof
+    /// of a session keeps where it signed in from, for the account page.
+    ///
+    /// A proof that fails while another proof of the same session still
+    /// holds (a second tab's, with an older challenge) changes nothing. One
+    /// that fails with none holding ends the session: whoever sent it does
+    /// not have the device's key.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors.
+    pub fn prove_device(
+        &self,
+        token: &str,
+        challenge: &str,
+        signature: &str,
+        from: &SignInFrom,
+    ) -> Result<Proof, StoreError> {
+        let auth = self.auth()?;
+        let challenge = unhex(challenge)
+            .and_then(|c| <[u8; 32]>::try_from(c).ok())
+            .unwrap_or([0; 32]);
+        let signature = unhex(signature).unwrap_or_default();
+        match auth
+            .prove_device(token, &challenge, &signature)
+            .map_err(nex)?
+        {
+            nex_db::Validation::Valid(s) => {
+                let user = super::user_of(s.account());
+                self.record_session(user, s.id(), super::session_id(token), from)?;
+                Ok(Proof::Proved {
+                    user,
+                    session: s.id(),
+                })
+            }
+            nex_db::Validation::ProofNeeded => {
+                if matches!(
+                    auth.validate(token).map_err(nex)?,
+                    nex_db::Validation::Valid(_)
+                ) {
+                    return Ok(Proof::Holds);
+                }
+                let _ = auth.revoke(token).map_err(nex)?;
+                Ok(Proof::Ended)
+            }
+            _ => Ok(Proof::NoSession),
+        }
+    }
+}
+
+/// The most devices nex-db keeps for one account.
+const MAX_DEVICES: usize = 32;
+
+/// What a device's proof did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proof {
+    /// It held: the session is good for the next interval.
+    Proved {
+        /// The session's account.
+        user: UserId,
+        /// The session.
+        session: nex_db::SessionId,
+    },
+    /// It failed, while another proof of the session still holds: nothing
+    /// changed.
+    Holds,
+    /// It failed with no proof holding: the session is ended.
+    Ended,
+    /// The token names no live session.
+    NoSession,
+}
+
+/// `bytes` in lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// The bytes of `text` in hex, when it is.
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) || text.len() > 512 {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
 }

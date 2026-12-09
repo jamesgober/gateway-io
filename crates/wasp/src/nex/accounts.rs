@@ -489,13 +489,15 @@ impl NexAuth {
     /// Changes `user`'s password: `current` must be its password now and
     /// `new` must keep its rules. Every session of the account ends and the
     /// remembered devices are forgotten; the new session's cookie value comes
-    /// back. `Ok(Err(why))` when it is refused, in words for the person.
+    /// back, bound to `device` when it names one. `Ok(Err(why))` when it is
+    /// refused, in words for the person.
     pub fn change_password(
         &self,
         user: UserId,
         current: &str,
         new: &str,
         from: &SignInFrom,
+        device: super::BoundTo,
     ) -> Result<Result<String, String>, StoreError> {
         if !self.password_is(user, current)? {
             return Ok(Err("The current password is not right.".to_owned()));
@@ -515,7 +517,7 @@ impl NexAuth {
         let _ = auth.revoke_all(account).map_err(nex)?;
         self.forget_devices(user)?;
         self.revoker.account_sockets(user.0);
-        self.open_session(user, from).map(Ok)
+        self.open_session_on(user, from, device).map(Ok)
     }
 
     /// Keeps where session `id` of `user` signed in from, and the digest of

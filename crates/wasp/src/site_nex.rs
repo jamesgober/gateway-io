@@ -1023,6 +1023,10 @@ pub fn build(
                 .sign_out(&token)
                 .map_err(|_| web_net::Error::unavailable("auth.unavailable"))?;
             cx.set_header("set-cookie", clear);
+            cx.set_header(
+                "set-cookie",
+                crate::site_device::clear(crate::site_device::BOUND_COOKIE),
+            );
         }
         cx.redirect(303, "/")
     })
@@ -1104,6 +1108,12 @@ pub fn build(
                 builder = builder.route(route);
             }
         }
+    }
+    // Sessions bound to the browser that signed in, once the database is
+    // ready for them.
+    #[cfg(feature = "devices")]
+    for route in crate::site_device::routes(&accounts.auth) {
+        builder = builder.route(route);
     }
     // The pictures entries show (G-155), swept of those none shows.
     if let Some(pictures) = &pictures {

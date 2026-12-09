@@ -1451,6 +1451,9 @@ pub struct SiteRender {
     site: SiteTheme,
     admin: AdminTheme,
     rules: ErrorRulesCell,
+    /// Every page loads the script that keeps a session bound to its
+    /// browser (`crate::site_device`).
+    device_script: bool,
 }
 
 impl SiteRender {
@@ -1461,7 +1464,16 @@ impl SiteRender {
             site,
             admin,
             rules: Arc::default(),
+            device_script: false,
         }
+    }
+
+    /// The same engine, every page loading the script that keeps a session
+    /// bound to its browser when `on`.
+    #[must_use]
+    pub fn with_device_script(mut self, on: bool) -> SiteRender {
+        self.device_script = on;
+        self
     }
 
     /// The same engine, following the `[errors.*]` rules in `rules`.
@@ -1505,12 +1517,17 @@ impl web_net::Render for SiteRender {
         view: &Page,
         out: &mut web_net::Output<'_>,
     ) -> Result<(), web_net::RenderError> {
+        let start = out.len();
         if template.0 & ADMIN_TEMPLATE == 0 {
-            web_net::Render::render(&self.site.pages, template, view, out)
+            web_net::Render::render(&self.site.pages, template, view, out)?;
         } else {
             let id = web_net::TemplateId(template.0 & !ADMIN_TEMPLATE);
-            web_net::Render::render(&self.admin.pages, id, view, out)
+            web_net::Render::render(&self.admin.pages, id, view, out)?;
         }
+        if self.device_script {
+            add_device_script(out.buffer(), start, &view.site.home);
+        }
+        Ok(())
     }
 
     fn error_page(
@@ -1572,6 +1589,25 @@ impl web_net::Render for SiteRender {
         }
         Ok(false)
     }
+}
+
+/// Puts the device script's tag before the first `</head>` of the page
+/// written from `start` on, loaded from the site's home `home`. A page
+/// without a head is left as it is.
+fn add_device_script(buf: &mut Vec<u8>, start: usize, home: &str) {
+    let page = buf.get(start..).unwrap_or_default();
+    let Some(at) = page
+        .windows(7)
+        .position(|w| w.eq_ignore_ascii_case(b"</head>"))
+    else {
+        return;
+    };
+    let tag = format!(
+        "<script src=\"{}_device.js\" defer></script>",
+        web_net::escape_html(home)
+    );
+    let at = start + at;
+    buf.splice(at..at, tag.bytes());
 }
 
 /// The engine web-net renders the site with.
