@@ -613,7 +613,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -940,8 +940,8 @@ checksum = "891f4c0ccac2aef7c3d30f9364f2be93ee43b519821ce6b903573fb889fc400b"
 
 [[package]]
 name = "nex-db"
-version = "0.9.31"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.31#06c57d5ee731366f10f406fdbd47998679a3af3b"
+version = "0.9.32"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.32#76bce3f31471338a3b2212f56aeb325793bcb3d3"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -957,7 +957,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1329,9 +1329,9 @@ dependencies = [
 
 [[package]]
 name = "serve-net"
-version = "0.11.6"
+version = "0.11.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f3851ee487aedfe4a41a72642372b294ee665d0101cb1913c06928bd7941e0f"
+checksum = "3e50b63102752dbbc380d009a180cab1095b2ae348547c1505e8ae1a2340ba8a"
 dependencies = [
  "h2-net",
  "http-net",
