@@ -230,15 +230,31 @@ fn main() -> ExitCode {
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("db") {
         let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
-        let stop = match rest.as_slice() {
-            ["upgrade"] => false,
-            ["upgrade", "--stop"] => true,
+        let (devices, stop) = match rest.as_slice() {
+            ["upgrade"] => (false, false),
+            ["upgrade", "--stop"] => (false, true),
+            ["devices"] => (true, false),
+            ["devices", "--stop"] => (true, true),
             _ => {
-                wasp::errln!("usage: wasp db upgrade [--stop]");
+                wasp::errln!("usage: wasp db upgrade [--stop], or wasp db devices [--stop]");
                 return ExitCode::from(64);
             }
         };
         let data = boot.foundation().paths().data().to_path_buf();
+        // `wasp db devices [--stop]`: the database made ready for devices
+        // bound to accounts, a one-way step of its own.
+        if devices {
+            return match wasp::ready_devices(&boot.foundation().config(), &data, stop) {
+                Ok(said) => {
+                    wasp::outln!("{said}");
+                    ExitCode::SUCCESS
+                }
+                Err(why) => {
+                    wasp::errln!("not made ready for devices: {why}");
+                    ExitCode::from(REFUSED)
+                }
+            };
+        }
         return match wasp::upgrade_database(&boot.foundation().config(), &data, stop) {
             Ok(said) => {
                 wasp::outln!("{said}");
@@ -393,6 +409,39 @@ fn main() -> ExitCode {
             return done;
         }
         wasp::errln!("not swept: no running site answered on its admin socket");
+        return ExitCode::from(REFUSED);
+    }
+
+    // `wasp account device bind <email> <key hex> [realm]`, `wasp account
+    // device list <email> [realm]` and `wasp account device remove <email>
+    // <device id> [realm]`: on a running site, through its admin socket. A
+    // device is bound only once the database was made ready for devices.
+    #[cfg(all(unix, feature = "store-nex"))]
+    if args.first().map(String::as_str) == Some("account")
+        && args.get(1).map(String::as_str) == Some("device")
+    {
+        let usage = "usage: wasp account device bind <email> <key hex> [realm], wasp account device list <email> [realm], or wasp account device remove <email> <device id> [realm]";
+        let (op, arg, realm) = match (args.get(2).map(String::as_str), args.get(3)) {
+            (Some("bind"), Some(_)) if args.len() >= 5 => ("device_bind", args.get(4), args.get(5)),
+            (Some("remove"), Some(_)) if args.len() >= 5 => {
+                ("device_remove", args.get(4), args.get(5))
+            }
+            (Some("list"), Some(_)) => ("device_list", None, args.get(4)),
+            _ => {
+                wasp::errln!("{usage}");
+                return ExitCode::from(64);
+            }
+        };
+        let request = wasp::admin_socket::device_request(
+            op,
+            &args[3],
+            arg.map(String::as_str),
+            realm.map(String::as_str),
+        );
+        if let Some(done) = ask_running(&boot.foundation().config(), &request, "not done") {
+            return done;
+        }
+        wasp::errln!("not done: no running site answered on its admin socket");
         return ExitCode::from(REFUSED);
     }
 

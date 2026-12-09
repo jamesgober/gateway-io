@@ -16,6 +16,11 @@
 //! - the previous build marked (`previous/<mark>`) so it is never put back
 //!   on the changed database: going back restores the backup from before.
 //!
+//! Devices bound to accounts are a change of this kind made ahead of what
+//! makes it one-way, the first device bound: only by `wasp db devices`,
+//! never by an upgrade or a start, and nothing binds a device before it is
+//! made ([`devices_ready`]).
+//!
 //! Files sent in chat and pictures sealed at rest are the same kind of
 //! change to the blob stores beside the database ([`Change::files`]): the
 //! backups' copies of the files (`blobs`) go aside, not the database's,
@@ -94,14 +99,43 @@ pub const FILE_SEALING: Change = Change {
     files: true,
 };
 
+/// Devices bound to accounts (nex-db 0.9.25 and later, `wasp db devices`): the
+/// first `bind_device` writes what no build from before can read, so the
+/// change is made before it, and nothing binds a device until it is
+/// ([`devices_ready`]).
+pub const DEVICE_BINDING: Change = Change {
+    name: "device-binding",
+    subject: "the database",
+    done: "readied",
+    aside: "before-device-binding",
+    at_file: "devices-at",
+    holds: "the database as it was before devices could be bound",
+    says: "the database ready for sessions bound to devices",
+    mark: "DEVICES",
+    files: false,
+};
+
 /// Every one-way change, in the order they came: a backup from before an
 /// earlier one is from before the later ones too.
-pub const CHANGES: [&Change; 3] = [&SEALING, &KEYING, &FILE_SEALING];
+pub const CHANGES: [&Change; 4] = [&SEALING, &KEYING, &FILE_SEALING, &DEVICE_BINDING];
+
+/// Whether a device may be bound on the database `db`: [`DEVICE_BINDING`]
+/// was made to the end (its record there, no pass of it halfway).
+#[must_use]
+pub fn devices_ready(db: &Path) -> bool {
+    record(db, &DEVICE_BINDING).exists() && !marker(db, &DEVICE_BINDING).exists()
+}
 
 impl Change {
     /// Why the files in `previous/` are not put back on their own.
     #[must_use]
     pub fn why_not_previous(&self) -> String {
+        if self.name == DEVICE_BINDING.name {
+            return format!(
+                "the files in previous/ are from before devices could be bound, and cannot open the database once one is: `wasp rollback --restore-before-upgrade` puts them back on the backup put aside in {aside} (what was written since is lost; the database as it is now is kept)",
+                aside = self.aside,
+            );
+        }
         if self.files {
             return format!(
                 "the files in previous/ are from before {subject} were {done} and cannot read them: `wasp rollback` unseals them and puts the previous files back (nothing is lost)",
@@ -170,5 +204,55 @@ pub fn forget_from(db: &Path, from: &Change) {
     for change in CHANGES.into_iter().skip_while(|c| c.name != from.name) {
         let _ = std::fs::remove_file(record(db, change));
         let _ = std::fs::remove_file(marker(db, change));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `wasp upgrade` marks previous/ for each change whose words what the
+    /// upgrade said holds: no change's words may hold another's, and each
+    /// change has its own marker, folder, time file and mark.
+    #[test]
+    fn each_change_is_told_apart() {
+        for a in CHANGES {
+            for b in CHANGES {
+                if a.name == b.name {
+                    continue;
+                }
+                assert!(!a.says.contains(b.says), "{} says {}", a.name, b.says);
+                assert_ne!(a.aside, b.aside);
+                assert_ne!(a.at_file, b.at_file);
+                assert_ne!(a.mark, b.mark);
+            }
+        }
+        assert_eq!(
+            by_aside("before-device-binding").map(|c| c.name),
+            Some("device-binding")
+        );
+        assert!(
+            DEVICE_BINDING
+                .why_not_previous()
+                .contains("--restore-before-upgrade")
+        );
+    }
+
+    #[test]
+    fn devices_are_ready_once_the_change_was_made_to_the_end() {
+        let dir = std::env::temp_dir().join(format!("wasp-format-devices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = dir.join("nex");
+        assert!(!devices_ready(&db));
+        std::fs::write(marker(&db, &DEVICE_BINDING), "").expect("marker");
+        write_record(&db, &DEVICE_BINDING).expect("record");
+        assert!(!devices_ready(&db), "a pass stopped halfway");
+        std::fs::remove_file(marker(&db, &DEVICE_BINDING)).expect("marker");
+        assert!(devices_ready(&db));
+        // A restore from before an earlier change forgets it.
+        forget_from(&db, &KEYING);
+        assert!(!devices_ready(&db));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

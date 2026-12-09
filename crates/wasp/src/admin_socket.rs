@@ -349,6 +349,9 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
             | "account_held"
             | "account_approve"
             | "open_admin"
+            | "device_bind"
+            | "device_list"
+            | "device_remove"
     ) {
         return (false, format!("unknown op `{op}`"));
     }
@@ -377,6 +380,9 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
     let Some(account) = text("account") else {
         return (false, "no account named".to_owned());
     };
+    if op.starts_with("device_") {
+        return devices(auth, op, account, text("key"), text("device"));
+    }
     let level = text("level").unwrap_or(MEMBER_ROLE);
     let result = match op {
         "password" => {
@@ -431,6 +437,86 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
         }
         Err(why) => (false, why),
     }
+}
+
+/// A device op on `email`'s account: `device_bind` (`key`, hex: a P-256
+/// key as 65 bytes of uncompressed SEC1, or an Ed25519 key as 32 bytes),
+/// `device_list`, `device_remove` (`device`, its id). Binding is refused
+/// until the database was made ready for devices.
+#[cfg(feature = "devices")]
+fn devices(
+    auth: &NexAuth,
+    op: &str,
+    email: &str,
+    key: Option<&str>,
+    device: Option<&str>,
+) -> (bool, String) {
+    let email = email.trim();
+    let e = |e: crate::content::StoreError| e.to_string();
+    let user = match auth.known(email).map_err(e) {
+        Ok(Some(user)) => user,
+        Ok(None) => return (false, format!("there is no account `{email}`")),
+        Err(why) => return (false, why),
+    };
+    let done = match op {
+        "device_bind" => {
+            let Some(key) = key.map(str::trim) else {
+                return (false, "no key given".to_owned());
+            };
+            let Some(bytes) = from_hex(key) else {
+                return (false, "the key is not hex".to_owned());
+            };
+            auth.bind_device(user, &bytes).map(|id| {
+                crate::events::audit_with(auth.realm(), BY, "device_bound", email, &id);
+                format!("device {id} is bound to {email}")
+            })
+        }
+        "device_list" => auth.devices(user).map(|ids| {
+            if ids.is_empty() {
+                format!("{email} has no devices")
+            } else {
+                format!("{email}'s devices: {}", ids.join(", "))
+            }
+        }),
+        _ => {
+            let Some(id) = device else {
+                return (false, "no device named".to_owned());
+            };
+            auth.remove_device(user, id).map(|removed| {
+                if removed {
+                    crate::events::audit_with(auth.realm(), BY, "device_removed", email, id.trim());
+                    format!("device {} is removed from {email}", id.trim())
+                } else {
+                    format!("{email} has no device {}", id.trim())
+                }
+            })
+        }
+    };
+    match done {
+        Ok(said) => (true, said),
+        Err(why) => (false, why.to_string()),
+    }
+}
+
+/// A device op in a build without devices.
+#[cfg(not(feature = "devices"))]
+fn devices(_: &NexAuth, _: &str, _: &str, _: Option<&str>, _: Option<&str>) -> (bool, String) {
+    (
+        false,
+        "this build cannot bind devices: build wasp with the `devices` feature".to_owned(),
+    )
+}
+
+/// The bytes `hex` spells, two digits each.
+#[cfg(feature = "devices")]
+fn from_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 /// Makes `email`'s account in `auth`'s realm at `level`: what to tell the
@@ -713,6 +799,22 @@ pub fn approve_request(account: &str, realm: Option<&str>) -> String {
     }
 }
 
+/// A device request on `account`: `op` is `device_bind` (`arg` the key in
+/// hex), `device_list`, or `device_remove` (`arg` the device's id).
+#[must_use]
+pub fn device_request(op: &str, account: &str, arg: Option<&str>, realm: Option<&str>) -> String {
+    let mut o = Obj::new().str("op", op).str("account", account);
+    match (op, arg) {
+        ("device_bind", Some(key)) => o = o.str("key", key),
+        ("device_remove", Some(id)) => o = o.str("device", id),
+        _ => {}
+    }
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
 /// The request that sweeps the realm's pictures no entry shows.
 #[must_use]
 pub fn pictures_sweep_request(realm: Option<&str>) -> String {
@@ -884,6 +986,84 @@ mod tests {
         assert!(!ok && said.contains("no account"), "{said}");
         let (ok, said) = ask(&held_request(Some("elsewhere")));
         assert!(!ok && said.contains("no realm"), "{said}");
+    }
+
+    #[cfg(feature = "devices")]
+    #[test]
+    fn a_device_is_bound_through_the_socket_only_once_the_database_is_ready() {
+        use crate::format::{DEVICE_BINDING, record, write_record};
+        use crate::nex::{MEMBER_ROLE, NexDb};
+        let db = NexDb::open_temporary().expect("db");
+        let auth = NexAuth::new(db.clone());
+        auth.ensure_account(
+            "ann@example.com",
+            "correct horse battery staple",
+            &[MEMBER_ROLE],
+        )
+        .expect("account");
+        let realms = [auth.clone()];
+        let ask = |r: &str| answer(&realms, None, &json::parse(r).expect("json"));
+        // An Ed25519 public key (RFC 8032, test 1).
+        let key = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let bind = device_request("device_bind", "ann@example.com", Some(key), None);
+        let (ok, said) = ask(&bind);
+        assert!(!ok && said.contains("not made ready"), "{said}");
+        let (ok, said) = ask(&device_request(
+            "device_list",
+            "ann@example.com",
+            None,
+            None,
+        ));
+        assert!(ok && said.contains("no devices"), "{said}");
+
+        write_record(db.path(), &DEVICE_BINDING).expect("ready");
+        let (ok, said) = ask(&bind);
+        assert!(ok, "{said}");
+        let id = said.split_whitespace().nth(1).expect("id").to_owned();
+        assert_eq!(id.len(), 32, "{said}");
+        let (ok, said) = ask(&device_request(
+            "device_list",
+            "ann@example.com",
+            None,
+            None,
+        ));
+        assert!(ok && said.contains(&id), "{said}");
+        let (ok, said) = ask(&device_request(
+            "device_bind",
+            "ann@example.com",
+            Some("not hex"),
+            None,
+        ));
+        assert!(!ok && said.contains("hex"), "{said}");
+        let (ok, said) = ask(&device_request(
+            "device_bind",
+            "ann@example.com",
+            None,
+            None,
+        ));
+        assert!(!ok && said.contains("no key"), "{said}");
+        let (ok, said) = ask(&device_request(
+            "device_remove",
+            "ann@example.com",
+            Some(&id),
+            None,
+        ));
+        assert!(ok && said.contains("is removed"), "{said}");
+        let (ok, said) = ask(&device_request(
+            "device_list",
+            "ann@example.com",
+            None,
+            None,
+        ));
+        assert!(ok && said.contains("no devices"), "{said}");
+        let (ok, said) = ask(&device_request(
+            "device_list",
+            "nobody@example.com",
+            None,
+            None,
+        ));
+        assert!(!ok && said.contains("no account"), "{said}");
+        let _ = std::fs::remove_file(record(db.path(), &DEVICE_BINDING));
     }
 
     #[test]

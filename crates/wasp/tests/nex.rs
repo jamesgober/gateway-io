@@ -941,3 +941,97 @@ fn files_kept_in_the_clear_are_sealed_once_and_their_backup_copies_put_aside() {
             .expect("mark")
     );
 }
+
+/// An Ed25519 public key (RFC 8032, test 1).
+#[cfg(feature = "devices")]
+const DEVICE_KEY: [u8; 32] = [
+    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
+    0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+];
+
+#[cfg(feature = "devices")]
+#[test]
+fn a_device_is_bound_only_once_the_database_was_made_ready_for_it() {
+    use wasp::format::{DEVICE_BINDING, devices_ready, marker, record};
+    let data = temp_dir("devices");
+    let backups = data.0.join("backups");
+    let dir = data.0.join("nex");
+    let off = config_with_backups(&data.0, &backups);
+    drop(wire_again(&off).expect("the first start"));
+    let mail = "device@example.com";
+    {
+        let db = reopen(&dir);
+        let auth = NexAuth::new(db.clone());
+        let user = auth
+            .ensure_account(mail, "a long enough password", &[])
+            .expect("made")
+            .expect("new");
+        // Not ready: refused, and nothing written.
+        let err = auth.bind_device(user, &DEVICE_KEY).expect_err("not ready");
+        assert!(err.to_string().contains("wasp db devices"), "{err}");
+        assert!(auth.devices(user).expect("devices").is_empty());
+        wasp::backup::make(&db, &backups).expect("backup");
+        drop(auth);
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    // An upgrade and a start never make it.
+    let said = wasp::upgrade_database(&off, &data.0, false).expect("upgraded");
+    assert!(!said.contains(DEVICE_BINDING.says), "{said}");
+    drop(wire_again(&off).expect("a start"));
+    assert!(!devices_ready(&dir));
+
+    // `wasp db devices` makes it: the backups from before go aside first.
+    let said = wasp::ready_devices(&off, &data.0, false).expect("made ready");
+    assert!(said.contains(DEVICE_BINDING.says), "{said}");
+    assert!(said.contains(DEVICE_BINDING.aside), "{said}");
+    assert!(devices_ready(&dir));
+    assert!(record(&dir, &DEVICE_BINDING).exists());
+    assert!(!marker(&dir, &DEVICE_BINDING).exists());
+    let aside = backups.join(DEVICE_BINDING.aside);
+    assert!(aside.join("nex/BACKUP").exists());
+    assert_eq!(
+        std::fs::read_to_string(aside.join(wasp::backup::RESTORE))
+            .expect("restore note")
+            .trim(),
+        "nex"
+    );
+    assert!(!backups.join("nex").exists());
+    assert!(backups.join(DEVICE_BINDING.at_file).exists());
+    let warned = wasp::backup::before_change_warning(&backups).expect("warned");
+    assert!(warned.contains(DEVICE_BINDING.holds), "{warned}");
+
+    // Once only; an upgrade after it finds nothing to do and keeps it.
+    let said = wasp::ready_devices(&off, &data.0, false).expect("again");
+    assert!(said.contains("already"), "{said}");
+    let said = wasp::upgrade_database(&off, &data.0, false).expect("upgraded");
+    assert!(!said.contains(DEVICE_BINDING.says), "{said}");
+    assert!(devices_ready(&dir));
+
+    // A pass stopped halfway (its marker left) is finished by the next
+    // start, and binding waits until it is.
+    std::fs::write(marker(&dir, &DEVICE_BINDING), "").expect("marker");
+    assert!(!devices_ready(&dir));
+    drop(wire_again(&off).expect("a start"));
+    assert!(devices_ready(&dir));
+
+    // Ready: bound, listed, removed.
+    {
+        let db = reopen(&dir);
+        let auth = NexAuth::new(db.clone());
+        let user = auth.known(mail).expect("known").expect("there");
+        let id = auth.bind_device(user, &DEVICE_KEY).expect("bound");
+        assert_eq!(id.len(), 32);
+        assert_eq!(auth.devices(user).expect("devices"), vec![id.clone()]);
+        assert!(auth.bind_device(user, &[1; 7]).is_err(), "not a key");
+        assert!(auth.remove_device(user, &id).expect("removed"));
+        assert!(!auth.remove_device(user, &id).expect("gone"));
+        drop(auth);
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+
+    // The backup put aside is the database from before: restored, it is
+    // not ready, so nothing binds a device on it until it is made ready.
+    let since = data.0.join("since");
+    wasp::backup::restore(&aside, &since, Some(&data.0.join("gate.key"))).expect("restore");
+    assert!(!devices_ready(&since.join("nex")));
+}
