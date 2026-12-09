@@ -46,6 +46,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes-gcm-siv"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae0784134ba9375416d469ec31e7c5f9fa94405049cf08c5ce5b4698be673e0d"
+dependencies = [
+ "aead",
+ "aes",
+ "cipher",
+ "ctr",
+ "polyval",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -371,12 +386,13 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crypt-io"
-version = "1.10.0"
+version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "765f7fe7c1de53b7eccee59ee41a41237086948184aa919ea6b874174a1a6154"
+checksum = "1b51a866f5cbbfbbc8104010fd6a67a3835948c2661b31280382b3d907b92401"
 dependencies = [
  "aes",
  "aes-gcm",
+ "aes-gcm-siv",
  "argon2",
  "aws-lc-rs",
  "blake3",
@@ -597,7 +613,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -924,8 +940,8 @@ checksum = "891f4c0ccac2aef7c3d30f9364f2be93ee43b519821ce6b903573fb889fc400b"
 
 [[package]]
 name = "nex-db"
-version = "0.9.30"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.30#78d9a2d428c4cf7fc6bf507bd7482648a0295046"
+version = "0.9.31"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.31#06c57d5ee731366f10f406fdbd47998679a3af3b"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -941,7 +957,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
