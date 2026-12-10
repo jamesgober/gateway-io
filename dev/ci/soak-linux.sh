@@ -24,6 +24,12 @@
 # rest. The samples also hold the runner's CPU busy and steal share and its
 # load, to tell a noisy runner from a slow site.
 #
+# With SOAK_DEVICES=1 the database is made ready for devices (`wasp db
+# devices`, with the site stopped) and SOAK_BOUND_COUNT more accounts (300)
+# keep sessions bound to a key of their own, proving every four minutes,
+# each proof replacing the session's token. The bundle and the driver must
+# both be built with the `devices` feature.
+#
 # Usage: dev/ci/soak-linux.sh <bundle folder> <soak driver binary> <seconds> <output folder>
 set -euo pipefail
 
@@ -99,6 +105,14 @@ stop() {
 start WASP_ADMIN_PASSWORD="$(secret)"
 stop
 "$DRIVER" seed data/nex members.txt
+BOUND_ENV=()
+if [ "${SOAK_DEVICES:-}" = 1 ]; then
+    for i in $(seq 1 "${SOAK_BOUND_COUNT:-300}"); do echo "bound-$i@$HOST $(secret)"; done >bound.txt
+    "$DRIVER" seed data/nex bound.txt >/dev/null
+    echo "$(wc -l <bound.txt) accounts for sessions bound to devices"
+    ./wasp db devices </dev/null
+    BOUND_ENV=(SOAK_BOUND="$APP/bound.txt")
+fi
 
 start
 WASP_PID="$(pgrep -P "$PID" -x wasp)"
@@ -208,7 +222,7 @@ SAMPLER=$!
 driver_code=0
 # When the driver began (ns since 1970): its windows count from here.
 date +%s%N >"$OUT/driver-start.txt"
-SOAK_HOST="$HOST" SOAK_FORWARDED=1 SOAK_MEMBERS="$APP/members.txt" \
+env "${BOUND_ENV[@]}" SOAK_HOST="$HOST" SOAK_FORWARDED=1 SOAK_MEMBERS="$APP/members.txt" \
     SOAK_SLOW_PATH=/theme/soak-large.txt SOAK_SLOW_SOCKET="$APP/run/wasp.sock" \
     "$DRIVER" 127.0.0.1:3000 8 50 "$SECONDS_TO_RUN" >"$OUT/driver.log" 2>&1 || driver_code=$?
 echo "driver exited with $driver_code"
