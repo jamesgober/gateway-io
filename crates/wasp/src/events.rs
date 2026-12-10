@@ -582,6 +582,7 @@ impl nex_db::Observer for StoreEvents {
             S::LockedOut { .. } => "locked_out",
             S::SignInBlocked => "sign_in_blocked",
             S::RevokedSessionPresented => "revoked_session_presented",
+            S::RotatedTokenReused { .. } => "rotated_token_reused",
             S::CanaryRequested => "canary_requested",
             S::DecoyPresented => "decoy_presented",
             _ => "other",

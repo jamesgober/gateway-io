@@ -613,7 +613,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -940,8 +940,8 @@ checksum = "fcbf8b4e4ec9bad43560b182d984303c38415bc180aa4edee24d13d20be5095b"
 
 [[package]]
 name = "nex-db"
-version = "0.9.34"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.34#62573ebe6e09e27cce1ce7d5d2c53801176023c5"
+version = "0.9.35"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.35#12823ed68c11529dd11cedb47547096f6680748d"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -957,7 +957,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -983,9 +983,9 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "outage"
-version = "0.1.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fc9470d43878ce7c74c32dc247c90282e5bf477467ddb6ea45167f0f981a689"
+checksum = "5335585da79a3636968bcb2d464c23124ac0c3dae0212351b3130316c61f2b83"
 
 [[package]]
 name = "p256"
