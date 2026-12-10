@@ -20,10 +20,10 @@ ws-net = { version = "0.10", default-features = false }
 net-io = "0.8.11"
 bouncer-io = { version = "0.12.1", features = ["net-io"] }
 system-suite = { version = "0.9.5", default-features = false, features = ["kernel", "sys", "signals", "config", "log"] }
-web-net = { version = "0.14", default-features = false }
+web-net = { version = "0.15", default-features = false }
 luminess = { version = "0.10.5", features = ["web-net"] }
 bison-db = { version = "1.1", default-features = false, features = ["std"] }
-gatekeeper-io = "0.8"
+gatekeeper-io = "0.9"
 # nex-db is not on crates.io: its git tag, never a path.
 nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.34" }
 key-vault = { version = "1.1", features = ["fetcher-file"] }
