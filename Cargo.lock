@@ -957,7 +957,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1625,9 +1625,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wal-db"
-version = "1.6.1"
+version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e34022aa2bc7feee858a6798dfd6d8d8c94d86aa9285e284a9e3f6d3aa0e5a5"
+checksum = "45590e99baaa90addc9540e98d04679e1f27c7dd20c2c41bd81ac86c906a3338"
 dependencies = [
  "error-forge",
  "loom",
