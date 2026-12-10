@@ -934,14 +934,14 @@ checksum = "dc1b4d8d7792dd9d5f59d9b7c45083646976950b3fb2b0b0fda0ebef71d0ec92"
 
 [[package]]
 name = "net-io"
-version = "0.8.8"
+version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891f4c0ccac2aef7c3d30f9364f2be93ee43b519821ce6b903573fb889fc400b"
+checksum = "5cc5e964aa6a6114d64dc78de414ae9ba3d73193fa663a41b2439adc482220c8"
 
 [[package]]
 name = "nex-db"
-version = "0.9.32"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.32#76bce3f31471338a3b2212f56aeb325793bcb3d3"
+version = "0.9.33"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.33#2f7881d5218e3bd965e4bd4ef558c6eb0e66aecb"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -1329,9 +1329,9 @@ dependencies = [
 
 [[package]]
 name = "serve-net"
-version = "0.11.7"
+version = "0.11.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e50b63102752dbbc380d009a180cab1095b2ae348547c1505e8ae1a2340ba8a"
+checksum = "099742157d8070dbfcc199d1760c5576168bdfdb1d764226c0c257c84148ef11"
 dependencies = [
  "h2-net",
  "http-net",
@@ -1625,9 +1625,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wal-db"
-version = "1.5.0"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50465d9f605c152470d2fdb00f01c828ae6a23bdfd1a5cc82c2f48d114523ca0"
+checksum = "9a3fbc79e3aac6a8c5238af69a67abefde0b6cca24366e7906b65a95a645e094"
 dependencies = [
  "error-forge",
  "loom",

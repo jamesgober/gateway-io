@@ -901,15 +901,44 @@ fn watch_providers(
 #[cfg(unix)]
 fn stop_with_front_end(foundation: &wasp_core::suite::Foundation, parent: u32) {
     use std::io::Read;
+    use std::os::fd::AsFd;
     use std::os::unix::fs::FileTypeExt;
 
-    let piped = std::fs::metadata("/dev/stdin").is_ok_and(|m| {
-        let t = m.file_type();
-        t.is_fifo() || t.is_socket()
-    });
+    // Asked of the open handle itself (fstat on a copy of descriptor 0),
+    // not by looking up `/dev/stdin`, so the answer can't depend on the
+    // path resolving.
+    let stdin_kind = match std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| std::fs::File::from(fd).metadata())
+    {
+        Ok(m) => {
+            let t = m.file_type();
+            if t.is_fifo() {
+                "a pipe"
+            } else if t.is_socket() {
+                "a socket"
+            } else if t.is_char_device() {
+                "a terminal or device"
+            } else if t.is_file() {
+                "a file"
+            } else {
+                "something else"
+            }
+        }
+        Err(_) => "not open",
+    };
+    let piped = matches!(stdin_kind, "a pipe" | "a socket");
+    log::info!(
+        foundation.log(),
+        "front end",
+        stdin = stdin_kind,
+        stdin_watched = piped,
+        parent_watched = parent > 1
+    );
     if piped {
         let f = foundation.clone();
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("wasp-stdin".into())
             .spawn(move || {
                 let mut sink = [0u8; 256];
@@ -925,10 +954,17 @@ fn stop_with_front_end(foundation: &wasp_core::suite::Foundation, parent: u32) {
                 f.kernel()
                     .request_supervisor_stop("standard input closed (the front end let go)");
             });
+        if let Err(e) = spawned {
+            log::warn!(
+                foundation.log(),
+                "standard input not watched",
+                reason = e.to_string().as_str()
+            );
+        }
     }
     if parent > 1 {
         let f = foundation.clone();
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("wasp-parent".into())
             .spawn(move || {
                 while std::os::unix::process::parent_id() == parent {
@@ -937,5 +973,12 @@ fn stop_with_front_end(foundation: &wasp_core::suite::Foundation, parent: u32) {
                 f.kernel()
                     .request_supervisor_stop("the parent process is gone");
             });
+        if let Err(e) = spawned {
+            log::warn!(
+                foundation.log(),
+                "parent process not watched",
+                reason = e.to_string().as_str()
+            );
+        }
     }
 }

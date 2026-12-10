@@ -111,6 +111,22 @@ fn ready(socket: &Path) -> Option<u16> {
     std::str::from_utf8(buf.get(9..12)?).ok()?.parse().ok()
 }
 
+/// Whether the log holds a line with every one of `parts`, waiting up to
+/// 5 s for it to be written.
+fn logged(log: &Path, parts: &[&str]) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if text.lines().any(|l| parts.iter().all(|p| l.contains(p))) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn wait_ready(socket: &Path, child: &mut Child, log: &Path) {
     let until = Instant::now() + Duration::from_secs(30);
     while Instant::now() < until {
@@ -341,6 +357,18 @@ fn closing_standard_input_stops_it_cleanly_and_a_restart_overlapping_the_drain_c
     let dir = folder("stdin");
     let mut old = spawn(wasp(&dir, 1).stdin(Stdio::piped()));
     wait_ready(&socket(&dir, 1), &mut old, &log_of(&dir, 1));
+    assert!(
+        logged(
+            &log_of(&dir, 1),
+            &[
+                r#""front end""#,
+                r#""stdin":"a pipe""#,
+                r#""stdin_watched":true"#
+            ]
+        ),
+        "the boot says standard input is watched\n{}",
+        tail(&log_of(&dir, 1))
+    );
 
     // The front end lets go; a new process starts at once on the same data
     // folder (and a socket of its own), while the old one is still stopping.
@@ -399,6 +427,19 @@ fn a_parent_that_dies_takes_it_down() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+
+    assert!(
+        logged(
+            &log,
+            &[
+                r#""front end""#,
+                r#""stdin_watched":false"#,
+                r#""parent_watched":true"#
+            ]
+        ),
+        "the boot says only the parent is watched\n{}",
+        tail(&log)
+    );
 
     shell.kill().expect("kill the parent");
     let _ = shell.wait();
