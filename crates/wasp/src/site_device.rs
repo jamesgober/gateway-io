@@ -51,28 +51,48 @@ pub const BOUND_COOKIE: &str = "__Host-nexbound";
 #[cfg(feature = "devices")]
 const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
 
-/// What a sign-in from this request is bound to, and whether a browser
-/// that could have been bound sent no key (it lacks WebCrypto, or its
-/// script didn't run): `(None, false)` when devices are off here.
+/// What a sign-in from this request is bound to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SignInDevice {
+    /// The device, when it is bound to one.
+    pub(crate) bound: BoundTo,
+    /// A browser that could have been bound sent no key (it lacks
+    /// WebCrypto, or its script didn't run).
+    pub(crate) unbound: bool,
+    /// The device was bound to the account just now.
+    pub(crate) made: bool,
+}
+
+/// What a sign-in from this request is bound to: nothing, and not
+/// `unbound`, when devices are off here.
 pub(crate) fn sign_in_device(
     auth: &NexAuth,
     cx: &NexCx<'_>,
     user: wasp_core::UserId,
-) -> (BoundTo, bool) {
+) -> SignInDevice {
+    let none = |unbound| SignInDevice {
+        bound: None,
+        unbound,
+        made: false,
+    };
     #[cfg(feature = "devices")]
     {
         if !auth.devices_ready() {
-            return (None, false);
+            return none(false);
         }
         let sent = cx.header("cookie").and_then(|h| cookie(h, KEY_COOKIE));
         match sent {
-            None => (None, true),
+            None => none(true),
             Some(sent) => match auth.device_for_sign_in(user, sent) {
-                Ok(Some(device)) => (Some(device), false),
-                Ok(None) => (None, true),
+                Ok(Some((device, made))) => SignInDevice {
+                    bound: Some(device),
+                    unbound: false,
+                    made,
+                },
+                Ok(None) => none(true),
                 Err(e) => {
                     crate::events::warn(format!("device: a sign-in went on unbound: {e}"));
-                    (None, true)
+                    none(true)
                 }
             },
         }
@@ -80,7 +100,7 @@ pub(crate) fn sign_in_device(
     #[cfg(not(feature = "devices"))]
     {
         let _ = (auth, cx, user);
-        (None, false)
+        none(false)
     }
 }
 
@@ -208,11 +228,22 @@ pub(crate) fn routes(auth: &NexAuth) -> Vec<NexRoute> {
                 cx.set_header("set-cookie", clear(PROVE_COOKIE));
                 cx.bytes(204, "text/plain", b"")
             }
-            Ok(crate::nex::devices::Proof::Ended) => {
+            Ok(crate::nex::devices::Proof::Ended { user }) => {
                 crate::events::warn(format!(
                     "device: a session bound to a device was ended, its proof did not hold (from {})",
                     from.address.map_or_else(|| "an unknown address".to_owned(), |a| a.to_string())
                 ));
+                let who = user
+                    .and_then(|u| a.identifier_of(u).ok().flatten())
+                    .unwrap_or_else(|| "unknown".to_owned());
+                crate::events::audit_from(
+                    a.realm(),
+                    &who,
+                    "device_proof_failed",
+                    &who,
+                    "the session was ended: its device's key was not proved",
+                    from.address,
+                );
                 cx.set_header("set-cookie", crate::nex::clear_session_cookie());
                 cx.set_header("set-cookie", clear(BOUND_COOKIE));
                 cx.bytes(403, "text/plain", b"")

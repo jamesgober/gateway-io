@@ -580,6 +580,8 @@ pub struct AuditView {
     pub account: String,
     /// What it was done to, or empty.
     pub detail: String,
+    /// The client's address, or empty.
+    pub from: String,
 }
 
 luminess::view!(AuditView as "audit_line" {
@@ -588,6 +590,7 @@ luminess::view!(AuditView as "audit_line" {
     action: text,
     account: text,
     detail: text,
+    from: text,
 });
 
 /// One report on the administrator's reports page

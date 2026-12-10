@@ -46,6 +46,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes-gcm-siv"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae0784134ba9375416d469ec31e7c5f9fa94405049cf08c5ce5b4698be673e0d"
+dependencies = [
+ "aead",
+ "aes",
+ "cipher",
+ "ctr",
+ "polyval",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -371,12 +386,13 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crypt-io"
-version = "1.10.0"
+version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "765f7fe7c1de53b7eccee59ee41a41237086948184aa919ea6b874174a1a6154"
+checksum = "1b51a866f5cbbfbbc8104010fd6a67a3835948c2661b31280382b3d907b92401"
 dependencies = [
  "aes",
  "aes-gcm",
+ "aes-gcm-siv",
  "argon2",
  "aws-lc-rs",
  "blake3",
@@ -924,8 +940,8 @@ checksum = "891f4c0ccac2aef7c3d30f9364f2be93ee43b519821ce6b903573fb889fc400b"
 
 [[package]]
 name = "nex-db"
-version = "0.9.27"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.27#adcfd684bf3663a381691f64428814547a32a648"
+version = "0.9.32"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.32#76bce3f31471338a3b2212f56aeb325793bcb3d3"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -1313,9 +1329,9 @@ dependencies = [
 
 [[package]]
 name = "serve-net"
-version = "0.11.5"
+version = "0.11.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "004dac1d66414705ebb387d611709dc5ce61e9c6d41b22f423d1b15a51d94d0a"
+checksum = "3e50b63102752dbbc380d009a180cab1095b2ae348547c1505e8ae1a2340ba8a"
 dependencies = [
  "h2-net",
  "http-net",

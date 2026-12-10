@@ -600,7 +600,7 @@ fn install_part(h: &mut String, i: &Install) {
     if let Some(audit) = &i.audit {
         let lines = tail(audit, AUDIT_LINES);
         if !lines.is_empty() {
-            h.push_str("<h3>Audit log</h3>\n<table class=\"table table-sm\"><thead><tr><th>When</th><th>By</th><th>What</th><th>Account</th><th>Detail</th></tr></thead><tbody>\n");
+            h.push_str("<h3>Audit log</h3>\n<table class=\"table table-sm\"><thead><tr><th>When</th><th>By</th><th>What</th><th>Account</th><th>Detail</th><th>From</th></tr></thead><tbody>\n");
             for line in lines.iter().rev() {
                 let Ok(v) = json::parse(line) else { continue };
                 let t = |k: &str| esc(v.get(k).and_then(Value::as_str).unwrap_or_default());
@@ -611,11 +611,12 @@ fn install_part(h: &mut String, i: &Install) {
                     .unwrap_or_default();
                 let _ = writeln!(
                     h,
-                    "<tr><td>{at}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    "<tr><td>{at}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                     t("by"),
                     t("action"),
                     t("account"),
-                    t("detail")
+                    t("detail"),
+                    t("from")
                 );
             }
             h.push_str("</tbody></table>\n");

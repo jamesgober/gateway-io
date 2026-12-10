@@ -94,12 +94,25 @@ impl AuditSettings {
 }
 
 /// One audit line:
-/// `{"at":..,"realm":..,"by":..,"action":..,"account":..,"detail":..}`, `at`
-/// in seconds since 1970, `realm` (the site's realm) and `detail` only when
-/// there is one. A line with no realm (the installer's, and lines from before
+/// `{"at":..,"realm":..,"by":..,"action":..,"account":..,"detail":..,"from":..}`,
+/// `at` in seconds since 1970; `realm` (the site's realm), `detail` and
+/// `from` (the client's address) only when there is one. A line with no realm (the installer's, and lines from before
 /// it was kept) belongs to no one site.
 #[must_use]
 pub fn line(realm: &str, by: &str, action: &str, account: &str, detail: &str) -> String {
+    line_from(realm, by, action, account, detail, "")
+}
+
+/// [`line()`], with the address of the client that did it (empty for none).
+#[must_use]
+pub fn line_from(
+    realm: &str,
+    by: &str,
+    action: &str,
+    account: &str,
+    detail: &str,
+    from: &str,
+) -> String {
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -113,6 +126,9 @@ pub fn line(realm: &str, by: &str, action: &str, account: &str, detail: &str) ->
         .str("account", account);
     if !detail.is_empty() {
         obj = obj.str("detail", detail);
+    }
+    if !from.is_empty() {
+        obj = obj.str("from", from);
     }
     let mut text = obj.end();
     text.push('\n');
@@ -310,6 +326,8 @@ pub struct Entry {
     pub account: String,
     /// What it was done to, or empty.
     pub detail: String,
+    /// The address of the client that did it, or empty.
+    pub from: String,
 }
 
 /// Where a page of [`read_back`] starts: a file in the audit folder and the
@@ -430,6 +448,7 @@ fn entry_of(line: &[u8], realm: &str) -> Option<Entry> {
         action: s("action"),
         account: s("account"),
         detail: s("detail"),
+        from: s("from"),
     })
 }
 
