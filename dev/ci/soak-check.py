@@ -25,6 +25,11 @@ trusts the database's own count, every run also fails when the database
 reports holding more than its configured budget (budget_held_bytes over
 budget_bytes in any sample).
 
+The sessions the database holds may grow from minutes 60-70 to the last
+20 minutes only by about the sign-ins made over that span: an ended
+session stays until it would have expired, but a device's proof, which
+replaces the session's token, must not add one.
+
 Backups made while the driver ran are matched to the driver's 30 s
 windows (driver-start.txt and the "backup made" log lines, which say how
 long writes waited): the windows that overlap the backup or the 5 s after
@@ -83,6 +88,41 @@ def glibc_heap(out, name, held):
         return None
     system, in_use = int(m.group(1)) // 1024, int(m.group(2)) // 1024
     return system, in_use, held[name], in_use - held[name]
+
+
+# Sessions the database holds may grow with sign-ins only: an ended
+# session stays until it would have expired, but a device's proof, which
+# replaces the session's token, must not add one. The growth from minutes
+# 60-70 to the last 20 minutes is held to the run's sign-in rate over that
+# span, with this much slack on the rate and this many sessions besides.
+SESSIONS_RATE_SLACK = 1.25
+SESSIONS_MARGIN = 16
+
+
+def sessions_follow_sign_ins(out, d_early, d_late, problems):
+    """Checks that the sessions held grew by no more than the sign-ins
+    made over the same span; returns the summary lines."""
+    driver = (out / "driver.log").read_text(errors="replace") if (out / "driver.log").exists() else ""
+    sign_ins = sum(int(n) for n in re.findall(r"^\s*\d+ s: (?:members|bound): sign-ins (\d+)", driver, re.M))
+    ran = re.search(r"^total: \d+ answered in (\d+) s", driver, re.M)
+    ran_s = int(ran.group(1)) if ran else 0
+    proofs = re.search(r"bound proofs (\d+)", driver)
+    a, b = median(d_early, "sessions"), median(d_late, "sessions")
+    span = median(d_late, "seconds") - median(d_early, "seconds")
+    allowed = int(sign_ins / ran_s * span * SESSIONS_RATE_SLACK) + SESSIONS_MARGIN if ran_s else SESSIONS_MARGIN
+    lines = [
+        "",
+        f"Sessions held: median {a} in minutes 60-70, {b} in the last 20 minutes ({b - a:+});"
+        f" {sign_ins} sign-ins in {ran_s} s"
+        + (f" and {proofs.group(1)} device proofs" if proofs else "")
+        + f", so at most {allowed} more allowed over these {span} s.",
+    ]
+    if b - a > allowed:
+        problems.append(
+            f"the sessions held grew from {a} to {b}, more than the sign-ins allow ({allowed}):"
+            " something other than a sign-in adds sessions"
+        )
+    return lines
 
 
 def base_rows(rows):
@@ -316,6 +356,8 @@ def main():
                     continue
                 a, b = median(d_early, key), median(d_late, key)
                 lines.append(f"| {key} | {a} | {b} | {b - a:+} |")
+            if "sessions" in held[0]:
+                lines += sessions_follow_sign_ins(out, d_early, d_late, problems)
 
     driver = (out / "driver.log").read_text(errors="replace")
     tails = [(int(p), int(mx)) for p, mx in re.findall(r"p99 (\d+) us max (\d+) us", driver)]
