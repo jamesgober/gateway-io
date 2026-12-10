@@ -27,8 +27,9 @@ budget_bytes in any sample).
 
 The sessions the database holds may grow from minutes 60-70 to the last
 20 minutes only by about the sign-ins made over that span: an ended
-session stays until it would have expired, but a device's proof, which
-replaces the session's token, must not add one.
+session stays until it would have expired, and a session bound to a device
+keeps the two tokens its proofs replaced last (three entries in all), but
+further proofs must not add any.
 
 Backups made while the driver ran are matched to the driver's 30 s
 windows (driver-start.txt and the "backup made" log lines, which say how
@@ -92,30 +93,36 @@ def glibc_heap(out, name, held):
 
 
 # Sessions the database holds may grow with sign-ins only: an ended
-# session stays until it would have expired, but a device's proof, which
-# replaces the session's token, must not add one. The growth from minutes
-# 60-70 to the last 20 minutes is held to the run's sign-in rate over that
-# span, with this much slack on the rate and this many sessions besides.
+# session stays until it would have expired. A session bound to a device
+# also keeps the two tokens its proofs replaced last, so once it has
+# proved it holds three entries, however often it proves after that. The
+# growth from minutes 60-70 to the last 20 minutes is held to the run's
+# sign-in rate over that span (a bound sign-in that proves counting three),
+# with this much slack on the rate and this many sessions besides.
 SESSIONS_RATE_SLACK = 1.25
 SESSIONS_MARGIN = 16
+KEPT_TOKENS = 2
 
 
 def sessions_follow_sign_ins(out, d_early, d_late, problems):
     """Checks that the sessions held grew by no more than the sign-ins
     made over the same span; returns the summary lines."""
     driver = (out / "driver.log").read_text(errors="replace") if (out / "driver.log").exists() else ""
-    sign_ins = sum(int(n) for n in re.findall(r"^\s*\d+ s: (?:members|bound): sign-ins (\d+)", driver, re.M))
+    members = sum(int(n) for n in re.findall(r"^\s*\d+ s: members: sign-ins (\d+)", driver, re.M))
+    bound = sum(int(n) for n in re.findall(r"^\s*\d+ s: bound: sign-ins (\d+)", driver, re.M))
+    sign_ins = members + bound
     ran = re.search(r"^total: \d+ answered in (\d+) s", driver, re.M)
     ran_s = int(ran.group(1)) if ran else 0
     proofs = re.search(r"bound proofs (\d+)", driver)
+    entries = members + bound * (1 + KEPT_TOKENS if proofs and int(proofs.group(1)) else 1)
     a, b = median(d_early, "sessions"), median(d_late, "sessions")
     span = median(d_late, "seconds") - median(d_early, "seconds")
-    allowed = int(sign_ins / ran_s * span * SESSIONS_RATE_SLACK) + SESSIONS_MARGIN if ran_s else SESSIONS_MARGIN
+    allowed = int(entries / ran_s * span * SESSIONS_RATE_SLACK) + SESSIONS_MARGIN if ran_s else SESSIONS_MARGIN
     lines = [
         "",
         f"Sessions held: median {a} in minutes 60-70, {b} in the last 20 minutes ({b - a:+});"
         f" {sign_ins} sign-ins in {ran_s} s"
-        + (f" and {proofs.group(1)} device proofs" if proofs else "")
+        + (f" ({bound} bound to devices) and {proofs.group(1)} device proofs" if proofs else "")
         + f", so at most {allowed} more allowed over these {span} s.",
     ]
     if b - a > allowed:
