@@ -904,9 +904,9 @@ dependencies = [
 
 [[package]]
 name = "luminess"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eea34a4165c12d4ddae602e8ff2038d73d6ea733e78b413e68cd70d09be404ce"
+checksum = "fea3bac3a8da7b6ffed63edf1640f15689cef62cb2c7d6f4b112322af1d5861a"
 dependencies = [
  "web-net",
 ]
@@ -934,14 +934,14 @@ checksum = "dc1b4d8d7792dd9d5f59d9b7c45083646976950b3fb2b0b0fda0ebef71d0ec92"
 
 [[package]]
 name = "net-io"
-version = "0.8.9"
+version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cc5e964aa6a6114d64dc78de414ae9ba3d73193fa663a41b2439adc482220c8"
+checksum = "fcbf8b4e4ec9bad43560b182d984303c38415bc180aa4edee24d13d20be5095b"
 
 [[package]]
 name = "nex-db"
-version = "0.9.33"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.33#2f7881d5218e3bd965e4bd4ef558c6eb0e66aecb"
+version = "0.9.34"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.34#62573ebe6e09e27cce1ce7d5d2c53801176023c5"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -1329,9 +1329,9 @@ dependencies = [
 
 [[package]]
 name = "serve-net"
-version = "0.11.8"
+version = "0.11.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "099742157d8070dbfcc199d1760c5576168bdfdb1d764226c0c257c84148ef11"
+checksum = "f4409901b85ab940ad53f1272ad5269f64ea3bdb5677c3734f1f39cc3d2cff92"
 dependencies = [
  "h2-net",
  "http-net",
@@ -1625,9 +1625,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wal-db"
-version = "1.6.0"
+version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a3fbc79e3aac6a8c5238af69a67abefde0b6cca24366e7906b65a95a645e094"
+checksum = "7e34022aa2bc7feee858a6798dfd6d8d8c94d86aa9285e284a9e3f6d3aa0e5a5"
 dependencies = [
  "error-forge",
  "loom",
