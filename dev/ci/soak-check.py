@@ -35,8 +35,9 @@ windows (driver-start.txt and the "backup made" log lines, which say how
 long writes waited): the windows that overlap the backup or the 5 s after
 it, while the writes it held drain. A backup's worst window p99 may be at
 most three times the other windows' 95th percentile, and never fails under
-20 ms. The summary also counts the slow windows across the whole run (p99
-over 5 ms, max over 100 ms), so a noisy runner shows.
+20 ms, and a backup may hold writes for less than 1 s. The summary also
+counts the slow windows across the whole run (p99 over 5 ms, max over
+100 ms), so a noisy runner shows.
 
     soak-check.py <output folder> <driver exit code> <stop exit code>
 """
@@ -140,6 +141,8 @@ BACKUP_FLOOR_US = 20_000
 # A backup's windows run this long past its end, while the writes it held
 # drain.
 BACKUP_DRAIN_S = 5
+# A backup may hold writes for less than this, whatever the windows show.
+BACKUP_HOLD_MS = 1_000
 # The slow windows counted across the run, to show a noisy runner.
 NOISE_P99_US = 5_000
 NOISE_MAX_US = 100_000
@@ -205,6 +208,8 @@ def backups_under_load(out, driver, log):
         worst_max = max((mx for _, mx in mine), default=0)
         kind = "append" if incremental else "base"
         lines.append(f"| {began:.0f} | {kind} | {ms} ms | {worst} us | {worst_max} us |")
+        if ms >= BACKUP_HOLD_MS and problem is None:
+            problem = f"the backup at {began:.0f} s held writes for {ms} ms ({BACKUP_HOLD_MS} ms or more fails)"
         if worst > limit and problem is None:
             problem = f"the backup at {began:.0f} s slowed requests: window p99 {worst} us over {limit} us"
     return lines, problem
