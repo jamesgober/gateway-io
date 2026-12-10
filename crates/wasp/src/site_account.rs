@@ -480,6 +480,8 @@ pub(crate) struct Accounts {
     pub(crate) keys: CookieKeys,
     /// Sign-in attempts per client address.
     pub(crate) attempts: Arc<Attempts>,
+    /// Failed sign-ins' audit lines per client address.
+    pub(crate) failures: Arc<FailLines>,
     /// Passwords being hashed now.
     pub(crate) hashing: Arc<std::sync::atomic::AtomicUsize>,
     /// The boot account (`auth.admin`), never disabled or removed from here.
@@ -686,6 +688,46 @@ impl Accounts {
             && !self.auth.totp_on(user).map_err(store)?)
     }
 
+    /// An audit line for something this request's client did.
+    pub(crate) fn audit_here(
+        &self,
+        cx: &NexCx<'_>,
+        by: &str,
+        action: &'static str,
+        account: &str,
+        detail: &str,
+    ) {
+        crate::events::audit_from(
+            self.auth.realm(),
+            by,
+            action,
+            account,
+            detail,
+            cx.request().client().addr(),
+        );
+    }
+
+    /// The audit line of a failed sign-in by `identifier`: it names the
+    /// account only when there is one, else `unknown`. At most
+    /// [`FAIL_LINES`] from one address in [`FAIL_WINDOW`]; the rest are
+    /// counted, and the next line written says how many were not.
+    fn audit_failure(&self, cx: &NexCx<'_>, action: &'static str, identifier: &str, detail: &str) {
+        let from = cx.request().client().addr();
+        let Some(held) = self.failures.admit(from, std::time::Instant::now()) else {
+            return;
+        };
+        let who = match self.auth.known(identifier) {
+            Ok(Some(user)) => self.who(user),
+            _ => "unknown".to_owned(),
+        };
+        let detail = match held {
+            0 => detail.to_owned(),
+            1 => format!("{detail} (1 more failure from this address was not written)"),
+            n => format!("{detail} ({n} more failures from this address were not written)"),
+        };
+        crate::events::audit_from(self.auth.realm(), &who, action, &who, &detail, from);
+    }
+
     /// The email of `user`, for an audit line.
     pub(crate) fn who(&self, user: UserId) -> String {
         self.auth
@@ -705,21 +747,36 @@ impl Accounts {
         user: UserId,
         remember: bool,
     ) -> Result<crate::nex::BoundTo, web_net::Error> {
-        let (device, unbound) = crate::site_device::sign_in_device(&self.auth, cx, user);
-        if unbound {
-            let who = self.who(user);
-            crate::events::audit_with(
-                self.auth.realm(),
+        let found = crate::site_device::sign_in_device(&self.auth, cx, user);
+        let device = found.bound;
+        let who = self.who(user);
+        if found.unbound {
+            self.audit_here(
+                cx,
                 &who,
                 "device_unbound",
                 &who,
                 "signed in without a device key from this browser",
             );
         }
+        if found.made {
+            self.audit_here(cx, &who, "device_bound", &who, "a new device, at sign-in");
+        }
         let set = self
             .auth
             .open_session_on(user, &from(cx), device)
             .map_err(store)?;
+        self.audit_here(
+            cx,
+            &who,
+            "signed_in",
+            &who,
+            if device.is_some() {
+                "bound to this browser's device"
+            } else {
+                ""
+            },
+        );
         cx.set_header("set-cookie", set);
         let rules = self.auth.rules(user).map_err(store)?;
         for c in crate::site_device::cookies_for(&device, rules.absolute.as_secs()) {
@@ -762,6 +819,57 @@ impl Accounts {
     }
 }
 
+/// Failed sign-in lines one address writes at most in [`FAIL_WINDOW`].
+pub(crate) const FAIL_LINES: u32 = 10;
+
+/// The window [`FAIL_LINES`] are counted in.
+pub(crate) const FAIL_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Addresses whose failed sign-ins are counted at once.
+const FAIL_ADDRESSES: usize = 4096;
+
+/// Failed sign-ins' audit lines per client address, so a flood of wrong
+/// passwords can't fill the audit file.
+#[derive(Debug, Default)]
+pub(crate) struct FailLines(
+    std::sync::Mutex<
+        std::collections::HashMap<Option<std::net::IpAddr>, (std::time::Instant, u32, u64)>,
+    >,
+);
+
+impl FailLines {
+    /// Whether a failure line from `from` is written now: `Some` with how
+    /// many were held back before it, `None` to hold this one back.
+    pub(crate) fn admit(
+        &self,
+        from: Option<std::net::IpAddr>,
+        now: std::time::Instant,
+    ) -> Option<u64> {
+        let mut map = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= FAIL_ADDRESSES && !map.contains_key(&from) {
+            map.retain(|_, (since, _, _)| now.duration_since(*since) < FAIL_WINDOW);
+            if map.len() >= FAIL_ADDRESSES {
+                return None;
+            }
+        }
+        let entry = map.entry(from).or_insert((now, 0, 0));
+        if now.duration_since(entry.0) >= FAIL_WINDOW {
+            entry.0 = now;
+            entry.1 = 0;
+        }
+        if entry.1 < FAIL_LINES {
+            entry.1 += 1;
+            Some(std::mem::take(&mut entry.2))
+        } else {
+            entry.2 = entry.2.saturating_add(1);
+            None
+        }
+    }
+}
+
 /// The sign-in POST and its second steps.
 fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
     let s = acc.clone();
@@ -772,6 +880,7 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
         }
         let form: SignInForm = cx.form()?;
         if !s.admit(cx) {
+            s.audit_failure(cx, "sign_in_refused", &form.email, "too many attempts from this address");
             cx.status(429);
             cx.set_header("retry-after", "600");
             return (s.show)(
@@ -820,6 +929,7 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
                 cx.redirect(303, &to)
             }
             PasswordStep::Refused => {
+                s.audit_failure(cx, "sign_in_failed", &form.email, "wrong email or password, or the account may not sign in now");
                 cx.status(401);
                 (s.show)(
                     cx,
@@ -871,6 +981,12 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
         };
         let form: CodeForm = cx.form()?;
         if !s.admit(cx) {
+            s.audit_failure(
+                cx,
+                "sign_in_refused",
+                &s.who(user),
+                "too many attempts from this address, at the code",
+            );
             cx.status(429);
             cx.set_header("retry-after", "600");
             return code_page(
@@ -902,10 +1018,22 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
                 crate::site_device::go_on(cx, &device, "/account/security?used=recovery")
             }
             CodeCheck::Wrong => {
+                s.audit_failure(
+                    cx,
+                    "sign_in_failed",
+                    &s.who(user),
+                    "right password, wrong code",
+                );
                 cx.status(401);
                 code_page(&s, cx, user, "That code is not right. Please try again.")
             }
             CodeCheck::Blocked => {
+                s.audit_failure(
+                    cx,
+                    "sign_in_failed",
+                    &s.who(user),
+                    "right password, too many wrong codes",
+                );
                 cx.set_header("set-cookie", clear(STEP_COOKIE));
                 cx.status(401);
                 (s.show)(
@@ -986,6 +1114,7 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
         }
         let form: CodeForm = cx.form()?;
         if !s.admit(cx) {
+            s.audit_failure(cx, "sign_in_refused", &s.who(user), "too many attempts from this address, at the code");
             cx.status(429);
             return setup_page(
                 &s,
@@ -1068,7 +1197,12 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
             cx.set_header("retry-after", "2");
             return Err(web_net::Error::unavailable("auth.busy"));
         };
-        let (device, _) = crate::site_device::sign_in_device(&s.auth, cx, user);
+        let found = crate::site_device::sign_in_device(&s.auth, cx, user);
+        let device = found.bound;
+        if found.made {
+            let who = s.who(user);
+            s.audit_here(cx, &who, "device_bound", &who, "a new device, at a password change");
+        }
         match s
             .auth
             .change_password(
@@ -1087,7 +1221,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
                     cx.set_header("set-cookie", c);
                 }
                 let who = s.who(user);
-                crate::events::audit(s.auth.realm(), &who, "password_changed", &who);
+                s.audit_here(cx, &who, "password_changed", &who, "");
                 s.security_page(
                     cx,
                     user,
@@ -1112,7 +1246,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
         let user = me(cx)?;
         let who = s.who(user);
         s.auth.sign_out_everywhere(user).map_err(store)?;
-        crate::events::audit(s.auth.realm(), &who, "signed_out_everywhere", &who);
+        s.audit_here(cx, &who, "signed_out_everywhere", &who, "");
         cx.set_header("set-cookie", clear(SESSION_COOKIE));
         cx.set_header("set-cookie", clear(DEVICE_COOKIE));
         cx.redirect(303, "/")
@@ -1125,7 +1259,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
         let user = me(cx)?;
         s.auth.forget_devices(user).map_err(store)?;
         let who = s.who(user);
-        crate::events::audit(s.auth.realm(), &who, "devices_forgotten", &who);
+        s.audit_here(cx, &who, "devices_forgotten", &who, "");
         cx.set_header("set-cookie", clear(DEVICE_COOKIE));
         s.security_page(
             cx,
@@ -1147,7 +1281,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
             .revoke_session(user, form.session.trim())
             .map_err(store)?
         {
-            crate::events::audit(s.auth.realm(), &who, "session_revoked", &who);
+            s.audit_here(cx, &who, "session_revoked", &who, "");
             s.security_page(cx, user, "", "That session is signed out.")
         } else {
             cx.status(404);
@@ -1170,7 +1304,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
                 .ok_or_else(|| web_net::Error::forbidden("account.no_session"))?;
             let n = s.auth.revoke_others(user, this).map_err(store)?;
             let who = s.who(user);
-            crate::events::audit(s.auth.realm(), &who, "other_sessions_revoked", &who);
+            s.audit_here(cx, &who, "other_sessions_revoked", &who, "");
             let notice = match n {
                 0 => "There were no other sessions.".to_owned(),
                 1 => "One other session is signed out.".to_owned(),

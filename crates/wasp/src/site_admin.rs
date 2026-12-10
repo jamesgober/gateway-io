@@ -174,6 +174,7 @@ fn audit_page(s: &Accounts, cx: &mut NexCx<'_>, user: UserId) -> web_net::Result
             action: e.action,
             account: named(s, &e.account)?,
             detail: e.detail,
+            from: e.from,
         }));
     }
     let mut actions: Vec<Arc<Choice>> = found

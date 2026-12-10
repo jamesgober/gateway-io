@@ -41,6 +41,8 @@ enum Line {
         action: &'static str,
         account: String,
         detail: String,
+        /// The client's address, or empty.
+        from: String,
     },
 }
 
@@ -56,6 +58,40 @@ static AUDIT_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 #[doc(hidden)]
 pub fn read_audit_from(folder: std::path::PathBuf) {
     let _ = AUDIT_DIR.set(folder);
+}
+
+/// Sends this process's audit lines, as they would be written, to the
+/// returned channel instead of a file (a test serving a site without the
+/// events thread). `None` when the events thread already runs.
+#[cfg(feature = "store-nex")]
+#[doc(hidden)]
+pub fn capture_audit() -> Option<mpsc::Receiver<String>> {
+    let (tx, rx) = mpsc::sync_channel::<Line>(QUEUE);
+    QUEUE_TX.set(tx).ok()?;
+    let (out, lines) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("wasp-audit-capture".into())
+        .spawn(move || {
+            while let Ok(line) = rx.recv() {
+                if let Line::Audit {
+                    realm,
+                    by,
+                    action,
+                    account,
+                    detail,
+                    from,
+                } = line
+                    && out
+                        .send(crate::audit::line_from(
+                            &realm, &by, action, &account, &detail, &from,
+                        ))
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    Some(lines)
 }
 
 /// The folder the running site writes its audit files to (for the admin
@@ -155,11 +191,12 @@ pub fn connect(foundation: &Foundation) {
                         action,
                         account,
                         detail,
+                        from,
                     } => {
                         // Kept whatever the log's level: the audit file is
                         // the record, the log line a copy for whoever reads
                         // the log.
-                        match audit.write(&realm, &by, action, &account, &detail) {
+                        match audit.write(&realm, &by, action, &account, &detail, &from) {
                             Ok(Some(rotated)) => {
                                 log::info!(f.log(), "audit file", rotated = rotated.as_str());
                             }
@@ -180,7 +217,8 @@ pub fn connect(foundation: &Foundation) {
                                 realm = realm.as_str(),
                                 by = by.as_str(),
                                 action = action,
-                                account = account.as_str()
+                                account = account.as_str(),
+                                from = from.as_str()
                             );
                         } else {
                             log::info!(
@@ -190,7 +228,8 @@ pub fn connect(foundation: &Foundation) {
                                 by = by.as_str(),
                                 action = action,
                                 account = account.as_str(),
-                                detail = detail.as_str()
+                                detail = detail.as_str(),
+                                from = from.as_str()
                             );
                         }
                     }
@@ -214,6 +253,7 @@ pub fn connect(foundation: &Foundation) {
                             action: "audit_lines_lost",
                             account: String::new(),
                             detail: lost.to_string(),
+                            from: String::new(),
                         });
                     }
                 }
@@ -239,12 +279,13 @@ impl AuditOut {
         action: &str,
         account: &str,
         detail: &str,
+        from: &str,
     ) -> Result<Option<String>, String> {
         let rotated = crate::audit::rotate(&self.data, self.settings, self.backup.as_deref())
             .unwrap_or_else(|why| Some(format!("not set aside: {why}")));
         crate::audit::append(
             &self.data.join(crate::audit::FILE),
-            &crate::audit::line(realm, by, action, account, detail),
+            &crate::audit::line_from(realm, by, action, account, detail, from),
         )?;
         Ok(rotated)
     }
@@ -381,6 +422,19 @@ pub fn audit(realm: &str, by: &str, action: &'static str, account: &str) {
 /// [`audit`], with what it was done to (an API key's id and label).
 #[cfg(feature = "store-nex")]
 pub fn audit_with(realm: &str, by: &str, action: &'static str, account: &str, detail: &str) {
+    audit_from(realm, by, action, account, detail, None);
+}
+
+/// [`audit_with`], with the address of the client that did it.
+#[cfg(feature = "store-nex")]
+pub fn audit_from(
+    realm: &str,
+    by: &str,
+    action: &'static str,
+    account: &str,
+    detail: &str,
+    from: Option<std::net::IpAddr>,
+) {
     // An audit line is a record: it waits a moment for room, then goes to
     // the overflow, and is counted if even that is full. Never dropped
     // silently, and the caller is never held for long.
@@ -394,6 +448,7 @@ pub fn audit_with(realm: &str, by: &str, action: &'static str, account: &str, de
                 action,
                 account: account.to_owned(),
                 detail: detail.to_owned(),
+                from: from.map(|a| a.to_string()).unwrap_or_default(),
             },
             AUDIT_WAIT,
         );
