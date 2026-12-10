@@ -62,7 +62,8 @@ pub fn read_audit_from(folder: std::path::PathBuf) {
 
 /// Sends this process's audit lines, as they would be written, to the
 /// returned channel instead of a file (a test serving a site without the
-/// events thread). `None` when the events thread already runs.
+/// events thread), and each of the database's security events as
+/// `{"security":"<event>"}`. `None` when the events thread already runs.
 #[cfg(feature = "store-nex")]
 #[doc(hidden)]
 pub fn capture_audit() -> Option<mpsc::Receiver<String>> {
@@ -73,20 +74,21 @@ pub fn capture_audit() -> Option<mpsc::Receiver<String>> {
         .name("wasp-audit-capture".into())
         .spawn(move || {
             while let Ok(line) = rx.recv() {
-                if let Line::Audit {
-                    realm,
-                    by,
-                    action,
-                    account,
-                    detail,
-                    from,
-                } = line
-                    && out
-                        .send(crate::audit::line_from(
-                            &realm, &by, action, &account, &detail, &from,
-                        ))
-                        .is_err()
-                {
+                let sent = match line {
+                    Line::Audit {
+                        realm,
+                        by,
+                        action,
+                        account,
+                        detail,
+                        from,
+                    } => out.send(crate::audit::line_from(
+                        &realm, &by, action, &account, &detail, &from,
+                    )),
+                    Line::Security(what) => out.send(format!("{{\"security\":\"{what}\"}}")),
+                    _ => Ok(()),
+                };
+                if sent.is_err() {
                     break;
                 }
             }
@@ -582,6 +584,7 @@ impl nex_db::Observer for StoreEvents {
             S::LockedOut { .. } => "locked_out",
             S::SignInBlocked => "sign_in_blocked",
             S::RevokedSessionPresented => "revoked_session_presented",
+            S::RotatedTokenReused { .. } => "rotated_token_reused",
             S::CanaryRequested => "canary_requested",
             S::DecoyPresented => "decoy_presented",
             _ => "other",

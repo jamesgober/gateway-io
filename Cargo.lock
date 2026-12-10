@@ -446,9 +446,9 @@ dependencies = [
 
 [[package]]
 name = "csrf-sec"
-version = "0.11.1"
+version = "1.0.0-rc.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43515407515c5957ad0ac675be58d744d752cffc807dbe40a036fb9064ae10c0"
+checksum = "f8bd9ad80983723f42421623123982f730dca07f8749cea9d1eb88168fc36e87"
 dependencies = [
  "crypt-io",
  "mod-rand",
@@ -613,7 +613,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -671,9 +671,9 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "gatekeeper-io"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b04465b531a768aa9bbd7f0d0316bb0e8febb534c68d9f3546542735f5177c95"
+checksum = "a12635e059730eeb47be11670fa6c8f26bff55748da160dd75f3cc6054d3fa91"
 dependencies = [
  "access-gate",
  "audit-trail",
@@ -940,8 +940,8 @@ checksum = "fcbf8b4e4ec9bad43560b182d984303c38415bc180aa4edee24d13d20be5095b"
 
 [[package]]
 name = "nex-db"
-version = "0.9.34"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.34#62573ebe6e09e27cce1ce7d5d2c53801176023c5"
+version = "0.9.35"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.35#12823ed68c11529dd11cedb47547096f6680748d"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -983,9 +983,9 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "outage"
-version = "0.1.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fc9470d43878ce7c74c32dc247c90282e5bf477467ddb6ea45167f0f981a689"
+checksum = "5335585da79a3636968bcb2d464c23124ac0c3dae0212351b3130316c61f2b83"
 
 [[package]]
 name = "p256"
@@ -1329,9 +1329,9 @@ dependencies = [
 
 [[package]]
 name = "serve-net"
-version = "0.11.9"
+version = "0.11.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4409901b85ab940ad53f1272ad5269f64ea3bdb5677c3734f1f39cc3d2cff92"
+checksum = "a657e56a92142b8e538de8e9ccd7cd48a241ecacc5bf3e6be17ab2d5594f6866"
 dependencies = [
  "h2-net",
  "http-net",
@@ -1625,9 +1625,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wal-db"
-version = "1.6.1"
+version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e34022aa2bc7feee858a6798dfd6d8d8c94d86aa9285e284a9e3f6d3aa0e5a5"
+checksum = "45590e99baaa90addc9540e98d04679e1f27c7dd20c2c41bd81ac86c906a3338"
 dependencies = [
  "error-forge",
  "loom",
@@ -1670,9 +1670,9 @@ dependencies = [
 
 [[package]]
 name = "web-net"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e64fcfb25bc2ecb1ad242f83c5c54475b3f7e0c0f4e36edc8f336a18f867d09d"
+checksum = "17664cd7c159f8f5f92896001c09fcc117cb5a9a008344aab1091f2c373c3f1e"
 dependencies = [
  "compress-lib",
  "cookie-net",
