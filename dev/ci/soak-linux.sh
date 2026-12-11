@@ -169,7 +169,13 @@ cpu() {
 # RssAnon. gdb stops wasp for about 150 ms to ask. It also asks once more
 # 2 minutes before the end: the heap is flat by the last 20 minutes, so a
 # leak shows as a rise from the three late readings to that one.
-STATS_AT="3720:62min 3960:66min 4200:70min $((SECONDS_TO_RUN - 1080)):late-1 $((SECONDS_TO_RUN - 720)):late-2 $((SECONDS_TO_RUN - 360)):late-3 $((SECONDS_TO_RUN - 120)):late-4"
+STATS_AT="3720:62min 3960:66min 4200:70min"
+# A run of 4 hours or more (the weekly long soak) also asks three times
+# just after 3 hours, clear of the backups at 3:00 and 3:15.
+if [ "$SECONDS_TO_RUN" -ge 14400 ]; then
+    STATS_AT="$STATS_AT 10980:3h-1 11100:3h-2 11220:3h-3"
+fi
+STATS_AT="$STATS_AT $((SECONDS_TO_RUN - 1080)):late-1 $((SECONDS_TO_RUN - 720)):late-2 $((SECONDS_TO_RUN - 360)):late-3 $((SECONDS_TO_RUN - 120)):late-4"
 malloc_stats() {
     [ -n "${SOAK_MALLOC_STATS:-}" ] || return 0
     local mark

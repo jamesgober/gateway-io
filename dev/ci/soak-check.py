@@ -25,7 +25,11 @@ within minutes), asked three times in minutes 60 to 70 and three times in
 the last 20 minutes: the medians may differ by at most 8 MiB. It is
 asked once more 2 minutes before the end, and since the heap is flat by
 the last 20 minutes, that reading may be at most 512 KiB over the median
-of the three before it. Since that
+of the three before it. On a run of 4 hours or more (the weekly long
+soak) it is also asked three times just after 3 hours, and the median of
+those against the median of the last 20 minutes may differ by at most
+2 MiB: long after the heap has gone flat, a slow leak still shows there.
+Since that
 trusts the database's own count, every run also fails when the database
 reports holding more than its configured budget (budget_held_bytes over
 budget_bytes in any sample).
@@ -89,6 +93,12 @@ STATS_AFTER = ("end", "quiet")
 # long soak.
 STATS_LAST = "late-4"
 TAIL_MARGIN_KB = 512
+# The weekly long soak (4 hours or more): three readings just after 3
+# hours against the last 20 minutes. A leak of 0.5 KiB/s adds about
+# 3.6 MiB over that span on a 19200 s run.
+STATS_3H = ("3h-1", "3h-2", "3h-3")
+LONG_FROM_RUN_S = 14400
+LONG_MARGIN_KB = 2048
 
 
 def glibc_heap(out, name, held):
@@ -339,7 +349,7 @@ def main():
                 r["seconds"]: sum(int(r[k]) for k in BOUNDED_BYTES if k in r) // 1024
                 for r in (csv.DictReader(open(at)) if at.exists() else [])
             }
-            names = STATS_BASE + STATS_LATE + (STATS_LAST,) + STATS_AFTER
+            names = STATS_BASE + (STATS_3H if end >= LONG_FROM_RUN_S else ()) + STATS_LATE + (STATS_LAST,) + STATS_AFTER
             points = {n: glibc_heap(out, n, db_at) for n in names}
             lines += [
                 "",
@@ -384,6 +394,21 @@ def main():
                         f"wasp's heap in use outside the database kept growing at the end, from {a} to {b} KiB"
                         f" (at most {TAIL_MARGIN_KB} KiB allowed)"
                     )
+            if end >= LONG_FROM_RUN_S:
+                in_3h = [points[n][3] for n in STATS_3H if points[n]]
+                if len(in_3h) < 2 or len(in_late) < 2:
+                    problems.append("glibc did not say what wasp's heap holds just after 3 hours")
+                else:
+                    a, b = statistics.median(in_3h), statistics.median(in_late)
+                    lines.append(
+                        f"In use outside the database's bounded memory, long run: median {a} KiB just after 3 hours,"
+                        f" {b} KiB in the last 20 minutes ({b - a:+}), at most {LONG_MARGIN_KB} KiB of growth allowed."
+                    )
+                    if b - a > LONG_MARGIN_KB:
+                        problems.append(
+                            f"wasp's heap in use outside the database grew from {a} KiB after 3 hours to {b} KiB"
+                            f" at the end (at most {LONG_MARGIN_KB} KiB allowed)"
+                        )
         shim = out / "shim-memory.csv"
         if shim.exists():
             heap = list(csv.DictReader(open(shim)))
