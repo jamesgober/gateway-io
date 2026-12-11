@@ -839,11 +839,17 @@ impl NexDb {
     ///
     /// [`StoreErrorKind::Invalid`] when `to` holds something that is not a
     /// backup of this database, or one its log moved past.
+    /// [`StoreErrorKind::Unavailable`] when another backup into `to` is
+    /// running.
     pub fn backup(&self, to: &std::path::Path) -> Result<bool, StoreError> {
-        self.db
-            .backup(to)
-            .map(|info| info.incremental())
-            .map_err(nex)
+        match self.db.backup(to) {
+            Ok(info) => Ok(info.incremental()),
+            Err(nex_db::Error::Locked) => Err(StoreError::new(
+                StoreErrorKind::Unavailable,
+                format!("a backup into {} is already running", to.display()),
+            )),
+            Err(e) => Err(nex(e)),
+        }
     }
 }
 
