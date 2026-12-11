@@ -940,8 +940,8 @@ checksum = "c1ce6aeaf581c70ed93b6fbecf728d84a75be3442a41a9be6e002cef15423a61"
 
 [[package]]
 name = "nex-db"
-version = "0.9.36"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.36#afa0fdac9aa15034c01fb6c8bba6d9e4154e4a42"
+version = "0.9.37"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.37#91dda4e3695ccb97ba8036dd761de88b06d5e366"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -1329,9 +1329,9 @@ dependencies = [
 
 [[package]]
 name = "serve-net"
-version = "0.12.5"
+version = "0.12.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3ad495b0b96af04c65d0404b07d7763fd291f36a499087604f3f41d96d16c06"
+checksum = "9b405315df84cccd5c7622afba9872130eb425c35b7ffe2c576cb7e8db2b3c0e"
 dependencies = [
  "h2-net",
  "http-net",
