@@ -173,21 +173,30 @@ cpu() {
 # traffic ends and after the quiet. The difference is memory freed but kept
 # by the allocator, which glibc grows in steps of a few MiB at any time, so
 # on glibc soak-check.py judges the bytes in use (less the database's
-# bounded memory, read from the admin socket just before) instead of
+# bounded memory, read from the admin socket around it) instead of
 # RssAnon. gdb stops wasp for about 150 ms to ask. It also asks once more
 # 2 minutes before the end: the heap is flat by the last 20 minutes, so a
 # leak shows as a rise from the three late readings to that one.
 STATS_AT="3720:62min 3960:66min 4200:70min $((SECONDS_TO_RUN - 1080)):late-1 $((SECONDS_TO_RUN - 720)):late-2 $((SECONDS_TO_RUN - 360)):late-3 $((SECONDS_TO_RUN - 120)):late-4"
+# Each point is STATS_READINGS readings a few seconds apart. Each reading
+# asks the database for its numbers just before and just after gdb has
+# glibc count: wasp is stopped while gdb asks, so the database's bounded
+# memory can only move in the moments around it, and soak-check.py uses the
+# readings where the two agree, taking the median.
+STATS_READINGS=3
 malloc_stats() {
     [ -n "${SOAK_MALLOC_STATS:-}" ] || return 0
-    local mark
-    mark="soak: malloc_stats $1 $(date +%s)"
-    echo "$mark" >>"$LOG"
-    # The database's numbers at the same moment, to take its bounded memory out.
-    python3 "$here/db-memory.py" "$APP/run/admin.sock" "$1" "$OUT/db-memory-stats.csv" || true
-    sudo -n gdb -p "$WASP_PID" -batch -nx -ex 'call (void) malloc_stats()' >"$OUT/gdb-$1.txt" 2>&1 || true
-    sleep 1
-    awk -v m="$mark" 'f && /^(Arena [0-9]+:|system bytes|in use bytes|Total|max mmap)/; $0 == m {f = 1}' "$LOG" >"$OUT/malloc-stats-$1.txt"
+    local i mark
+    for i in $(seq 1 "$STATS_READINGS"); do
+        mark="soak: malloc_stats $1.$i $(date +%s)"
+        echo "$mark" >>"$LOG"
+        python3 "$here/db-memory.py" "$APP/run/admin.sock" "$1.$i.before" "$OUT/db-memory-stats.csv" || true
+        sudo -n gdb -p "$WASP_PID" -batch -nx -ex 'call (void) malloc_stats()' >"$OUT/gdb-$1.$i.txt" 2>&1 || true
+        python3 "$here/db-memory.py" "$APP/run/admin.sock" "$1.$i.after" "$OUT/db-memory-stats.csv" || true
+        sleep 1
+        awk -v m="$mark" 'f && /^(Arena [0-9]+:|system bytes|in use bytes|Total|max mmap)/; $0 == m {f = 1}' "$LOG" >"$OUT/malloc-stats-$1.$i.txt"
+        [ "$i" = "$STATS_READINGS" ] || sleep 4
+    done
 }
 sample() {
     local t0 now taken= pending="$STATS_AT" next

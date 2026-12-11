@@ -21,7 +21,10 @@ large drops, so RssAnon there moves with the allocator rather than the
 program, and a median taken in a trough reads as growth. What is judged closely is glibc's own count of
 the bytes in use less the database's bounded memory read from the admin
 socket at the same moment (its write buffers fill and empty by several MiB
-within minutes), asked three times in minutes 60 to 70 and three times in
+within minutes). Each point is three readings a few seconds apart, the
+database asked just before and just after each (wasp is stopped while glibc
+counts), and the median of the readings where those two agree is used. Points are
+asked three times in minutes 60 to 70 and three times in
 the last 20 minutes: the medians may differ by at most 8 MiB. It is
 asked once more 2 minutes before the end, and since the heap is flat by
 the last 20 minutes, that reading may be at most 512 KiB over the median
@@ -91,20 +94,47 @@ STATS_LAST = "late-4"
 TAIL_MARGIN_KB = 512
 
 
-def glibc_heap(out, name, held):
-    """At one point, in KiB: glibc's bytes taken from the system and in use
-    for all of wasp's heap, the database's bounded memory, and what is in
-    use outside it; None when glibc or the database did not answer."""
-    f = out / f"malloc-stats-{name}.txt"
-    if not f.exists() or name not in held:
+# Each point is up to this many readings (soak-linux.sh), each with the
+# database asked just before and just after glibc counts. A reading whose
+# two database figures differ by more than BRACKET_KB caught the database
+# moving (a flush, a compaction) and is used only when no reading agrees.
+STATS_READINGS = 3
+BRACKET_KB = 256
+
+
+def glibc_total(f):
+    """glibc's bytes taken from the system and in use, in KiB, from one
+    malloc_stats file; None when it holds no total."""
+    if not f.exists():
         return None
     m = re.search(
         r"Total \(incl\. mmap\):\s*system bytes\s*=\s*(\d+)\s*in use bytes\s*=\s*(\d+)", f.read_text(errors="replace")
     )
-    if not m:
+    return (int(m.group(1)) // 1024, int(m.group(2)) // 1024) if m else None
+
+
+def glibc_heap(out, name, held):
+    """At one point, in KiB: glibc's bytes taken from the system and in use
+    for all of wasp's heap, the database's bounded memory, and what is in
+    use outside it; None when glibc or the database did not answer. With
+    several readings, the one whose in-use-outside figure is the median of
+    the readings where the database held still."""
+    readings = []
+    for i in range(1, STATS_READINGS + 1):
+        total = glibc_total(out / f"malloc-stats-{name}.{i}.txt")
+        before, after = held.get(f"{name}.{i}.before"), held.get(f"{name}.{i}.after")
+        if total and before is not None and after is not None:
+            db = (before + after) // 2
+            readings.append((total[0], total[1], db, total[1] - db, abs(after - before)))
+    if readings:
+        still = [r for r in readings if r[4] <= BRACKET_KB] or readings
+        mid = statistics.median_low(r[3] for r in still)
+        return next(r[:4] for r in still if r[3] == mid)
+    # Runs from before the paired readings: one reading, the database asked just before it.
+    total = glibc_total(out / f"malloc-stats-{name}.txt")
+    if not total or name not in held:
         return None
-    system, in_use = int(m.group(1)) // 1024, int(m.group(2)) // 1024
-    return system, in_use, held[name], in_use - held[name]
+    return total[0], total[1], held[name], total[1] - held[name]
 
 
 # Sessions the database holds may grow with sign-ins only: an ended
@@ -345,7 +375,9 @@ def main():
                 "",
                 "This is a glibc build, so wasp's RssAnon is held only to the wider peak limit above. Judged"
                 " closely instead: glibc's own count of the bytes in use, less the database's bounded memory"
-                " at the same moment. In KiB:",
+                " at the same moment. Each point is the median of up to"
+                f" {STATS_READINGS} readings a few seconds apart, counting only those where the database's figure"
+                f" asked just before and just after glibc counted agree within {BRACKET_KB} KiB. In KiB:",
                 "",
                 "| asked | taken from the system | in use | the database's bounded memory | in use outside it |",
                 "|---|---|---|---|---|",
