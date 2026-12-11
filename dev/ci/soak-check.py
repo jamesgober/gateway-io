@@ -80,6 +80,23 @@ WINDOW = "| | minutes 60-70 | last 20 minutes | change |"
 # store_held_bytes is the stores' write buffers, caches, indexes and
 # compactions together.
 BOUNDED_BYTES = ("store_held_bytes", "snapshot_bytes", "ship_buffer_bytes", "feed_bytes")
+# The session table (nex-db 0.9.38's session_bytes) is no leak either: it
+# grows with sign-ins and device proofs and keeps each entry up to 24 hours,
+# so it keeps growing through any long run. nex-db counts what it
+# allocates; glibc holds more than that for the same entries (chunk headers
+# and rounding on many small allocations), so the checks take out
+# SESSION_K times what nex-db counts. PROVISIONAL until calibrated.
+SESSION_K = 2.25
+
+
+def db_held(r):
+    """The database's memory the checks take out, in bytes, from one row of
+    db-memory.csv or db-memory-stats.csv: its bounded memory, and SESSION_K
+    times the session table when the row has it."""
+    held = sum(int(r[k]) for k in BOUNDED_BYTES if r.get(k))
+    if r.get("session_bytes"):
+        held += SESSION_K * int(r["session_bytes"])
+    return int(held)
 
 
 # glibc's account of wasp's heap (malloc-stats-<name>.txt, from
@@ -314,7 +331,7 @@ def main():
     # may follow it, plus the margin.
     db_growth_kb = 0
     if d_early and d_late:
-        grew = sum(median(d_late, k) - median(d_early, k) for k in BOUNDED_BYTES if k in held[0])
+        grew = statistics.median(db_held(r) for r in d_late) - statistics.median(db_held(r) for r in d_early)
         db_growth_kb = max(0, int(grew) // 1024)
     # The database's own count is trusted below, so it must keep to its
     # configured budget.
@@ -392,7 +409,7 @@ def main():
         if glibc:
             at = out / "db-memory-stats.csv"
             db_at = {
-                r["seconds"]: sum(int(r[k]) for k in BOUNDED_BYTES if k in r) // 1024
+                r["seconds"]: db_held(r) // 1024
                 for r in (csv.DictReader(open(at)) if at.exists() else [])
             }
             long = end >= LONG_FROM_RUN_S

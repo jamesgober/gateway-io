@@ -453,6 +453,10 @@ pub struct DbMemory {
     pub snapshot_bytes: u64,
     /// Sessions held in memory.
     pub sessions: u64,
+    /// Heap the session table holds: live sessions and tombstones, their
+    /// indexes, device bindings and rotation links (nex-db 0.9.38). It
+    /// keeps the space of expired entries for reuse, as the heap does.
+    pub session_bytes: u64,
     /// Stores open.
     pub stores: u64,
     /// Heap the stores hold now: the four below together.
@@ -489,7 +493,7 @@ pub struct DbMemory {
 impl DbMemory {
     /// The report as `(name, value)` pairs, in the order of the fields.
     #[must_use]
-    pub fn fields(&self) -> [(&'static str, u64); 22] {
+    pub fn fields(&self) -> [(&'static str, u64); 23] {
         [
             ("routes_cached", self.routes_cached),
             ("entries_cached", self.entries_cached),
@@ -498,6 +502,7 @@ impl DbMemory {
             ("snapshot_keys", self.snapshot_keys),
             ("snapshot_bytes", self.snapshot_bytes),
             ("sessions", self.sessions),
+            ("session_bytes", self.session_bytes),
             ("stores", self.stores),
             ("store_held_bytes", self.store_held_bytes),
             ("store_write_buffer_bytes", self.store_write_buffer_bytes),
@@ -527,6 +532,7 @@ impl DbMemory {
             snapshot_keys: n(m.snapshot_keys()),
             snapshot_bytes: n(m.snapshot_bytes()),
             sessions: n(m.sessions()),
+            session_bytes: n(m.session_bytes()),
             stores: n(m.stores()),
             store_held_bytes: n(m.store_held_bytes()),
             store_write_buffer_bytes: n(m.store_write_buffer_bytes()),
