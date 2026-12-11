@@ -21,7 +21,10 @@ large drops, so RssAnon there moves with the allocator rather than the
 program, and a median taken in a trough reads as growth. What is judged closely is glibc's own count of
 the bytes in use less the database's bounded memory read from the admin
 socket at the same moment (its write buffers fill and empty by several MiB
-within minutes), asked three times in minutes 60 to 70 and three times in
+within minutes). Each point is three readings a few seconds apart, the
+database asked just before and just after each (wasp is stopped while glibc
+counts), and the median of the readings where those two agree is used. Points are
+asked three times in minutes 60 to 70 and three times in
 the last 20 minutes: the medians may differ by at most 8 MiB. It is
 asked once more 2 minutes before the end, and since the heap is flat by
 the last 20 minutes, that reading may be at most 512 KiB over the median
@@ -101,20 +104,63 @@ LONG_FROM_RUN_S = 14400
 LONG_MARGIN_KB = 2048
 
 
-def glibc_heap(out, name, held):
-    """At one point, in KiB: glibc's bytes taken from the system and in use
-    for all of wasp's heap, the database's bounded memory, and what is in
-    use outside it; None when glibc or the database did not answer."""
-    f = out / f"malloc-stats-{name}.txt"
-    if not f.exists() or name not in held:
+# Each point is up to this many readings (soak-linux.sh), each with the
+# database asked just before and just after glibc counts. A reading whose
+# two database figures differ by more than BRACKET_KB caught the database
+# moving (a flush, a compaction) and is not used. A point with readings but
+# none that agree is UNSTABLE, and a judged point that is fails the run.
+STATS_READINGS = 3
+BRACKET_KB = 256
+UNSTABLE = "no stable reading"
+
+
+def unstable_points(points, judged):
+    """A problem for each judged point where the database moved around every
+    reading: such a point is never skipped and never passes."""
+    return [
+        f"{UNSTABLE} at {n}: the database's bounded memory moved by more than {BRACKET_KB} KiB around"
+        f" every one of the {STATS_READINGS} readings"
+        for n in judged
+        if points.get(n) == UNSTABLE
+    ]
+
+
+def glibc_total(f):
+    """glibc's bytes taken from the system and in use, in KiB, from one
+    malloc_stats file; None when it holds no total."""
+    if not f.exists():
         return None
     m = re.search(
         r"Total \(incl\. mmap\):\s*system bytes\s*=\s*(\d+)\s*in use bytes\s*=\s*(\d+)", f.read_text(errors="replace")
     )
-    if not m:
+    return (int(m.group(1)) // 1024, int(m.group(2)) // 1024) if m else None
+
+
+def glibc_heap(out, name, held):
+    """At one point, in KiB: glibc's bytes taken from the system and in use
+    for all of wasp's heap, the database's bounded memory, and what is in
+    use outside it; None when glibc or the database did not answer. With
+    several readings, the one whose in-use-outside figure is the median of
+    the readings where the database held still, and UNSTABLE when it held
+    still in none of them."""
+    readings = []
+    for i in range(1, STATS_READINGS + 1):
+        total = glibc_total(out / f"malloc-stats-{name}.{i}.txt")
+        before, after = held.get(f"{name}.{i}.before"), held.get(f"{name}.{i}.after")
+        if total and before is not None and after is not None:
+            db = (before + after) // 2
+            readings.append((total[0], total[1], db, total[1] - db, abs(after - before)))
+    if readings:
+        still = [r for r in readings if r[4] <= BRACKET_KB]
+        if not still:
+            return UNSTABLE
+        mid = statistics.median_low(r[3] for r in still)
+        return next(r[:4] for r in still if r[3] == mid)
+    # Runs from before the paired readings: one reading, the database asked just before it.
+    total = glibc_total(out / f"malloc-stats-{name}.txt")
+    if not total or name not in held:
         return None
-    system, in_use = int(m.group(1)) // 1024, int(m.group(2)) // 1024
-    return system, in_use, held[name], in_use - held[name]
+    return total[0], total[1], held[name], total[1] - held[name]
 
 
 # Sessions the database holds may grow with sign-ins only: an ended
@@ -349,19 +395,25 @@ def main():
                 r["seconds"]: sum(int(r[k]) for k in BOUNDED_BYTES if k in r) // 1024
                 for r in (csv.DictReader(open(at)) if at.exists() else [])
             }
-            names = STATS_BASE + (STATS_3H if end >= LONG_FROM_RUN_S else ()) + STATS_LATE + (STATS_LAST,) + STATS_AFTER
-            points = {n: glibc_heap(out, n, db_at) for n in names}
+            long = end >= LONG_FROM_RUN_S
+            names = STATS_BASE + (STATS_3H if long else ()) + STATS_LATE + (STATS_LAST,) + STATS_AFTER
+            got = {n: glibc_heap(out, n, db_at) for n in names}
+            problems += unstable_points(got, STATS_BASE + (STATS_3H if long else ()) + STATS_LATE + (STATS_LAST,))
+            # Only readings from here on; an unstable point reads as no answer.
+            points = {n: (p if isinstance(p, tuple) else None) for n, p in got.items()}
             lines += [
                 "",
                 "This is a glibc build, so wasp's RssAnon is held only to the wider peak limit above. Judged"
                 " closely instead: glibc's own count of the bytes in use, less the database's bounded memory"
-                " at the same moment. In KiB:",
+                " at the same moment. Each point is the median of up to"
+                f" {STATS_READINGS} readings a few seconds apart, counting only those where the database's figure"
+                f" asked just before and just after glibc counted agree within {BRACKET_KB} KiB. In KiB:",
                 "",
                 "| asked | taken from the system | in use | the database's bounded memory | in use outside it |",
                 "|---|---|---|---|---|",
             ]
             lines += [
-                f"| {n} | {p[0]} | {p[1]} | {p[2]} | {p[3]} |" if p else f"| {n} | no answer | | | |"
+                f"| {n} | {p[0]} | {p[1]} | {p[2]} | {p[3]} |" if p else f"| {n} | {UNSTABLE if got[n] == UNSTABLE else 'no answer'} | | | |"
                 for n, p in points.items()
             ]
             in_base = [points[n][3] for n in STATS_BASE if points[n]]
@@ -446,7 +498,7 @@ def main():
     driver = (out / "driver.log").read_text(errors="replace")
     tails = [(int(p), int(mx)) for p, mx in re.findall(r"p99 (\d+) us max (\d+) us", driver)]
     p99 = [p for p, _ in tails]
-    total = [l for l in driver.splitlines() if l.startswith("total:")]
+    total = [l for l in driver.splitlines() if l.startswith(("total:", "big file:"))]
     if p99:
         lines.append(
             f"Guest p99 by 30 s window: median {statistics.median(p99)} us, worst {max(p99)} us."
@@ -500,5 +552,69 @@ def main():
     sys.exit(1 if problems else 0)
 
 
+def self_test():
+    """Checks the reading of glibc points against made-up files; run with
+    --self-test (CI does, on every change)."""
+    import tempfile
+    import unittest
+
+    def stats(in_use_kb):
+        return "".join(
+            line + "\n"
+            for line in (
+                "Total (incl. mmap):",
+                f"system bytes     = {200000 * 1024}",
+                f"in use bytes     = {in_use_kb * 1024}",
+            )
+        )
+
+    class Points(unittest.TestCase):
+        def setUp(self):
+            self.dir = tempfile.TemporaryDirectory()
+            self.out = Path(self.dir.name)
+
+        def tearDown(self):
+            self.dir.cleanup()
+
+        def readings(self, name, rows):
+            """rows: (in use KiB, database before KiB, database after KiB) per reading."""
+            held = {}
+            for i, (in_use, before, after) in enumerate(rows, 1):
+                (self.out / f"malloc-stats-{name}.{i}.txt").write_text(stats(in_use))
+                held[f"{name}.{i}.before"], held[f"{name}.{i}.after"] = before, after
+            return held
+
+        def test_median_of_stable_readings(self):
+            held = self.readings("late-1", [(110000, 9000, 9000), (110500, 9000, 9100), (109000, 9000, 9000)])
+            self.assertEqual(glibc_heap(self.out, "late-1", held), (200000, 110000, 9000, 101000))
+
+        def test_a_reading_where_the_database_moved_is_left_out(self):
+            held = self.readings("late-2", [(110000, 9000, 9000), (130000, 30000, 4000), (110200, 9000, 9000)])
+            self.assertEqual(glibc_heap(self.out, "late-2", held)[3], 101000)
+
+        def test_no_stable_reading_fails_the_run(self):
+            held = self.readings("late-4", [(110000, 9000, 12000), (110000, 15000, 9000), (110000, 4000, 9000)])
+            point = glibc_heap(self.out, "late-4", held)
+            self.assertEqual(point, UNSTABLE)
+            problems = unstable_points({"late-4": point, "late-3": (1, 2, 3, 4)}, ("late-3", "late-4"))
+            self.assertEqual(len(problems), 1)
+            self.assertTrue(problems[0].startswith(f"{UNSTABLE} at late-4"))
+
+        def test_an_unstable_point_after_the_traffic_is_shown_only(self):
+            self.assertEqual(unstable_points({"end": UNSTABLE}, ("late-4",)), [])
+
+        def test_a_run_from_before_the_paired_readings(self):
+            (self.out / "malloc-stats-62min.txt").write_text(stats(100000))
+            self.assertEqual(glibc_heap(self.out, "62min", {"62min": 8000}), (200000, 100000, 8000, 92000))
+
+        def test_no_answer(self):
+            self.assertIsNone(glibc_heap(self.out, "66min", {}))
+
+    result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Points))
+    sys.exit(0 if result.wasSuccessful() else 1)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
     main()

@@ -613,7 +613,12 @@ impl Pipeline {
             // service-error path cut it.
             None => Outcome::Deferred,
         };
-        if outcome == Outcome::More {
+        // `Deferred` here is a later part web-net reads on one of its reader
+        // threads (after a slow read): serve-net asks for the part after it
+        // once the reader hands it over, so the request stays parked as for
+        // `More`. A last part ends with serve-net's `done`, which gives the
+        // parked hand-off back.
+        if matches!(outcome, Outcome::More | Outcome::Deferred) {
             match self.tickets.park(worker, tag, h) {
                 Ok(()) => {
                     loan.out = false;

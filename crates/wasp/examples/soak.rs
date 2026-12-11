@@ -83,6 +83,11 @@ struct Window {
     /// Large replies read slowly to the end, and those cut short.
     slow_read: u64,
     slow_failed: u64,
+    /// The big file read whole, ranges read from its back half, and either
+    /// one answered with another status or other bytes.
+    big_whole: u64,
+    big_ranges: u64,
+    big_wrong: u64,
 }
 
 /// What the members did in a window.
@@ -363,6 +368,87 @@ fn slow_client(
                 s = None;
             }
         }
+    }
+}
+
+/// The bytes of a reply in `buf` (head and body, as [`read_reply`] leaves
+/// it): the body.
+fn reply_body(buf: &[u8]) -> &[u8] {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(&[][..], |end| &buf[end + 4..])
+}
+
+/// A big file reader: asks for `path` (a file of several MiB, sent in
+/// parts, whose later parts web-net may read on its reader threads), checks
+/// every byte against `file` (the same file, read from disk), then asks for
+/// two ranges in its back half and checks those, and pauses a second. A
+/// status other than 200 (206 for a range), a reply cut short, or any byte
+/// out of place counts as wrong and fails the run.
+fn big_client(
+    addr: String,
+    path: String,
+    file: Arc<Vec<u8>>,
+    seed: usize,
+    front: Front,
+    stop: Arc<AtomicBool>,
+    window: Arc<Mutex<Window>>,
+) {
+    let fields = front.fields(61_000 + seed);
+    let mut s: Option<TcpStream> = None;
+    let mut buf = Vec::with_capacity(file.len() + 4096);
+    // A small generator of its own for the ranges' places (xorshift).
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15 ^ (seed as u64 + 1);
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let half = file.len() / 2;
+    while !stop.load(Ordering::Relaxed) {
+        if s.is_none() {
+            s = connect(&addr);
+        }
+        let mut asks: Vec<(String, u16, std::ops::Range<usize>)> =
+            vec![(String::new(), 200, 0..file.len())];
+        for _ in 0..2 {
+            let len = (half / 2).max(1);
+            let start = half + (next() as usize) % (file.len() - half - len + 1);
+            let end = start + len;
+            asks.push((
+                format!("Range: bytes={start}-{}\r\n", end - 1),
+                206,
+                start..end,
+            ));
+        }
+        for (range, want, bytes) in asks {
+            let request = format!(
+                "GET {path} HTTP/1.1\r\n{fields}User-Agent: soak-big\r\nAccept: */*\r\n{range}\r\n"
+            );
+            let got = s.as_mut().and_then(|conn| {
+                conn.write_all(request.as_bytes()).ok()?;
+                read_reply(conn, &mut buf)
+            });
+            let right = matches!(got, Some((status, _)) if status == want)
+                && reply_body(&buf) == &file[bytes];
+            let mut w = lock(&window);
+            if !right {
+                w.big_wrong += 1;
+                s = None;
+                break;
+            }
+            if want == 200 {
+                w.big_whole += 1;
+            } else {
+                w.big_ranges += 1;
+            }
+            if matches!(got, Some((_, true))) {
+                s = None;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -1150,6 +1236,12 @@ fn report(label: &str, w: &mut Window) {
             w.slow_read, w.slow_failed
         );
     }
+    if w.big_whole > 0 || w.big_ranges > 0 || w.big_wrong > 0 {
+        println!(
+            "{label}: big file: {} read whole, {} ranges, {} wrong",
+            w.big_whole, w.big_ranges, w.big_wrong
+        );
+    }
     let m = &mut w.members;
     if m.sent > 0 || m.errors > 0 || m.sign_ins > 0 {
         m.ack_latencies.sort();
@@ -1235,6 +1327,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }));
         }
     }
+    if let (Ok(path), Ok(on_disk)) = (
+        std::env::var("SOAK_BIG_PATH"),
+        std::env::var("SOAK_BIG_FILE"),
+    ) {
+        let file = Arc::new(std::fs::read(&on_disk).map_err(|e| format!("{on_disk}: {e}"))?);
+        if file.len() < 4 << 20 {
+            return Err(format!("{on_disk} is under 4 MiB").into());
+        }
+        let n: usize = std::env::var("SOAK_BIG_CLIENTS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2);
+        for c in 0..n {
+            let (addr, path, file, front, stop, window) = (
+                addr.clone(),
+                path.clone(),
+                file.clone(),
+                front.clone(),
+                stop.clone(),
+                window.clone(),
+            );
+            threads.push(std::thread::spawn(move || {
+                big_client(addr, path, file, c, front, stop, window);
+            }));
+        }
+    }
     if let Ok(file) = std::env::var("SOAK_MEMBERS") {
         let list = read_members(&file)?;
         let renew = Duration::from_secs(
@@ -1300,6 +1418,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut bound_proofs, mut bound_renewed, mut bound_refused, mut bound_errors) =
         (0u64, 0u64, 0u64, 0u64);
     let (mut slow_read, mut slow_failed) = (0u64, 0u64);
+    let (mut big_whole, mut big_ranges, mut big_wrong) = (0u64, 0u64, 0u64);
     let total_p99 = AtomicU64::new(0);
     while started.elapsed() < Duration::from_secs(seconds) {
         std::thread::sleep(
@@ -1321,6 +1440,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bound_errors += w.bound.errors;
         slow_read += w.slow_read;
         slow_failed += w.slow_failed;
+        big_whole += w.big_whole;
+        big_ranges += w.big_ranges;
+        big_wrong += w.big_wrong;
         let p99 = w
             .latencies
             .get((w.latencies.len() * 99 / 100).min(w.latencies.len().saturating_sub(1)))
@@ -1336,6 +1458,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         started.elapsed().as_secs(),
         total_p99.load(Ordering::Relaxed)
     );
+    if big_whole > 0 || big_ranges > 0 || big_wrong > 0 {
+        println!("big file: {big_whole} read whole, {big_ranges} ranges, {big_wrong} wrong");
+    }
+    if big_wrong > 0 {
+        return Err(
+            "a big file or a range of it came back with another status or other bytes".into(),
+        );
+    }
     if unexpected > 0 || failed > 0 || member_errors > 0 || slow_failed > 0 || bound_errors > 0 {
         return Err(
             "unexpected statuses, unanswered requests, member or bound-session errors, or slow replies cut short"

@@ -78,6 +78,12 @@ for i in 1 2 3 4; do echo "soak-$i@$HOST $(secret)"; done >members.txt
 # can cut short while the reader waits.
 head -c 187500 /dev/urandom | base64 -w0 >themes/default/static/soak-large.txt
 LARGE_BYTES="$(wc -c <themes/default/static/soak-large.txt)"
+# A big file, over 4 MiB: sent in parts, whose later parts web-net reads on
+# its reader threads after a slow read. Two readers fetch it whole and in
+# ranges from its back half all run long, and the driver checks every byte
+# against this copy.
+head -c 4300000 /dev/urandom >themes/default/static/soak-big.bin
+echo "big file: $(wc -c <themes/default/static/soak-big.bin) bytes"
 
 PID=
 # SOAK_MALLOC_ARENA_MAX, when set, replaces the cap app.js puts on glibc's
@@ -127,6 +133,8 @@ WASP_PID="$(pgrep -P "$PID" -x wasp)"
 echo "shim $PID, wasp $WASP_PID"
 got="$(curl -s -o /dev/null -w '%{http_code} %{size_download}' -H "Host: $HOST" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" http://127.0.0.1:3000/theme/soak-large.txt)"
 [ "$got" = "200 $LARGE_BYTES" ] || { echo "the large file is not served whole: $got, $LARGE_BYTES bytes on disk" >&2; exit 1; }
+got="$(curl -s -o /dev/null -w '%{http_code} %{size_download}' -H "Host: $HOST" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" -r 3000000-3999999 http://127.0.0.1:3000/theme/soak-big.bin)"
+[ "$got" = "206 1000000" ] || { echo "a range of the big file is not served: $got" >&2; exit 1; }
 
 # A field of /proc/<pid>/status in KiB (or a count), 0 when it is gone.
 field() {
@@ -173,7 +181,7 @@ cpu() {
 # traffic ends and after the quiet. The difference is memory freed but kept
 # by the allocator, which glibc grows in steps of a few MiB at any time, so
 # on glibc soak-check.py judges the bytes in use (less the database's
-# bounded memory, read from the admin socket just before) instead of
+# bounded memory, read from the admin socket around it) instead of
 # RssAnon. gdb stops wasp for about 150 ms to ask. It also asks once more
 # 2 minutes before the end: the heap is flat by the last 20 minutes, so a
 # leak shows as a rise from the three late readings to that one.
@@ -184,16 +192,25 @@ if [ "$SECONDS_TO_RUN" -ge 14400 ]; then
     STATS_AT="$STATS_AT 10980:3h-1 11100:3h-2 11220:3h-3"
 fi
 STATS_AT="$STATS_AT $((SECONDS_TO_RUN - 1080)):late-1 $((SECONDS_TO_RUN - 720)):late-2 $((SECONDS_TO_RUN - 360)):late-3 $((SECONDS_TO_RUN - 120)):late-4"
+# Each point is STATS_READINGS readings a few seconds apart. Each reading
+# asks the database for its numbers just before and just after gdb has
+# glibc count: wasp is stopped while gdb asks, so the database's bounded
+# memory can only move in the moments around it, and soak-check.py uses the
+# readings where the two agree, taking the median.
+STATS_READINGS=3
 malloc_stats() {
     [ -n "${SOAK_MALLOC_STATS:-}" ] || return 0
-    local mark
-    mark="soak: malloc_stats $1 $(date +%s)"
-    echo "$mark" >>"$LOG"
-    # The database's numbers at the same moment, to take its bounded memory out.
-    python3 "$here/db-memory.py" "$APP/run/admin.sock" "$1" "$OUT/db-memory-stats.csv" || true
-    sudo -n gdb -p "$WASP_PID" -batch -nx -ex 'call (void) malloc_stats()' >"$OUT/gdb-$1.txt" 2>&1 || true
-    sleep 1
-    awk -v m="$mark" 'f && /^(Arena [0-9]+:|system bytes|in use bytes|Total|max mmap)/; $0 == m {f = 1}' "$LOG" >"$OUT/malloc-stats-$1.txt"
+    local i mark
+    for i in $(seq 1 "$STATS_READINGS"); do
+        mark="soak: malloc_stats $1.$i $(date +%s)"
+        echo "$mark" >>"$LOG"
+        python3 "$here/db-memory.py" "$APP/run/admin.sock" "$1.$i.before" "$OUT/db-memory-stats.csv" || true
+        sudo -n gdb -p "$WASP_PID" -batch -nx -ex 'call (void) malloc_stats()' >"$OUT/gdb-$1.$i.txt" 2>&1 || true
+        python3 "$here/db-memory.py" "$APP/run/admin.sock" "$1.$i.after" "$OUT/db-memory-stats.csv" || true
+        sleep 1
+        awk -v m="$mark" 'f && /^(Arena [0-9]+:|system bytes|in use bytes|Total|max mmap)/; $0 == m {f = 1}' "$LOG" >"$OUT/malloc-stats-$1.$i.txt"
+        [ "$i" = "$STATS_READINGS" ] || sleep 4
+    done
 }
 sample() {
     local t0 now taken= pending="$STATS_AT" next
@@ -240,6 +257,7 @@ driver_code=0
 date +%s%N >"$OUT/driver-start.txt"
 env "${BOUND_ENV[@]}" SOAK_HOST="$HOST" SOAK_FORWARDED=1 SOAK_MEMBERS="$APP/members.txt" \
     SOAK_SLOW_PATH=/theme/soak-large.txt SOAK_SLOW_SOCKET="$APP/run/wasp.sock" \
+    SOAK_BIG_PATH=/theme/soak-big.bin SOAK_BIG_FILE="$APP/themes/default/static/soak-big.bin" \
     "$DRIVER" 127.0.0.1:3000 8 50 "$SECONDS_TO_RUN" >"$OUT/driver.log" 2>&1 || driver_code=$?
 echo "driver exited with $driver_code"
 malloc_stats end
