@@ -166,8 +166,10 @@ cpu() {
 # by the allocator, which glibc grows in steps of a few MiB at any time, so
 # on glibc soak-check.py judges the bytes in use (less the database's
 # bounded memory, read from the admin socket just before) instead of
-# RssAnon. gdb stops wasp for about 150 ms to ask.
-STATS_AT="3720:62min 3960:66min 4200:70min $((SECONDS_TO_RUN - 1080)):late-1 $((SECONDS_TO_RUN - 720)):late-2 $((SECONDS_TO_RUN - 360)):late-3"
+# RssAnon. gdb stops wasp for about 150 ms to ask. It also asks once more
+# 2 minutes before the end: the heap is flat by the last 20 minutes, so a
+# leak shows as a rise from the three late readings to that one.
+STATS_AT="3720:62min 3960:66min 4200:70min $((SECONDS_TO_RUN - 1080)):late-1 $((SECONDS_TO_RUN - 720)):late-2 $((SECONDS_TO_RUN - 360)):late-3 $((SECONDS_TO_RUN - 120)):late-4"
 malloc_stats() {
     [ -n "${SOAK_MALLOC_STATS:-}" ] || return 0
     local mark
