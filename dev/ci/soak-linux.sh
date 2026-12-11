@@ -61,6 +61,14 @@ enabled = true
 path = "$WORK/backups"
 every = "15m"
 EOF
+# A long run lets a session lapse 20 minutes after its last use. Members
+# sign in and out all run and an ended session stays until it would have
+# expired, so with the default (7 days) the sessions held grow with every
+# sign-in and wasp's heap grows with them. Lapsing, they level off within
+# the first hour, and the long-run check judges a heap that should be flat.
+if [ "$SECONDS_TO_RUN" -ge 14400 ]; then
+    printf '\n[auth.session]\nidle = "20m"\n' >>wasp.conf
+fi
 chmod 600 wasp.conf
 for i in 1 2 3 4; do echo "soak-$i@$HOST $(secret)"; done >members.txt
 # A file for the slow readers, 250,000 bytes: more than the socket buffers
