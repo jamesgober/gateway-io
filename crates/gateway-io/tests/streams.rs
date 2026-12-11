@@ -11,7 +11,34 @@ use std::time::{Duration, Instant};
 use gateway_io::{Door, Settings, WaspGate, WebServices};
 use wasp_core::suite::kernel::UrgentLine;
 use wasp_core::{AuthOut, Authentication, Authenticator, Core, Identity, Profile, RequestView};
-use web_net::{App, Assets};
+use web_net::{App, Assets, Body, Group, get};
+
+/// The streamed body behind `/slow/file`: every read waits 2 ms, so web-net
+/// hands each later part to one of its reader threads.
+const SLOW_BYTES: usize = 2 * 1024 * 1024;
+
+struct Slow {
+    at: usize,
+    len: usize,
+}
+
+impl Slow {
+    fn new(len: usize) -> Slow {
+        Slow { at: 0, len }
+    }
+}
+
+impl Read for Slow {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        std::thread::sleep(Duration::from_millis(2));
+        let n = buf.len().min(self.len - self.at);
+        for (i, b) in buf[..n].iter_mut().enumerate() {
+            *b = ((self.at + i) % 251) as u8;
+        }
+        self.at += n;
+        Ok(n)
+    }
+}
 
 /// Counts its calls; refuses (a ban) from call `refuse_from` on.
 struct Gate {
@@ -71,6 +98,13 @@ fn site(name: &str, refuse_from: usize, mib: u32) -> Site {
     let app: App<WaspGate> = App::with_gate(WaspGate::new(core.access().clone()))
         .development()
         .assets(Assets::new("/static", dir.clone()))
+        .group(Group::at("/slow").public().route(get("/file", |cx| {
+            cx.stream(
+                200,
+                "application/octet-stream",
+                Body::from_reader(Slow::new(SLOW_BYTES), Some(SLOW_BYTES as u64)),
+            )
+        })))
         .build()
         .expect("app");
     let mut web = WebServices::new();
@@ -124,11 +158,17 @@ fn body(head: &str, raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn download(addr: SocketAddr) -> (String, Vec<u8>) {
+    fetch(addr, "/static/big.bin")
+}
+
+fn fetch(addr: SocketAddr, path: &str) -> (String, Vec<u8>) {
     let mut s = TcpStream::connect(addr).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(20)))
         .expect("timeout");
-    s.write_all(b"GET /static/big.bin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .expect("write");
+    s.write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .expect("write");
     let mut buf = Vec::new();
     let _ = s.read_to_end(&mut buf);
     let end = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("head") + 4;
@@ -243,4 +283,52 @@ fn a_revocation_mid_file_cuts_the_connection() {
     assert!(raw.len() < s.file.len());
     settle(&s.door);
     assert_eq!(s.door.pool().stats().in_use, 0);
+}
+
+#[test]
+fn slow_parts_read_off_the_worker_keep_the_request_authorized_once() {
+    // Every read of this body is slow, so web-net reads each later part on
+    // a reader thread and hands it over later. The gate refuses from its
+    // second call: the parts in between must never reach it.
+    let s = site("slow", 1, 1);
+    let (head, raw) = fetch(s.addr, "/slow/file");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(!raw.windows(14).any(|w| w == b"403 Forbidden\n"));
+    let want: Vec<u8> = (0..SLOW_BYTES).map(|i| (i % 251) as u8).collect();
+    assert_eq!(
+        body(&head, &raw).as_deref(),
+        Some(&want[..]),
+        "the body arrives whole"
+    );
+    assert_eq!(s.calls.load(Ordering::SeqCst), 1, "one authentication");
+    settle(&s.door);
+    let stats = s.door.pool().stats();
+    assert_eq!((stats.in_use, stats.lost), (0, 0), "{stats:?}");
+    assert_eq!(s.door.tickets_held(), 0);
+}
+
+#[test]
+fn a_client_that_leaves_a_slow_body_gives_its_passport_back() {
+    let s = site("slow-leave", usize::MAX, 1);
+    let mut c = TcpStream::connect(s.addr).expect("connect");
+    c.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    c.write_all(b"GET /slow/file HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("write");
+    let mut part = vec![0u8; 256 * 1024];
+    let mut got = 0;
+    while got < part.len() {
+        match c.read(&mut part[got..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got += n,
+        }
+    }
+    drop(c);
+    settle(&s.door);
+    let stats = s.door.pool().stats();
+    assert_eq!((stats.in_use, stats.lost), (0, 0), "{stats:?}");
+    assert_eq!(s.door.tickets_held(), 0, "the parked part was released");
+    let (head, raw) = fetch(s.addr, "/slow/file");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body(&head, &raw).map(|b| b.len()), Some(SLOW_BYTES));
 }

@@ -70,6 +70,12 @@ for i in 1 2 3 4; do echo "soak-$i@$HOST $(secret)"; done >members.txt
 # can cut short while the reader waits.
 head -c 187500 /dev/urandom | base64 -w0 >themes/default/static/soak-large.txt
 LARGE_BYTES="$(wc -c <themes/default/static/soak-large.txt)"
+# A big file, over 4 MiB: sent in parts, whose later parts web-net reads on
+# its reader threads after a slow read. Two readers fetch it whole and in
+# ranges from its back half all run long, and the driver checks every byte
+# against this copy.
+head -c 4300000 /dev/urandom >themes/default/static/soak-big.bin
+echo "big file: $(wc -c <themes/default/static/soak-big.bin) bytes"
 
 PID=
 # SOAK_MALLOC_ARENA_MAX, when set, replaces the cap app.js puts on glibc's
@@ -119,6 +125,8 @@ WASP_PID="$(pgrep -P "$PID" -x wasp)"
 echo "shim $PID, wasp $WASP_PID"
 got="$(curl -s -o /dev/null -w '%{http_code} %{size_download}' -H "Host: $HOST" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" http://127.0.0.1:3000/theme/soak-large.txt)"
 [ "$got" = "200 $LARGE_BYTES" ] || { echo "the large file is not served whole: $got, $LARGE_BYTES bytes on disk" >&2; exit 1; }
+got="$(curl -s -o /dev/null -w '%{http_code} %{size_download}' -H "Host: $HOST" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" -r 3000000-3999999 http://127.0.0.1:3000/theme/soak-big.bin)"
+[ "$got" = "206 1000000" ] || { echo "a range of the big file is not served: $got" >&2; exit 1; }
 
 # A field of /proc/<pid>/status in KiB (or a count), 0 when it is gone.
 field() {
@@ -226,6 +234,7 @@ driver_code=0
 date +%s%N >"$OUT/driver-start.txt"
 env "${BOUND_ENV[@]}" SOAK_HOST="$HOST" SOAK_FORWARDED=1 SOAK_MEMBERS="$APP/members.txt" \
     SOAK_SLOW_PATH=/theme/soak-large.txt SOAK_SLOW_SOCKET="$APP/run/wasp.sock" \
+    SOAK_BIG_PATH=/theme/soak-big.bin SOAK_BIG_FILE="$APP/themes/default/static/soak-big.bin" \
     "$DRIVER" 127.0.0.1:3000 8 50 "$SECONDS_TO_RUN" >"$OUT/driver.log" 2>&1 || driver_code=$?
 echo "driver exited with $driver_code"
 malloc_stats end
