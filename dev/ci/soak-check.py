@@ -22,7 +22,11 @@ program, and a median taken in a trough reads as growth. What is judged closely 
 the bytes in use less the database's bounded memory read from the admin
 socket at the same moment (its write buffers fill and empty by several MiB
 within minutes), asked three times in minutes 60 to 70 and three times in
-the last 20 minutes: the medians may differ by at most 8 MiB. Since that
+the last 20 minutes: the medians may differ by at most 8 MiB. On a run of
+130 minutes or more it is also asked three times about 50 minutes before
+the end and once 2 minutes before it; the heap has levelled off by then,
+so the median of those three against the median of the last three may
+differ by at most 1 MiB, which a slow leak does not pass. Since that
 trusts the database's own count, every run also fails when the database
 reports holding more than its configured budget (budget_held_bytes over
 budget_bytes in any sample).
@@ -79,6 +83,15 @@ BOUNDED_BYTES = ("store_held_bytes", "snapshot_bytes", "ship_buffer_bytes", "fee
 STATS_BASE = ("62min", "66min", "70min")
 STATS_LATE = ("late-1", "late-2", "late-3")
 STATS_AFTER = ("end", "quiet")
+# On a run of 130 minutes or more, a closer look at the end: the heap in
+# use (outside the database) levels off long before it, so the median of
+# three readings about 50 minutes before the end against the median of the
+# last three before it may differ by at most this much. A leak of 0.5 KiB/s
+# adds about 1.2 MiB over that span.
+STATS_MID = ("mid-1", "mid-2", "mid-3")
+STATS_TAIL = ("late-2", "late-3", "late-4")
+TAIL_FROM_RUN_S = 7800
+TAIL_MARGIN_KB = 1024
 
 
 def glibc_heap(out, name, held):
@@ -329,7 +342,8 @@ def main():
                 r["seconds"]: sum(int(r[k]) for k in BOUNDED_BYTES if k in r) // 1024
                 for r in (csv.DictReader(open(at)) if at.exists() else [])
             }
-            points = {n: glibc_heap(out, n, db_at) for n in STATS_BASE + STATS_LATE + STATS_AFTER}
+            names = STATS_BASE + STATS_MID + STATS_LATE + ("late-4",) + STATS_AFTER
+            points = {n: glibc_heap(out, n, db_at) for n in names}
             lines += [
                 "",
                 "This is a glibc build, so wasp's RssAnon is held only to the wider peak limit above. Judged"
@@ -359,6 +373,22 @@ def main():
                         f"wasp's heap in use outside the database grew from {a} to {b} KiB"
                         f" (at most {GROWTH_MARGIN_KB} KiB allowed)"
                     )
+            if end >= TAIL_FROM_RUN_S:
+                in_mid = [points[n][3] for n in STATS_MID if points[n]]
+                in_tail = [points[n][3] for n in STATS_TAIL if points[n]]
+                if len(in_mid) < 2 or len(in_tail) < 2:
+                    problems.append("glibc did not say what wasp's heap holds about 50 minutes before the end or just before it")
+                else:
+                    a, b = statistics.median(in_mid), statistics.median(in_tail)
+                    lines.append(
+                        f"In use outside the database's bounded memory, closer to the end: median {a} KiB about 50"
+                        f" minutes before it, {b} KiB just before it ({b - a:+}), at most {TAIL_MARGIN_KB} KiB of growth allowed."
+                    )
+                    if b - a > TAIL_MARGIN_KB:
+                        problems.append(
+                            f"wasp's heap in use outside the database kept growing near the end, from {a} to {b} KiB"
+                            f" (at most {TAIL_MARGIN_KB} KiB allowed)"
+                        )
         shim = out / "shim-memory.csv"
         if shim.exists():
             heap = list(csv.DictReader(open(shim)))
