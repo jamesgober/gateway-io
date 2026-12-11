@@ -12,11 +12,13 @@ byte counts its admin socket reports, db-memory.csv); the shim's by at most
 8 MiB. Open files and threads may grow by at most 8. Mapped file pages
 (RssFile), shared memory and the total are shown but not judged.
 
-On a glibc build (malloc-stats-*.txt present) wasp's RssAnon may grow by
-24 MiB instead (plus the database's growth), a backstop only: glibc keeps
-freed memory for reuse and grows what it keeps in steps of a few MiB at
-any time in the run, so RssAnon there moves with the allocator rather than
-the program. What is judged closely is glibc's own count of
+On a glibc build (malloc-stats-*.txt present) wasp's RssAnon is a backstop
+only, judged peak to peak: its highest sample in the last 20 minutes may
+be at most 24 MiB (plus the database's growth) over its highest from
+minute 30 to minute 70. glibc keeps freed memory for reuse, grows what it
+keeps in steps of a few MiB at any time in the run and gives it back in
+large drops, so RssAnon there moves with the allocator rather than the
+program, and a median taken in a trough reads as growth. What is judged closely is glibc's own count of
 the bytes in use less the database's bounded memory read from the admin
 socket at the same moment (its write buffers fill and empty by several MiB
 within minutes), asked three times in minutes 60 to 70 and three times in
@@ -58,8 +60,11 @@ WARM_S = 3600
 BASE_S = 600
 LATE_S = 1200
 GROWTH_MARGIN_KB = 8 * 1024
-# wasp's RssAnon on a glibc build, a backstop over the heap count.
+# wasp's RssAnon on a glibc build, a backstop over the heap count: the
+# peak of the last 20 minutes against the peak from this far into the run
+# to the end of the baseline window.
 GLIBC_ANON_KB = 24 * 1024
+GLIBC_PEAK_FROM_S = 1800
 WINDOW = "| | minutes 60-70 | last 20 minutes | change |"
 # The database's own memory, bounded by its settings (db-memory.csv, bytes).
 # store_held_bytes is the stores' write buffers, caches, indexes and
@@ -139,6 +144,10 @@ def base_rows(rows):
 
 def late_rows(rows, end):
     return [r for r in rows if int(r["seconds"]) >= end - LATE_S]
+
+
+def peak_rows(rows):
+    return [r for r in rows if GLIBC_PEAK_FROM_S <= int(r["seconds"]) <= WARM_S + BASE_S]
 
 
 # A backup's windows may be no worse than this many times the 95th
@@ -262,6 +271,7 @@ def main():
         problems.append("too short to judge growth (needs two hours of samples)")
     else:
         lines += [WINDOW, "|---|---|---|---|"]
+        anon_peaks = None
         # None: memory, judged by the margin (wasp's also by what the
         # database's bounded memory grew); a number: at most that much
         # growth; -1: shown, never judged. Of the memory only RssAnon is
@@ -285,9 +295,19 @@ def main():
                 continue
             a, b = median(early, key), median(late, key)
             lines.append(f"| {key} | {a} {unit} | {b} {unit} | {b - a:+} |")
-            if limit is None:
-                margin = GLIBC_ANON_KB if key == "wasp_anon_kb" and glibc else GROWTH_MARGIN_KB
-                allowed = margin + (db_growth_kb if key.startswith("wasp_") else 0)
+            if limit is None and key == "wasp_anon_kb" and glibc:
+                allowed = GLIBC_ANON_KB + db_growth_kb
+                pa = max(int(r[key]) for r in peak_rows(rows))
+                pb = max(int(r[key]) for r in late)
+                anon_peaks = (
+                    f"wasp's RssAnon peak: {pa} KiB from minute {GLIBC_PEAK_FROM_S // 60} to minute"
+                    f" {(WARM_S + BASE_S) // 60}, {pb} KiB in the last 20 minutes ({pb - pa:+});"
+                    f" at most {allowed} KiB more allowed."
+                )
+                if pb - pa > allowed:
+                    problems.append(f"{key} peaked {pb - pa} KiB higher at the end ({pa} to {pb} KiB, at most {allowed} KiB allowed)")
+            elif limit is None:
+                allowed = GROWTH_MARGIN_KB + (db_growth_kb if key.startswith("wasp_") else 0)
                 if b - a > allowed:
                     problems.append(f"{key} grew from {a} to {b} KiB (at most {allowed} KiB allowed)")
             elif limit >= 0 and b - a > limit:
@@ -299,8 +319,10 @@ def main():
             " RssFile is mapped file pages, which follow the data and which the kernel can reclaim.",
             f"wasp's RssAnon may grow by {GLIBC_ANON_KB if glibc else GROWTH_MARGIN_KB} KiB plus the database's"
             " bounded memory growth"
-            f" ({db_growth_kb} KiB in this run).",
+            f" ({db_growth_kb} KiB in this run)" + (", judged peak to peak on this glibc build." if glibc else "."),
         ]
+        if anon_peaks:
+            lines.append(anon_peaks)
         if glibc:
             at = out / "db-memory-stats.csv"
             db_at = {
@@ -310,7 +332,7 @@ def main():
             points = {n: glibc_heap(out, n, db_at) for n in STATS_BASE + STATS_LATE + STATS_AFTER}
             lines += [
                 "",
-                "This is a glibc build, so wasp's RssAnon is held only to the wider limit above. Judged"
+                "This is a glibc build, so wasp's RssAnon is held only to the wider peak limit above. Judged"
                 " closely instead: glibc's own count of the bytes in use, less the database's bounded memory"
                 " at the same moment. In KiB:",
                 "",
