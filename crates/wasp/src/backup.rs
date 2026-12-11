@@ -82,8 +82,10 @@ pub struct Made {
     /// The backup that could not be added to and was put aside, when one
     /// was.
     pub set_aside: Option<PathBuf>,
-    /// How long nex-db's backup took, in milliseconds: writes wait that
-    /// long (reads go on). A base takes longer than an append.
+    /// How long nex-db's backup took, in milliseconds: the most writes
+    /// waited (reads go on). An append copies what was committed since
+    /// before writes wait, so they wait only for its last part. A base
+    /// takes longer than an append.
     pub held_ms: u64,
 }
 
