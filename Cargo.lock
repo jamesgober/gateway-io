@@ -613,7 +613,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -671,9 +671,9 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "gatekeeper-io"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a12635e059730eeb47be11670fa6c8f26bff55748da160dd75f3cc6054d3fa91"
+checksum = "460ba25a7a942958f53a25692b28e8b61e114e5e64f9c6080ff45a4b17052ddc"
 dependencies = [
  "access-gate",
  "audit-trail",
@@ -904,9 +904,9 @@ dependencies = [
 
 [[package]]
 name = "luminess"
-version = "0.10.5"
+version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fea3bac3a8da7b6ffed63edf1640f15689cef62cb2c7d6f4b112322af1d5861a"
+checksum = "35e9b811e813546dcc0cfaa7e94e7b540479f46fa72f63b94ecaddca6cfebecf"
 dependencies = [
  "web-net",
 ]
@@ -1329,9 +1329,9 @@ dependencies = [
 
 [[package]]
 name = "serve-net"
-version = "0.11.10"
+version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a657e56a92142b8e538de8e9ccd7cd48a241ecacc5bf3e6be17ab2d5594f6866"
+checksum = "c8c6a3c2f594eeed8c7953536e984b935293a4fcb5e9dbc90f4dbb24985fee40"
 dependencies = [
  "h2-net",
  "http-net",
@@ -1670,9 +1670,9 @@ dependencies = [
 
 [[package]]
 name = "web-net"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17664cd7c159f8f5f92896001c09fcc117cb5a9a008344aab1091f2c373c3f1e"
+checksum = "6165a19a7ea284b0fcec48b102d12fce7b68416f1f5964be88d73f5c49cb1b98"
 dependencies = [
  "compress-lib",
  "cookie-net",
