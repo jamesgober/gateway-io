@@ -374,7 +374,7 @@ def main():
     driver = (out / "driver.log").read_text(errors="replace")
     tails = [(int(p), int(mx)) for p, mx in re.findall(r"p99 (\d+) us max (\d+) us", driver)]
     p99 = [p for p, _ in tails]
-    total = [l for l in driver.splitlines() if l.startswith("total:")]
+    total = [l for l in driver.splitlines() if l.startswith(("total:", "big file:"))]
     if p99:
         lines.append(
             f"Guest p99 by 30 s window: median {statistics.median(p99)} us, worst {max(p99)} us."
