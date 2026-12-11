@@ -97,9 +97,22 @@ TAIL_MARGIN_KB = 512
 # Each point is up to this many readings (soak-linux.sh), each with the
 # database asked just before and just after glibc counts. A reading whose
 # two database figures differ by more than BRACKET_KB caught the database
-# moving (a flush, a compaction) and is used only when no reading agrees.
+# moving (a flush, a compaction) and is not used. A point with readings but
+# none that agree is UNSTABLE, and a judged point that is fails the run.
 STATS_READINGS = 3
 BRACKET_KB = 256
+UNSTABLE = "no stable reading"
+
+
+def unstable_points(points, judged):
+    """A problem for each judged point where the database moved around every
+    reading: such a point is never skipped and never passes."""
+    return [
+        f"{UNSTABLE} at {n}: the database's bounded memory moved by more than {BRACKET_KB} KiB around"
+        f" every one of the {STATS_READINGS} readings"
+        for n in judged
+        if points.get(n) == UNSTABLE
+    ]
 
 
 def glibc_total(f):
@@ -118,7 +131,8 @@ def glibc_heap(out, name, held):
     for all of wasp's heap, the database's bounded memory, and what is in
     use outside it; None when glibc or the database did not answer. With
     several readings, the one whose in-use-outside figure is the median of
-    the readings where the database held still."""
+    the readings where the database held still, and UNSTABLE when it held
+    still in none of them."""
     readings = []
     for i in range(1, STATS_READINGS + 1):
         total = glibc_total(out / f"malloc-stats-{name}.{i}.txt")
@@ -127,7 +141,9 @@ def glibc_heap(out, name, held):
             db = (before + after) // 2
             readings.append((total[0], total[1], db, total[1] - db, abs(after - before)))
     if readings:
-        still = [r for r in readings if r[4] <= BRACKET_KB] or readings
+        still = [r for r in readings if r[4] <= BRACKET_KB]
+        if not still:
+            return UNSTABLE
         mid = statistics.median_low(r[3] for r in still)
         return next(r[:4] for r in still if r[3] == mid)
     # Runs from before the paired readings: one reading, the database asked just before it.
@@ -370,7 +386,10 @@ def main():
                 for r in (csv.DictReader(open(at)) if at.exists() else [])
             }
             names = STATS_BASE + STATS_LATE + (STATS_LAST,) + STATS_AFTER
-            points = {n: glibc_heap(out, n, db_at) for n in names}
+            got = {n: glibc_heap(out, n, db_at) for n in names}
+            problems += unstable_points(got, STATS_BASE + STATS_LATE + (STATS_LAST,))
+            # Only readings from here on; an unstable point reads as no answer.
+            points = {n: (p if isinstance(p, tuple) else None) for n, p in got.items()}
             lines += [
                 "",
                 "This is a glibc build, so wasp's RssAnon is held only to the wider peak limit above. Judged"
@@ -383,7 +402,7 @@ def main():
                 "|---|---|---|---|---|",
             ]
             lines += [
-                f"| {n} | {p[0]} | {p[1]} | {p[2]} | {p[3]} |" if p else f"| {n} | no answer | | | |"
+                f"| {n} | {p[0]} | {p[1]} | {p[2]} | {p[3]} |" if p else f"| {n} | {UNSTABLE if got[n] == UNSTABLE else 'no answer'} | | | |"
                 for n, p in points.items()
             ]
             in_base = [points[n][3] for n in STATS_BASE if points[n]]
@@ -507,5 +526,69 @@ def main():
     sys.exit(1 if problems else 0)
 
 
+def self_test():
+    """Checks the reading of glibc points against made-up files; run with
+    --self-test (CI does, on every change)."""
+    import tempfile
+    import unittest
+
+    def stats(in_use_kb):
+        return "".join(
+            line + "\n"
+            for line in (
+                "Total (incl. mmap):",
+                f"system bytes     = {200000 * 1024}",
+                f"in use bytes     = {in_use_kb * 1024}",
+            )
+        )
+
+    class Points(unittest.TestCase):
+        def setUp(self):
+            self.dir = tempfile.TemporaryDirectory()
+            self.out = Path(self.dir.name)
+
+        def tearDown(self):
+            self.dir.cleanup()
+
+        def readings(self, name, rows):
+            """rows: (in use KiB, database before KiB, database after KiB) per reading."""
+            held = {}
+            for i, (in_use, before, after) in enumerate(rows, 1):
+                (self.out / f"malloc-stats-{name}.{i}.txt").write_text(stats(in_use))
+                held[f"{name}.{i}.before"], held[f"{name}.{i}.after"] = before, after
+            return held
+
+        def test_median_of_stable_readings(self):
+            held = self.readings("late-1", [(110000, 9000, 9000), (110500, 9000, 9100), (109000, 9000, 9000)])
+            self.assertEqual(glibc_heap(self.out, "late-1", held), (200000, 110000, 9000, 101000))
+
+        def test_a_reading_where_the_database_moved_is_left_out(self):
+            held = self.readings("late-2", [(110000, 9000, 9000), (130000, 30000, 4000), (110200, 9000, 9000)])
+            self.assertEqual(glibc_heap(self.out, "late-2", held)[3], 101000)
+
+        def test_no_stable_reading_fails_the_run(self):
+            held = self.readings("late-4", [(110000, 9000, 12000), (110000, 15000, 9000), (110000, 4000, 9000)])
+            point = glibc_heap(self.out, "late-4", held)
+            self.assertEqual(point, UNSTABLE)
+            problems = unstable_points({"late-4": point, "late-3": (1, 2, 3, 4)}, ("late-3", "late-4"))
+            self.assertEqual(len(problems), 1)
+            self.assertTrue(problems[0].startswith(f"{UNSTABLE} at late-4"))
+
+        def test_an_unstable_point_after_the_traffic_is_shown_only(self):
+            self.assertEqual(unstable_points({"end": UNSTABLE}, ("late-4",)), [])
+
+        def test_a_run_from_before_the_paired_readings(self):
+            (self.out / "malloc-stats-62min.txt").write_text(stats(100000))
+            self.assertEqual(glibc_heap(self.out, "62min", {"62min": 8000}), (200000, 100000, 8000, 92000))
+
+        def test_no_answer(self):
+            self.assertIsNone(glibc_heap(self.out, "66min", {}))
+
+    result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Points))
+    sys.exit(0 if result.wasSuccessful() else 1)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
     main()

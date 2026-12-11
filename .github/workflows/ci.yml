@@ -77,6 +77,14 @@ jobs:
       - name: A change to what an app carries raises its version
         run: bash dev/ci/app-versions.sh "origin/${{ github.base_ref }}"
 
+  soak-check:
+    name: Soak check self-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: How the soak check reads glibc's points
+        run: python3 dev/ci/soak-check.py --self-test
+
   musl:
     name: Static Linux build (musl)
     runs-on: ubuntu-latest
