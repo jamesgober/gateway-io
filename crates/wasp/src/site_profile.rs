@@ -168,7 +168,11 @@ pub(crate) fn account_page(
     let form = Form {
         action: cx.url("/sign-out")?,
         csrf: csrf.clone(),
-        user: format!("{:032x}", user.0),
+        // The email the account signs in with.
+        user: auth
+            .identifier_of(user)
+            .map_err(store)?
+            .unwrap_or_else(|| format!("{:032x}", user.0)),
         editor: cx.identity().identity.perms().contains(EDITOR),
         ..Form::default()
     };

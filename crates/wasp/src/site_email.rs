@@ -165,6 +165,22 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             cx.status(422);
             return s.security_page(cx, user, "That is your email already.", "");
         }
+        // An administrator's email is where a reset link goes.
+        if cx
+            .identity()
+            .identity
+            .perms()
+            .contains(crate::site_nex::ADMIN)
+            && !crate::site_register::real_address(&new)
+        {
+            cx.status(422);
+            return s.security_page(
+                cx,
+                user,
+                "An administrator's email has to be a real address on a real domain, so a reset link can reach it.",
+                "",
+            );
+        }
         if !s.resets.admit(
             email_key(&format!("email change {:032x}", user.0)),
             Instant::now(),

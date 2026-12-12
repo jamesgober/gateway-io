@@ -88,6 +88,7 @@ The account keeps its password, roles and sessions. Another account's email is r
 The boot account (`auth.admin`, or a host profile's `admin`) is known by a mark the first start leaves on it, not by its email. Change its email either way:
 
 - Change the setting and restart: the same account takes the new email, with its password and roles.
+- Or change it on the account's own security page (`/account/security`, with `[mail]`): it takes the password, mails a link to the new address and tells the old one. An administrator may only move to a real address (see `/forgot` below). Then change the setting to match.
 - Or run `wasp account email` while the site runs, then change the setting to match. Until you do, each start says so in the log. The account keeps its roles, and nothing is made under the old email: someone who later signs up with it gets a member account, never the boot account's roles.
 
 On Unix, a running site takes both commands through its admin socket (`admin.socket`, default `run/admin.sock`), in a folder only the site's own account may open. The site refuses to open the socket when the folder is open to other accounts. Without a running site, both commands open the database themselves.
@@ -472,7 +473,7 @@ A profile with a realm of its own and `register = true` has `/register`: a name 
 - The realm's boot account can't be signed up for, and names like `admin` or `support` are refused.
 - An `audit` line for every account made and every refusal.
 
-With `[mail]` set too, the sign-in page links to `/forgot`. It mails a link to set a new password, through the server's own `sendmail`. The answer is the same whether or not the email has an account, and the mail goes out after the answer. A link works for an hour, and only once: setting the password, here or anywhere else, ends every older link. It also ends the account's sessions and open sockets. Five requests an hour from one address and three for one email, never for the boot account, and every request and reset is an `audit` line. The theme needs `pages/register.html`, `forgot.html` and `reset.html`; `themes/wchat` has them.
+With `[mail]` set, with or without open sign-up, the sign-in page links to `/forgot`. It mails a link to set a new password, through the server's own `sendmail`. The answer is the same whether or not the email has an account, and the mail goes out after the answer. A link works for an hour, and only once: setting the password, here or anywhere else, ends every older link. It also ends the account's sessions and open sockets. Five requests an hour from one address and three for one email, and every request and reset is an `audit` line. The boot account gets a link only when its email is a real address: not a domain kept for examples and tests (`example.com`, `.example`, `.test`, `.invalid`, `.localhost`) or a private one (`.local`, `.internal`, `.lan`), since a made-up domain may one day be someone else's. Otherwise `wasp password` on the server sets it, and each start says so in the log. A theme without `forgot.html` or `reset.html` gets the admin theme's; the sign-in page links to `/forgot` through `page.site.forgot`, empty without mail.
 
 ```toml
 [mail]

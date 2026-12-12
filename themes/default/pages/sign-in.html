@@ -9,5 +9,6 @@
 <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
 <button type="submit">Sign in</button>
 </form>
+{% if page.site.forgot %}<p class="muted"><a href="{{ page.site.forgot }}">Forgot your password?</a></p>{% endif %}
 </article>
 {% endblock %}

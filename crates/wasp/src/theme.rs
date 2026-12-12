@@ -67,6 +67,7 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("files", include_str!("../admin/pages/files.html")),
     ("status", include_str!("../admin/pages/status.html")),
     ("reset", include_str!("../admin/pages/reset.html")),
+    ("forgot", include_str!("../admin/pages/forgot.html")),
     ("contact", include_str!("../admin/pages/contact.html")),
     ("inbox", include_str!("../admin/pages/inbox.html")),
     ("search", include_str!("../admin/pages/search.html")),
@@ -77,9 +78,10 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
 ];
 
 /// Site pages the admin theme stands in for when a site theme has none:
-/// the set-password page, there whenever the site has mail, the contact
-/// form, the page an email alerts off link opens, and the search page.
-const ADMIN_FALLBACK: &[&str] = &["reset", "contact", "email-alerts", "search"];
+/// the set-password and forgot-password pages, there whenever the site has
+/// mail, the contact form, the page an email alerts off link opens, and the
+/// search page.
+const ADMIN_FALLBACK: &[&str] = &["reset", "forgot", "contact", "email-alerts", "search"];
 
 /// The built-in admin theme's error page (`errors/error.html`).
 const ADMIN_ERRORS: &[(&str, &str)] = &[("error", include_str!("../admin/errors/error.html"))];
@@ -129,9 +131,12 @@ pub struct SiteInfo {
     /// The Atom feed's URL, or empty when the site has none (a
     /// development site).
     pub feed: String,
+    /// The forgot-password page's URL, or empty when the site has no mail
+    /// to send the link with.
+    pub forgot: String,
 }
 
-luminess::view!(SiteInfo as "site" { name: text, home: text, about: text, account: text, admin: text, css: text, icon: text, search: text, feed: text });
+luminess::view!(SiteInfo as "site" { name: text, home: text, about: text, account: text, admin: text, css: text, icon: text, search: text, feed: text, forgot: text });
 
 /// One search result (`page.search.results`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

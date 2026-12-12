@@ -1976,3 +1976,112 @@ fn an_account_turns_mail_about_missed_messages_off_and_on() {
     assert!(!page.body.contains("Email alerts"), "{}", page.body);
     drop(door);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_boot_account_resets_through_the_forgot_page_only_at_a_real_address() {
+    const BOSS: &str = "boss@wasp-mail.net";
+    let data = temp_dir("forgot-boot");
+    let (conf, outbox) = mail_config(&data.0);
+    let (_door, addr, auth) = open_with_auth(&conf);
+    let (pre, csrf) = form(addr);
+
+    // The sign-in page links to the forgot page when the site has mail.
+    let page = get(addr, "/sign-in", &[&pre]);
+    assert!(page.body.contains("Forgot your password?"), "{}", page.body);
+    let forgot = get(addr, "/forgot", &[&pre]);
+    assert_eq!(forgot.status, 200, "{forgot:?}");
+    assert!(forgot.body.contains("Send the link"), "{}", forgot.body);
+    let ask = |email: &str| {
+        post(
+            addr,
+            "/forgot",
+            &[&pre],
+            &format!("email={}&csrf_token={}", encode(email), encode(&csrf)),
+        )
+    };
+
+    // A boot account on a domain kept for examples: no mail.
+    let root = auth.known(ADMIN).expect("known").expect("root");
+    auth.mark_boot(root, ADMIN).expect("boot");
+    let refused = ask(ADMIN);
+    assert!(refused.status < 400, "{refused:?}");
+    assert!(mails(&outbox, 1).is_empty(), "no link for a made-up domain");
+
+    // One at a real address gets the link, and the link sets the password.
+    auth.ensure_account(BOSS, PASSWORD, &[MEMBER_ROLE, EDITOR_ROLE, ADMIN_ROLE])
+        .expect("boss");
+    let boss = auth.known(BOSS).expect("known").expect("boss");
+    auth.mark_boot(boss, BOSS).expect("boot");
+    let sent = ask(BOSS);
+    assert!(sent.status < 400, "{sent:?}");
+    let mail = mails(&outbox, 1);
+    assert_eq!(mail.len(), 1, "one link");
+    let t = link_in(&mail[0], "/reset");
+    let reset = get(addr, &format!("/reset?t={t}"), &[&pre]);
+    assert_eq!(reset.status, 200, "{reset:?}");
+    let fresh = "a new long password for the boss";
+    let set = post(
+        addr,
+        "/reset",
+        &[&pre],
+        &format!(
+            "token={}&password={}&csrf_token={}",
+            encode(&t),
+            encode(fresh),
+            encode(&reset.csrf())
+        ),
+    );
+    assert!(set.status < 400, "{set:?}");
+    let (old, _) = password_step(addr, BOSS, PASSWORD, &[]);
+    assert_ne!(old.status, 303, "the old password is gone");
+    sign_in(addr, BOSS, fresh);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_administrator_moves_only_to_a_real_address() {
+    let data = temp_dir("admin-email");
+    let (conf, outbox) = mail_config(&data.0);
+    let (_door, addr) = open(&conf);
+    let root = sign_in(addr, ADMIN, PASSWORD);
+    let page = get(addr, "/account", &[&root]);
+    assert!(
+        page.body.contains(ADMIN),
+        "the account page names the email: {}",
+        page.body
+    );
+    let ask = |email: &str| {
+        let csrf = token(addr, &root);
+        post(
+            addr,
+            "/account/email",
+            &[&root],
+            &format!(
+                "email={}&password={}&csrf_token={}",
+                encode(email),
+                encode(PASSWORD),
+                encode(&csrf)
+            ),
+        )
+    };
+    for made_up in [
+        "root@example.org",
+        "root@site.test",
+        "root@box.local",
+        "root@mail.example",
+    ] {
+        let refused = ask(made_up);
+        assert_eq!(refused.status, 422, "{made_up}: {refused:?}");
+        assert!(refused.body.contains("a real address"), "{}", refused.body);
+    }
+    assert!(mails(&outbox, 1).is_empty());
+    let real = ask("root@wasp-mail.net");
+    assert_eq!(real.status, 200, "{real:?}");
+    assert!(
+        real.body.contains("A link to confirm is on its way"),
+        "{}",
+        real.body
+    );
+    assert_eq!(mails(&outbox, 1).len(), 1);
+}
