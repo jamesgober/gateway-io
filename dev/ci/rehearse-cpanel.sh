@@ -134,6 +134,15 @@ server {
 }
 EOF
 sudo nginx -t
+# A port another program holds would fail nginx's start in a way that looks
+# like ours: say what holds it instead.
+sudo systemctl stop nginx 2>/dev/null || true
+for port in 80 443; do
+    if ss -ltnH "sport = :$port" | grep -q .; then
+        sudo ss -ltnp "sport = :$port" >&2
+        fail "port $port is taken on this machine before nginx starts (see above): the runner isn't clean"
+    fi
+done
 sudo systemctl restart nginx || sudo nginx
 
 step "5. Set up the application: the first start, with WASP_ADMIN_PASSWORD"
