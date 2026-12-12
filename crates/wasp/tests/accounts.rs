@@ -1675,7 +1675,13 @@ fn upload(addr: SocketAddr, cookie: &str, csrf: &str, file: &[u8]) -> Got {
 #[test]
 fn a_picture_is_uploaded_checked_by_its_bytes_and_served_to_members_only() {
     let data = temp_dir("picture");
-    let conf = config(&data.0, PROFILE);
+    // A folder for files, so this test's own handle can share the realm's
+    // picture store with the site.
+    let blobs = data.0.join("blobs");
+    let conf = config(
+        &data.0,
+        &format!("{PROFILE}\n[blobs]\npath = \"{}\"\n", slash(&blobs)),
+    );
     let (door, addr, auth) = open_with_auth(&conf);
     let ann = sign_in(addr, MEMBER, PASSWORD);
     let csrf = || get(addr, "/account", &[&ann]).csrf();
@@ -1791,6 +1797,15 @@ fn a_picture_is_uploaded_checked_by_its_bytes_and_served_to_members_only() {
     // A picture kept as it was sent, as before uploads were cleaned, is
     // served without where it was taken; what is stored stays as it is.
     let user = auth.known(MEMBER).expect("store").expect("Ann");
+    let pictures = std::fs::read_dir(&blobs)
+        .expect("the files folder")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "pictures"))
+        .expect("the realm's pictures");
+    auth.use_picture_files(Arc::new(
+        wasp::blob::PlainBlobs::open(&pictures).expect("the picture store"),
+    ));
     auth.set_picture(user, &png).expect("store").expect("kept");
     let src = get(addr, "/account", &[&ann])
         .between("<img class=\"picture\" src=\"", "\"")
