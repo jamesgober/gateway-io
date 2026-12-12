@@ -459,6 +459,11 @@ impl Pages {
                 icon: format!("{base}/theme/favicon.svg"),
                 search: format!("{base}/search"),
                 feed: feeds.feed_path(),
+                forgot: if cfg!(feature = "store-nex") && settings.mail.is_some() {
+                    format!("{base}/forgot")
+                } else {
+                    String::new()
+                },
             }),
             origin,
             content: {

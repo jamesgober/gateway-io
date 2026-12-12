@@ -84,6 +84,34 @@ pub(crate) fn name_ok(name: &str) -> bool {
 
 /// Whether `email` reads as an address: one `@`, something either side, a
 /// dot in the domain, no spaces.
+/// Whether `email` is on a domain mail can reach: not a name kept for
+/// examples and tests (`example.com`, `.example`, `.test`, `.invalid`,
+/// `.localhost`, RFC 2606 and 6761), nor a private one (`.local`,
+/// `.internal`, `.lan`), nor an address literal. An administrator's email
+/// must be, since it is where a reset link goes, and a made-up domain may
+/// one day be anyone's.
+pub(crate) fn real_address(email: &str) -> bool {
+    if !email_ok(email) {
+        return false;
+    }
+    let Some((_, domain)) = email.rsplit_once('@') else {
+        return false;
+    };
+    let domain = domain.to_ascii_lowercase();
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.iter().any(|l| l.is_empty()) || domain.starts_with('[') {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    let second = labels[labels.len() - 2];
+    let kept = matches!(
+        tld,
+        "example" | "test" | "invalid" | "localhost" | "local" | "internal" | "lan" | "localdomain"
+    );
+    let example = second == "example" && matches!(tld, "com" | "net" | "org");
+    !kept && !example && !tld.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub(crate) fn email_ok(email: &str) -> bool {
     let Some((local, domain)) = email.split_once('@') else {
         return false;
@@ -346,6 +374,33 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_real_address_is_on_a_domain_mail_can_reach() {
+        for good in [
+            "admin@artexsoftware.com",
+            "me@mail.co.uk",
+            "a@wasp-mail.net",
+            "x@examples.com",
+        ] {
+            assert!(real_address(good), "{good}");
+        }
+        for made_up in [
+            "admin@example.com",
+            "admin@mail.example.org",
+            "a@site.example",
+            "a@box.test",
+            "a@x.invalid",
+            "a@host.localhost",
+            "a@nas.local",
+            "a@svc.internal",
+            "a@10.0.0.1",
+            "a@localhost",
+            "not an email",
+        ] {
+            assert!(!real_address(made_up), "{made_up}");
+        }
+    }
 
     #[test]
     fn names_and_emails_are_checked() {

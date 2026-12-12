@@ -1,0 +1,15 @@
+{% extends "base" %}
+{% block content %}
+<article>
+<h1>{{ page.title }}</h1>
+{% if page.message %}<p class="notice" role="status">{{ page.message }}</p>{% endif %}
+{% if page.form.error %}<p class="error" role="alert">{{ page.form.error }}</p>{% endif %}
+{% if page.form.action %}<p>Type the email you sign in with. A link to set a new password goes to it. It works once, for an hour.</p>
+<form class="stack" method="post" action="{{ page.form.action }}">
+<input type="hidden" name="csrf_token" value="{{ page.form.csrf }}">
+<label>Email <input type="email" name="email" value="{{ page.form.email }}" autocomplete="email" required></label>
+<button type="submit">Send the link</button>
+</form>{% endif %}
+<p class="muted"><a href="{{ page.site.home }}sign-in">Back to sign in</a></p>
+</article>
+{% endblock %}

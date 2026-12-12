@@ -155,6 +155,8 @@ jobs:
           nginx -v
       - name: Walk deploy/CPANEL.md
         run: bash dev/ci/rehearse-cpanel.sh dist
+      - name: The start shim's limit on requests in flight
+        run: node dev/ci/shim-busy.js
 
   install-rehearsal:
     name: wasp install rehearsal (cPanel and systemd)

@@ -514,7 +514,7 @@ pub(crate) struct Accounts {
     pub(crate) resets: Arc<Attempts>,
     /// Picture uploads per account (`/account/picture`).
     pub(crate) pictures: Arc<Attempts>,
-    /// How the site sends mail; `/forgot` is on with sign-up and this.
+    /// How the site sends mail; `/forgot` is on with this.
     pub(crate) mail: Option<crate::site::Mail>,
     /// Where a new account goes after signing in: the messenger, when the
     /// site has it, else the account page.

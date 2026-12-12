@@ -55,6 +55,8 @@ cPanel runs the site as a Node app ("Setup Node.js App", or "Application Manager
 
 wasp also stops by itself when its standard input closes (when it is a pipe) or its parent process goes away, so it is never left running on its own. A start that overlaps the previous process's stop waits up to 30 s for the database to be free (`[nex] lock_wait`), longer than the 20 s the start shim gives a stop.
 
+The shim passes at most 512 requests to wasp at once (`WASP_SHIM_MAX_REQUESTS`) and holds at most 2048 visitor connections (`WASP_SHIM_MAX_CONNECTIONS`). A request over the first limit is answered at once with `503` and `Retry-After: 1`; a connection over the second is closed. Node's memory is capped small (`NODE_OPTIONS`, see CPANEL.md), and the limits keep a burst of visitors from running the shim out of it: a shim that dies takes wasp with it until the next request starts both again. Requests without a body (page views) reuse up to 64 kept connections to wasp instead of opening one each; one that finds its kept connection closed by wasp is sent once more on a new one.
+
 On a server you manage yourself, Passenger can run wasp without the shim (a generic app whose start command is `./wasp`); Passenger closes its standard input to stop it. Passenger reaches a generic app on a loopback port only, so do that only on a server no other account can log in to. Without Passenger, let the service manager run it: `service/wasp.service` for systemd, `service/com.example.wasp.plist` for launchd (see "Start at boot" in the main README).
 
 Turn on **Force HTTPS Redirect** for the domain: signing in needs https, because the browser does not keep a `Secure` cookie on a plain http page.

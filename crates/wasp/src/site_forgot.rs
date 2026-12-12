@@ -1,5 +1,5 @@
-//! A forgotten password, for a site with open sign-up and mail
-//! (`[host.<name>] register = true` and `[mail] from`): `/forgot` asks for
+//! A forgotten password, for a site with mail (`[mail] from`), with or
+//! without open sign-up: `/forgot` asks for
 //! the email and mails a link, and the link's `/reset` page sets a new
 //! password.
 //!
@@ -14,9 +14,11 @@
 //! - Setting the password ends every session and open socket of the
 //!   account, like `wasp password`.
 //! - An administrator who makes an account without a password sends it the
-//!   same kind of link, working for three days: `/reset` is there whenever
-//!   the site has mail, with or without open sign-up.
-//! - The realm's boot account is never reset from here.
+//!   same kind of link, working for three days.
+//! - The realm's boot account is reset from here only when its email is a
+//!   real address (`site_register::real_address`): a made-up domain could
+//!   one day be anyone's, so the setting's own email decides, and
+//!   `wasp password` on the server always works.
 //! - Every request and every reset is an audit line.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -292,8 +294,7 @@ const RESET: &str = "Set a new password";
 const SENT: &str = "If that email has an account here, a link to set a new password is on its way. It works once, for an hour. If nothing comes, look in your spam folder.";
 const DEAD: &str = "This link has expired or was already used. Ask for a new one.";
 
-/// The set-password routes when the site has mail, and the forgot-password
-/// ones when it has open sign-up too.
+/// The forgot-password and set-password routes, when the site has mail.
 pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     if acc.mail.is_none() {
         return Vec::new();
@@ -370,9 +371,11 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             );
             return sent(cx);
         }
-        if s.boot
-            .as_deref()
-            .is_some_and(|b| b.trim().eq_ignore_ascii_case(&email))
+        let boot_unreachable = !crate::site_register::real_address(&email);
+        if boot_unreachable
+            && s.boot
+                .as_deref()
+                .is_some_and(|b| b.trim().eq_ignore_ascii_case(&email))
         {
             crate::events::audit(s.auth.realm(), &from, "password_reset_refused_boot", &email);
             return sent(cx);
@@ -385,7 +388,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
                 return sent(cx);
             }
         };
-        if s.auth.is_boot(user).map_err(unavailable)? {
+        if boot_unreachable && s.auth.is_boot(user).map_err(unavailable)? {
             crate::events::audit(s.auth.realm(), &from, "password_reset_refused_boot", &email);
             return sent(cx);
         }
@@ -466,11 +469,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     // Argon2id: answered on the gateway's CPU pool, off the worker.
     .work(serve_net::WorkClass::Cpu);
 
-    if acc.register {
-        vec![ask, request, form_page, set]
-    } else {
-        vec![form_page, set]
-    }
+    vec![ask, request, form_page, set]
 }
 
 #[cfg(test)]
