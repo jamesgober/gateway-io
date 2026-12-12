@@ -179,6 +179,11 @@ async function main() {
   }
 
   let inFlight = 0;
+  // Connections to wasp kept open for the next request, for requests with
+  // no body only: one of those can be sent again if wasp closed the kept
+  // connection just as it was taken. A request with a body has a
+  // connection of its own, since its body cannot be sent twice.
+  const pool = new http.Agent({ keepAlive: true, maxSockets: maxRequests, maxFreeSockets: 64 });
   server = http.createServer((req, res) => {
     if (inFlight >= maxRequests) {
       res.writeHead(503, {
@@ -202,16 +207,36 @@ async function main() {
       req.headers['transfer-encoding'] === undefined &&
       (req.headers['content-length'] === undefined || req.headers['content-length'] === '0');
     const resend = (req.method === 'GET' || req.method === 'HEAD') && bodyless;
+    // How the visitor's connection is kept is between the visitor and
+    // this shim, not wasp's business (a hop-by-hop field): left out, so a
+    // kept connection to wasp stays open.
+    if (resend) {
+      delete headers.connection;
+      delete headers['keep-alive'];
+    }
     const until = Date.now() + 2000;
+    let retried = false;
     const send = () => {
       const upstream = http.request(
-        { socketPath: socket, method: req.method, path: req.url, headers },
+        {
+          socketPath: socket,
+          method: req.method,
+          path: req.url,
+          headers,
+          agent: resend && !retried ? pool : false,
+        },
         (up) => {
           res.writeHead(up.statusCode || 502, up.rawHeaders);
           up.pipe(res);
         },
       );
       upstream.on('error', (e) => {
+        // A kept connection wasp had closed: once more, on a new one.
+        if (resend && upstream.reusedSocket && !retried && !res.headersSent) {
+          retried = true;
+          send();
+          return;
+        }
         const down = e.code === 'ECONNREFUSED' || e.code === 'ENOENT';
         if (resend && down && !stopping && Date.now() < until) {
           setTimeout(send, 100);

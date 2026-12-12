@@ -1,7 +1,9 @@
 // Checks the start shim's limit on requests in flight: with
 // WASP_SHIM_MAX_REQUESTS=8 and a stand-in wasp that takes a moment to
 // answer, 12 requests at once get 8 answers from wasp and 4 immediate 503s
-// with Retry-After, and once those finish the next 8 all go through.
+// with Retry-After, and once those finish the next 8 all go through, on
+// connections the shim kept. A kept connection that wasp drops is tried
+// once more on a new one.
 //
 // Usage: node dev/ci/shim-busy.js
 //
@@ -22,11 +24,28 @@ const PIPE = '\\\\.\\pipe\\';
 
 if (mode === 'wasp') {
   // Listens where the shim says and answers every request after 500 ms.
+  // `/connections` answers at once with how many connections the shim has
+  // opened; `/drop` on a connection that has served before is dropped
+  // unanswered, as when wasp closes a kept connection just as it is taken.
+  let connections = 0;
+  const served = new WeakSet();
   const server = http.createServer((req, res) => {
+    if (req.url === '/connections') {
+      res.end(String(connections));
+      return;
+    }
+    if (req.url === '/drop' && served.has(req.socket)) {
+      req.socket.destroy();
+      return;
+    }
+    served.add(req.socket);
     setTimeout(() => {
       res.writeHead(200, { 'content-type': 'text/plain' });
       res.end('ok\n');
     }, 500);
+  });
+  server.on('connection', () => {
+    connections += 1;
   });
   server.listen(process.env.WASP_SOCKET);
   process.stdin.on('end', () => process.exit(0));
@@ -62,11 +81,17 @@ function freePort() {
   });
 }
 
-function get(port) {
+function get(port, where = '/') {
   return new Promise((resolve) => {
-    const req = http.get({ host: '127.0.0.1', port, path: '/', agent: false }, (res) => {
-      res.resume();
-      res.on('end', () => resolve({ status: res.statusCode, retry: res.headers['retry-after'] }));
+    const req = http.get({ host: '127.0.0.1', port, path: where, agent: false }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (d) => {
+        body += d;
+      });
+      res.on('end', () =>
+        resolve({ status: res.statusCode, retry: res.headers['retry-after'], body }),
+      );
     });
     req.on('error', (e) => resolve({ status: 0, error: e.message }));
   });
@@ -117,6 +142,12 @@ async function main() {
     check('12 at once with room for 8', tally(burst), { 200: 8, '503 retry-after 1': 4 });
     const after = await Promise.all(Array.from({ length: 8 }, () => get(port)));
     check('8 more once those finished', tally(after), { 200: 8 });
+    // The start's own check, then 8 kept connections: the second 8 opened
+    // none.
+    const opened = Number((await get(port, '/connections')).body);
+    check(`connections to wasp for 21 requests: ${opened}`, opened <= 9, true);
+    const dropped = await get(port, '/drop');
+    check('a kept connection dropped by wasp, sent again', dropped.status, 200);
   } finally {
     shim.kill('SIGTERM');
     fs.rmSync(dir, { recursive: true, force: true });
