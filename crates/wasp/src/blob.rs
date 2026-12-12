@@ -813,6 +813,123 @@ fn copy_hashed(from: &mut dyn Read, max: u64, out: &mut dyn Write) -> Result<Sto
     })
 }
 
+/// What [`MemoryObjects`] keeps: each object's bytes and when it was kept.
+type MemoryMap = std::collections::HashMap<Name, (Arc<Vec<u8>>, SystemTime)>;
+
+/// Objects kept in memory: for a temporary site, which has no folder for
+/// blobs. Gone when the process ends, as the site's database is.
+#[derive(Clone, Default)]
+pub struct MemoryObjects {
+    objects: Arc<std::sync::Mutex<MemoryMap>>,
+    sealed: Arc<AtomicBool>,
+}
+
+impl MemoryObjects {
+    fn map(&self) -> std::sync::MutexGuard<'_, MemoryMap> {
+        self.objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// An object being written into [`MemoryObjects`].
+struct MemoryPending {
+    bytes: Vec<u8>,
+    into: MemoryObjects,
+}
+
+impl Write for MemoryPending {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Pending for MemoryPending {
+    fn keep(self: Box<Self>, name: &Name) -> Result<bool, BlobError> {
+        let mut map = self.into.map();
+        let now = SystemTime::now();
+        if let Some(have) = map.get_mut(name) {
+            have.1 = now;
+            return Ok(false);
+        }
+        map.insert(*name, (Arc::new(self.bytes), now));
+        Ok(true)
+    }
+}
+
+impl Objects for MemoryObjects {
+    fn create(&self) -> Result<Box<dyn Pending>, BlobError> {
+        Ok(Box::new(MemoryPending {
+            bytes: Vec::new(),
+            into: self.clone(),
+        }))
+    }
+
+    fn open(&self, name: &Name) -> Result<Option<Box<dyn ReadSeek>>, BlobError> {
+        Ok(self.map().get(name).map(|(bytes, _)| {
+            Box::new(io::Cursor::new(bytes.as_ref().clone())) as Box<dyn ReadSeek>
+        }))
+    }
+
+    fn size(&self, name: &Name) -> Result<Option<u64>, BlobError> {
+        Ok(self.map().get(name).map(|(bytes, _)| bytes.len() as u64))
+    }
+
+    fn touched(&self, name: &Name) -> Result<Option<SystemTime>, BlobError> {
+        Ok(self.map().get(name).map(|(_, at)| *at))
+    }
+
+    fn touch(&self, name: &Name) -> Result<bool, BlobError> {
+        Ok(self
+            .map()
+            .get_mut(name)
+            .map(|have| have.1 = SystemTime::now())
+            .is_some())
+    }
+
+    fn delete(&self, name: &Name) -> Result<(), BlobError> {
+        self.map().remove(name);
+        Ok(())
+    }
+
+    fn remove_untouched(&self, name: &Name, cutoff: SystemTime) -> Result<bool, BlobError> {
+        let mut map = self.map();
+        match map.get(name) {
+            Some((_, at)) if *at <= cutoff => {
+                map.remove(name);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn list(&self) -> Result<Vec<Name>, BlobError> {
+        Ok(self.map().keys().copied().collect())
+    }
+
+    fn usage(&self) -> Result<BlobUsage, BlobError> {
+        let map = self.map();
+        Ok(BlobUsage {
+            blobs: map.len() as u64,
+            bytes: map.values().map(|(b, _)| b.len() as u64).sum(),
+        })
+    }
+
+    fn sealed(&self) -> Result<bool, BlobError> {
+        Ok(self.sealed.load(Ordering::Acquire))
+    }
+
+    fn set_sealed(&self, sealed: bool) -> Result<(), BlobError> {
+        self.sealed.store(sealed, Ordering::Release);
+        Ok(())
+    }
+}
+
 /// Blobs as they are, each under its id: for a site with no master secret.
 #[derive(Clone)]
 pub struct PlainBlobs {
