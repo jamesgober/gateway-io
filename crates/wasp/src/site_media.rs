@@ -91,6 +91,9 @@ struct SweepInner {
     kept: Mutex<HashMap<BlobId, SystemTime>>,
     /// The content of every site whose entries show these pictures.
     contents: Mutex<Vec<Weak<Content>>>,
+    /// Whatever else shows pictures from the store (a realm's profile
+    /// pictures).
+    others: Mutex<Vec<Weak<dyn Shows>>>,
     /// Whether the background sweep has started.
     started: AtomicBool,
 }
@@ -123,6 +126,17 @@ impl Swept {
     }
 }
 
+/// Something other than entries that shows pictures from a store, for its
+/// sweep: what it names is never taken.
+pub trait Shows: Send + Sync {
+    /// Every picture it names now.
+    ///
+    /// # Errors
+    ///
+    /// Why it can't say (nothing is removed then).
+    fn shown(&self) -> Result<HashSet<BlobId>, String>;
+}
+
 /// The picture stores of a running site by realm, for the admin socket.
 pub type PictureSweeps = Arc<Mutex<Vec<(String, PictureSweep)>>>;
 
@@ -148,6 +162,7 @@ impl PictureSweep {
                 used: Mutex::new(None),
                 kept: Mutex::new(HashMap::new()),
                 contents: Mutex::new(Vec::new()),
+                others: Mutex::new(Vec::new()),
                 started: AtomicBool::new(false),
             }),
         }
@@ -163,6 +178,24 @@ impl PictureSweep {
     /// sweep (once), which ends when no site using the store is left.
     pub fn watch(&self, content: &Arc<Content>) {
         lock(&self.inner.contents).push(Arc::downgrade(content));
+        self.start();
+    }
+
+    /// Counts what `shows` names in every sweep, as [`watch`](Self::watch)
+    /// does entries; the sweep keeps it only while something else holds it.
+    pub fn watch_shows(&self, shows: &Arc<dyn Shows>) {
+        let weak = Arc::downgrade(shows);
+        {
+            let mut others = lock(&self.inner.others);
+            if !others.iter().any(|o| o.ptr_eq(&weak)) {
+                others.push(weak);
+            }
+        }
+        self.start();
+    }
+
+    /// Starts the background sweep, once.
+    fn start(&self) {
         if self.inner.started.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -193,10 +226,17 @@ impl PictureSweep {
     /// Every picture an entry of a site using the store names.
     fn shown(&self) -> Result<HashSet<BlobId>, String> {
         let contents = lock(&self.inner.contents).clone();
-        if contents.is_empty() {
+        let others = lock(&self.inner.others).clone();
+        if contents.is_empty() && others.is_empty() {
             return Err("no site shows these pictures yet".to_owned());
         }
         let mut ids = HashSet::new();
+        for other in others {
+            let other = other
+                .upgrade()
+                .ok_or_else(|| "a site that shows these pictures has stopped".to_owned())?;
+            ids.extend(other.shown()?);
+        }
         for content in contents {
             let content = content
                 .upgrade()
@@ -288,7 +328,9 @@ fn sweep_loop(me: &Weak<SweepInner>) {
         let Some(inner) = me.upgrade() else {
             return;
         };
-        if lock(&inner.contents).iter().all(|c| c.strong_count() == 0) {
+        if lock(&inner.contents).iter().all(|c| c.strong_count() == 0)
+            && lock(&inner.others).iter().all(|o| o.strong_count() == 0)
+        {
             return;
         }
         if let Err(why) = (PictureSweep { inner }).sweep() {
@@ -991,6 +1033,79 @@ mod tests {
     }
 
     const GRACE: u64 = 100;
+
+    /// Names what it holds, as a realm's profile pictures do.
+    struct Named(Mutex<HashSet<BlobId>>);
+
+    impl Shows for Named {
+        fn shown(&self) -> Result<HashSet<BlobId>, String> {
+            Ok(lock(&self.0).clone())
+        }
+    }
+
+    #[test]
+    fn the_sweep_keeps_what_profile_pictures_name() {
+        let store: Arc<dyn BlobStore> = Arc::new(crate::blob::PlainBlobs::new(Arc::new(
+            crate::blob::MemoryObjects::default(),
+        )));
+        let ahead = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (start, a) = (SystemTime::now(), ahead.clone());
+        let sweep = PictureSweep::with_clock(
+            store.clone(),
+            Duration::from_secs(GRACE),
+            Arc::new(move || start + Duration::from_secs(a.load(Ordering::SeqCst))),
+        );
+        let named = store.put(&mut &b"named"[..], 100).expect("put").id;
+        let old = store.put(&mut &b"old"[..], 100).expect("put").id;
+        let shows: Arc<dyn Shows> = Arc::new(Named(Mutex::new(HashSet::from([named]))));
+        sweep.watch_shows(&shows);
+        // Twice is once.
+        sweep.watch_shows(&shows);
+        assert_eq!(lock(&sweep.inner.others).len(), 1);
+
+        // Within the grace nothing goes.
+        assert_eq!(sweep.sweep().expect("swept").removed, 0);
+        ahead.store(GRACE + 1, Ordering::SeqCst);
+        let swept = sweep.sweep().expect("swept");
+        assert_eq!((swept.removed, swept.shown), (1, 1));
+        assert!(store.exists(&named).expect("store"));
+        assert!(!store.exists(&old).expect("store"));
+
+        // Once nothing says what is named, nothing is removed.
+        drop(shows);
+        assert!(sweep.sweep().is_err());
+        assert!(store.exists(&named).expect("store"));
+    }
+
+    #[test]
+    fn memory_objects_keep_touch_and_remove() {
+        use crate::blob::{MemoryObjects, Name, Objects};
+        let objects = MemoryObjects::default();
+        let name = Name([7; 32]);
+        let mut w = objects.create().expect("create");
+        std::io::Write::write_all(&mut w, b"abc").expect("write");
+        assert!(w.keep(&name).expect("kept"));
+        let mut again = objects.create().expect("create");
+        std::io::Write::write_all(&mut again, b"other").expect("write");
+        assert!(!again.keep(&name).expect("kept"));
+        let mut read = String::new();
+        std::io::Read::read_to_string(
+            &mut objects.open(&name).expect("open").expect("there"),
+            &mut read,
+        )
+        .expect("read");
+        assert_eq!(read, "abc");
+        assert_eq!(objects.size(&name).expect("size"), Some(3));
+        assert!(objects.touch(&name).expect("touch"));
+        let before = SystemTime::now() - Duration::from_secs(60);
+        assert!(!objects.remove_untouched(&name, before).expect("kept"));
+        assert!(
+            objects
+                .remove_untouched(&name, SystemTime::now())
+                .expect("gone")
+        );
+        assert_eq!(objects.list().expect("list"), Vec::new());
+    }
 
     fn swept_site(name: &str, quota: u64) -> Site {
         let dir = std::env::temp_dir().join(format!("wasp-sweep-{name}-{}", std::process::id()));
