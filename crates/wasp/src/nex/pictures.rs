@@ -3,12 +3,29 @@
 //! `wasp-pictures-<realm>`), so reading a profile never reads an image.
 //!
 //! A picture is checked by its first bytes, never by the name or type the
-//! browser sent: PNG, JPEG and WebP only, at most [`PICTURE_MAX`] bytes. It
-//! is kept as base64 text (the content engine stores text), with its type
-//! and when it was set; the account's `f_avatar` field points at it with
-//! that time as a version, so a new picture is a new address.
+//! browser sent: PNG, JPEG and WebP only, at most [`PICTURE_MAX`] bytes. Its
+//! bytes are a file in the realm's picture store (the one pictures in
+//! entries use, [`crate::site_media`]), and the record here names the file
+//! (`blob`) with the time it was written for (`blob_at`). The account's
+//! `f_avatar` field points at it with that time as a version, so a new
+//! picture is a new address.
+//!
+//! For now the record also keeps the image as base64 text (`data`), as
+//! every build before the store read it, so going back to one still shows
+//! every picture. A build before the store that changes a picture writes
+//! `data` and `at` only: `blob_at` no longer matches `at`, so this build
+//! serves `data` and moves it into the store at its next start
+//! ([`NexAuth::move_pictures_to_files`]). Writing `data` stops in a later
+//! release, once no build that needs it can be gone back to.
+//!
+//! A file no record names any more is removed by the store's sweep, after
+//! its grace, like a picture no entry shows.
 
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
+
+use crate::blob::{BlobId, BlobStore};
 
 use nex_db::{Entity, Patch};
 use wasp_core::UserId;
@@ -123,13 +140,151 @@ pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Whether the record's file is the picture it holds now.
+fn in_store(e: &nex_db::Entry) -> bool {
+    !text_of(e, "blob").is_empty() && text_of(e, "blob_at") == text_of(e, "at")
+}
+
+fn text_of<'a>(e: &'a nex_db::Entry, k: &str) -> &'a str {
+    e.field(k).and_then(nex_db::Value::as_text).unwrap_or("")
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// The realm's picture store, once the site has given it one, and what
+/// tells the store's sweep which files the realm's records name; shared by
+/// every handle on the realm, and gone with the last.
+#[derive(Clone, Default)]
+pub struct PictureFiles(Arc<OnceLock<PictureStore>>);
+
+/// A realm's picture store and what tells its sweep which files are named.
+type PictureStore = (Arc<dyn BlobStore>, Arc<ShownByAccounts>);
+
+impl std::fmt::Debug for PictureFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "PictureFiles(set)"
+        } else {
+            "PictureFiles(none)"
+        })
+    }
+}
+
+/// The picture files a realm's records name, for the store's sweep.
+pub struct ShownByAccounts {
+    db: super::NexDb,
+    site: String,
+}
+
+impl crate::site_media::Shows for ShownByAccounts {
+    fn shown(&self) -> Result<HashSet<BlobId>, String> {
+        let mut ids = HashSet::new();
+        each_picture(&self.db, &self.site, |e| {
+            if let Ok(id) = text_of(e, "blob").parse::<BlobId>()
+                && in_store(e)
+            {
+                ids.insert(id);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(ids)
+    }
+}
+
+/// Calls `f` with every picture record of content site `site`.
+fn each_picture(
+    db: &super::NexDb,
+    site: &str,
+    mut f: impl FnMut(&nex_db::Entry),
+) -> Result<(), StoreError> {
+    let content = db.db().content();
+    let mut page = content
+        .list(&nex_db::Listing::latest(PICTURE_KIND).site(site).limit(1000))
+        .map_err(nex)?;
+    loop {
+        for e in page.items() {
+            f(e);
+        }
+        match page.next() {
+            Some(c) => page = content.next_page(c).map_err(nex)?,
+            None => return Ok(()),
+        }
+    }
+}
+
 impl NexAuth {
+    /// Keeps the realm's pictures in `store` from now on (the first store
+    /// given is the one kept), and gives what tells the store's sweep which
+    /// files the realm's records name: the sweep holds it weakly, and it
+    /// lasts while any handle on the realm does.
+    pub fn use_picture_files(
+        &self,
+        store: Arc<dyn BlobStore>,
+    ) -> Arc<dyn crate::site_media::Shows> {
+        let shown = Arc::new(ShownByAccounts {
+            db: self.db.clone(),
+            site: self.pictures_site(),
+        });
+        let (_, kept) = self.picture_files.0.get_or_init(|| (store, shown));
+        kept.clone()
+    }
+
+    fn picture_store(&self) -> Result<&Arc<dyn BlobStore>, StoreError> {
+        self.picture_files.0.get().map(|(s, _)| s).ok_or_else(|| {
+            StoreError::new(
+                StoreErrorKind::Unavailable,
+                "the site has no store for pictures",
+            )
+        })
+    }
+
+    /// Copies into the picture store every picture whose record has no file
+    /// for its current time (one from before the store, or set by a build
+    /// before it), and names the file in the record: how many were copied.
+    /// Done at start; the text copy stays (see the module's notes).
+    ///
+    /// # Errors
+    ///
+    /// The database's or the store's.
+    pub fn move_pictures_to_files(&self) -> Result<usize, StoreError> {
+        let store = self.picture_store()?.clone();
+        let mut old = Vec::new();
+        each_picture(&self.db, &self.pictures_site(), |e| {
+            if !text_of(e, "data").is_empty() && !in_store(e) {
+                old.push(e.id());
+            }
+        })?;
+        let content = self.db.db().content();
+        let mut moved = 0;
+        for rid in old {
+            let Some(e) = content.get(rid).map_err(nex)? else {
+                continue;
+            };
+            let Some(bytes) = decode(text_of(&e, "data")) else {
+                continue;
+            };
+            let kept = store
+                .put(&mut bytes.as_slice(), PICTURE_MAX as u64)
+                .map_err(|e| StoreError::other(format!("keeping a picture: {e}")))?;
+            // `data` stays, for a build before the store.
+            content
+                .save_draft(
+                    rid,
+                    Patch::new()
+                        .set("blob", kept.id.to_string().as_str())
+                        .set("blob_at", text_of(&e, "at")),
+                )
+                .map_err(nex)?;
+            content.publish(rid).map_err(nex)?;
+            moved += 1;
+        }
+        Ok(moved)
+    }
+
     /// The content site the realm's pictures are kept in.
     fn pictures_site(&self) -> String {
         match self.directory.strip_prefix(super::DIRECTORY) {
@@ -164,7 +319,13 @@ impl NexAuth {
             ));
         }
         let at = now_ms();
-        let data = encode(bytes);
+        // The image is a file the record names; the text copy is for a
+        // build before the store.
+        let kept = self
+            .picture_store()?
+            .put(&mut &bytes[..], PICTURE_MAX as u64)
+            .map_err(|e| StoreError::other(format!("keeping a picture: {e}")))?;
+        let blob = kept.id.to_string();
         let site = self.pictures_site();
         let path = format!("/{}", hex_of(account_of(user)));
         let content = self.db.db().content();
@@ -176,7 +337,9 @@ impl NexAuth {
                         rid,
                         Patch::new()
                             .set("type", kind.media_type())
-                            .set("data", data.as_str())
+                            .set("blob", blob.as_str())
+                            .set("blob_at", at.to_string().as_str())
+                            .set("data", encode(bytes).as_str())
                             .set("at", at.to_string().as_str()),
                     )
                     .map_err(nex)?;
@@ -187,7 +350,9 @@ impl NexAuth {
                     .site(site.as_str())
                     .path(path)
                     .field("type", kind.media_type().to_owned())
-                    .field("data", data)
+                    .field("blob", blob)
+                    .field("blob_at", at.to_string())
+                    .field("data", encode(bytes))
                     .field("at", at.to_string());
                 content.put(entity).map_err(nex)?;
             }
@@ -210,7 +375,14 @@ impl NexAuth {
         if let Some(route) = content.resolve(&site, &path).map_err(nex)? {
             let rid = route.entity();
             content
-                .save_draft(rid, Patch::new().set("type", "").set("data", ""))
+                .save_draft(
+                    rid,
+                    Patch::new()
+                        .set("type", "")
+                        .set("blob", "")
+                        .set("blob_at", "")
+                        .set("data", ""),
+                )
                 .map_err(nex)?;
             content.publish(rid).map_err(nex)?;
         }
@@ -236,9 +408,19 @@ impl NexAuth {
         let Some(e) = content.get(route.entity()).map_err(nex)? else {
             return Ok(None);
         };
-        let text = |k: &str| e.field(k).and_then(nex_db::Value::as_text).unwrap_or("");
-        let (Some(kind), Some(bytes)) = (PictureType::parse(text("type")), decode(text("data")))
-        else {
+        let text = |k: &str| text_of(&e, k);
+        let Some(kind) = PictureType::parse(text("type")) else {
+            return Ok(None);
+        };
+        let file = match text("blob").parse::<BlobId>() {
+            Ok(id) if in_store(&e) => crate::blob::read_all(self.picture_store()?.as_ref(), &id)
+                .map_err(|e| StoreError::other(format!("reading a picture: {e}")))?,
+            _ => None,
+        };
+        // A record with no file for its time: from before the store, or set
+        // by a build before it.
+        let bytes = file.or_else(|| decode(text("data")));
+        let Some(bytes) = bytes else {
             return Ok(None);
         };
         // Checked again on the way out: what is served is always what its
@@ -253,6 +435,163 @@ impl NexAuth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blob::{MemoryObjects, PlainBlobs};
+    use crate::site_media::Shows;
+
+    fn png(n: u8) -> Vec<u8> {
+        let mut p = b"\x89PNG\r\n\x1a\n".to_vec();
+        p.extend((0..2000u32).map(|i| (i as u8).wrapping_mul(n)));
+        p
+    }
+
+    /// A realm with one account and a picture store in memory.
+    fn realm() -> (NexAuth, UserId, Arc<dyn BlobStore>, Arc<dyn Shows>) {
+        let auth = NexAuth::new(super::super::NexDb::open_temporary().expect("db"));
+        let user = auth
+            .ensure_account(
+                "ann@example.com",
+                "correct horse battery staple",
+                &[super::super::MEMBER_ROLE],
+            )
+            .expect("account")
+            .expect("new");
+        let store: Arc<dyn BlobStore> =
+            Arc::new(PlainBlobs::new(Arc::new(MemoryObjects::default())));
+        let shows = auth.use_picture_files(store.clone());
+        (auth, user, store, shows)
+    }
+
+    /// `user`'s picture record's field `k`.
+    fn field(auth: &NexAuth, user: UserId, k: &str) -> String {
+        let content = auth.db.db().content();
+        let path = format!("/{}", hex_of(account_of(user)));
+        let route = content
+            .resolve(&auth.pictures_site(), &path)
+            .expect("resolve")
+            .expect("a record");
+        let e = content.get(route.entity()).expect("get").expect("entry");
+        text_of(&e, k).to_owned()
+    }
+
+    #[test]
+    fn a_picture_is_a_file_and_its_record_only_names_it() {
+        let (auth, user, store, shows) = realm();
+        auth.set_picture(user, &png(3))
+            .expect("store")
+            .expect("kept");
+        let first = BlobId::of(&png(3));
+        assert_eq!(field(&auth, user, "blob"), first.to_string());
+        // The text copy stays, for a build before the store.
+        assert_eq!(field(&auth, user, "data"), encode(&png(3)));
+        assert!(store.exists(&first).expect("store"));
+        let (kind, bytes, _) = auth.picture(user.0).expect("store").expect("a picture");
+        assert_eq!((kind, bytes), (PictureType::Png, png(3)));
+        assert_eq!(shows.shown().expect("shown"), HashSet::from([first]));
+
+        // A new picture: the record names the new file only, and the old
+        // one is left for the sweep.
+        auth.set_picture(user, &png(5))
+            .expect("store")
+            .expect("kept");
+        let second = BlobId::of(&png(5));
+        assert_eq!(shows.shown().expect("shown"), HashSet::from([second]));
+        assert_eq!(
+            auth.picture(user.0).expect("store").expect("a picture").1,
+            png(5)
+        );
+
+        auth.remove_picture(user).expect("removed");
+        assert!(auth.picture(user.0).expect("store").is_none());
+        assert!(shows.shown().expect("shown").is_empty());
+    }
+
+    #[test]
+    fn a_picture_kept_in_its_record_moves_into_the_store_once() {
+        let (auth, user, store, shows) = realm();
+        // As a record was written before the store.
+        let content = auth.db.db().content();
+        content
+            .put(
+                Entity::new(PICTURE_KIND)
+                    .site(auth.pictures_site().as_str())
+                    .path(format!("/{}", hex_of(account_of(user))))
+                    .field("type", "image/png".to_owned())
+                    .field("data", encode(&png(7)))
+                    .field("at", "1".to_owned()),
+            )
+            .expect("put");
+        // Served from the record before it moves.
+        assert_eq!(
+            auth.picture(user.0).expect("store").expect("a picture").1,
+            png(7)
+        );
+        assert_eq!(auth.move_pictures_to_files().expect("moved"), 1);
+        assert_eq!(field(&auth, user, "data"), encode(&png(7)));
+        let id = BlobId::of(&png(7));
+        assert!(store.exists(&id).expect("store"));
+        assert_eq!(shows.shown().expect("shown"), HashSet::from([id]));
+        assert_eq!(
+            auth.picture(user.0).expect("store").expect("a picture"),
+            (PictureType::Png, png(7), 1)
+        );
+        assert_eq!(auth.move_pictures_to_files().expect("moved"), 0);
+    }
+
+    #[test]
+    fn a_picture_changed_by_a_build_before_the_store_is_served_and_copied_again() {
+        let (auth, user, store, shows) = realm();
+        auth.set_picture(user, &png(3))
+            .expect("store")
+            .expect("kept");
+        // What a build before the store writes: the text and the time.
+        let content = auth.db.db().content();
+        let route = content
+            .resolve(
+                &auth.pictures_site(),
+                &format!("/{}", hex_of(account_of(user))),
+            )
+            .expect("resolve")
+            .expect("a record");
+        content
+            .save_draft(
+                route.entity(),
+                Patch::new()
+                    .set("type", "image/png")
+                    .set("data", encode(&png(9)).as_str())
+                    .set("at", "99"),
+            )
+            .expect("draft");
+        content.publish(route.entity()).expect("publish");
+        // The file is for an older time: the text is served, and the old
+        // file is no longer named.
+        assert_eq!(
+            auth.picture(user.0).expect("store").expect("a picture").1,
+            png(9)
+        );
+        assert!(shows.shown().expect("shown").is_empty());
+        assert_eq!(auth.move_pictures_to_files().expect("moved"), 1);
+        let id = BlobId::of(&png(9));
+        assert!(store.exists(&id).expect("store"));
+        assert_eq!(shows.shown().expect("shown"), HashSet::from([id]));
+        assert_eq!(
+            auth.picture(user.0).expect("store").expect("a picture").1,
+            png(9)
+        );
+    }
+
+    #[test]
+    fn without_a_store_a_picture_is_refused_not_kept_in_the_database() {
+        let auth = NexAuth::new(super::super::NexDb::open_temporary().expect("db"));
+        let user = auth
+            .ensure_account(
+                "ann@example.com",
+                "correct horse battery staple",
+                &[super::super::MEMBER_ROLE],
+            )
+            .expect("account")
+            .expect("new");
+        assert!(auth.set_picture(user, &png(3)).is_err());
+    }
 
     #[test]
     fn base64_round_trips() {

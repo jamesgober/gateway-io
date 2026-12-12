@@ -2315,10 +2315,20 @@ fn wire_with(
                     chat.keep_lobby(lobby)
                         .map_err(|e| format!("the lobby room `{lobby}`: {e}"))?;
                 }
-                // Pictures in entries (G-155): `<blobs>/<realm>.pictures`,
-                // beside the realm's chat files (a realm's name has no dot).
-                let pictures = match &blob_root {
-                    Some(root) if s.picture_max_bytes > 0 => {
+                // Pictures in entries (G-155) and members' profile pictures:
+                // `<blobs>/<realm>.pictures`, beside the realm's chat files (a
+                // realm's name has no dot), one store and one sweep per realm.
+                // A temporary site keeps profile pictures in memory.
+                let avatar = realm_auth.profile_fields().avatar();
+                let known = picture_sweeps
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .find(|(r, _)| *r == realm_name)
+                    .map(|(_, sweep)| sweep.clone());
+                let sweep = match (&blob_root, known) {
+                    (_, Some(sweep)) => Some(sweep),
+                    (Some(root), None) if s.picture_max_bytes > 0 || avatar => {
                         if !realm_name
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -2327,46 +2337,51 @@ fn wire_with(
                                 "realm `{realm_name}` can't name a folder for its pictures"
                             ));
                         }
+                        let dir = format!("{realm_name}.pictures");
+                        let files = open_blob_files(&root.join(&dir), blob_keys.as_ref())
+                            .map_err(|e| format!("the pictures of realm `{realm_name}`: {e}"))?;
+                        let store = blob::over(files.clone(), blob_keys.as_ref())
+                            .map_err(|e| format!("the pictures of realm `{realm_name}`: {e}"))?;
+                        blob_stores.push((dir, files));
+                        Some(site_media::PictureSweep::new(store))
+                    }
+                    (None, None) if avatar => Some(site_media::PictureSweep::new(Arc::new(
+                        blob::PlainBlobs::new(Arc::new(blob::MemoryObjects::default())),
+                    ))),
+                    _ => None,
+                };
+                if let Some(sweep) = &sweep {
+                    let mut sweeps = picture_sweeps
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !sweeps.iter().any(|(r, _)| *r == realm_name) {
+                        sweeps.push((realm_name.clone(), sweep.clone()));
+                    }
+                }
+                if let (Some(sweep), true) = (&sweep, avatar) {
+                    // The sweep never takes a file a profile picture names.
+                    sweep.watch_shows(&realm_auth.use_picture_files(sweep.store()));
+                    match realm_auth.move_pictures_to_files() {
+                        Ok(0) => {}
+                        Ok(n) => notices.push(format!(
+                            "realm `{realm_name}`: {n} profile pictures moved from the database into the picture store"
+                        )),
+                        Err(e) => notices.push(format!(
+                            "realm `{realm_name}`: profile pictures not moved into the picture store yet ({e}); they are served from the database meanwhile"
+                        )),
+                    }
+                }
+                let pictures = match (&sweep, &blob_root) {
+                    (Some(sweep), Some(_)) if s.picture_max_bytes > 0 => {
                         picture_max = picture_max.max(s.picture_max_bytes);
-                        // Sites of one realm share its store and its sweep,
-                        // so one site's sweep never takes what another's
-                        // entries show.
-                        let known = picture_sweeps
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .iter()
-                            .find(|(r, _)| *r == realm_name)
-                            .map(|(_, sweep)| sweep.clone());
-                        Some(match known {
-                            Some(sweep) => site_media::Pictures::new(
+                        Some(
+                            site_media::Pictures::new(
                                 sweep.store(),
                                 s.picture_max_bytes,
                                 s.picture_quota_bytes,
                             )
-                            .sharing(&sweep),
-                            None => {
-                                let dir = format!("{realm_name}.pictures");
-                                let files = open_blob_files(&root.join(&dir), blob_keys.as_ref())
-                                    .map_err(|e| {
-                                    format!("the pictures of realm `{realm_name}`: {e}")
-                                })?;
-                                let store =
-                                    blob::over(files.clone(), blob_keys.as_ref()).map_err(|e| {
-                                        format!("the pictures of realm `{realm_name}`: {e}")
-                                    })?;
-                                blob_stores.push((dir, files));
-                                let pictures = site_media::Pictures::new(
-                                    store,
-                                    s.picture_max_bytes,
-                                    s.picture_quota_bytes,
-                                );
-                                picture_sweeps
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .push((realm_name.clone(), pictures.sweeper().clone()));
-                                pictures
-                            }
-                        })
+                            .sharing(sweep),
+                        )
                     }
                     _ => None,
                 };
