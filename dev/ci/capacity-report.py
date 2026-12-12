@@ -73,16 +73,15 @@ def main():
             def d(k):
                 return num(b, k) - num(a, k)
 
-            def mean(k):
-                n = d(k + "s")
-                return d(k + "_us_total") / n / 1000 if n else 0.0
+            def per(k, n):
+                return d(k) / d(n) / 1000 if d(n) else 0.0
 
-            publishes = d("publishs")
+            publishes = d("publishes")
             waits.append(
-                f"| {users} | {d('save_stores') / secs_w:.1f} | {mean('save_lock_wait'):.1f} "
-                f"| {mean('save_store'):.1f} | {mean('save_live'):.1f} | {publishes / secs_w:.1f} "
-                f"| {(d('publish_saves_total') / publishes) if publishes else 0:.1f} | {mean('publish'):.1f} "
-                f"| {mean('publish_built'):.1f} | {num(b, 'hash_limit'):.0f}, {d('hash_busy_total') / secs_w:.1f} "
+                f"| {users} | {d('saves') / secs_w:.1f} | {per('save_lock_wait_us', 'saves'):.1f} "
+                f"| {per('save_store_us', 'saves'):.1f} | {per('save_live_us', 'saves'):.1f} | {publishes / secs_w:.1f} "
+                f"| {(d('publish_saves') / publishes) if publishes else 0:.1f} | {per('publish_us', 'publishes'):.1f} "
+                f"| {per('publish_built_us', 'publishes'):.1f} | {num(b, 'hash_limit'):.0f}, {d('hash_busy_total') / secs_w:.1f} "
                 f"| {d('wasp_write_bytes') / secs_w / 1e6:.1f} | {d('wasp_syscw') / secs_w:.0f} |"
             )
         secs = max(t1 - t0, 1)
