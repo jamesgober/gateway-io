@@ -85,8 +85,13 @@ BOUNDED_BYTES = ("store_held_bytes", "snapshot_bytes", "ship_buffer_bytes", "fee
 # so it keeps growing through any long run. nex-db counts what it
 # allocates; glibc holds more than that for the same entries (chunk headers
 # and rounding on many small allocations), so the checks take out
-# SESSION_K times what nex-db counts. PROVISIONAL until calibrated.
-SESSION_K = 2.25
+# SESSION_K times what nex-db counts. Calibrated once, on the weekly long
+# soak's build (glibc, devices on, nex-db 0.9.38), run 48882280542 of
+# 2026-12-11: from just after 3 hours to the last 20 minutes the heap
+# outside the database grew 2039 KiB while session_bytes grew 1480 KiB
+# (1.38); over the whole run, 7774 KiB against 4977 KiB (1.56). Calibrate
+# again only when nex-db changes its session table.
+SESSION_K = 1.4
 
 
 def db_held(r):
@@ -115,7 +120,9 @@ STATS_LAST = "late-4"
 TAIL_MARGIN_KB = 512
 # The weekly long soak (4 hours or more): three readings just after 3
 # hours against the last 20 minutes. A leak of 0.5 KiB/s adds about
-# 3.6 MiB over that span on a 19200 s run.
+# 3.6 MiB over that span on a 19200 s run; neighbouring readings differ by
+# up to about 0.7 MiB (run 48882280542), so even with the readings against
+# it a leak that size still fails.
 STATS_3H = ("3h-1", "3h-2", "3h-3")
 LONG_FROM_RUN_S = 14400
 LONG_MARGIN_KB = 2048
