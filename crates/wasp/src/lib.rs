@@ -2396,12 +2396,17 @@ fn wire_with(
     }
     #[cfg(feature = "store-nex")]
     let backups = match (backup::BackupSettings::from_config(config)?, &shared.nex) {
-        (None, _) => None,
-        (Some(settings), Some(db)) => Some(
+        (None, None) => None,
+        (Some(settings), Some(db)) => Some({
+            format::know_paths(db.path(), Some(&settings.path));
             backup::Backups::new(settings, db.clone())
                 .with_audit(secret_dir.map(|d| audit::folder(config, d)))
-                .with_blobs(blob_stores),
-        ),
+                .with_blobs(blob_stores)
+        }),
+        (None, Some(db)) => {
+            format::know_paths(db.path(), None);
+            None
+        }
         (Some(_), None) => {
             return Err(
                 "backup.path backs up the nex-db database: set content.store or auth.store to \"nex\""

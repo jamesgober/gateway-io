@@ -297,6 +297,12 @@ fn status_page(s: &Accounts, cx: &mut NexCx<'_>, user: UserId) -> web_net::Resul
         );
         view.status_restart = n.last_start;
     }
+    view.status_build = crate::format::build();
+    view.status_formats = crate::format::readout()
+        .into_iter()
+        .map(|(name, state)| format!("{name}: {state}"))
+        .collect::<Vec<_>>()
+        .join("; ");
     if let Some(mail) = &s.mail {
         let (bad, said) = crate::mail_health::report(&mail.from, mail.bounces.as_deref());
         view.status_mail = said;
