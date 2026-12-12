@@ -16,8 +16,17 @@
 // before wasp is killed, default 20), WASP_START_TIMEOUT (seconds wasp may
 // take to open its socket, default 60), WASP_SCHEME (the scheme the visitor
 // used, default https: the host's Force HTTPS Redirect sends every plain
-// request to https before it gets here). Passenger sets PORT, for this shim
-// only.
+// request to https before it gets here). WASP_SHIM_MAX_REQUESTS (requests
+// passed to wasp at once, default 512) and WASP_SHIM_MAX_CONNECTIONS
+// (visitor connections held open, default 2048). Passenger sets PORT, for
+// this shim only.
+//
+// Busy: a request over WASP_SHIM_MAX_REQUESTS is answered at once with 503
+// and Retry-After, and its connection closed, so the shim's memory stays
+// bounded however many visitors arrive at once. A connection over
+// WASP_SHIM_MAX_CONNECTIONS is closed without an answer. Node's heap is
+// capped small (deploy/CPANEL.md), and a shim that runs out of it dies and
+// takes wasp with it until the next request starts both again.
 //
 // The scheme: wasp believes the X-Forwarded-Proto its front end sends, so
 // the shim sets it from WASP_SCHEME and never passes on one a visitor sent.
@@ -45,6 +54,8 @@ const stopTimeout = Number(process.env.WASP_STOP_TIMEOUT) || 20;
 const startTimeout = Number(process.env.WASP_START_TIMEOUT) || 60;
 const socket = process.env.WASP_SOCKET || path.join(here, 'run', 'wasp.sock');
 const scheme = process.env.WASP_SCHEME === 'http' ? 'http' : 'https';
+const maxRequests = Number(process.env.WASP_SHIM_MAX_REQUESTS) || 512;
+const maxConnections = Number(process.env.WASP_SHIM_MAX_CONNECTIONS) || 2048;
 
 const underPassenger = typeof PhusionPassenger !== 'undefined';
 // Two servers listen (Passenger's, and the WebSocket socket below), so the
@@ -167,7 +178,26 @@ async function main() {
     PhusionPassenger.on('exit', stop);
   }
 
+  let inFlight = 0;
+  // Connections to wasp kept open for the next request, for requests with
+  // no body only: one of those can be sent again if wasp closed the kept
+  // connection just as it was taken. A request with a body has a
+  // connection of its own, since its body cannot be sent twice.
+  const pool = new http.Agent({ keepAlive: true, maxSockets: maxRequests, maxFreeSockets: 64 });
   server = http.createServer((req, res) => {
+    if (inFlight >= maxRequests) {
+      res.writeHead(503, {
+        'content-type': 'text/plain; charset=utf-8',
+        'retry-after': '1',
+        connection: 'close',
+      });
+      res.end('503 Service Unavailable\n');
+      return;
+    }
+    inFlight += 1;
+    res.once('close', () => {
+      inFlight -= 1;
+    });
     const headers = forwarded(req);
     // A request with no body can be sent again: one refused while wasp is
     // restarting its listener is retried for up to two seconds. A GET that
@@ -177,16 +207,46 @@ async function main() {
       req.headers['transfer-encoding'] === undefined &&
       (req.headers['content-length'] === undefined || req.headers['content-length'] === '0');
     const resend = (req.method === 'GET' || req.method === 'HEAD') && bodyless;
+    // How the visitor's connection is kept is between the visitor and
+    // this shim, not wasp's business (a hop-by-hop field): left out, so a
+    // kept connection to wasp stays open.
+    if (resend) {
+      delete headers.connection;
+      delete headers['keep-alive'];
+    }
     const until = Date.now() + 2000;
+    let retried = false;
     const send = () => {
       const upstream = http.request(
-        { socketPath: socket, method: req.method, path: req.url, headers },
+        {
+          socketPath: socket,
+          method: req.method,
+          path: req.url,
+          headers,
+          agent: resend && !retried ? pool : false,
+        },
         (up) => {
-          res.writeHead(up.statusCode || 502, up.rawHeaders);
+          // wasp's own connection fields are about its connection to this
+          // shim (one of its own says close): the visitor's connection is
+          // kept or closed by what the visitor asked for.
+          const fields = [];
+          for (let i = 0; i < up.rawHeaders.length; i += 2) {
+            const name = up.rawHeaders[i].toLowerCase();
+            if (name !== 'connection' && name !== 'keep-alive') {
+              fields.push(up.rawHeaders[i], up.rawHeaders[i + 1]);
+            }
+          }
+          res.writeHead(up.statusCode || 502, fields);
           up.pipe(res);
         },
       );
       upstream.on('error', (e) => {
+        // A kept connection wasp had closed: once more, on a new one.
+        if (resend && upstream.reusedSocket && !retried && !res.headersSent) {
+          retried = true;
+          send();
+          return;
+        }
         const down = e.code === 'ECONNREFUSED' || e.code === 'ENOENT';
         if (resend && down && !stopping && Date.now() < until) {
           setTimeout(send, 100);
@@ -207,6 +267,7 @@ async function main() {
   // came, with the same forwarded fields, and then the two connections are
   // joined both ways until either closes.
   server.on('upgrade', (req, client, head) => tunnel(req, client, head, forwarded(req)));
+  server.maxConnections = maxConnections;
 
   // Passenger under Apache cannot carry a WebSocket: what wasp sends after
   // the 101 reaches the browser chunked, and what the browser sends never
