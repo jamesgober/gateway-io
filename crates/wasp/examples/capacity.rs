@@ -5,6 +5,7 @@
 //! ```text
 //! capacity seed-accounts data/nex accounts.txt 8
 //! capacity seed-listings data/nex 50000 8
+//! capacity save-cost data/nex 500 50000
 //! capacity 127.0.0.1:3000 250,500,1000,2000,4000,8000 300 accounts.txt
 //! ```
 //!
@@ -297,6 +298,10 @@ struct Shared {
     /// Only guest reads (`CAP_MIX=reads`): visitors browsing, apart from
     /// the save path.
     reads_only: bool,
+    /// Kinds of request sent as guest reads instead (`CAP_SKIP`, comma
+    /// separated: `account`, `write`, `upload`, `download`), to see what
+    /// one kind costs by its absence.
+    skip: Vec<String>,
     step: Mutex<Step>,
     stop: AtomicBool,
 }
@@ -744,16 +749,25 @@ impl Visitor {
         let wait = self.rng.exp(self.shared.think_ms);
         std::thread::sleep(Duration::from_secs_f64(wait / 1000.0));
         while !self.shared.stop.load(Ordering::Relaxed) {
-            match if self.shared.reads_only {
+            let n = if self.shared.reads_only {
                 0
             } else {
                 self.rng.below(100)
-            } {
-                0..90 => self.guest(),
-                90..95 => self.account(),
-                95..98 => self.write(),
-                98 => self.upload(),
-                _ => self.download(),
+            };
+            let kind = match n {
+                0..90 => "read",
+                90..95 => "account",
+                95..98 => "write",
+                98 => "upload",
+                _ => "download",
+            };
+            match kind {
+                _ if self.shared.skip.iter().any(|s| s == kind) => self.guest(),
+                "account" => self.account(),
+                "write" => self.write(),
+                "upload" => self.upload(),
+                "download" => self.download(),
+                _ => self.guest(),
             }
             let wait = self
                 .rng
@@ -903,6 +917,62 @@ fn seed_listings(
     Ok(())
 }
 
+/// `/proc/self/io`'s `write_bytes` and `wchar`, or zeros off Linux.
+fn self_io() -> (u64, u64) {
+    let text = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let get = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    (get("write_bytes:"), get("wchar:"))
+}
+
+/// Updates `count` of the seeded listings one after another through the
+/// site's own store, as saves from the editor do, and prints what was
+/// written per save. Run it under `strace -f -y` to see which files take it.
+#[cfg(feature = "store-nex")]
+fn save_cost(dir: &str, count: usize, listings: usize) -> Result<(), Box<dyn std::error::Error>> {
+    use wasp::content::{ContentStore, Stored};
+    use wasp::nex::{NexDb, NexStore};
+    let store = NexStore::new(NexDb::open_beside_secret(std::path::Path::new(dir))?);
+    let (bytes0, chars0) = self_io();
+    let t = Instant::now();
+    let mut stored = 0usize;
+    for n in 0..count {
+        let i = (n * 7919) % listings.max(1);
+        let (title, summary, body, date) = listing(i);
+        let body = format!("{body}\n\nEdited {n}.");
+        stored += title.len() + summary.len() + body.len() + date.len();
+        store
+            .put(&Stored {
+                kind: "post".to_owned(),
+                slug: format!("listing-{i}"),
+                title,
+                summary,
+                body,
+                date,
+                meta: wasp::content::Meta::default(),
+                fields: Vec::new(),
+                publish: wasp::content::Publish::default(),
+            })
+            .map_err(|e| format!("listing-{i}: {e:?}"))?;
+    }
+    let took = t.elapsed();
+    let (bytes1, chars1) = self_io();
+    let n = count.max(1) as f64;
+    println!(
+        "{count} saves in {:.1} s ({:.1} ms each); text per save {:.0} B; written per save: {:.0} KB to disk, {:.0} KB by calls",
+        took.as_secs_f64(),
+        took.as_secs_f64() * 1000.0 / n,
+        stored as f64 / n,
+        (bytes1 - bytes0) as f64 / n / 1024.0,
+        (chars1 - chars0) as f64 / n / 1024.0,
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
@@ -912,6 +982,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "store-nex")]
         "seed-listings" => {
             return seed_listings(&arg(1), arg(2).parse()?, arg(3).parse().unwrap_or(4));
+        }
+        #[cfg(feature = "store-nex")]
+        "save-cost" => {
+            return save_cost(&arg(1), arg(2).parse()?, arg(3).parse().unwrap_or(50_000));
         }
         "" => {
             return Err(
@@ -944,6 +1018,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         large_path: env("CAP_LARGE_PATH").unwrap_or_default(),
         png: png(200_000),
         reads_only: env("CAP_MIX").is_some_and(|m| m == "reads"),
+        skip: env("CAP_SKIP")
+            .map(|s| s.split(',').map(|k| k.trim().to_owned()).collect())
+            .unwrap_or_default(),
         step: Mutex::new(Step::default()),
         stop: AtomicBool::new(false),
     });
