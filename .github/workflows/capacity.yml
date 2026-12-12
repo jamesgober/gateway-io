@@ -7,7 +7,7 @@ name: Capacity
 
 on:
   push:
-    branches: [perf/capacity]
+    branches: [perf/capacity, perf/capacity-preview]
   workflow_dispatch:
     inputs:
       steps:

@@ -19,6 +19,7 @@ FIELDS = [
     "snapshot_keys",
     "snapshot_bytes",
     "sessions",
+    "session_bytes",
     "stores",
     "store_held_bytes",
     "store_write_buffer_bytes",
