@@ -226,7 +226,17 @@ async function main() {
           agent: resend && !retried ? pool : false,
         },
         (up) => {
-          res.writeHead(up.statusCode || 502, up.rawHeaders);
+          // wasp's own connection fields are about its connection to this
+          // shim (one of its own says close): the visitor's connection is
+          // kept or closed by what the visitor asked for.
+          const fields = [];
+          for (let i = 0; i < up.rawHeaders.length; i += 2) {
+            const name = up.rawHeaders[i].toLowerCase();
+            if (name !== 'connection' && name !== 'keep-alive') {
+              fields.push(up.rawHeaders[i], up.rawHeaders[i + 1]);
+            }
+          }
+          res.writeHead(up.statusCode || 502, fields);
           up.pipe(res);
         },
       );

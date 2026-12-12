@@ -97,6 +97,35 @@ function get(port, where = '/') {
   });
 }
 
+// A GET carrying a body and a plain GET sent together on one connection:
+// the statuses that come back within five seconds.
+const CRLF = String.fromCharCode(13, 10);
+const OK = 'ok' + String.fromCharCode(10);
+
+function twoOnOne(port) {
+  return new Promise((resolve) => {
+    const body = 'x=1';
+    const s = net.connect(port, '127.0.0.1');
+    let got = '';
+    const done = () => {
+      s.destroy();
+      resolve([...got.matchAll(/HTTP\/1\.1 (\d{3})/g)].map((m) => Number(m[1])));
+    };
+    s.setEncoding('utf8');
+    s.on('data', (d) => {
+      got += d;
+      if ((got.match(/HTTP\/1\.1 /g) || []).length >= 2 && got.endsWith(OK)) done();
+    });
+    s.on('close', done);
+    s.on('error', done);
+    setTimeout(done, 5000).unref();
+    s.write(
+      [`GET / HTTP/1.1`, 'Host: x', `Content-Length: ${body.length}`, '', body].join(CRLF) +
+        ['GET / HTTP/1.1', 'Host: x', '', ''].join(CRLF),
+    );
+  });
+}
+
 async function ready(port, deadline) {
   for (;;) {
     const r = await get(port);
@@ -148,6 +177,9 @@ async function main() {
     check(`connections to wasp for 21 requests: ${opened}`, opened <= 9, true);
     const dropped = await get(port, '/drop');
     check('a kept connection dropped by wasp, sent again', dropped.status, 200);
+    // A GET with a body has a connection to wasp of its own, which wasp
+    // closes; the visitor's stays open for the next request on it.
+    check('a GET with a body, then a GET, on one connection', await twoOnOne(port), [200, 200]);
   } finally {
     shim.kill('SIGTERM');
     fs.rmSync(dir, { recursive: true, force: true });
