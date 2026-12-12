@@ -539,6 +539,9 @@ fn strip_jpeg(b: &[u8]) -> Option<Vec<u8>> {
         }
         let marker = *b.get(m)?;
         match marker {
+            // Never a marker: after fill bytes it would read as stuffed
+            // scan data once the fill bytes are gone.
+            0x00 => return None,
             0xD9 => {
                 kept.extend_from_slice(&[0xFF, 0xD9]);
                 break;
@@ -1300,6 +1303,15 @@ mod tests {
         bare.extend_from_slice(&[0x12, 0xFF, 0xD9]);
         let out = strip_metadata(&bare).expect("JPEG");
         assert!(out[2..].starts_with(&exif_turned(8)), "{out:?}");
+    }
+
+    #[test]
+    fn a_zero_after_fill_bytes_is_not_a_marker() {
+        // Scan data, fill bytes, then 0x00 where a marker should be.
+        let mut b = vec![0xFF, 0xD8];
+        b.extend(segment(0xDA, &[1, 1, 0, 0, 63, 0]));
+        b.extend_from_slice(&[0x12, 0xFF, 0xFF, 0x00, 0x00, 0x04, 0x80, 0x48, 0xFF, 0xD9]);
+        assert_eq!(strip_metadata(&b), None);
     }
 
     #[test]
