@@ -1,0 +1,38 @@
+name: Weekly soak
+
+# Once a week, the longest soak a hosted runner allows (19200 s of traffic,
+# 5 h 20 min), on main, for the glibc build with sessions bound to devices.
+# Besides every check a PR soak makes, it judges wasp's heap from just after
+# 3 hours to the end, long after it has gone flat, which shows a leak too
+# slow for a PR soak to see. A failure here blocks nothing; it opens an
+# issue.
+on:
+  schedule:
+    - cron: "17 2 * * 0"
+  workflow_dispatch:
+
+jobs:
+  soak:
+    uses: ./.github/workflows/soak.yml
+    with:
+      seconds: "19200"
+      target: gnu
+      devices: "on"
+
+  report:
+    needs: soak
+    if: always() && needs.soak.result == 'failure' && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create -R "${{ github.repository }}" \
+            --title "Weekly soak failed ($(date -u +%F))" \
+            --body "The weekly long soak on main failed: $RUN_URL
+
+          Its summary says which check failed."

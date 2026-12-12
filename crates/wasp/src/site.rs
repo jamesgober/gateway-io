@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wasp_core::suite::config::Config;
-use web_net::{Assets, CachePolicy, Context, Route, get};
+use web_net::{Assets, CachePolicy, Context, Hook, Route, Routes, get};
 
 use crate::content::{Content, Entry, Kind};
 use crate::theme::{
@@ -116,6 +116,12 @@ pub struct SiteSettings {
     pub lobby: Option<String>,
     /// How the site sends mail (`[mail]`): password reset links.
     pub mail: Option<Mail>,
+    /// Only signed-in people see the site (`site.private`, or a host
+    /// profile's `[host.<name>] private`): every content page, search and
+    /// picture asks a guest to sign in, nothing is kept in the guest cache,
+    /// there is no feed or sitemap, and every page tells search engines to
+    /// stay out.
+    pub private: bool,
 }
 
 /// How a new account from `/register` waits before it may post
@@ -253,6 +259,7 @@ impl Default for SiteSettings {
             signup: SignupRules::default(),
             lobby: None,
             mail: None,
+            private: false,
         }
     }
 }
@@ -385,6 +392,7 @@ impl SiteSettings {
             signup: SignupRules::default(),
             lobby: None,
             mail: mail(config)?,
+            private: config.get_or("site.private", false).map_err(e)?,
         })
     }
 }
@@ -419,6 +427,8 @@ pub(crate) struct Pages {
     /// keeps none (G-155).
     #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
     pub(crate) picture_bytes: u64,
+    /// Only signed-in people see the site (`site.private`).
+    pub(crate) private: bool,
 }
 
 impl Pages {
@@ -433,6 +443,7 @@ impl Pages {
             &settings.name,
             &origin,
             base,
+            settings.private,
             &content.snapshot(),
         ));
         let rebuild = feeds.clone();
@@ -462,6 +473,7 @@ impl Pages {
             feeds,
             per_page: settings.per_page.clamp(1, MAX_PER_PAGE),
             picture_bytes: 0,
+            private: settings.private,
         }
     }
 
@@ -506,8 +518,17 @@ impl Pages {
     }
 
     /// The head of a page showing `entry`, or of a page titled `title`
-    /// without one.
+    /// without one. On a private site every page tells search engines to
+    /// stay out, whatever the entry says.
     fn head(&self, title: &str, entry: Option<&Entry>) -> Head {
+        let mut head = self.entry_head(title, entry);
+        if self.private {
+            PRIVATE_ROBOTS.clone_into(&mut head.robots);
+        }
+        head
+    }
+
+    fn entry_head(&self, title: &str, entry: Option<&Entry>) -> Head {
         let Some(e) = entry else {
             return Head {
                 title: title.to_owned(),
@@ -699,7 +720,12 @@ impl Pages {
         let page = self.page(&title, None, "", None);
         Page {
             head: Arc::new(Head {
-                robots: "noindex".to_owned(),
+                robots: if self.private {
+                    PRIVATE_ROBOTS
+                } else {
+                    "noindex"
+                }
+                .to_owned(),
                 ..(*page.head).clone()
             }),
             search: Some(Arc::new(SearchView {
@@ -813,6 +839,14 @@ pub(crate) fn configure<G: web_net::Gate>(
             builder.assets(Assets::new("/admin/static", dir.join("static")))
         }
     };
+    // A private site: every page's answer, the sign-in pages' too, tells
+    // search engines to stay out.
+    if settings.private {
+        builder = builder.hook(Hook::Finish, Routes::all(), |cx| {
+            cx.set_header("x-robots-tag", PRIVATE_ROBOTS);
+            Ok(())
+        });
+    }
     builder
         .assets(Assets::new("/theme", settings.theme.join("static")))
         .sign_in("/sign-in")
@@ -828,8 +862,17 @@ pub(crate) fn configure<G: web_net::Gate>(
 /// changes).
 const GUEST_PAGES: CachePolicy = CachePolicy::Guests { max_age: 60 };
 
-pub(crate) fn content_routes<I: web_net::Identity, R: Send + Sync + 'static>(
+/// What a private site tells search engines, in every page's head and in
+/// an `X-Robots-Tag` on every answer.
+const PRIVATE_ROBOTS: &str = "noindex, nofollow";
+
+///
+/// With `members` (a private site: the gate's rule for anyone signed in),
+/// every one of them but the robots file asks a guest to sign in and is
+/// never stored, by the guest cache or a browser.
+pub(crate) fn content_routes<I: web_net::Identity, R: Clone + Send + Sync + 'static>(
     pages: &Pages,
+    members: Option<R>,
 ) -> [Route<I, R, SiteEngine>; 9] {
     let p = pages.clone();
     let home = get("/", move |cx: &mut Context<'_, I, SiteEngine>| {
@@ -969,6 +1012,11 @@ pub(crate) fn content_routes<I: web_net::Identity, R: Send + Sync + 'static>(
     })
     .public()
     .name("robots");
+    let mut routes = [home, older, post_page, about, page, search, feed, sitemap];
+    if let Some(m) = members {
+        routes = routes.map(|r| r.allow(m.clone()).cache(CachePolicy::NoStore));
+    }
+    let [home, older, post_page, about, page, search, feed, sitemap] = routes;
     [
         home, older, post_page, about, page, search, feed, sitemap, robots,
     ]
@@ -1197,7 +1245,7 @@ mod gatekeeper_site {
             feed,
             sitemap,
             robots,
-        ] = content_routes::<Session, Rule>(&pages);
+        ] = content_routes::<Session, Rule>(&pages, settings.private.then_some(members));
         builder
             .route(search)
             .route(feed)

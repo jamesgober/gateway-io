@@ -1816,3 +1816,71 @@ fn a_site_to_try_devices_in_a_browser() {
     std::thread::sleep(Duration::from_secs(secs));
     let _ = door.close(Duration::from_secs(2));
 }
+
+/// The site's config with `[site] private = true`, and `more` after it.
+fn private_config(data: &Path, more: &str) -> Config {
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    Config::from_text(&format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\nprivate = true\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n{more}",
+        slash(&theme),
+        slash(&data.join("nex"))
+    ))
+    .expect("config")
+}
+
+#[test]
+fn a_private_site_shows_its_pages_only_to_people_signed_in() {
+    let data = temp_dir("private");
+    let (door, addr) = open(&private_config(&data.0, ""));
+
+    // A guest is sent to sign in from every content page, search included.
+    for target in [
+        "/",
+        "/page/2",
+        "/about",
+        "/posts/any",
+        "/any-page",
+        "/search?q=boat",
+    ] {
+        let got = get(addr, target, &[]);
+        assert_eq!(got.status, 303, "{target}: {got:?}");
+        let to = got.field("location").unwrap_or_default();
+        assert!(to.starts_with("/sign-in?next=/"), "{target}: {to}");
+    }
+    // No crawler is let in, and there is no feed or sitemap to find.
+    let robots = get(addr, "/robots.txt", &[]);
+    assert_eq!(robots.status, 200);
+    assert_eq!(robots.body, "User-agent: *\nDisallow: /\n");
+
+    // The sign-in page itself is open, and says to stay out of the index.
+    let (pre, _) = form(addr);
+    let page = get(addr, "/sign-in", &[&pre]);
+    assert_eq!(page.field("x-robots-tag"), Some("noindex, nofollow"));
+
+    // Signed in, the pages are there, never stored, and out of the index.
+    let sid = sign_in(addr);
+    let home = get(addr, "/", &[&sid]);
+    assert_eq!(home.status, 200, "{home:?}");
+    assert_eq!(home.field("cache-control"), Some("no-store"));
+    assert_eq!(home.field("x-robots-tag"), Some("noindex, nofollow"));
+    assert!(
+        home.body
+            .contains("<meta name=\"robots\" content=\"noindex, nofollow\">"),
+        "{}",
+        home.body
+    );
+    assert_eq!(get(addr, "/search?q=boat", &[&sid]).status, 200);
+
+    // A member's visit leaves nothing a guest could be given.
+    assert_eq!(get(addr, "/", &[]).status, 303);
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn a_private_site_refuses_the_api() {
+    let data = temp_dir("private-api");
+    let Err(refused) = wasp::wire(&private_config(&data.0, "\n[api]\nenabled = true\n")) else {
+        panic!("a private site with the API on started");
+    };
+    assert!(refused.contains("private"), "{refused}");
+}

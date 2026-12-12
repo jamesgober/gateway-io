@@ -64,6 +64,9 @@ pub struct HostProfile {
     /// A contact form at `/contact`, whose messages wait at
     /// `/admin/contact`.
     pub contact: bool,
+    /// Only signed-in people see this site (`private`); unset, the site
+    /// follows `site.private`.
+    pub private: Option<bool>,
     /// How sign-up is held back (`register_verify`, `register_per_address`,
     /// `register_per_hour`).
     pub signup: crate::site::SignupRules,
@@ -98,6 +101,7 @@ const PROFILE_KEYS: &[&str] = &[
     "hosts",
     "log_rule",
     "name",
+    "private",
     "realm",
     "register",
     "register_per_address",
@@ -357,6 +361,7 @@ impl HostProfiles {
                 admin,
                 register,
                 contact,
+                private: config.get(&format!("{at}.private")).map_err(e)?,
                 signup,
                 lobby,
                 profile,

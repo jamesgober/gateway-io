@@ -61,6 +61,14 @@ enabled = true
 path = "$WORK/backups"
 every = "15m"
 EOF
+# A long run lets a session lapse 20 minutes after its last use. Members
+# sign in and out all run and an ended session stays until it would have
+# expired, so with the default (7 days) the sessions held grow with every
+# sign-in and wasp's heap grows with them. Lapsing, they level off within
+# the first hour, and the long-run check judges a heap that should be flat.
+if [ "$SECONDS_TO_RUN" -ge 14400 ]; then
+    printf '\n[auth.session]\nidle = "20m"\n' >>wasp.conf
+fi
 chmod 600 wasp.conf
 for i in 1 2 3 4; do echo "soak-$i@$HOST $(secret)"; done >members.txt
 # A file for the slow readers, 250,000 bytes: more than the socket buffers
@@ -177,7 +185,13 @@ cpu() {
 # RssAnon. gdb stops wasp for about 150 ms to ask. It also asks once more
 # 2 minutes before the end: the heap is flat by the last 20 minutes, so a
 # leak shows as a rise from the three late readings to that one.
-STATS_AT="3720:62min 3960:66min 4200:70min $((SECONDS_TO_RUN - 1080)):late-1 $((SECONDS_TO_RUN - 720)):late-2 $((SECONDS_TO_RUN - 360)):late-3 $((SECONDS_TO_RUN - 120)):late-4"
+STATS_AT="3720:62min 3960:66min 4200:70min"
+# A run of 4 hours or more (the weekly long soak) also asks three times
+# just after 3 hours, clear of the backups at 3:00 and 3:15.
+if [ "$SECONDS_TO_RUN" -ge 14400 ]; then
+    STATS_AT="$STATS_AT 10980:3h-1 11100:3h-2 11220:3h-3"
+fi
+STATS_AT="$STATS_AT $((SECONDS_TO_RUN - 1080)):late-1 $((SECONDS_TO_RUN - 720)):late-2 $((SECONDS_TO_RUN - 360)):late-3 $((SECONDS_TO_RUN - 120)):late-4"
 # Each point is STATS_READINGS readings a few seconds apart. Each reading
 # asks the database for its numbers just before and just after gdb has
 # glibc count: wasp is stopped while gdb asks, so the database's bounded
