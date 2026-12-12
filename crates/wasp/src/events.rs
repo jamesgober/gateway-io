@@ -109,9 +109,39 @@ fn push(line: Line) {
     }
 }
 
+/// The database's security events that go to the log at warn, so a site
+/// logging at warn still records each one: a rotated token used again (a
+/// stolen copy), a revoked session presented, lockouts, blocked sign-ins,
+/// canaries and decoys, and any event this build doesn't name. A failed
+/// sign-in stays at info: the audit file has each one.
+#[cfg(feature = "store-nex")]
+#[must_use]
+pub fn security_warns(event: &str) -> bool {
+    event != "sign_in_failed"
+}
+
+/// The audit actions that go to the log at warn as well as to the audit
+/// file: sessions ended by their owner or the operator, devices removed,
+/// and a device's proof that did not hold. Routine ones (a device bound at
+/// sign-in, a sign-in without a device key) stay at info.
+#[cfg(feature = "store-nex")]
+#[must_use]
+pub fn audit_warns(action: &str) -> bool {
+    matches!(
+        action,
+        "signed_out_everywhere"
+            | "session_revoked"
+            | "other_sessions_revoked"
+            | "devices_forgotten"
+            | "device_removed"
+            | "device_proof_failed"
+    )
+}
+
 /// Writes every event to `foundation`'s log from now on: server failures
-/// and panics at warn, a missing page at debug, other refusals, denials and
-/// security events at info. The first call wins.
+/// and panics at warn, a missing page at debug, other refusals and denials
+/// at info. Security events and audit actions go at warn or info, as
+/// [`security_warns`] and [`audit_warns`] say. The first call wins.
 pub fn connect(foundation: &Foundation) {
     let (tx, rx) = mpsc::sync_channel::<Line>(QUEUE);
     if QUEUE_TX.set(tx).is_err() {
@@ -180,7 +210,11 @@ pub fn connect(foundation: &Foundation) {
                     }
                     #[cfg(feature = "store-nex")]
                     Line::Security(what) => {
-                        log::info!(f.log(), "security", event = what);
+                        if security_warns(what) {
+                            log::warn!(f.log(), "security", event = what);
+                        } else {
+                            log::info!(f.log(), "security", event = what);
+                        }
                     }
                     #[cfg(feature = "store-nex")]
                     Line::Warn(message) => {
@@ -212,7 +246,18 @@ pub fn connect(foundation: &Foundation) {
                                 );
                             }
                         }
-                        if detail.is_empty() {
+                        if audit_warns(action) {
+                            log::warn!(
+                                f.log(),
+                                "audit",
+                                realm = realm.as_str(),
+                                by = by.as_str(),
+                                action = action,
+                                account = account.as_str(),
+                                detail = detail.as_str(),
+                                from = from.as_str()
+                            );
+                        } else if detail.is_empty() {
                             log::info!(
                                 f.log(),
                                 "audit",
