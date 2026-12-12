@@ -1586,6 +1586,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "per_page",
             "picture_max_kb",
             "picture_quota_mb",
+            "private",
             "service",
             "theme",
             "theme_poll",
@@ -2088,6 +2089,9 @@ fn wire_with(
                 s.contact = x.contact;
                 s.signup = x.signup;
                 s.lobby.clone_from(&x.lobby);
+                if let Some(private) = x.private {
+                    s.private = private;
+                }
                 (
                     s,
                     x.content.clone(),
@@ -2097,6 +2101,13 @@ fn wire_with(
             })
             .collect(),
     };
+    // The API reads pages for anyone who asks: a private site has none.
+    if let Some((s, ..)) = plans.iter().find(|(s, ..)| s.private && s.api.enabled) {
+        return Err(format!(
+            "`{}` is private, so the API must be off there: it answers pages to anyone",
+            s.name
+        ));
+    }
     let mut sites: Vec<Box<dyn gateway_io::WebService>> = Vec::new();
     // The messenger of each realm, made with the first site in it.
     #[cfg(feature = "store-nex")]
