@@ -1,0 +1,22 @@
+[package]
+name = "gateway-io-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+wasp = { path = "../crates/wasp", default-features = false, features = ["store-nex"] }
+
+# Its own workspace, built only by `cargo fuzz`.
+[workspace]
+
+[[bin]]
+name = "strip"
+path = "fuzz_targets/strip.rs"
+test = false
+doc = false
+bench = false
