@@ -16,7 +16,10 @@
 //! - An administrator who makes an account without a password sends it the
 //!   same kind of link, working for three days: `/reset` is there whenever
 //!   the site has mail, with or without open sign-up.
-//! - The realm's boot account is never reset from here.
+//! - The realm's boot account is reset from here only when its email is a
+//!   real address (`site_register::real_address`): a made-up domain could
+//!   one day be anyone's, so the setting's own email decides, and
+//!   `wasp password` on the server always works.
 //! - Every request and every reset is an audit line.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -370,9 +373,11 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             );
             return sent(cx);
         }
-        if s.boot
-            .as_deref()
-            .is_some_and(|b| b.trim().eq_ignore_ascii_case(&email))
+        let boot_unreachable = !crate::site_register::real_address(&email);
+        if boot_unreachable
+            && s.boot
+                .as_deref()
+                .is_some_and(|b| b.trim().eq_ignore_ascii_case(&email))
         {
             crate::events::audit(s.auth.realm(), &from, "password_reset_refused_boot", &email);
             return sent(cx);
@@ -385,7 +390,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
                 return sent(cx);
             }
         };
-        if s.auth.is_boot(user).map_err(unavailable)? {
+        if boot_unreachable && s.auth.is_boot(user).map_err(unavailable)? {
             crate::events::audit(s.auth.realm(), &from, "password_reset_refused_boot", &email);
             return sent(cx);
         }

@@ -1414,6 +1414,11 @@ fn boot_account(
 ) -> Result<(), String> {
     let roles = [nex::MEMBER_ROLE, nex::EDITOR_ROLE, nex::ADMIN_ROLE];
     let setting = admin.trim().to_lowercase();
+    if !crate::site_register::real_address(&setting) {
+        notices.push(format!(
+            "{key} `{admin}` is not a real address, so the forgot-password page will not reset that account: use one you read mail at (`wasp password` works either way)"
+        ));
+    }
     let e = |e: content::StoreError| e.to_string();
     if let Some((user, started_as)) = auth.boot_user().map_err(e)? {
         let email = auth.identifier_of(user).map_err(e)?.unwrap_or_default();

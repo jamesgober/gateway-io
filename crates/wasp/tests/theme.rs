@@ -239,6 +239,7 @@ fn error_pages_for_404_405_and_500() {
         icon: "/theme/favicon.svg".into(),
         search: "/search".into(),
         feed: String::new(),
+        forgot: String::new(),
     });
     let ok: SiteRoute = get("/ok", move |cx: &mut SiteCx<'_>| {
         cx.render(&Page {
