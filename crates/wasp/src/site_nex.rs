@@ -691,12 +691,20 @@ const TRACKED: usize = 10_000;
 /// (`auth.hash_memory`): 256 MiB.
 pub const HASH_MEMORY: u64 = 256 * 1024 * 1024;
 
-/// What one Argon2id hash holds while it runs: nex-db hashes with 19 MiB,
-/// and a little more for the rest of the work.
-pub const HASH_COST: u64 = 20 * 1024 * 1024;
+/// What one password hash holds while it runs, in bytes: the Argon2id
+/// memory cost nex-db hashes with (crypt-io's parameters, 19 MiB today),
+/// read from crypt-io so the limit follows it, and 1 MiB for the rest of
+/// the work.
+#[must_use]
+pub fn hash_cost() -> u64 {
+    u64::from(crypt_io::kdf::Argon2Params::default().m_cost) * 1024 + 1024 * 1024
+}
 
 /// The smallest and largest `auth.hash_memory`: one hash, and 16 GiB.
-pub const HASH_MEMORY_RANGE: (u64, u64) = (HASH_COST, 16 * 1024 * 1024 * 1024);
+#[must_use]
+pub fn hash_memory_range() -> (u64, u64) {
+    (hash_cost(), 16 * 1024 * 1024 * 1024)
+}
 
 /// How often a note says sign-ins were answered busy.
 const BUSY_NOTE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -796,7 +804,7 @@ impl Pace {
 /// Passwords hashed at once, for the whole process: every realm's site
 /// shares one. Argon2id takes CPU and memory both, so the limit is the
 /// smaller of the CPU pool's threads less a quarter kept for other work
-/// (saves), and `auth.hash_memory` over [`HASH_COST`]; at least one. A
+/// (saves), and `auth.hash_memory` over [`hash_cost`]; at least one. A
 /// sign-in past it answers 503 at once, and a note says how many did, once a
 /// minute while it lasts.
 #[derive(Debug)]
@@ -815,7 +823,7 @@ impl Hashing {
     pub fn new(cpu_threads: u16, memory: u64) -> Hashing {
         let n = usize::from(cpu_threads);
         let cpu = if n == 0 { 2 } else { n - n / 4 };
-        let by_memory = usize::try_from(memory / HASH_COST).unwrap_or(usize::MAX);
+        let by_memory = usize::try_from(memory / hash_cost()).unwrap_or(usize::MAX);
         Hashing {
             busy: std::sync::atomic::AtomicUsize::new(0),
             limit: cpu.min(by_memory).max(1),
@@ -1278,6 +1286,8 @@ mod tests {
     #[test]
     fn the_hashing_limit_follows_the_cpu_pool_and_the_memory_budget() {
         let mib = 1024 * 1024;
+        // Argon2id's memory cost, as crypt-io hashes today, and 1 MiB.
+        assert_eq!(hash_cost(), 20 * mib);
         // A quarter of the pool is kept for saves and other work.
         assert_eq!(Hashing::new(8, HASH_MEMORY).limit(), 6);
         assert_eq!(Hashing::new(4, HASH_MEMORY).limit(), 3);
@@ -1285,8 +1295,8 @@ mod tests {
         assert_eq!(Hashing::new(1, HASH_MEMORY).limit(), 1);
         // No pool: the workers hash, two at once.
         assert_eq!(Hashing::new(0, HASH_MEMORY).limit(), 2);
-        // Memory binds before CPU: 100 MiB holds five hashes.
-        assert_eq!(Hashing::new(32, 100 * mib).limit(), 5);
+        // Memory binds before CPU: room for five hashes holds five.
+        assert_eq!(Hashing::new(32, 5 * hash_cost() + mib).limit(), 5);
         assert_eq!(Hashing::new(32, HASH_MEMORY).limit(), 12);
         // Always at least one.
         assert_eq!(Hashing::new(8, mib).limit(), 1);

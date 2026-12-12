@@ -2511,10 +2511,13 @@ fn hashing_from_config(config: &Config) -> Result<site_nex::Hashing, String> {
     let threads = threads.unwrap_or_else(|| gateway_io::Settings::default().cpu_threads);
     let memory: Option<u64> = config.get("auth.hash_memory").map_err(e)?;
     let memory = memory.unwrap_or(site_nex::HASH_MEMORY);
-    let (low, high) = site_nex::HASH_MEMORY_RANGE;
+    let (low, high) = site_nex::hash_memory_range();
     if !(low..=high).contains(&memory) {
+        let mib = 1024 * 1024;
         return Err(format!(
-            "auth.hash_memory must be {low} to {high} bytes (20 MiB to 16 GiB)"
+            "auth.hash_memory must be {low} to {high} bytes ({} MiB, one password check, to {} GiB)",
+            low / mib,
+            high / (1024 * mib)
         ));
     }
     Ok(site_nex::Hashing::new(threads, memory))

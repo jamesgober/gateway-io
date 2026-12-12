@@ -514,7 +514,7 @@ Every key here is read again on a reload. A value under its floor stops the boot
 | `auth.session.absolute` | `30d` | a session ends this long after sign-in (`1m` to `400d`) |
 | `auth.session.max_concurrent` | 0 | the most sessions an account holds; a new sign-in past it ends the oldest (0: no cap) |
 | `auth.session.recheck` | `1m` | how often a session's roles and standing are read again (`1s` to `1h`) |
-| `auth.hash_memory` | 268435456 (256 MiB) | the memory password checks may hold at once, in bytes (20 MiB to 16 GiB). Each check (Argon2id) holds about 20 MiB, so this and `gateway.cpu_threads` together set how many run at once: the pool's threads less a quarter kept for saves, and no more than this holds. A sign-in past the limit is answered 503 at once, and a `warn` line says how many were, once a minute while it lasts |
+| `auth.hash_memory` | 268435456 (256 MiB) | the memory password checks may hold at once, in bytes (one check's worth to 16 GiB). Each check (Argon2id) holds its memory cost and a little more, about 20 MiB, so this and `gateway.cpu_threads` together set how many run at once: the pool's threads less a quarter kept for saves, and no more than this holds. A sign-in past the limit is answered 503 at once, and a `warn` line says how many were, once a minute while it lasts |
 | `auth.lockout.attempts` | 10 | wrong passwords or codes for one account within `window` that lock it (1 to 20; never off) |
 | `auth.lockout.window` | `15m` | the window `attempts` are counted in (at least `1m`) |
 | `auth.lockout.duration` | `15m` | how long a lockout lasts (at least `1m`) |
