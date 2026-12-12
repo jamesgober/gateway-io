@@ -80,18 +80,38 @@ pub const MAX_ITEMS: usize = 1_000;
 /// keys each.
 pub const MAX_MEMBERS: usize = 32;
 
+/// The most members in one object of an answer from this process's own
+/// admin socket (its status line has one per reading).
+pub const MAX_ANSWER_MEMBERS: usize = 256;
+
 /// Reads `text` as one JSON value (whitespace around it allowed).
 ///
 /// # Errors
 ///
 /// Why it is not such a value, in a few words.
 pub fn parse(text: &str) -> Result<Value, &'static str> {
+    parse_within(text, MAX_MEMBERS)
+}
+
+/// [`parse`] for an answer from this process's own admin socket, whose
+/// objects may have up to [`MAX_ANSWER_MEMBERS`] members; every other limit
+/// is the same.
+///
+/// # Errors
+///
+/// Why it is not such a value, in a few words.
+pub fn parse_answer(text: &str) -> Result<Value, &'static str> {
+    parse_within(text, MAX_ANSWER_MEMBERS)
+}
+
+fn parse_within(text: &str, members: usize) -> Result<Value, &'static str> {
     if text.len() > MAX_LEN {
         return Err("too long");
     }
     let mut r = Reader {
         b: text.as_bytes(),
         at: 0,
+        members,
     };
     r.ws();
     let v = r.value(0)?;
@@ -105,6 +125,8 @@ pub fn parse(text: &str) -> Result<Value, &'static str> {
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,
+    /// The most members in one object.
+    members: usize,
 }
 
 impl Reader<'_> {
@@ -159,7 +181,7 @@ impl Reader<'_> {
                 return Err("an object key must be a string");
             }
             let key = self.string()?;
-            if members.len() == MAX_MEMBERS {
+            if members.len() == self.members {
                 return Err("too many members");
             }
             if !keys.insert(key.clone()) {
@@ -361,6 +383,12 @@ mod tests {
         };
         assert!(parse(&object(MAX_MEMBERS)).is_ok());
         assert_eq!(parse(&object(MAX_MEMBERS + 1)), Err("too many members"));
+        assert!(parse_answer(&object(MAX_MEMBERS + 1)).is_ok());
+        assert!(parse_answer(&object(MAX_ANSWER_MEMBERS)).is_ok());
+        assert_eq!(
+            parse_answer(&object(MAX_ANSWER_MEMBERS + 1)),
+            Err("too many members")
+        );
         // A frame as big as a WebSocket message allows, all keys: refused
         // after a few dozen, not checked pair by pair.
         let t = std::time::Instant::now();

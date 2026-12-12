@@ -121,7 +121,7 @@ fn install_json(i: &Install) -> String {
         .and_then(|s| {
             crate::admin_socket::ask_within(s, &crate::admin_socket::status_request(), ASK_WAIT)
         })
-        .and_then(|(ok, said)| ok.then(|| json::parse(&said).ok()).flatten());
+        .and_then(|(ok, said)| ok.then(|| json::parse_answer(&said).ok()).flatten());
     match status {
         Some(s) => {
             let num = |k: &str| {

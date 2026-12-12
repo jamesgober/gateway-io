@@ -514,6 +514,7 @@ Every key here is read again on a reload. A value under its floor stops the boot
 | `auth.session.absolute` | `30d` | a session ends this long after sign-in (`1m` to `400d`) |
 | `auth.session.max_concurrent` | 0 | the most sessions an account holds; a new sign-in past it ends the oldest (0: no cap) |
 | `auth.session.recheck` | `1m` | how often a session's roles and standing are read again (`1s` to `1h`) |
+| `auth.hash_memory` | 268435456 (256 MiB) | the memory password checks may hold at once, in bytes (one check's worth to 16 GiB). Each check (Argon2id) holds its memory cost and a little more, about 20 MiB, so this and `gateway.cpu_threads` together set how many run at once: the pool's threads less a quarter kept for saves, and no more than this holds. A sign-in past the limit is answered 503 at once, and a `warn` line says how many were, once a minute while it lasts |
 | `auth.lockout.attempts` | 10 | wrong passwords or codes for one account within `window` that lock it (1 to 20; never off) |
 | `auth.lockout.window` | `15m` | the window `attempts` are counted in (at least `1m`) |
 | `auth.lockout.duration` | `15m` | how long a lockout lasts (at least `1m`) |
@@ -909,7 +910,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `gateway.keep_alive_requests` | 1000 | requests per connection |
 | `gateway.driver` | `reactor` | net-io's driver; `blocking` (one thread per connection: `workers` connections, plus a few threads that answer the ones over the cap) halves server time on a Windows development machine |
 | `gateway.access_log` | false | one `access` line per request in the log: method, path (never the query), status, how it ended, bytes, server time, client; written off the worker, and dropped (and counted) rather than waited for when the log falls behind |
-| `gateway.cpu_threads` | 2 | threads that answer the slow routes (signing in and every other route that checks a password, and saving or deleting an entry) so the workers keep answering page views meanwhile; at most 16 waiting per thread, then 503. `0` answers them on the worker. Not used with `blocking` |
+| `gateway.cpu_threads` | 2 | threads that answer the slow routes (signing in and every other route that checks a password, and saving or deleting an entry) so the workers keep answering page views meanwhile; at most 16 waiting per thread, then 503. Password checks use at most three quarters of them (see `auth.hash_memory`), so saves always have threads. `0` answers them on the worker. Not used with `blocking` |
 | `gateway.stage_timing` | false | record where each request's server time goes; logged per stage when the gateway stops |
 | `gateway.ingress` | `direct` | `direct`, or `proxy` behind a reverse proxy: the client is the address in `X-Forwarded-For`, believed only from `gateway.trusted_proxies`, and the door bans and charges that client; a trusted proxy that sends no header is refused |
 | `gateway.trusted_proxies` | none | the proxies' addresses or blocks (`127.0.0.1`, `10.0.0.0/8`); required with `ingress = "proxy"` |

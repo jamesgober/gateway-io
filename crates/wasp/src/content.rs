@@ -1888,6 +1888,7 @@ impl Content {
         if !whole && upto.is_some_and(|n| *published >= n) {
             return;
         }
+        let began = std::time::Instant::now();
         let (next, touched, came_due, saves) = {
             let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
             let came_due = w.manifest.advance((self.clock)());
@@ -1906,13 +1907,20 @@ impl Content {
             let touched: Vec<&str> = touched.iter().map(String::as_str).collect();
             self.search_index().change(&touched, |slug| next.find(slug))
         });
+        let building = std::time::Instant::now();
         for f in &self.built {
             f(&next);
         }
+        crate::save_stats::BUILT.add(building.elapsed());
         *self.live.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
         *self.index.write().unwrap_or_else(PoisonError::into_inner) = index;
+        crate::save_stats::PUBLISHED_SAVES.fetch_add(
+            saves.saturating_sub(*published),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         *published = saves;
         drop(published);
+        crate::save_stats::PUBLISH.add(began.elapsed());
         for f in &self.changed {
             f();
         }
@@ -1924,8 +1932,11 @@ impl Content {
     /// a renamed entry's old slug is removed. Returns once the save is
     /// live.
     pub fn save(&self, draft: &Draft<'_>, replaces: Option<&str>) -> Result<(), SaveError> {
-        let (n, removed) = {
+        let asked = std::time::Instant::now();
+        let (n, removed, stored) = {
             let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            crate::save_stats::LOCK_WAIT.add(asked.elapsed());
+            let storing = std::time::Instant::now();
             let head = &mut w.manifest;
             let renamed = replaces.filter(|old| *old != draft.slug && head.contains(old));
             if replaces != Some(draft.slug) && head.contains(draft.slug) {
@@ -1936,6 +1947,7 @@ impl Content {
             }
             // Refused by the store: nothing changes.
             head.save(draft)?;
+            crate::save_stats::STORE.add(storing.elapsed());
             // What the store took is live, even when removing the old slug
             // fails (both entries are then in the store and in memory).
             let removed = match renamed {
@@ -1945,9 +1957,10 @@ impl Content {
             w.touched.push(draft.slug.to_owned());
             w.touched.extend(renamed.map(str::to_owned));
             w.saves += 1;
-            (w.saves, removed)
+            (w.saves, removed, std::time::Instant::now())
         };
         self.publish_through(Some(n));
+        crate::save_stats::LIVE.add(stored.elapsed());
         removed.map_err(SaveError::Store)
     }
 

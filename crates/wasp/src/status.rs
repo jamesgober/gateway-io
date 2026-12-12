@@ -143,6 +143,24 @@ pub fn watch(time: gateway_io::ServerTimeHandle) {
 
 static TIME: OnceLock<gateway_io::ServerTimeHandle> = OnceLock::new();
 
+#[cfg(feature = "store-nex")]
+static HASHING: OnceLock<std::sync::Arc<crate::site_nex::Hashing>> = OnceLock::new();
+
+#[cfg(feature = "store-nex")]
+/// Shows `hashing`'s limit and how many it answered busy; the first start's
+/// in a process stays.
+pub fn hashing(hashing: &std::sync::Arc<crate::site_nex::Hashing>) {
+    let _ = HASHING.set(hashing.clone());
+}
+
+#[cfg(feature = "store-nex")]
+/// The password hashing limit and the checks answered busy, once a site
+/// has started.
+#[must_use]
+pub fn hashing_now() -> Option<(usize, u64)> {
+    HASHING.get().map(|h| (h.limit(), h.refused()))
+}
+
 /// When the site has gone quiet: no request answered between two readings
 /// after some were. Freed heap is handed back to the system once then,
 /// never on a request's path and never again until the site has been busy.
