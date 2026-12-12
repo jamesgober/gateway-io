@@ -1214,6 +1214,11 @@ fn escape_into(out: &mut String, text: &str) {
     }
 }
 
+/// The post listing's order: newest first, then by slug.
+fn newest_first(a: &Entry, b: &Entry) -> std::cmp::Ordering {
+    b.date.cmp(&a.date).then_with(|| a.slug.cmp(&b.slug))
+}
+
 impl Manifest {
     /// An empty manifest.
     #[must_use]
@@ -1280,13 +1285,16 @@ impl Manifest {
                 })
                 .map_err(SaveError::Store)?;
         }
-        self.entries.insert(entry.slug.clone(), entry);
+        let slug = entry.slug.clone();
+        self.entries.insert(slug.clone(), entry);
         // A manifest of its own takes the time at its first change; inside
         // `Content`, its clock keeps the time (G-151).
         if self.as_of == 0 {
             self.as_of = now_secs();
+            self.rebuild_posts();
+        } else {
+            self.repost(&slug);
         }
-        self.rebuild_posts();
         Ok(())
     }
 
@@ -1419,8 +1427,25 @@ impl Manifest {
             .filter(|e| e.kind == "post" && self.live(e))
             .cloned()
             .collect();
-        posts.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.slug.cmp(&b.slug)));
+        posts.sort_by(|a, b| newest_first(a, b));
         self.posts = Arc::new(posts);
+    }
+
+    /// The post listing with the entry `slug` as it is now: taken out, and
+    /// put back in its place when it is a live post. A save moves one
+    /// entry, so the listing is never sorted again for it (G-166).
+    fn repost(&mut self, slug: &str) {
+        let shown = self
+            .entries
+            .get(slug)
+            .filter(|e| e.kind == "post" && self.live(e))
+            .cloned();
+        let posts = Arc::make_mut(&mut self.posts);
+        posts.retain(|p| p.slug != slug);
+        if let Some(e) = shown {
+            let at = posts.partition_point(|p| newest_first(p, &e) == std::cmp::Ordering::Less);
+            posts.insert(at, e);
+        }
     }
 
     /// Whether the public site shows `e`: not a draft, and its publish time
@@ -1437,9 +1462,21 @@ impl Manifest {
     }
 
     /// The public view made again as of `now` (it never goes back).
+    #[cfg(test)]
     pub(crate) fn at(&mut self, now: i64) {
         self.as_of = self.as_of.max(now);
         self.rebuild_posts();
+    }
+
+    /// The public view as of `now`, made again only when a scheduled entry
+    /// has come due since; whether one has.
+    fn advance(&mut self, now: i64) -> bool {
+        let due = self.next_due().is_some_and(|d| d <= now);
+        self.as_of = self.as_of.max(now);
+        if due {
+            self.rebuild_posts();
+        }
+        due
     }
 
     /// The earliest publish time still to come, if any entry is scheduled.
@@ -1676,7 +1713,12 @@ pub struct Content {
     live: RwLock<Arc<Manifest>>,
     /// The search index of `live`, made again with every change (G-148).
     index: RwLock<Arc<crate::site_search::Index>>,
-    writer: Mutex<()>,
+    /// The content as the store has it, changed in place by each save,
+    /// with what changed since the last publish.
+    writer: Mutex<Head>,
+    /// How many saves are live (taken in order): one publish at a time,
+    /// each taking every save made by then (G-166).
+    published: Mutex<u64>,
     /// Called with each next manifest before it goes live (to make the
     /// feed and sitemap again, G-150).
     built: Vec<OnPublish>,
@@ -1691,6 +1733,15 @@ pub struct Content {
 
 /// A clock in seconds since 1970.
 type Clock = Box<dyn Fn() -> i64 + Send + Sync>;
+
+/// What the writer holds: the content with every save the store has taken,
+/// the slugs changed since the last publish, and how many saves there have
+/// been.
+struct Head {
+    manifest: Manifest,
+    touched: Vec<String>,
+    saves: u64,
+}
 
 /// The longest the schedule thread sleeps before it looks again.
 const SCHEDULE_NAP: Duration = Duration::from_secs(60);
@@ -1711,8 +1762,13 @@ impl Content {
         let index = crate::site_search::Index::build(&manifest.all());
         Content {
             index: RwLock::new(Arc::new(index)),
+            writer: Mutex::new(Head {
+                manifest: manifest.clone(),
+                touched: Vec::new(),
+                saves: 0,
+            }),
+            published: Mutex::new(0),
             live: RwLock::new(Arc::new(manifest)),
-            writer: Mutex::new(()),
             built: Vec::new(),
             changed: Vec::new(),
             clock: Box::new(now_secs),
@@ -1746,6 +1802,10 @@ impl Content {
         next.as_of = 0;
         next.at((self.clock)());
         let index = crate::site_search::Index::build(&next.all());
+        self.writer
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .manifest = next.clone();
         *self.live.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
         *self.index.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(index);
         self
@@ -1781,11 +1841,16 @@ impl Content {
 
     /// Makes the public view again as of now, when an entry has come due.
     pub(crate) fn refresh(&self) {
-        let _one = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let now = (self.clock)();
-        let current = self.snapshot();
-        if current.next_due().is_some_and(|due| due <= now) {
-            self.publish((*current).clone());
+        let due = self
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .manifest
+            .next_due()
+            .is_some_and(|due| due <= now);
+        if due {
+            self.publish_through(None);
         }
     }
 
@@ -1806,16 +1871,48 @@ impl Content {
             .clone()
     }
 
-    fn publish(&self, mut next: Manifest) {
-        next.at((self.clock)());
-        // The index first, built before either is swapped, so a search
+    /// Makes every save made so far live, unless save `upto` is live
+    /// already. One publish runs at a time: saves made while one runs wait
+    /// and go live together in the next, as one change (group commit,
+    /// G-166). What goes live is always the writer's content after a whole
+    /// number of saves the store took. `None` makes it live again in full.
+    fn publish_through(&self, upto: Option<u64>) {
+        // A publish that panicked left the index unknown: build it whole.
+        let (mut published, whole) = match self.published.lock() {
+            Ok(g) => (g, upto.is_none()),
+            Err(poisoned) => {
+                self.published.clear_poison();
+                (poisoned.into_inner(), true)
+            }
+        };
+        if !whole && upto.is_some_and(|n| *published >= n) {
+            return;
+        }
+        let (next, touched, came_due, saves) = {
+            let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let came_due = w.manifest.advance((self.clock)());
+            (
+                w.manifest.clone(),
+                std::mem::take(&mut w.touched),
+                came_due,
+                w.saves,
+            )
+        };
+        // The index first, made before either is swapped, so a search
         // never reads an index older than the pages it links to for long.
-        let index = Arc::new(crate::site_search::Index::build(&next.all()));
+        let index = Arc::new(if whole || came_due {
+            crate::site_search::Index::build(&next.all())
+        } else {
+            let touched: Vec<&str> = touched.iter().map(String::as_str).collect();
+            self.search_index().change(&touched, |slug| next.find(slug))
+        });
         for f in &self.built {
             f(&next);
         }
         *self.live.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
         *self.index.write().unwrap_or_else(PoisonError::into_inner) = index;
+        *published = saves;
+        drop(published);
         for f in &self.changed {
             f();
         }
@@ -1824,37 +1921,50 @@ impl Content {
 
     /// Saves `draft`. `replaces` is the slug the editor opened (`None` for
     /// a new entry): a slug that another entry already has is refused, and
-    /// a renamed entry's old slug is removed.
+    /// a renamed entry's old slug is removed. Returns once the save is
+    /// live.
     pub fn save(&self, draft: &Draft<'_>, replaces: Option<&str>) -> Result<(), SaveError> {
-        let _one = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut next = (*self.snapshot()).clone();
-        let renamed = replaces.filter(|old| *old != draft.slug && next.contains(old));
-        if replaces != Some(draft.slug) && next.contains(draft.slug) {
-            return Err(SaveError::Invalid(Invalid(format!(
-                "slug `{}` is taken: another page or post has it",
-                draft.slug
-            ))));
-        }
-        next.save(draft)?;
-        let removed = match renamed {
-            Some(old) => next.remove(old).map(|_| ()),
-            None => Ok(()),
+        let (n, removed) = {
+            let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let head = &mut w.manifest;
+            let renamed = replaces.filter(|old| *old != draft.slug && head.contains(old));
+            if replaces != Some(draft.slug) && head.contains(draft.slug) {
+                return Err(SaveError::Invalid(Invalid(format!(
+                    "slug `{}` is taken: another page or post has it",
+                    draft.slug
+                ))));
+            }
+            // Refused by the store: nothing changes.
+            head.save(draft)?;
+            // What the store took is live, even when removing the old slug
+            // fails (both entries are then in the store and in memory).
+            let removed = match renamed {
+                Some(old) => head.remove(old).map(|_| ()),
+                None => Ok(()),
+            };
+            w.touched.push(draft.slug.to_owned());
+            w.touched.extend(renamed.map(str::to_owned));
+            w.saves += 1;
+            (w.saves, removed)
         };
-        // What the store took is live, even when removing the old slug
-        // failed (both entries are then in the store and in memory).
-        self.publish(next);
+        self.publish_through(Some(n));
         removed.map_err(SaveError::Store)
     }
 
     /// Removes the entry with this slug; `false` when there was none.
+    /// Returns once the removal is live.
     pub fn remove(&self, slug: &str) -> Result<bool, StoreError> {
-        let _one = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut next = (*self.snapshot()).clone();
-        let gone = next.remove(slug)?;
-        if gone {
-            self.publish(next);
-        }
-        Ok(gone)
+        let n = {
+            let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            if !w.manifest.remove(slug)? {
+                return Ok(false);
+            }
+            w.touched.push(slug.to_owned());
+            w.saves += 1;
+            w.saves
+        };
+        self.publish_through(Some(n));
+        Ok(true)
     }
 }
 
@@ -2669,5 +2779,141 @@ mod tests {
         assert_eq!(m.next_due(), publish_time("2099-01-01T09:30").map(|t| t.0));
         assert!(m.find("live").is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store that refuses to keep one slug.
+    struct Refusing {
+        inner: MemoryStore,
+        refused: &'static str,
+    }
+
+    impl Provider for Refusing {
+        fn name(&self) -> &str {
+            "content-refusing"
+        }
+        fn flush(&self) -> Result<(), wasp_core::ProviderError> {
+            Ok(())
+        }
+    }
+
+    impl ContentStore for Refusing {
+        fn load(&self) -> Result<Vec<Stored>, StoreError> {
+            self.inner.load()
+        }
+        fn put(&self, entry: &Stored) -> Result<(), StoreError> {
+            if entry.slug == self.refused {
+                return Err(StoreError::other("refused"));
+            }
+            self.inner.put(entry)
+        }
+        fn remove(&self, slug: &str) -> Result<bool, StoreError> {
+            self.inner.remove(slug)
+        }
+    }
+
+    fn listing<'d>(slug: &'d str, title: &'d str, body: &'d str) -> Draft<'d> {
+        Draft {
+            kind: Kind::Post,
+            slug,
+            title,
+            summary: "",
+            body,
+            date: "2026-12-12",
+            meta: Meta::default(),
+            fields: Vec::new(),
+            publish: Publish::default(),
+        }
+    }
+
+    /// The live content, the search index and the store say the same.
+    fn agree(content: &Content, store: Arc<dyn ContentStore>) {
+        let live = content.snapshot();
+        let stored = Manifest::open(store, "", false).expect("reopen");
+        let titles = |m: &Manifest| -> Vec<(String, String)> {
+            m.all()
+                .iter()
+                .map(|e| (e.slug.clone(), e.title.clone()))
+                .collect()
+        };
+        assert_eq!(titles(&live), titles(&stored), "live and the store");
+        let built = crate::site_search::Index::build(&live.all());
+        for q in ["hull", "twin", "edited", "renamed"] {
+            let w = crate::site_search::words(q);
+            assert_eq!(content.search_index().search(&w), built.search(&w), "`{q}`");
+        }
+    }
+
+    #[test]
+    fn saves_made_together_go_live_whole_and_match_the_store() {
+        let store: Arc<dyn ContentStore> = Arc::new(Refusing {
+            inner: MemoryStore::new(),
+            refused: "t3-7",
+        });
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"));
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let content = &content;
+                scope.spawn(move || {
+                    for k in 0..30 {
+                        let slug = format!("t{t}-{k}");
+                        let title = format!("{} {t} {k}", if k % 2 == 0 { "Hull" } else { "Twin" });
+                        let r = content.save(&listing(&slug, &title, "a fast boat"), None);
+                        if slug == "t3-7" {
+                            assert!(r.is_err(), "the store refused it");
+                            assert!(content.snapshot().find_any(&slug).is_none());
+                            continue;
+                        }
+                        r.expect("save");
+                        // Each save is live when it returns.
+                        assert!(content.snapshot().find_any(&slug).is_some(), "{slug}");
+                        if k % 5 == 0 {
+                            let edited = format!("{title} edited");
+                            content
+                                .save(&listing(&slug, &edited, "a faster boat"), Some(&slug))
+                                .expect("edit");
+                        }
+                        if k % 7 == 0 {
+                            let renamed = format!("{slug}-renamed");
+                            content
+                                .save(&listing(&renamed, &title, "renamed boat"), Some(&slug))
+                                .expect("rename");
+                        }
+                        if k % 9 == 0 {
+                            let gone = if k % 7 == 0 {
+                                format!("{slug}-renamed")
+                            } else {
+                                slug
+                            };
+                            assert!(content.remove(&gone).expect("remove"));
+                        }
+                    }
+                });
+            }
+        });
+        agree(&content, store);
+    }
+
+    #[test]
+    fn a_publish_that_panics_leaves_the_next_one_whole() {
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryStore::new());
+        let trip = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fails = trip.clone();
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"))
+            .on_publish(move |_| {
+                let first = fails.swap(false, std::sync::atomic::Ordering::SeqCst);
+                assert!(!first, "the first publish fails part way");
+            });
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            content.save(&listing("first", "Hull first", "x"), None)
+        }));
+        assert!(first.is_err(), "the publish panicked");
+        assert!(content.snapshot().find_any("first").is_none(), "not live");
+        // The store took it: the next publish is whole, and has both.
+        content
+            .save(&listing("second", "Hull second", "y"), None)
+            .expect("second");
+        let live = content.snapshot();
+        assert!(live.find("first").is_some() && live.find("second").is_some());
+        agree(&content, store);
     }
 }

@@ -660,7 +660,10 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
     })
     .allow(EDITING)
     .template("admin/edit")
-    .name("admin-save");
+    .name("admin-save")
+    // A save makes the listing, feed and sitemap again: on the CPU pool,
+    // so a reactor worker never waits on it while pages queue.
+    .work(serve_net::WorkClass::Cpu);
     let save = match limits {
         Some(limits) => save.form_limits(limits),
         None => save,
@@ -675,7 +678,8 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
         cx.redirect(303, "/admin")
     })
     .allow(EDITING)
-    .name("admin-delete");
+    .name("admin-delete")
+    .work(serve_net::WorkClass::Cpu);
 
     [list, new_entry, edit, save, delete]
 }
