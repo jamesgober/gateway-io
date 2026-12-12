@@ -492,8 +492,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 ///
 /// - JPEG: APP0 (JFIF), APP2 when it is a colour profile, APP14 (Adobe) and
 ///   the segments that make the picture. Every other APP segment (EXIF,
-///   XMP, IPTC and the rest), comments, and anything after the end (where
-///   phones keep more pictures, with their own EXIF) go.
+///   XMP, IPTC and the rest) and comments go, wherever they are (between
+///   the scans of a progressive JPEG too), and so does anything after the
+///   end (where phones keep more pictures, with their own EXIF).
 /// - PNG: `IHDR`, `PLTE`, `IDAT`, `IEND`, `tRNS`, the colour chunks
 ///   (`cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`, `cICP`, `mDCV`, `cLLI`) and
 ///   the animation chunks (`acTL`, `fcTL`, `fdAT`); every other chunk and
@@ -523,6 +524,9 @@ fn strip_jpeg(b: &[u8]) -> Option<Vec<u8>> {
     }
     let mut kept = Vec::with_capacity(b.len());
     let mut turn = None;
+    // Where the new EXIF goes: after the JFIF segment, which must come
+    // first, or first when there is none.
+    let mut after_jfif = None;
     let mut i = 2;
     loop {
         if i >= b.len() || b[i] != 0xFF {
@@ -552,12 +556,15 @@ fn strip_jpeg(b: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         if marker == 0xDA {
-            // The scans as they are, up to the end of the picture; what a
-            // file has after it (more pictures, with their own EXIF) goes.
-            let end = jpeg_end(b, end)?;
+            // The scan's header, then its data as it is, up to the next
+            // marker: segments between scans (a progressive JPEG) are kept
+            // or dropped like any other.
             kept.push(0xFF);
             kept.extend_from_slice(&b[m..end]);
-            break;
+            let data = scan_end(b, end)?;
+            kept.extend_from_slice(&b[end..data]);
+            i = data;
+            continue;
         }
         let segment = &b[m + 3..end];
         let profile = marker == 0xE2 && segment.starts_with(b"ICC_PROFILE\0");
@@ -568,27 +575,32 @@ fn strip_jpeg(b: &[u8]) -> Option<Vec<u8>> {
         } else if !matches!(marker, 0xE1..=0xEF | 0xFE) || profile || marker == 0xEE {
             kept.extend_from_slice(&[0xFF, marker]);
             kept.extend_from_slice(&b[m + 1..end]);
+            if marker == 0xE0 && after_jfif.is_none() && segment.starts_with(b"JFIF\0") {
+                after_jfif = Some(kept.len());
+            }
         }
         i = end;
     }
+    let at = after_jfif.unwrap_or(0);
     let mut out = Vec::with_capacity(kept.len() + 40);
     out.extend_from_slice(&[0xFF, 0xD8]);
+    out.extend_from_slice(&kept[..at]);
     if let Some(o) = turn {
         out.extend_from_slice(&exif_turned(o));
     }
-    out.extend_from_slice(&kept);
+    out.extend_from_slice(&kept[at..]);
     Some(out)
 }
 
-/// Where a JPEG's picture ends: just after the first end marker past
-/// `from` (the start of its first scan's data). Inside a scan a 0xFF byte
-/// is followed by 0x00, a restart marker or another 0xFF; any other marker
-/// between scans (tables, the next scan) is part of the picture.
-fn jpeg_end(b: &[u8], from: usize) -> Option<usize> {
+/// Where a scan's data ends: at the first marker past `from` (the start of
+/// its data). Inside the data a 0xFF byte is followed by 0x00 or a restart
+/// marker; anything else (fill bytes included) starts the next marker.
+/// `None` when the file ends first.
+fn scan_end(b: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
     while i + 1 < b.len() {
-        if b[i] == 0xFF && b[i + 1] == 0xD9 {
-            return Some(i + 2);
+        if b[i] == 0xFF && !matches!(b[i + 1], 0x00 | 0xD0..=0xD7) {
+            return Some(i);
         }
         i += 1;
     }
@@ -966,6 +978,15 @@ fn fuzz_jpeg(p: &[u8]) -> Vec<u8> {
     fuzz_segment(&mut b, 0xDB, &[0; 65]);
     fuzz_segment(&mut b, 0xDA, &[1, 1, 0, 0, 63, 0]);
     b.extend_from_slice(&[0x12, 0x34, 0x56, 0xFF, 0x00, 0x78, 0xFF, 0xD0, 0x9A]);
+    // Between the scans of a progressive JPEG: metadata, with fill bytes
+    // before one marker, then a table and the next scan.
+    fuzz_segment(&mut b, 0xFE, &fuzz_payload(p));
+    b.extend_from_slice(&[0xFF, 0xFF]);
+    fuzz_segment(&mut b, 0xE1, &exif);
+    fuzz_segment(&mut b, 0xEB, &fuzz_payload(p));
+    fuzz_segment(&mut b, 0xC4, &[0; 17]);
+    fuzz_segment(&mut b, 0xDA, &[1, 1, 0, 1, 63, 0]);
+    b.extend_from_slice(&[0xBC, 0xFF, 0x00, 0xDE]);
     b.extend_from_slice(&[0xFF, 0xD9]);
     // A second picture after the end, with its own EXIF.
     b.extend_from_slice(&[0xFF, 0xD8]);
@@ -1248,6 +1269,37 @@ mod tests {
             got.len() - 8
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn metadata_between_the_scans_goes_and_the_new_exif_follows_jfif() {
+        let mut photo = jpeg(&[exif(6, false)]);
+        // A comment and an EXIF between two scans, as a progressive JPEG
+        // can carry them.
+        let eoi = photo.len() - 2;
+        let mut between = segment(0xFE, b"GPS 47.6N");
+        between.extend(exif(3, true));
+        between.extend(segment(0xDA, &[1, 1, 0, 1, 63, 0]));
+        between.extend_from_slice(&[0x77, 0xFF, 0x00]);
+        photo.splice(eoi..eoi, between);
+        let out = strip_metadata(&photo).expect("JPEG");
+        let has = |needle: &[u8]| out.windows(needle.len()).any(|w| w == needle);
+        assert!(!has(b"GPS 47.6N") && !has(b"GPS 51.5N"), "{out:?}");
+        assert!(has(&[
+            0xFF, 0xDA, 0, 8, 1, 1, 0, 1, 63, 0, 0x77, 0xFF, 0x00, 0xFF, 0xD9
+        ]));
+        // JFIF first, then the new EXIF, from the first block with one.
+        let jfif = segment(0xE0, b"JFIF\0\x01\x01");
+        assert_eq!(&out[2..2 + jfif.len()], &jfif[..]);
+        assert!(out[2 + jfif.len()..].starts_with(&exif_turned(6)));
+        assert_eq!(out.windows(4).filter(|w| *w == b"Exif").count(), 1);
+        // Without JFIF, the EXIF comes first.
+        let mut bare = vec![0xFF, 0xD8];
+        bare.extend(exif(8, false));
+        bare.extend(segment(0xDA, &[1, 1, 0, 0, 63, 0]));
+        bare.extend_from_slice(&[0x12, 0xFF, 0xD9]);
+        let out = strip_metadata(&bare).expect("JPEG");
+        assert!(out[2..].starts_with(&exif_turned(8)), "{out:?}");
     }
 
     #[test]
