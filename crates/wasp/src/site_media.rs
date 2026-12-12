@@ -765,7 +765,6 @@ fn strip_webp(b: &[u8]) -> Option<Vec<u8>> {
         if chunk.len() < 8 + len {
             return None;
         }
-        image |= matches!(&chunk[..4], b"VP8 " | b"VP8L" | b"VP8X");
         match &chunk[..4] {
             b"EXIF" => {
                 turn = turn.or_else(|| orientation_in(&chunk[8..8 + len]).filter(|_| len >= 26));
@@ -776,15 +775,21 @@ fn strip_webp(b: &[u8]) -> Option<Vec<u8>> {
                 // No metadata flags (EXIF 0x08, XMP 0x04) for chunks gone.
                 out[at + 8] &= !0x0C;
                 flags = flags.or(Some(at + 8));
+                image = true;
             }
-            b"VP8 " | b"VP8L" | b"ALPH" | b"ANIM" | b"ANMF" | b"ICCP" => {
+            b"VP8 " | b"VP8L" => {
+                out.extend_from_slice(chunk);
+                image = true;
+            }
+            b"ALPH" | b"ANIM" | b"ANMF" | b"ICCP" => {
                 out.extend_from_slice(chunk);
             }
             _ => {}
         }
         i = end;
     }
-    // An image is still there.
+    // An image is still there: a chunk counts only when it is kept, so
+    // what comes out is judged the same way again.
     if !image {
         return None;
     }
@@ -1356,6 +1361,20 @@ mod tests {
         bare.extend_from_slice(&[0x12, 0xFF, 0xD9]);
         let out = strip_metadata(&bare).expect("JPEG");
         assert!(out[2..].starts_with(&exif_turned(8)), "{out:?}");
+    }
+
+    #[test]
+    fn a_webp_whose_only_image_chunk_is_dropped_is_refused() {
+        // An empty VP8X (dropped) beside an empty ALPH and ICCP (kept):
+        // nothing that is a picture would come out.
+        let mut b = b"RIFF\0\0\0\0WEBP".to_vec();
+        for (kind, len) in [(b"ALPH", 0u32), (b"VP8X", 0), (b"ICCP", 0)] {
+            b.extend_from_slice(kind);
+            b.extend_from_slice(&len.to_le_bytes());
+        }
+        let size = u32::try_from(b.len() - 8).expect("size");
+        b[4..8].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(strip_metadata(&b), None);
     }
 
     #[test]
