@@ -104,8 +104,9 @@ start() {
         tail -n 40 "$LOG" >&2
         exit 1
     fi
-    (cd "$APP" && exec env PORT=3000 NODE_OPTIONS="--max-old-space-size=64 --max-semi-space-size=8" "$@" \
-        taskset -c "${SERVER_CPUS:-0-$(($(nproc) - 1))}" node app.js) </dev/null >>"$LOG" 2>&1 &
+    # The shim's own heap every minute (shim-memory.csv), as in the soak.
+    (cd "$APP" && exec env PORT=3000 NODE_OPTIONS="--max-old-space-size=64 --max-semi-space-size=8" SOAK_SHIM_MEMORY="$OUT/shim-memory.csv" "$@" \
+        taskset -c "${SERVER_CPUS:-0-$(($(nproc) - 1))}" node -r "$here/shim-memory.js" app.js) </dev/null >>"$LOG" 2>&1 &
     PID=$!
     local i
     for i in $(seq 1 600); do
