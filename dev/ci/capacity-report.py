@@ -43,7 +43,7 @@ def main():
                 ms = re.search(r'"ms":(\d+)', line)
                 if ts and ms:
                     backups.append((int(ts.group(1)) / 1e9, int(ms.group(1)), '"incremental":true' in line))
-    setup = (out / "setup.txt").read_text().strip() if (out / "setup.txt").exists() else ""
+    setup = (out / "setup.txt").read_text(encoding="utf-8").strip() if (out / "setup.txt").exists() else ""
 
     def num(s, k, default=0.0):
         try:
@@ -143,7 +143,7 @@ def main():
         "| Visitors | Reads | Sign-in | Account | Saves | Uploads | Downloads | Driver cores | Backups | Last error |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ] + extra
-    (out / "summary.md").write_text("\n".join(lines) + "\n")
+    (out / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
 
 

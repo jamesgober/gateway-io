@@ -171,7 +171,7 @@ wait "$DRIVER_PID" || driver_code=$?
 echo "driver exited with $driver_code"
 touch "$STOP_FILE"
 wait "$SAMPLER" || true
-grep -a -c '"level":"error"' "$LOG" | sed 's/^/error lines: /'
+echo "error lines: $(grep -a -c '"level":"error"' "$LOG" || true)"
 grep -a '"level":"error"' "$LOG" | head -5 || true
 stop || true
 ls -la "$WORK/backups" >"$OUT/backups.txt" 2>&1 || true
