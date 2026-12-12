@@ -14,7 +14,8 @@
 # visitors to the start shim as Passenger does, `direct` straight to
 # wasp's socket, to tell the shim's limit from wasp's. CAP_SERVER_CPUS and
 # CAP_DRIVER_CPUS (taskset lists) keep the site and the driver on their
-# own CPUs.
+# own CPUs. CAP_NO_SHIM=1 starts wasp on its socket without the shim, as
+# the shim would (for a machine without Node); visitors then go direct.
 #
 # Usage: dev/ci/capacity-linux.sh <bundle folder> <capacity driver> <steps> <step seconds> <output folder>
 set -euo pipefail
@@ -73,7 +74,36 @@ head -c 4300000 /dev/urandom >themes/default/static/cap-big.bin
 head -c 250000 /dev/urandom >themes/default/static/cap-large.bin
 
 PID=
+NO_SHIM="${CAP_NO_SHIM:-}"
+if [ -n "$NO_SHIM" ]; then
+    FRONT=direct
+    # wasp stops when its standard input closes, as when the shim exits:
+    # a pipe held open here stands in for the shim's.
+    mkfifo "$WORK/stdin"
+    exec 9<>"$WORK/stdin"
+fi
+ready() {
+    if [ -n "$NO_SHIM" ]; then
+        curl -s -o /dev/null -w '%{http_code}' --unix-socket "$APP/run/wasp.sock" -H "Host: $HOST" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" "http://$HOST$1" || true
+    else
+        curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" "http://127.0.0.1:3000$1" || true
+    fi
+}
 start() {
+    if [ -n "$NO_SHIM" ]; then
+        mkdir -p "$APP/run"
+        chmod 700 "$APP/run"
+        (cd "$APP" && exec env WASP_SOCKET="$APP/run/wasp.sock" WASP_CONFIG="$APP/wasp.conf" MALLOC_ARENA_MAX=2 "$@"             taskset -c "${SERVER_CPUS:-0-$(($(nproc) - 1))}" ./wasp) <"$WORK/stdin" >>"$LOG" 2>&1 &
+        PID=$!
+        local i
+        for i in $(seq 1 600); do
+            [ "$(ready /ready)" = 200 ] && return 0
+            sleep 0.5
+        done
+        echo "not ready" >&2
+        tail -n 40 "$LOG" >&2
+        exit 1
+    fi
     (cd "$APP" && exec env PORT=3000 NODE_OPTIONS="--max-old-space-size=64 --max-semi-space-size=8" "$@" \
         taskset -c "${SERVER_CPUS:-0-$(($(nproc) - 1))}" node app.js) </dev/null >>"$LOG" 2>&1 &
     PID=$!
@@ -110,10 +140,16 @@ du -sh data/nex
 t=$(date +%s)
 start
 echo "ready with $LISTINGS listings in $(($(date +%s) - t)) s"
-WASP_PID="$(pgrep -P "$PID" -x wasp)"
-echo "shim $PID, wasp $WASP_PID"
+if [ -n "$NO_SHIM" ]; then
+    WASP_PID="$PID"
+    SHIM_PID=0
+else
+    WASP_PID="$(pgrep -P "$PID" -x wasp)"
+    SHIM_PID="$PID"
+fi
+echo "shim $SHIM_PID, wasp $WASP_PID"
 for p in /posts/listing-7 /page/42 "/search?q=mercury" /feed.xml /theme/cap-big.bin; do
-    echo "$p: $(curl -s -o /dev/null -w '%{http_code} %{size_download} bytes %{time_total} s' -H "Host: $HOST" -H "X-Forwarded-For: 192.0.2.9" -H "X-Forwarded-Proto: https" "http://127.0.0.1:3000$p")"
+    echo "$p: $(ready "$p")"
 done
 
 case "$FRONT" in
@@ -128,7 +164,7 @@ STOP_FILE="$WORK/sampler-stop"
 CAP_HOST="$HOST" CAP_LISTINGS="$LISTINGS" CAP_BIG_PATH=/theme/cap-big.bin CAP_LARGE_PATH=/theme/cap-large.bin \
     on_cpus "$DRIVER_CPUS" "$DRIVER" "$TARGET" "$STEPS" "$STEP_SECONDS" accounts.txt >"$OUT/driver.log" 2>&1 &
 DRIVER_PID=$!
-python3 "$here/capacity-sample.py" "$APP/run/admin.sock" "$WASP_PID" "$PID" "$DRIVER_PID" "$OUT/samples.csv" "$STOP_FILE" &
+python3 "$here/capacity-sample.py" "$APP/run/admin.sock" "$WASP_PID" "$SHIM_PID" "$DRIVER_PID" "$OUT/samples.csv" "$STOP_FILE" &
 SAMPLER=$!
 driver_code=0
 wait "$DRIVER_PID" || driver_code=$?
