@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""The capacity run's report (summary.md) from its output folder: the
+driver's `step` and `class` lines (driver.log), the samples
+(samples.csv, from capacity-sample.py), the backups wasp logged
+(wasp.log), and setup.txt (what was run, one line).
+
+Per step: what was answered, latency by kind, errors, the database's
+commits, CPU, memory and threads. The knee is the first step where reads
+or writes pass 500 ms at p99, or more than 0.1% of requests go unanswered,
+answer 5xx, or are shed (503).
+
+    capacity-report.py <output folder>
+"""
+import csv
+import re
+import sys
+from pathlib import Path
+
+KNEE_MS = 500.0
+KNEE_SHARE = 0.001
+
+
+def pairs(line):
+    return dict(re.findall(r"(\w+)=(\S+)", line))
+
+
+def main():
+    out = Path(sys.argv[1])
+    steps, classes = [], {}
+    for line in (out / "driver.log").read_text(errors="replace").splitlines():
+        if line.startswith("step "):
+            steps.append(pairs(line))
+        elif line.startswith("class "):
+            p = pairs(line)
+            classes[(p["users"], p["class"])] = p
+    samples = list(csv.DictReader(open(out / "samples.csv"))) if (out / "samples.csv").exists() else []
+    backups = []
+    log = out / "wasp.log"
+    if log.exists():
+        for line in log.read_text(errors="replace").splitlines():
+            if '"message":"backup made"' in line:
+                ts = re.search(r'"timestamp":(\d+)', line)
+                ms = re.search(r'"ms":(\d+)', line)
+                if ts and ms:
+                    backups.append((int(ts.group(1)) / 1e9, int(ms.group(1)), '"incremental":true' in line))
+    setup = (out / "setup.txt").read_text().strip() if (out / "setup.txt").exists() else ""
+
+    def num(s, k, default=0.0):
+        try:
+            return float(s.get(k, default) or default)
+        except ValueError:
+            return default
+
+    rows, knee, why = [], None, ""
+    extra = []
+    for st in steps:
+        users = st["users"]
+        t0, t1 = float(st["from"]), float(st["to"])
+        win = [s for s in samples if t0 <= float(s["t"]) <= t1 + 5]
+        before = [s for s in samples if float(s["t"]) < t0]
+        r = classes.get((users, "read"), {})
+        w = classes.get((users, "write"), {})
+        si = classes.get((users, "sign_in"), {})
+        answered = num(st, "answered")
+        bad = num(st, "no_answer") + num(st, "s5xx") - num(st, "s503")
+        shed = num(st, "s503")
+        # The database's commits over the step, from the counters.
+        commits = mean_ms = over100 = over1s = 0.0
+        longest = ""
+        if win and before and win[-1].get("db_commits") and before[-1].get("db_commits"):
+            a, b = before[-1], win[-1]
+            commits = num(b, "db_commits") - num(a, "db_commits")
+            us = num(b, "db_commit_us_total") - num(a, "db_commit_us_total")
+            mean_ms = us / commits / 1000 if commits else 0.0
+            over100 = num(b, "db_commits_over_100ms") - num(a, "db_commits_over_100ms")
+            over1s = num(b, "db_commits_over_1s") - num(a, "db_commits_over_1s")
+            mx_a, mx_b = num(a, "db_commit_us_max"), num(b, "db_commit_us_max")
+            longest = f"{mx_b / 1000:.0f}" if mx_b > mx_a else f"(≤{mx_a / 1000:.0f})"
+        secs = max(t1 - t0, 1)
+        wasp_cores = sum(num(s, "wasp_cores") for s in win) / len(win) if win else 0
+        shim_cores = sum(num(s, "shim_cores") for s in win) / len(win) if win else 0
+        driver_cores = sum(num(s, "driver_cores") for s in win) / len(win) if win else 0
+        busiest = 0
+        for s in win:
+            each = [int(x) for x in s["cpu_each_pct"].split(";") if x]
+            if each:
+                busiest = max(busiest, max(each))
+        anon = max((num(s, "wasp_anon_kb") for s in win), default=0) / 1024
+        threads = max((num(s, "wasp_threads") for s in win), default=0)
+        held = [b for b in backups if t0 - 60 <= b[0] <= t1 + 5]
+        rows.append(
+            f"| {users} | {num(st, 'per_s'):.0f} "
+            f"| {num(r, 'p50_ms'):.0f} / {num(r, 'p99_ms'):.0f} / {num(r, 'p999_ms'):.0f} "
+            f"| {num(w, 'p50_ms'):.0f} / {num(w, 'p99_ms'):.0f} / {num(w, 'p999_ms'):.0f} "
+            f"| {num(si, 'p99_ms'):.0f} "
+            f"| {bad:.0f} | {shed:.0f} "
+            f"| {commits / secs:.0f}, {mean_ms:.1f} | {over100:.0f} / {over1s:.0f} | {longest} "
+            f"| {wasp_cores:.2f} + {shim_cores:.2f} | {busiest} | {anon:.0f} | {threads:.0f} |"
+        )
+        extra.append(
+            f"| {users} | "
+            + " | ".join(
+                f"{num(classes.get((users, k), {}), 'per_s'):.1f}: {num(classes.get((users, k), {}), 'p99_ms'):.0f}"
+                for k in ("read", "sign_in", "account", "write", "upload", "download")
+            )
+            + f" | {driver_cores:.2f} | "
+            + (", ".join(f"{ms} ms{' (incremental)' if inc else ''}" for _, ms, inc in held) or "none")
+            + f" | {st.get('last_error', 'none').replace('_', ' ')[:120]} |"
+        )
+        if knee is None:
+            reasons = []
+            if num(r, "p99_ms") > KNEE_MS:
+                reasons.append(f"reads p99 {num(r, 'p99_ms'):.0f} ms")
+            if num(w, "p99_ms") > KNEE_MS:
+                reasons.append(f"writes p99 {num(w, 'p99_ms'):.0f} ms")
+            total = answered + num(st, "no_answer")
+            if total and bad / total > KNEE_SHARE:
+                reasons.append(f"{bad:.0f} unanswered or 5xx")
+            if total and shed / total > KNEE_SHARE:
+                reasons.append(f"{shed:.0f} shed (503)")
+            if reasons:
+                knee, why = users, ", ".join(reasons)
+
+    lines = ["# Capacity", ""]
+    if setup:
+        lines += [setup, ""]
+    lines += [
+        "Each visitor sends a request about once a second (exponential pauses, 1 s on average): "
+        "90% guest reads, 5% sign-ins and account pages, 3% listing saves, 1% picture uploads, "
+        "1% large downloads. Each step is measured after its first 30 s.",
+        "",
+        "| Visitors | Answered/s | Reads p50 / p99 / p99.9 ms | Saves p50 / p99 / p99.9 ms | Sign-in p99 ms "
+        "| Unanswered + 5xx | Shed 503 | Commits/s, mean ms | Commits > 100 ms / > 1 s | Longest commit ms "
+        "| CPU cores wasp + shim | Busiest CPU % | wasp RssAnon MiB | wasp threads |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ] + rows
+    lines += [
+        "",
+        f"**Knee:** {f'{knee} visitors ({why}).' if knee else 'not reached at these steps.'}",
+        "",
+        "Per kind of request, answered/s: p99 ms; the driver's CPU; backups that landed in the step; the last error:",
+        "",
+        "| Visitors | Reads | Sign-in | Account | Saves | Uploads | Downloads | Driver cores | Backups | Last error |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ] + extra
+    (out / "summary.md").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()

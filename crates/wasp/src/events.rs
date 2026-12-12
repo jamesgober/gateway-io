@@ -615,13 +615,49 @@ impl web_net::Events for SiteEvents {
     }
 }
 
-/// nex-db's security events, for the database's builder.
+/// nex-db's security events and commit times, for the database's builder.
 #[cfg(feature = "store-nex")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StoreEvents;
 
+/// Every commit since the process started: how many, how long they took
+/// together and at most, and how many waited past 10 ms, 100 ms and 1 s
+/// (from the first attempt until durable and visible). A few atomic adds a
+/// commit.
+#[cfg(feature = "store-nex")]
+static COMMITS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// The commit numbers, as the admin socket's status names them.
+#[cfg(feature = "store-nex")]
+#[must_use]
+pub fn commit_stats() -> [(&'static str, u64); 6] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [
+        ("commits", COMMITS[0].load(Relaxed)),
+        ("commit_us_total", COMMITS[1].load(Relaxed)),
+        ("commit_us_max", COMMITS[2].load(Relaxed)),
+        ("commits_over_10ms", COMMITS[3].load(Relaxed)),
+        ("commits_over_100ms", COMMITS[4].load(Relaxed)),
+        ("commits_over_1s", COMMITS[5].load(Relaxed)),
+    ]
+}
+
 #[cfg(feature = "store-nex")]
 impl nex_db::Observer for StoreEvents {
+    fn on_commit(&self, commit: &nex_db::CommitInfo) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let us = u64::try_from(commit.took().as_micros()).unwrap_or(u64::MAX);
+        COMMITS[0].fetch_add(1, Relaxed);
+        COMMITS[1].fetch_add(us, Relaxed);
+        COMMITS[2].fetch_max(us, Relaxed);
+        for (i, over) in [(3, 10_000), (4, 100_000), (5, 1_000_000)] {
+            if us > over {
+                COMMITS[i].fetch_add(1, Relaxed);
+            }
+        }
+    }
+
     fn on_security_event(&self, event: &nex_db::SecurityEvent) {
         use nex_db::SecurityEvent as S;
         let what = match event {

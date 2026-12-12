@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# A capacity run of the static bundle: how many visitors wasp answers
+# before it slows down or fails. The site is set up as on the host (nex-db
+# accounts and content, devices on, backups every 10 minutes, the start
+# shim on PORT with wasp behind it on its Unix socket), seeded with
+# CAP_ACCOUNTS accounts (10,000, each a member and an editor) and
+# CAP_LISTINGS listings (50,000), then the capacity driver adds visitors in
+# steps. capacity-sample.py records CPU, memory, threads and the database's
+# commits every 5 s, and capacity-report.py writes summary.md.
+#
+# CAP_CONFIG: `live` keeps the host's gateway settings (2 workers, 64
+# passports each, 2 threads for sign-ins), `tuned` gives wasp the
+# machine's CPUs for workers and sign-ins. CAP_FRONT: `shim` sends the
+# visitors to the start shim as Passenger does, `direct` straight to
+# wasp's socket, to tell the shim's limit from wasp's. CAP_SERVER_CPUS and
+# CAP_DRIVER_CPUS (taskset lists) keep the site and the driver on their
+# own CPUs.
+#
+# Usage: dev/ci/capacity-linux.sh <bundle folder> <capacity driver> <steps> <step seconds> <output folder>
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+BUNDLE="$(cd "${1:?the bundle folder}" && pwd)"
+DRIVER="$(realpath "${2:?the capacity driver}")"
+STEPS="${3:?the visitors at each step, comma separated}"
+STEP_SECONDS="${4:?how long each step runs}"
+OUT="$(mkdir -p "${5:?an output folder}" && cd "$5" && pwd)"
+WORK="$(mktemp -d)"
+APP="$WORK/wasp"
+LOG="$OUT/wasp.log"
+HOST=cap.test
+CONFIG="${CAP_CONFIG:-live}"
+FRONT="${CAP_FRONT:-shim}"
+ACCOUNTS="${CAP_ACCOUNTS:-10000}"
+LISTINGS="${CAP_LISTINGS:-50000}"
+SERVER_CPUS="${CAP_SERVER_CPUS:-}"
+DRIVER_CPUS="${CAP_DRIVER_CPUS:-}"
+on_cpus() {
+    local cpus="$1"
+    shift
+    if [ -n "$cpus" ]; then taskset -c "$cpus" "$@"; else "$@"; fi
+}
+
+secret() { head -c 18 /dev/urandom | base64 | tr -d '/+='; }
+
+ulimit -n 65536 || ulimit -n "$(ulimit -Hn)"
+cd "$WORK"
+tar -xzf "$BUNDLE"/*.tar.gz
+mv wasp-*-x86_64-linux-* wasp
+cd "$APP"
+cp wasp.conf.example wasp.conf
+sed -i "s|^hosts = .*|hosts = [\"$HOST\"]|; s|^admin = .*|admin = \"admin@$HOST\"|; s|^level = \"warn\"|level = \"info\"|" wasp.conf
+grep -q '^level = "info"' wasp.conf || { echo "the example's log level line moved" >&2; exit 1; }
+grep -q '^workers = 2$' wasp.conf || { echo "the example's gateway settings moved" >&2; exit 1; }
+if [ "$CONFIG" = tuned ]; then
+    n="$(on_cpus "$SERVER_CPUS" nproc)"
+    sed -i "s|^workers = 2$|workers = $n\ncpu_threads = $n|; s|^passports = 64$|passports = 256|" wasp.conf
+fi
+cat >>wasp.conf <<EOF
+
+[account]
+avatar = true
+
+[backup]
+path = "$WORK/backups"
+every = "10m"
+EOF
+chmod 600 wasp.conf
+echo "gateway settings:"
+sed -n '/^\[gateway\]/,/^\[/p' wasp.conf | grep -v '^#' | grep -v '^$'
+
+head -c 4300000 /dev/urandom >themes/default/static/cap-big.bin
+head -c 250000 /dev/urandom >themes/default/static/cap-large.bin
+
+PID=
+start() {
+    (cd "$APP" && exec env PORT=3000 NODE_OPTIONS="--max-old-space-size=64 --max-semi-space-size=8" "$@" \
+        taskset -c "${SERVER_CPUS:-0-$(($(nproc) - 1))}" node app.js) </dev/null >>"$LOG" 2>&1 &
+    PID=$!
+    local i
+    for i in $(seq 1 600); do
+        code="$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" -H "X-Forwarded-For: 192.0.2.1" -H "X-Forwarded-Proto: https" http://127.0.0.1:3000/ready || true)"
+        [ "$code" = 200 ] && return 0
+        sleep 0.5
+    done
+    echo "not ready" >&2
+    tail -n 40 "$LOG" >&2
+    exit 1
+}
+stop() {
+    kill -TERM "$PID"
+    local code=0
+    wait "$PID" || code=$?
+    echo "stopped with $code"
+}
+
+start WASP_ADMIN_PASSWORD="$(secret)"
+stop
+python3 -c '
+import secrets, sys
+n, host = int(sys.argv[1]), sys.argv[2]
+for i in range(n):
+    print(f"cap-{i}@{host} {secrets.token_urlsafe(18)}")
+' "$ACCOUNTS" "$HOST" >accounts.txt
+"$DRIVER" seed-accounts data/nex accounts.txt "$(nproc)"
+"$DRIVER" seed-listings data/nex "$LISTINGS" "$(nproc)"
+./wasp db devices </dev/null
+du -sh data/nex
+
+t=$(date +%s)
+start
+echo "ready with $LISTINGS listings in $(($(date +%s) - t)) s"
+WASP_PID="$(pgrep -P "$PID" -x wasp)"
+echo "shim $PID, wasp $WASP_PID"
+for p in /posts/listing-7 /page/42 "/search?q=mercury" /feed.xml /theme/cap-big.bin; do
+    echo "$p: $(curl -s -o /dev/null -w '%{http_code} %{size_download} bytes %{time_total} s' -H "Host: $HOST" -H "X-Forwarded-For: 192.0.2.9" -H "X-Forwarded-Proto: https" "http://127.0.0.1:3000$p")"
+done
+
+case "$FRONT" in
+    direct) TARGET="unix:$APP/run/wasp.sock" ;;
+    *) TARGET=127.0.0.1:3000 ;;
+esac
+cores="$(on_cpus "$SERVER_CPUS" nproc)"
+echo "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), $(nproc) CPUs: the site on ${SERVER_CPUS:-all} ($cores), the driver on ${DRIVER_CPUS:-all}. Gateway settings: $CONFIG ($(sed -n '/^\[gateway\]/,/^\[/p' wasp.conf | grep -E '^(workers|passports|cpu_threads) ' | tr '\n' ' ' | sed 's/ *$//')). Visitors go to the $([ "$FRONT" = direct ] && echo "wasp socket directly" || echo "start shim"). $ACCOUNTS accounts, $LISTINGS listings, devices on." >"$OUT/setup.txt"
+cat "$OUT/setup.txt"
+
+STOP_FILE="$WORK/sampler-stop"
+CAP_HOST="$HOST" CAP_LISTINGS="$LISTINGS" CAP_BIG_PATH=/theme/cap-big.bin CAP_LARGE_PATH=/theme/cap-large.bin \
+    on_cpus "$DRIVER_CPUS" "$DRIVER" "$TARGET" "$STEPS" "$STEP_SECONDS" accounts.txt >"$OUT/driver.log" 2>&1 &
+DRIVER_PID=$!
+python3 "$here/capacity-sample.py" "$APP/run/admin.sock" "$WASP_PID" "$PID" "$DRIVER_PID" "$OUT/samples.csv" "$STOP_FILE" &
+SAMPLER=$!
+driver_code=0
+wait "$DRIVER_PID" || driver_code=$?
+echo "driver exited with $driver_code"
+touch "$STOP_FILE"
+wait "$SAMPLER" || true
+grep -a -c '"level":"error"' "$LOG" | sed 's/^/error lines: /'
+grep -a '"level":"error"' "$LOG" | head -5 || true
+stop || true
+ls -la "$WORK/backups" >"$OUT/backups.txt" 2>&1 || true
+python3 "$here/capacity-report.py" "$OUT"

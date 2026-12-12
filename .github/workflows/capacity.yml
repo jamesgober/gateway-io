@@ -1,0 +1,83 @@
+name: Capacity
+
+# How many visitors the shipped bundle answers before it slows down or
+# fails (dev/ci/capacity-linux.sh): visitors added in steps against a site
+# seeded with 10,000 accounts and 50,000 listings, devices on. Run by hand.
+# The runner has 4 CPUs: the site gets two and the driver the other two.
+
+on:
+  push:
+    branches: [perf/capacity]
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: Visitors at each step, comma separated
+        default: "250,500,1000,2000,4000,8000"
+      step_seconds:
+        description: How long each step runs, in seconds
+        default: "300"
+      config:
+        description: Gateway settings (live = the host's, tuned = workers and sign-in threads per CPU)
+        type: choice
+        options: ["live", "tuned"]
+        default: live
+      fronts:
+        description: Where visitors go (shim, direct, or both)
+        type: choice
+        options: ["both", "shim", "direct"]
+        default: both
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  capacity:
+    name: Capacity (${{ inputs.config || 'live' }}, ${{ matrix.front }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        front: ${{ fromJSON((inputs.fronts || 'both') == 'both' && '["shim","direct"]' || format('["{0}"]', inputs.fronts)) }}
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@v2
+      - name: musl's C compiler (ring, under the outbound HTTPS client)
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update -q
+          sudo apt-get install -y -q musl-tools
+          echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+      - name: Build the bundle (as CI does)
+        run: |
+          GIT_COMMIT="$(git rev-parse --short=7 HEAD)" cargo build --release --locked --target "$TARGET" -p wasp --no-default-features --features store-nex,mfa,apps,push,devices
+          deploy/bundle.sh "target/$TARGET/release/wasp" "$(git rev-parse --short=7 HEAD)" dist
+      - name: Build the capacity driver
+        run: cargo build --release --locked -p wasp --no-default-features --features store-nex --example capacity
+      - name: Capacity
+        env:
+          CAP_CONFIG: ${{ inputs.config || 'live' }}
+          CAP_FRONT: ${{ matrix.front }}
+          CAP_SERVER_CPUS: "0-1"
+          CAP_DRIVER_CPUS: "2-3"
+        run: bash dev/ci/capacity-linux.sh dist target/release/examples/capacity "${{ inputs.steps || '250,500,1000,2000,4000,8000' }}" "${{ inputs.step_seconds || '300' }}" capacity-out
+      - name: Summary
+        if: always()
+        run: cat capacity-out/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Keep the bundle and the driver
+        if: always()
+        run: cp dist/*.tar.gz target/release/examples/capacity capacity-out/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: capacity-${{ inputs.config || 'live' }}-${{ matrix.front }}
+          path: capacity-out/

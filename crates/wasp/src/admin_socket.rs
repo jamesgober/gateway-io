@@ -738,6 +738,9 @@ fn status_line(realms: &[NexAuth]) -> String {
         for (k, v) in auth.memory().fields() {
             o = o.num(&format!("db_{k}"), v);
         }
+        for (k, v) in crate::events::commit_stats() {
+            o = o.num(&format!("db_{k}"), v);
+        }
     }
     let Some(s) = crate::status::snapshot() else {
         return o.end();
@@ -947,6 +950,10 @@ mod tests {
         assert!(ok);
         let numbers = json::parse(&said).expect("a JSON object");
         for (k, _) in auth.memory().fields() {
+            let key = format!("db_{k}");
+            assert!(numbers.get(&key).is_some(), "{key} missing from {said}");
+        }
+        for (k, _) in crate::events::commit_stats() {
             let key = format!("db_{k}");
             assert!(numbers.get(&key).is_some(), "{key} missing from {said}");
         }
