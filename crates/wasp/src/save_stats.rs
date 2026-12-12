@@ -31,20 +31,16 @@ impl Timer {
         self.max_us.fetch_max(us, Ordering::Relaxed);
     }
 
-    // Read by the admin socket, which only Unix builds with nex-db have.
-    #[cfg_attr(not(all(unix, feature = "store-nex")), allow(dead_code))]
-    fn fields(&self, name: &'static str) -> [(String, u64); 3] {
-        [
-            (format!("{name}s"), self.count.load(Ordering::Relaxed)),
-            (
-                format!("{name}_us_total"),
-                self.total_us.load(Ordering::Relaxed),
-            ),
-            (
-                format!("{name}_us_max"),
-                self.max_us.load(Ordering::Relaxed),
-            ),
-        ]
+    fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    fn total_us(&self) -> u64 {
+        self.total_us.load(Ordering::Relaxed)
+    }
+
+    fn max_us(&self) -> u64 {
+        self.max_us.load(Ordering::Relaxed)
     }
 }
 
@@ -61,24 +57,22 @@ pub(crate) static BUILT: Timer = Timer::new();
 /// Saves and removals the publishes took, together (a publish takes every one made by then).
 pub(crate) static PUBLISHED_SAVES: AtomicU64 = AtomicU64::new(0);
 
-/// The readings, named for the status line.
+/// The readings, named for the status line: saves and publishes counted,
+/// and the microseconds each part took, all together (a mean is a total
+/// over its count).
 #[cfg_attr(not(all(unix, feature = "store-nex")), allow(dead_code))]
-pub(crate) fn fields() -> Vec<(String, u64)> {
-    let mut all = Vec::with_capacity(16);
-    for (timer, name) in [
-        (&LOCK_WAIT, "save_lock_wait"),
-        (&STORE, "save_store"),
-        (&LIVE, "save_live"),
-        (&PUBLISH, "publish"),
-        (&BUILT, "publish_built"),
-    ] {
-        all.extend(timer.fields(name));
-    }
-    all.push((
-        "publish_saves_total".to_owned(),
-        PUBLISHED_SAVES.load(Ordering::Relaxed),
-    ));
-    all
+pub(crate) fn fields() -> [(&'static str, u64); 9] {
+    [
+        ("saves", LOCK_WAIT.count()),
+        ("save_lock_wait_us", LOCK_WAIT.total_us()),
+        ("save_store_us", STORE.total_us()),
+        ("save_live_us", LIVE.total_us()),
+        ("save_live_us_max", LIVE.max_us()),
+        ("publishes", PUBLISH.count()),
+        ("publish_us", PUBLISH.total_us()),
+        ("publish_built_us", BUILT.total_us()),
+        ("publish_saves", PUBLISHED_SAVES.load(Ordering::Relaxed)),
+    ]
 }
 
 #[cfg(test)]
@@ -90,9 +84,6 @@ mod tests {
         let t = Timer::new();
         t.add(Duration::from_micros(30));
         t.add(Duration::from_micros(10));
-        let f = t.fields("x");
-        assert_eq!(f[0], ("xs".to_owned(), 2));
-        assert_eq!(f[1], ("x_us_total".to_owned(), 40));
-        assert_eq!(f[2], ("x_us_max".to_owned(), 30));
+        assert_eq!((t.count(), t.total_us(), t.max_us()), (2, 40, 30));
     }
 }

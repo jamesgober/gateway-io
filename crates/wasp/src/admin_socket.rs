@@ -745,7 +745,7 @@ fn status_line(realms: &[NexAuth]) -> String {
         }
     }
     for (k, v) in crate::save_stats::fields() {
-        o = o.num(&k, v);
+        o = o.num(k, v);
     }
     if let Some((limit, busy)) = crate::status::hashing_now() {
         o = o
@@ -958,19 +958,20 @@ mod tests {
         let request = json::parse(&status_request()).expect("json");
         let (ok, said) = answer(std::slice::from_ref(&auth), None, &request);
         assert!(ok);
-        let numbers = json::parse(&said).expect("a JSON object");
+        // As the cPanel and WHM pages read it.
+        let numbers = json::parse_answer(&said).expect("a JSON object");
         for (k, _) in auth.memory().fields() {
             let key = format!("db_{k}");
             assert!(numbers.get(&key).is_some(), "{key} missing from {said}");
         }
         // Where saves wait, counted since the start, always there.
-        for key in [
-            "save_lock_waits",
-            "save_store_us_total",
-            "save_live_us_max",
-            "publish_saves_total",
-        ] {
+        for (key, _) in crate::save_stats::fields() {
             assert!(numbers.get(key).is_some(), "{key} missing from {said}");
+        }
+        // Live adds its process readings and the format lines: room for
+        // them, and more, in what the cPanel and WHM pages accept.
+        if let Value::Obj(members) = &numbers {
+            assert!(members.len() + 32 <= json::MAX_ANSWER_MEMBERS, "{said}");
         }
         let (_, without) = answer(&[], None, &request);
         assert!(!without.contains("db_"));

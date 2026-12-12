@@ -294,7 +294,7 @@ impl Install {
             self.socket.as_ref()?,
             &crate::admin_socket::status_request(),
         )?;
-        ok.then(|| json::parse(&said).ok()).flatten()
+        ok.then(|| json::parse_answer(&said).ok()).flatten()
     }
 
     fn uptime(&self) -> Option<u64> {
