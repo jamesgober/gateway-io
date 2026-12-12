@@ -30,7 +30,7 @@ use web_net::{App, Context, Denial, Gate, Request, Route, get, post};
 use crate::content::{Content, Draft, Entry, Invalid, Kind, Meta, SaveError, StoreError};
 use crate::nex::{NexAuth, NexToken, PRE_COOKIE, SESSION, SESSION_COOKIE, Via, cookie};
 use crate::site::{Pages, SiteSettings, configure, content_routes, query_value};
-use crate::site_account::{Accounts, CookieKeys};
+use crate::site_account::{Accounts, CookieKeys, SIGNED_IN};
 use crate::theme::{Choice, Editor, FieldInput, Form, SiteEngine};
 
 /// The permission the account page needs (the `member` role's bit).
@@ -1059,7 +1059,7 @@ pub fn build(
         feed,
         sitemap,
         robots,
-    ] = content_routes::<NexWho, Rule>(&pages);
+    ] = content_routes::<NexWho, Rule>(&pages, settings.private.then_some(SIGNED_IN));
     let [list, new_entry, edit, save, delete] = editor_routes(&pages, pictures.clone());
     let [preview_post, preview_page] = preview_routes(&pages);
     let mut builder = builder
@@ -1134,7 +1134,7 @@ pub fn build(
     // The pictures entries show (G-155), swept of those none shows.
     if let Some(pictures) = &pictures {
         pictures.sweeper().watch(&pages.content);
-        for route in crate::site_media::routes(pictures) {
+        for route in crate::site_media::routes(pictures, settings.private) {
             builder = builder.route(route);
         }
     }

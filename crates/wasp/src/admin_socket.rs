@@ -733,7 +733,12 @@ fn open_admin(auth: &NexAuth, keys: Option<&CookieKeys>) -> Result<String, Strin
 /// with what the database holds in memory (`db_` and nex-db's name) when
 /// the site has one.
 fn status_line(realms: &[NexAuth]) -> String {
-    let mut o = Obj::new().str("version", env!("CARGO_PKG_VERSION"));
+    let mut o = Obj::new()
+        .str("version", env!("CARGO_PKG_VERSION"))
+        .str("build", &crate::format::build());
+    for (name, state) in crate::format::readout() {
+        o = o.str(&format!("format_{}", name.replace('-', "_")), &state);
+    }
     if let Some(auth) = realms.first() {
         for (k, v) in auth.memory().fields() {
             o = o.num(&format!("db_{k}"), v);

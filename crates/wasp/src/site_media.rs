@@ -688,8 +688,8 @@ fn picture_kind(head: &[u8]) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// The picture route.
-pub(crate) fn routes(pictures: &Pictures) -> Vec<NexRoute> {
+/// The picture route; on a private site, for signed-in people only.
+pub(crate) fn routes(pictures: &Pictures, private: bool) -> Vec<NexRoute> {
     let p = pictures.clone();
     let serve: NexRoute = get("/media/:file", move |cx: &mut NexCx<'_>| {
         let none = || web_net::Error::not_found("media.unknown");
@@ -724,8 +724,16 @@ pub(crate) fn routes(pictures: &Pictures) -> Vec<NexRoute> {
         }
         cx.set_header("x-content-type-options", "nosniff");
         cx.set_header("content-security-policy", "default-src 'none'; sandbox");
-        // The address is the hash of the bytes: they never change.
-        cx.set_header("cache-control", "public, max-age=31536000, immutable");
+        // The address is the hash of the bytes: they never change. A
+        // private site's pictures stay in the member's own browser.
+        cx.set_header(
+            "cache-control",
+            if private {
+                "private, max-age=31536000, immutable"
+            } else {
+                "public, max-age=31536000, immutable"
+            },
+        );
         if cx.not_modified(&format!("{id}")) {
             return Ok(());
         }
@@ -734,10 +742,13 @@ pub(crate) fn routes(pictures: &Pictures) -> Vec<NexRoute> {
             .seek(std::io::SeekFrom::Start(0))
             .map_err(|_| web_net::Error::internal("media: the store failed"))?;
         cx.stream(200, media, Body::from_seekable(reader, size))
-    })
-    .public()
-    .name("media");
-    vec![serve]
+    });
+    let serve = if private {
+        serve.allow(crate::site_account::SIGNED_IN)
+    } else {
+        serve.public()
+    };
+    vec![serve.name("media")]
 }
 
 #[cfg(test)]
