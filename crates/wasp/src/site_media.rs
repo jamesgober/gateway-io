@@ -527,6 +527,9 @@ fn strip_jpeg(b: &[u8]) -> Option<Vec<u8>> {
     // Where the new EXIF goes: after the JFIF segment, which must come
     // first, or first when there is none.
     let mut after_jfif = None;
+    // Whether a scan has started: a restart marker after fill bytes then
+    // goes back to the scan's data.
+    let mut scanned = false;
     let mut i = 2;
     loop {
         if i >= b.len() || b[i] != 0xFF {
@@ -546,6 +549,13 @@ fn strip_jpeg(b: &[u8]) -> Option<Vec<u8>> {
                 kept.extend_from_slice(&[0xFF, 0xD9]);
                 break;
             }
+            0xD0..=0xD7 if scanned => {
+                kept.extend_from_slice(&[0xFF, marker]);
+                let data = scan_end(b, m + 1)?;
+                kept.extend_from_slice(&b[m + 1..data]);
+                i = data;
+                continue;
+            }
             0x01 | 0xD0..=0xD7 => {
                 kept.extend_from_slice(&[0xFF, marker]);
                 i = m + 1;
@@ -562,6 +572,7 @@ fn strip_jpeg(b: &[u8]) -> Option<Vec<u8>> {
             // The scan's header, then its data as it is, up to the next
             // marker: segments between scans (a progressive JPEG) are kept
             // or dropped like any other.
+            scanned = true;
             kept.push(0xFF);
             kept.extend_from_slice(&b[m..end]);
             let data = scan_end(b, end)?;
@@ -1303,6 +1314,25 @@ mod tests {
         bare.extend_from_slice(&[0x12, 0xFF, 0xD9]);
         let out = strip_metadata(&bare).expect("JPEG");
         assert!(out[2..].starts_with(&exif_turned(8)), "{out:?}");
+    }
+
+    #[test]
+    fn fill_bytes_before_a_restart_marker_keep_the_scan_going() {
+        let mut b = vec![0xFF, 0xD8];
+        b.extend(segment(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]));
+        b.extend(segment(0xDA, &[1, 1, 0, 0, 63, 0]));
+        b.extend_from_slice(&[0x12, 0xFF, 0xFF, 0xD0, 0x34, 0xFF, 0xD9]);
+        let out = strip_metadata(&b).expect("a JPEG");
+        assert!(
+            out.ends_with(&[0x12, 0xFF, 0xD0, 0x34, 0xFF, 0xD9]),
+            "{out:?}"
+        );
+        assert_eq!(strip_metadata(&out), Some(out));
+        // Before any scan, a restart marker is no way past the walk.
+        let mut early = vec![0xFF, 0xD8, 0xFF, 0xD0, b'h', b'i'];
+        early.extend(segment(0xDA, &[1, 1, 0, 0, 63, 0]));
+        early.extend_from_slice(&[0x12, 0xFF, 0xD9]);
+        assert_eq!(strip_metadata(&early), None);
     }
 
     #[test]
