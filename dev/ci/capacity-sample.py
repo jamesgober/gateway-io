@@ -2,8 +2,8 @@
 """Samples a capacity run every few seconds until wasp exits or the stop
 file appears, one CSV row each: the time, each CPU's busy share, the CPU
 wasp, the start shim and the driver used (in cores), wasp's RssAnon and
-threads, the shim's RssAnon, and the database's commit numbers from the
-admin socket (`db_commits` and the rest, counted since wasp started).
+threads, the shim's RssAnon, wasp's status counters from the admin socket
+(where saves wait, publishes, password hashing) and its writes to storage.
 
     capacity-sample.py <admin socket> <wasp pid> <shim pid> <driver pid> <csv> <stop file>
 """
@@ -15,16 +15,34 @@ import time
 
 EVERY = 5
 TICK = os.sysconf("SC_CLK_TCK")
-COMMIT = [
-    "commits",
-    "commit_us_total",
-    "commit_us_max",
-    "commits_over_10ms",
-    "commits_over_100ms",
-    "commits_over_1s",
-    "sessions",
-    "routes_cached",
+# From the admin socket's status line, counted since wasp started: the
+# database's sessions and cached routes, where saves wait (the writer's
+# lock, the store, going live), the publishes and the saves they took, and
+# the password hashing limit with the checks answered busy.
+STATUS = [
+    "db_sessions",
+    "db_routes_cached",
+    "save_lock_waits",
+    "save_lock_wait_us_total",
+    "save_lock_wait_us_max",
+    "save_stores",
+    "save_store_us_total",
+    "save_store_us_max",
+    "save_lives",
+    "save_live_us_total",
+    "save_live_us_max",
+    "publishs",
+    "publish_us_total",
+    "publish_us_max",
+    "publish_builts",
+    "publish_built_us_total",
+    "publish_built_us_max",
+    "publish_saves_total",
+    "hash_limit",
+    "hash_busy_total",
 ]
+# From /proc/<wasp>/io: bytes written to storage and write calls made.
+IO = ["write_bytes", "syscw"]
 
 
 def cpus():
@@ -73,9 +91,18 @@ def db(path):
                     break
                 data += chunk
         numbers = json.loads(json.loads(data)["message"])
-        return [numbers.get("db_" + k, "") for k in COMMIT]
+        return [numbers.get(k, "") for k in STATUS]
     except (OSError, ValueError, KeyError):
-        return [""] * len(COMMIT)
+        return [""] * len(STATUS)
+
+
+def io(pid):
+    try:
+        with open(f"/proc/{pid}/io") as f:
+            got = dict(line.split(": ", 1) for line in f.read().splitlines() if ": " in line)
+        return [got.get(k, "").strip() for k in IO]
+    except OSError:
+        return [""] * len(IO)
 
 
 def main():
@@ -86,7 +113,7 @@ def main():
         f.write(
             ",".join(
                 ["t", "cpu_each_pct", "cpu_busy_pct", "wasp_cores", "shim_cores", "driver_cores",
-                 "wasp_anon_kb", "wasp_threads", "shim_anon_kb"] + ["db_" + k for k in COMMIT]
+                 "wasp_anon_kb", "wasp_threads", "shim_anon_kb"] + STATUS + ["wasp_" + k for k in IO]
             )
             + "\n"
         )
@@ -110,6 +137,7 @@ def main():
             row += [str(status_field(wasp, "RssAnon")), str(status_field(wasp, "Threads")),
                     str(status_field(shim, "RssAnon") if shim != "0" else 0)]
             row += [str(v) for v in db(sock)]
+            row += io(wasp)
             f.write(",".join(row) + "\n")
             f.flush()
             last_cpu, last_proc, last_t = now_cpu, now_proc, now_t

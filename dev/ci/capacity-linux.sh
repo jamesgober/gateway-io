@@ -42,6 +42,13 @@ on_cpus() {
     shift
     if [ -n "$cpus" ]; then taskset -c "$cpus" "$@"; else "$@"; fi
 }
+# The same, in place of the shell that runs it: a process started in the
+# background with it has the command's own pid, so its CPU can be read.
+exec_on_cpus() {
+    local cpus="$1"
+    shift
+    if [ -n "$cpus" ]; then exec taskset -c "$cpus" "$@"; else exec "$@"; fi
+}
 
 secret() { head -c 18 /dev/urandom | base64 | tr -d '/+='; }
 
@@ -167,7 +174,7 @@ cat "$OUT/setup.txt"
 
 STOP_FILE="$WORK/sampler-stop"
 CAP_HOST="$HOST" CAP_LISTINGS="$LISTINGS" CAP_BIG_PATH=/theme/cap-big.bin CAP_LARGE_PATH=/theme/cap-large.bin \
-    on_cpus "$DRIVER_CPUS" "$DRIVER" "$TARGET" "$STEPS" "$STEP_SECONDS" accounts.txt >"$OUT/driver.log" 2>&1 &
+    exec_on_cpus "$DRIVER_CPUS" "$DRIVER" "$TARGET" "$STEPS" "$STEP_SECONDS" accounts.txt >"$OUT/driver.log" 2>&1 &
 DRIVER_PID=$!
 python3 "$here/capacity-sample.py" "$APP/run/admin.sock" "$WASP_PID" "$SHIM_PID" "$DRIVER_PID" "$OUT/samples.csv" "$STOP_FILE" &
 SAMPLER=$!

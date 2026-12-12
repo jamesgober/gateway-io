@@ -5,7 +5,7 @@ driver's `step` and `class` lines (driver.log), the samples
 (wasp.log), and setup.txt (what was run, one line).
 
 Per step: what was answered, latency by kind, errors, the database's
-commits, CPU, memory and threads. The knee is the first step where reads
+where saves wait, CPU, memory and threads. The knee is the first step where reads
 or writes pass 500 ms at p99, more than 0.1% of requests go unanswered or
 answer 5xx, or any is shed (503); it holds up to the step before.
 setup.txt saying "reads only" marks a run of guest reads alone.
@@ -53,7 +53,7 @@ def main():
             return default
 
     rows, knee, why, holds = [], None, "", None
-    extra = []
+    extra, waits = [], []
     for st in steps:
         users = st["users"]
         t0, t1 = float(st["from"]), float(st["to"])
@@ -65,18 +65,26 @@ def main():
         answered = num(st, "answered")
         bad = num(st, "no_answer") + num(st, "s5xx") - num(st, "s503")
         shed = num(st, "s503")
-        # The database's commits over the step, from the counters.
-        commits = mean_ms = over100 = over1s = 0.0
-        longest = ""
-        if win and before and win[-1].get("db_commits") and before[-1].get("db_commits"):
+        # Where saves waited over the step, from wasp's counters.
+        secs_w = max(t1 - t0, 1)
+        if win and before:
             a, b = before[-1], win[-1]
-            commits = num(b, "db_commits") - num(a, "db_commits")
-            us = num(b, "db_commit_us_total") - num(a, "db_commit_us_total")
-            mean_ms = us / commits / 1000 if commits else 0.0
-            over100 = num(b, "db_commits_over_100ms") - num(a, "db_commits_over_100ms")
-            over1s = num(b, "db_commits_over_1s") - num(a, "db_commits_over_1s")
-            mx_a, mx_b = num(a, "db_commit_us_max"), num(b, "db_commit_us_max")
-            longest = f"{mx_b / 1000:.0f}" if mx_b > mx_a else f"(≤{mx_a / 1000:.0f})"
+
+            def d(k):
+                return num(b, k) - num(a, k)
+
+            def mean(k):
+                n = d(k + "s")
+                return d(k + "_us_total") / n / 1000 if n else 0.0
+
+            publishes = d("publishs")
+            waits.append(
+                f"| {users} | {d('save_stores') / secs_w:.1f} | {mean('save_lock_wait'):.1f} "
+                f"| {mean('save_store'):.1f} | {mean('save_live'):.1f} | {publishes / secs_w:.1f} "
+                f"| {(d('publish_saves_total') / publishes) if publishes else 0:.1f} | {mean('publish'):.1f} "
+                f"| {mean('publish_built'):.1f} | {num(b, 'hash_limit'):.0f}, {d('hash_busy_total') / secs_w:.1f} "
+                f"| {d('wasp_write_bytes') / secs_w / 1e6:.1f} | {d('wasp_syscw') / secs_w:.0f} |"
+            )
         secs = max(t1 - t0, 1)
         wasp_cores = sum(num(s, "wasp_cores") for s in win) / len(win) if win else 0
         shim_cores = sum(num(s, "shim_cores") for s in win) / len(win) if win else 0
@@ -95,7 +103,6 @@ def main():
             f"| {num(w, 'p50_ms'):.0f} / {num(w, 'p99_ms'):.0f} / {num(w, 'p999_ms'):.0f} "
             f"| {num(si, 'p99_ms'):.0f} "
             f"| {bad:.0f} | {shed:.0f} "
-            f"| {commits / secs:.0f}, {mean_ms:.1f} | {over100:.0f} / {over1s:.0f} | {longest} "
             f"| {wasp_cores:.2f} + {shim_cores:.2f} | {busiest} | {anon:.0f} | {threads:.0f} |"
         )
         extra.append(
@@ -138,9 +145,9 @@ def main():
         f"{mix}. Each step is measured after its first 30 s.",
         "",
         "| Visitors | Answered/s | Reads p50 / p99 / p99.9 ms | Saves p50 / p99 / p99.9 ms | Sign-in p99 ms "
-        "| Unanswered + 5xx | Shed 503 | Commits/s, mean ms | Commits > 100 ms / > 1 s | Longest commit ms "
+        "| Unanswered + 5xx | Shed 503 "
         "| CPU cores wasp + shim | Busiest CPU % | wasp RssAnon MiB | wasp threads |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ] + rows
     lines += [
         "",
@@ -152,6 +159,17 @@ def main():
         "| Visitors | Reads | Sign-in | Account | Saves | Uploads | Downloads | Driver cores | Backups | Last error |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ] + extra
+    lines += [
+        "",
+        "Where saves wait, means in ms over the step: saves/s, waiting for the writer's lock, the store's write "
+        "(the database commit), from the write until live, publishes/s, saves per publish, a publish, the feed "
+        "and sitemap made again in it, the password hashing limit and checks answered busy/s, and wasp's writes "
+        "to storage (MB/s, write calls/s):",
+        "",
+        "| Visitors | Saves/s | Lock wait | Store | Until live | Publishes/s | Saves per publish | Publish | Feed + sitemap "
+        "| Hashing limit, busy/s | Written MB/s | Write calls/s |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ] + waits
     (out / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
 
