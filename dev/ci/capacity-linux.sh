@@ -10,7 +10,8 @@
 #
 # CAP_CONFIG: `live` keeps the host's gateway settings (2 workers, 64
 # passports each, 2 threads for sign-ins), `tuned` gives wasp the
-# machine's CPUs for workers and sign-ins. CAP_FRONT: `shim` sends the
+# machine's CPUs for workers and sign-ins; CAP_CPU_THREADS with `live`
+# changes only the CPU pool's threads. CAP_FRONT: `shim` sends the
 # visitors to the start shim as Passenger does, `direct` straight to
 # wasp's socket, to tell the shim's limit from wasp's. CAP_SERVER_CPUS and
 # CAP_DRIVER_CPUS (taskset lists) keep the site and the driver on their
@@ -56,6 +57,9 @@ grep -q '^workers = 2$' wasp.conf || { echo "the example's gateway settings move
 if [ "$CONFIG" = tuned ]; then
     n="$(on_cpus "$SERVER_CPUS" nproc)"
     sed -i "s|^workers = 2$|workers = $n\ncpu_threads = $n|; s|^passports = 64$|passports = 256|" wasp.conf
+elif [ -n "${CAP_CPU_THREADS:-}" ]; then
+    # The host's settings with only the CPU pool's threads changed.
+    sed -i "s|^workers = 2$|workers = 2\ncpu_threads = $CAP_CPU_THREADS|" wasp.conf
 fi
 cat >>wasp.conf <<EOF
 
