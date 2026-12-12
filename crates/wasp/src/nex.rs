@@ -47,7 +47,7 @@ pub use contact::{CONTACT_MAX, ContactMessage};
 pub use keys::{
     DEFAULT_EXPIRY, EXPIRIES, KeyRow, MAX_KEYS, MAX_LABEL, NewKey, SCOPES, SESSION, Scope, Scopes,
 };
-pub use pictures::{PICTURE_MAX, PictureRefused, PictureType};
+pub use pictures::{PICTURE_MAX, PictureRefused, PictureType, ShownByAccounts};
 
 /// The site in nex-db's routes.
 const SITE: &str = nex_db::DEFAULT_SITE;
@@ -1120,6 +1120,8 @@ pub struct NexAuth {
     revoker: gateway_io::Revoker,
     /// The realm's profile fields (`[account]`, or a host profile's own).
     profile: Arc<crate::profile::ProfileFields>,
+    /// The realm's picture store, once the site has given it one.
+    picture_files: pictures::PictureFiles,
     /// Whose bound sessions are open, by token, for the audit line of a
     /// failed proof (nex-db doesn't say whose a token is before it is
     /// proved).
@@ -1206,6 +1208,7 @@ impl NexAuth {
             directory: Arc::from(DIRECTORY),
             revoker: gateway_io::Revoker::new(),
             profile: Arc::default(),
+            picture_files: pictures::PictureFiles::default(),
             #[cfg(feature = "devices")]
             owners: Arc::default(),
         }
@@ -1225,6 +1228,8 @@ impl NexAuth {
             self.directory = Arc::from(DIRECTORY);
         }
         self.realm = Arc::from(name);
+        // A realm has its own pictures.
+        self.picture_files = pictures::PictureFiles::default();
         // Every call goes through `auth`, which fails rather than fall back
         // to another realm.
         let _ = self.auth()?;
