@@ -561,6 +561,11 @@ pub struct Security {
     pub status_uptime: String,
     /// Why it last started.
     pub status_restart: String,
+    /// What this build is: wasp's version and commit, nex-db's version.
+    pub status_build: String,
+    /// Each one-way change to the data's format and where this install
+    /// stands with it, in words, or empty without a database.
+    pub status_formats: String,
     /// Whether the site's mail gets out, in words (with mail), or empty.
     pub status_mail: String,
     /// Mail is failing: a mail was refused or came back.
@@ -838,6 +843,8 @@ luminess::view!(Security as "security" {
     status_memory: text,
     status_uptime: text,
     status_restart: text,
+    status_build: text,
+    status_formats: text,
     status_mail: text,
     status_mail_bad: bool,
 });

@@ -207,6 +207,62 @@ pub fn forget_from(db: &Path, from: &Change) {
     }
 }
 
+/// Where this process's database and backups are, for [`readout`].
+static PATHS: std::sync::OnceLock<(PathBuf, Option<PathBuf>)> = std::sync::OnceLock::new();
+
+/// Tells [`readout`] where the database and its backups are (once, at
+/// boot).
+pub fn know_paths(db: &Path, backups: Option<&Path>) {
+    let _ = PATHS.set((db.to_path_buf(), backups.map(Path::to_path_buf)));
+}
+
+/// Each one-way change and where this install stands with it, in words:
+/// made (and when, from the time in `backup.path`), being made, or not
+/// made. For the admin status page and the admin socket; empty when the
+/// process has no database.
+#[must_use]
+pub fn readout() -> Vec<(&'static str, String)> {
+    let Some((db, backups)) = PATHS.get() else {
+        return Vec::new();
+    };
+    CHANGES
+        .iter()
+        .map(|c| (c.name, state(db, backups.as_deref(), c)))
+        .collect()
+}
+
+fn state(db: &Path, backups: Option<&Path>, c: &Change) -> String {
+    if marker(db, c).exists() {
+        return "being made".to_owned();
+    }
+    let at = backups
+        .and_then(|b| std::fs::read_to_string(b.join(c.at_file)).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    match at {
+        Some(secs) => format!(
+            "{} {}",
+            c.done,
+            crate::site_account::when(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+            )
+        ),
+        None if record(db, c).exists() => c.done.to_owned(),
+        None if backups.is_some() => "not made".to_owned(),
+        None => "not known (no backup.path)".to_owned(),
+    }
+}
+
+/// What this build is: wasp's version and commit, and nex-db's version.
+#[must_use]
+pub fn build() -> String {
+    format!(
+        "wasp {} ({}), nex-db {}",
+        env!("CARGO_PKG_VERSION"),
+        crate::COMMIT,
+        nex_db::VERSION
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +309,28 @@ mod tests {
         // A restore from before an earlier change forgets it.
         forget_from(&db, &KEYING);
         assert!(!devices_ready(&db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_readout_says_whether_and_when_each_change_was_made() {
+        let dir = std::env::temp_dir().join(format!("wasp-format-readout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).expect("dir");
+        let db = dir.join("nex");
+        assert_eq!(state(&db, Some(&backups), &KEYING), "not made");
+        assert_eq!(state(&db, None, &KEYING), "not known (no backup.path)");
+        write_record(&db, &KEYING).expect("record");
+        assert_eq!(state(&db, None, &KEYING), "keyed");
+        // 2026-12-11 17:00:16 UTC, as `wasp db devices` writes it.
+        std::fs::write(backups.join(DEVICE_BINDING.at_file), "1797008416").expect("at");
+        let said = state(&db, Some(&backups), &DEVICE_BINDING);
+        assert!(said.starts_with("readied 2026-12-11"), "{said}");
+        std::fs::write(marker(&db, &SEALING), "").expect("marker");
+        assert_eq!(state(&db, Some(&backups), &SEALING), "being made");
+        assert!(build().starts_with("wasp "), "{}", build());
+        assert!(build().contains("nex-db "), "{}", build());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
