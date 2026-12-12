@@ -28,7 +28,11 @@ asked three times in minutes 60 to 70 and three times in
 the last 20 minutes: the medians may differ by at most 8 MiB. It is
 asked once more 2 minutes before the end, and since the heap is flat by
 the last 20 minutes, that reading may be at most 512 KiB over the median
-of the three before it. Since that
+of the three before it. On a run of 4 hours or more (the weekly long
+soak) it is also asked three times just after 3 hours, and the median of
+those against the median of the last 20 minutes may differ by at most
+2 MiB: long after the heap has gone flat, a slow leak still shows there.
+Since that
 trusts the database's own count, every run also fails when the database
 reports holding more than its configured budget (budget_held_bytes over
 budget_bytes in any sample).
@@ -76,6 +80,28 @@ WINDOW = "| | minutes 60-70 | last 20 minutes | change |"
 # store_held_bytes is the stores' write buffers, caches, indexes and
 # compactions together.
 BOUNDED_BYTES = ("store_held_bytes", "snapshot_bytes", "ship_buffer_bytes", "feed_bytes")
+# The session table (nex-db 0.9.38's session_bytes) is no leak either: it
+# grows with sign-ins and device proofs and keeps each entry up to 24 hours,
+# so it keeps growing through any long run. nex-db counts what it
+# allocates; glibc holds more than that for the same entries (chunk headers
+# and rounding on many small allocations), so the checks take out
+# SESSION_K times what nex-db counts. Calibrated once, on the weekly long
+# soak's build (glibc, devices on, nex-db 0.9.38), run 48882280542 of
+# 2026-12-11: from just after 3 hours to the last 20 minutes the heap
+# outside the database grew 2039 KiB while session_bytes grew 1480 KiB
+# (1.38); over the whole run, 7774 KiB against 4977 KiB (1.56). Calibrate
+# again only when nex-db changes its session table.
+SESSION_K = 1.4
+
+
+def db_held(r):
+    """The database's memory the checks take out, in bytes, from one row of
+    db-memory.csv or db-memory-stats.csv: its bounded memory, and SESSION_K
+    times the session table when the row has it."""
+    held = sum(int(r[k]) for k in BOUNDED_BYTES if r.get(k))
+    if r.get("session_bytes"):
+        held += SESSION_K * int(r["session_bytes"])
+    return int(held)
 
 
 # glibc's account of wasp's heap (malloc-stats-<name>.txt, from
@@ -92,6 +118,14 @@ STATS_AFTER = ("end", "quiet")
 # long soak.
 STATS_LAST = "late-4"
 TAIL_MARGIN_KB = 512
+# The weekly long soak (4 hours or more): three readings just after 3
+# hours against the last 20 minutes. A leak of 0.5 KiB/s adds about
+# 3.6 MiB over that span on a 19200 s run; neighbouring readings differ by
+# up to about 0.7 MiB (run 48882280542), so even with the readings against
+# it a leak that size still fails.
+STATS_3H = ("3h-1", "3h-2", "3h-3")
+LONG_FROM_RUN_S = 14400
+LONG_MARGIN_KB = 2048
 
 
 # Each point is up to this many readings (soak-linux.sh), each with the
@@ -304,7 +338,7 @@ def main():
     # may follow it, plus the margin.
     db_growth_kb = 0
     if d_early and d_late:
-        grew = sum(median(d_late, k) - median(d_early, k) for k in BOUNDED_BYTES if k in held[0])
+        grew = statistics.median(db_held(r) for r in d_late) - statistics.median(db_held(r) for r in d_early)
         db_growth_kb = max(0, int(grew) // 1024)
     # The database's own count is trusted below, so it must keep to its
     # configured budget.
@@ -382,12 +416,13 @@ def main():
         if glibc:
             at = out / "db-memory-stats.csv"
             db_at = {
-                r["seconds"]: sum(int(r[k]) for k in BOUNDED_BYTES if k in r) // 1024
+                r["seconds"]: db_held(r) // 1024
                 for r in (csv.DictReader(open(at)) if at.exists() else [])
             }
-            names = STATS_BASE + STATS_LATE + (STATS_LAST,) + STATS_AFTER
+            long = end >= LONG_FROM_RUN_S
+            names = STATS_BASE + (STATS_3H if long else ()) + STATS_LATE + (STATS_LAST,) + STATS_AFTER
             got = {n: glibc_heap(out, n, db_at) for n in names}
-            problems += unstable_points(got, STATS_BASE + STATS_LATE + (STATS_LAST,))
+            problems += unstable_points(got, STATS_BASE + (STATS_3H if long else ()) + STATS_LATE + (STATS_LAST,))
             # Only readings from here on; an unstable point reads as no answer.
             points = {n: (p if isinstance(p, tuple) else None) for n, p in got.items()}
             lines += [
@@ -435,6 +470,21 @@ def main():
                         f"wasp's heap in use outside the database kept growing at the end, from {a} to {b} KiB"
                         f" (at most {TAIL_MARGIN_KB} KiB allowed)"
                     )
+            if end >= LONG_FROM_RUN_S:
+                in_3h = [points[n][3] for n in STATS_3H if points[n]]
+                if len(in_3h) < 2 or len(in_late) < 2:
+                    problems.append("glibc did not say what wasp's heap holds just after 3 hours")
+                else:
+                    a, b = statistics.median(in_3h), statistics.median(in_late)
+                    lines.append(
+                        f"In use outside the database's bounded memory, long run: median {a} KiB just after 3 hours,"
+                        f" {b} KiB in the last 20 minutes ({b - a:+}), at most {LONG_MARGIN_KB} KiB of growth allowed."
+                    )
+                    if b - a > LONG_MARGIN_KB:
+                        problems.append(
+                            f"wasp's heap in use outside the database grew from {a} KiB after 3 hours to {b} KiB"
+                            f" at the end (at most {LONG_MARGIN_KB} KiB allowed)"
+                        )
         shim = out / "shim-memory.csv"
         if shim.exists():
             heap = list(csv.DictReader(open(shim)))

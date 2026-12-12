@@ -32,6 +32,21 @@ on:
       malloc_arena_max:
         description: MALLOC_ARENA_MAX for a glibc build (empty for the start file's own, 2)
         default: ""
+  # The weekly long soak (soak-weekly.yml) runs this same job.
+  workflow_call:
+    inputs:
+      seconds:
+        type: string
+        default: "19200"
+      target:
+        type: string
+        default: musl
+      devices:
+        type: string
+        default: "off"
+      malloc_arena_max:
+        type: string
+        default: ""
 
 env:
   CARGO_TERM_COLOR: always
