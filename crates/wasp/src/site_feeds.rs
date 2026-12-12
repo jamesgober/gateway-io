@@ -84,17 +84,27 @@ pub(crate) struct Feeds {
     origin: String,
     /// The folder the site is installed under (`/blog`), or empty.
     base: String,
+    /// Only signed-in people see the site (`site.private`): no feed, no
+    /// sitemap, and a robots file that keeps every crawler out.
+    private: bool,
     docs: RwLock<Arc<Docs>>,
 }
 
 impl Feeds {
     /// The documents of `manifest` for a site named `name` at `origin`
-    /// under `base`.
-    pub(crate) fn new(name: &str, origin: &str, base: &str, manifest: &Manifest) -> Feeds {
+    /// under `base`, `private` when only signed-in people see it.
+    pub(crate) fn new(
+        name: &str,
+        origin: &str,
+        base: &str,
+        private: bool,
+        manifest: &Manifest,
+    ) -> Feeds {
         let feeds = Feeds {
             name: name.to_owned(),
             origin: origin.to_owned(),
             base: base.trim_end_matches('/').to_owned(),
+            private,
             docs: RwLock::new(Arc::new(Docs {
                 feed: None,
                 sitemap: None,
@@ -108,9 +118,10 @@ impl Feeds {
     /// Makes the documents again from `manifest` (on every change).
     pub(crate) fn build(&self, manifest: &Manifest) {
         let all = manifest.all();
+        let open = !self.origin.is_empty() && !self.private;
         let docs = Docs {
-            feed: (!self.origin.is_empty()).then(|| Doc::new(self.feed(&all))),
-            sitemap: (!self.origin.is_empty()).then(|| Doc::new(self.sitemap(&all))),
+            feed: open.then(|| Doc::new(self.feed(&all))),
+            sitemap: open.then(|| Doc::new(self.sitemap(&all))),
             robots: Doc::new(self.robots()),
         };
         *self.docs.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(docs);
@@ -127,7 +138,7 @@ impl Feeds {
     /// The feed's site path (base included), or empty when there is no
     /// feed: what a page's head links to.
     pub(crate) fn feed_path(&self) -> String {
-        if self.origin.is_empty() {
+        if self.origin.is_empty() || self.private {
             String::new()
         } else {
             format!("{}{FEED_PATH}", self.base)
@@ -244,6 +255,9 @@ impl Feeds {
     /// The robots file: the private paths are left alone, and the sitemap
     /// is named when there is one.
     fn robots(&self) -> String {
+        if self.private {
+            return String::from("User-agent: *\nDisallow: /\n");
+        }
         let mut out = String::from("User-agent: *\n");
         // `/admin$`, `/admin/` and `/admin?` keep crawlers out of the
         // editor without also keeping them off a page called `admin-tips`.
@@ -354,7 +368,13 @@ mod tests {
     }
 
     fn site(manifest: &Manifest) -> Feeds {
-        Feeds::new("Ann's <Site>", "https://example.com", "/blog", manifest)
+        Feeds::new(
+            "Ann's <Site>",
+            "https://example.com",
+            "/blog",
+            false,
+            manifest,
+        )
     }
 
     /// The text of every `<name>` element directly or deeper in `xml`.
@@ -530,7 +550,7 @@ mod tests {
 
         // A development site has no origin: no feed, no sitemap, and the
         // robots file names none.
-        let dev = Feeds::new("Dev", "", "", &m);
+        let dev = Feeds::new("Dev", "", "", false, &m);
         let docs = dev.docs();
         assert!(docs.feed.is_none() && docs.sitemap.is_none());
         assert!(!docs.robots.body.contains("Sitemap"));

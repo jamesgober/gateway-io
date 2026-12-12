@@ -254,6 +254,7 @@ fields = ["path", "referrer"]
 | `chat` | `[chat]` | the profile's own messenger switch, `[host.<name>.chat]` with `enabled`, `path` and `lobby` (a public room the site keeps, by name, for everyone to meet in); the limits are the process's |
 | `register` | false | anyone may make an account at `/register`, for a realm of its own only. See [Sign-up](#sign-up) |
 | `contact` | false | a contact form at `/contact`, whose messages wait at `/admin/contact`. See [Contact form](#contact-form) |
+| `private` | `site.private` | only people signed in see this site, as `site.private` describes |
 | `register_verify` | `email` with `[mail]`, else `none` | how a new account waits before it may post: `email` (it follows a link mailed to it), `admin` (an administrator approves it) or `none`. See [Sign-up](#sign-up) |
 | `register_per_address` | 5 | sign-ups an hour from one client address; an IPv6 address counts by its /64 |
 | `register_per_hour` | 60 | sign-ups an hour for the whole site, a burst of that many, then evenly |
@@ -415,6 +416,8 @@ An account with the `admin` role has `/admin/accounts`. It lists the accounts wi
 An administrator also has `/admin/audit`, the site's audit lines (see below). On a site with chat, there is `/admin/reports`, what people reported (see [Reports](#reports)), and `/admin/files`, how many files the chat keeps, their size, how many wait to be swept, and the limits per file and per account.
 
 `/admin/status` is a small live page that reloads every ten seconds: how many people have the chat open on the site (and their connections), requests answered in the last minute, how many since the start and how long they took, memory now and at most, uptime, and why the process last started. The request, memory and uptime numbers are for the whole process, which may serve more than one site. The start reason comes from a small `last-run` file beside the database (where `audit.log` is) and the installer's `install.log`: a first start, a start after a clean stop, a start after a stop that was not clean (a crash or a kill), and the installer step that put a new binary in when there is one near the stop.
+
+Under **This install** it names the build (wasp's version and commit, and nex-db's version) and where the data's format stands with each one-way change (sealing, keying, file sealing, device binding): made and when, being made, or not made. The time comes from `backup.path`, so without backups a change shows as made or not known. The admin socket's `status` answers the same as `build` and `format_sealing`, `format_keying`, `format_file_sealing` and `format_device_binding`, so a script can tell which build each install runs.
 
 The levels are `member`, `editor` (edits the content) and `admin` (manages the accounts too). A level change keeps any other roles the account has, ends its chat connections, and takes effect for its sessions at their next check. Neither your own account nor the boot account can be changed there.
 
@@ -930,6 +933,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `site.per_page` | `10` | posts on each page of the home listing, 1 to 100 |
 | `site.picture_max_kb` | `4096` | the largest picture the post editor adds, 0 to 16,384; `0` turns pictures off. Needs a database on disk |
 | `site.picture_quota_mb` | `1024` | all of a site's pictures together, 1 to 1,048,576 |
+| `site.private` | `false` | only people signed in see the site: every page, search and picture sends a guest to sign in, nothing is kept in the guest cache, there is no feed or sitemap, `robots.txt` closes the whole site, and every page says `noindex, nofollow` in its head and in `X-Robots-Tag`. The sign-in, sign-up and password reset pages stay open. The API must be off |
 | `site.theme_poll` | `1s` | how often the theme folder is checked for changes (`0s` turns live reload off) |
 | `admin.theme` | `builtin` | the admin pages' theme: `builtin`, or a folder (`pages/`, `static/`) when `admin.custom_theme` allows it |
 | `admin.custom_theme` | false | whether `admin.theme` may name a folder; without it a folder refuses the boot |

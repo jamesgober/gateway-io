@@ -1591,6 +1591,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "per_page",
             "picture_max_kb",
             "picture_quota_mb",
+            "private",
             "service",
             "theme",
             "theme_poll",
@@ -2093,6 +2094,9 @@ fn wire_with(
                 s.contact = x.contact;
                 s.signup = x.signup;
                 s.lobby.clone_from(&x.lobby);
+                if let Some(private) = x.private {
+                    s.private = private;
+                }
                 (
                     s,
                     x.content.clone(),
@@ -2102,6 +2106,13 @@ fn wire_with(
             })
             .collect(),
     };
+    // The API reads pages for anyone who asks: a private site has none.
+    if let Some((s, ..)) = plans.iter().find(|(s, ..)| s.private && s.api.enabled) {
+        return Err(format!(
+            "`{}` is private, so the API must be off there: it answers pages to anyone",
+            s.name
+        ));
+    }
     let mut sites: Vec<Box<dyn gateway_io::WebService>> = Vec::new();
     // The messenger of each realm, made with the first site in it.
     #[cfg(feature = "store-nex")]
@@ -2401,12 +2412,17 @@ fn wire_with(
     }
     #[cfg(feature = "store-nex")]
     let backups = match (backup::BackupSettings::from_config(config)?, &shared.nex) {
-        (None, _) => None,
-        (Some(settings), Some(db)) => Some(
+        (None, None) => None,
+        (Some(settings), Some(db)) => Some({
+            format::know_paths(db.path(), Some(&settings.path));
             backup::Backups::new(settings, db.clone())
                 .with_audit(secret_dir.map(|d| audit::folder(config, d)))
-                .with_blobs(blob_stores),
-        ),
+                .with_blobs(blob_stores)
+        }),
+        (None, Some(db)) => {
+            format::know_paths(db.path(), None);
+            None
+        }
         (Some(_), None) => {
             return Err(
                 "backup.path backs up the nex-db database: set content.store or auth.store to \"nex\""

@@ -18,5 +18,12 @@
 {% else %}
 <p>This process keeps no status.</p>
 {% endif %}
+<h2>This install</h2>
+<table class="entries">
+<tbody>
+<tr><th>Build</th><td>{{ page.security.status_build }}</td></tr>
+{% if page.security.status_formats %}<tr><th>Data format</th><td>{{ page.security.status_formats }}</td></tr>{% endif %}
+</tbody>
+</table>
 </article>
 {% endblock %}
