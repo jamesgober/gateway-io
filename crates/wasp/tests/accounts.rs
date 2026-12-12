@@ -1676,7 +1676,7 @@ fn upload(addr: SocketAddr, cookie: &str, csrf: &str, file: &[u8]) -> Got {
 fn a_picture_is_uploaded_checked_by_its_bytes_and_served_to_members_only() {
     let data = temp_dir("picture");
     let conf = config(&data.0, PROFILE);
-    let (door, addr, _auth) = open_with_auth(&conf);
+    let (door, addr, auth) = open_with_auth(&conf);
     let ann = sign_in(addr, MEMBER, PASSWORD);
     let csrf = || get(addr, "/account", &[&ann]).csrf();
 
@@ -1787,6 +1787,19 @@ fn a_picture_is_uploaded_checked_by_its_bytes_and_served_to_members_only() {
         "{}",
         page.body
     );
+
+    // A picture kept as it was sent, as before uploads were cleaned, is
+    // served without where it was taken; what is stored stays as it is.
+    let user = auth.known(MEMBER).expect("store").expect("Ann");
+    auth.set_picture(user, &png).expect("store").expect("kept");
+    let src = get(addr, "/account", &[&ann])
+        .between("<img class=\"picture\" src=\"", "\"")
+        .expect("the picture on the page")
+        .replace("&amp;", "&");
+    let got = get(addr, &src, &[&ann]);
+    assert_eq!(got.status, 200, "{got:?}");
+    assert_eq!(got.body, String::from_utf8_lossy(&clean));
+    assert_eq!(auth.picture(user.0).expect("store").expect("kept").1, png);
     drop(door);
 }
 

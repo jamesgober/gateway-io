@@ -562,7 +562,9 @@ fn strip_jpeg(b: &[u8]) -> Option<Vec<u8>> {
         let segment = &b[m + 3..end];
         let profile = marker == 0xE2 && segment.starts_with(b"ICC_PROFILE\0");
         if marker == 0xE1 {
-            turn = turn.or_else(|| orientation(segment));
+            // Only from an EXIF at least as big as the one written for it,
+            // so a picture never grows.
+            turn = turn.or_else(|| orientation(segment).filter(|_| segment.len() + 4 >= 36));
         } else if !matches!(marker, 0xE1..=0xEF | 0xFE) || profile || marker == 0xEE {
             kept.extend_from_slice(&[0xFF, marker]);
             kept.extend_from_slice(&b[m + 1..end]);
@@ -697,7 +699,9 @@ fn strip_webp(b: &[u8]) -> Option<Vec<u8>> {
         }
         image |= matches!(&chunk[..4], b"VP8 " | b"VP8L" | b"VP8X");
         match &chunk[..4] {
-            b"EXIF" => turn = turn.or_else(|| orientation_in(&chunk[8..8 + len])),
+            b"EXIF" => {
+                turn = turn.or_else(|| orientation_in(&chunk[8..8 + len]).filter(|_| len >= 26));
+            }
             b"VP8X" if len >= 1 => {
                 let at = out.len();
                 out.extend_from_slice(chunk);
@@ -750,7 +754,9 @@ fn strip_png(b: &[u8]) -> Option<Vec<u8>> {
             first_data = Some(out.len());
         }
         match kind {
-            b"eXIf" => turn = turn.or_else(|| orientation_in(&chunk[8..8 + len])),
+            b"eXIf" => {
+                turn = turn.or_else(|| orientation_in(&chunk[8..8 + len]).filter(|_| len >= 26));
+            }
             b"IHDR" | b"PLTE" | b"IDAT" | b"IEND" | b"tRNS" | b"cHRM" | b"gAMA" | b"iCCP"
             | b"sBIT" | b"sRGB" | b"cICP" | b"mDCV" | b"cLLI" | b"acTL" | b"fcTL" | b"fdAT" => {
                 out.extend_from_slice(chunk);
@@ -858,6 +864,158 @@ pub(crate) fn routes(pictures: &Pictures, private: bool) -> Vec<NexRoute> {
         serve.public()
     };
     vec![serve.name("media")]
+}
+
+/// Checks [`strip_metadata`] on one input, for the fuzz target and the
+/// tests; panics when a rule is broken. The first byte picks how the rest
+/// is used: as a file as it is, or as what goes into every part a JPEG
+/// (with a second picture after its end, as phones write), PNG or WebP
+/// keeps besides its picture, each marked with [`CANARY`]. Whatever comes
+/// out is never bigger than what went in, comes out the same when
+/// stripped again, and never holds a canary (nothing of those parts is
+/// kept, so no GPS tag in them either).
+#[doc(hidden)]
+pub fn fuzz_strip(data: &[u8]) {
+    let Some((&mode, rest)) = data.split_first() else {
+        return;
+    };
+    match mode % 4 {
+        0 => strip_check(rest, false),
+        1 => strip_check(&fuzz_jpeg(rest), true),
+        2 => strip_check(&fuzz_png(rest), true),
+        _ => strip_check(&fuzz_webp(rest), true),
+    }
+}
+
+/// What marks every part [`fuzz_strip`] puts metadata in.
+#[doc(hidden)]
+pub const CANARY: &[u8; 16] = b"\0GPS-CANARY-7f3\0";
+
+fn strip_check(input: &[u8], marked: bool) {
+    let Some(out) = strip_metadata(input) else {
+        return;
+    };
+    assert!(
+        out.len() <= input.len(),
+        "grew from {} to {} bytes",
+        input.len(),
+        out.len()
+    );
+    assert_eq!(
+        strip_metadata(&out).as_deref(),
+        Some(&out[..]),
+        "not the same when stripped again"
+    );
+    if marked {
+        assert!(
+            !out.windows(CANARY.len()).any(|w| w == CANARY),
+            "metadata was kept"
+        );
+    }
+}
+
+/// What a metadata part of a fuzz picture holds: the canary and the bytes.
+fn fuzz_payload(p: &[u8]) -> Vec<u8> {
+    let mut v = CANARY.to_vec();
+    v.extend_from_slice(&p[..p.len().min(60_000)]);
+    v
+}
+
+/// TIFF data with an orientation (from the bytes) and a GPS tag pointing
+/// at the payload.
+fn fuzz_tiff(p: &[u8]) -> Vec<u8> {
+    let o = u16::from(p.first().map_or(6, |b| b % 9));
+    let mut t = vec![b'I', b'I', 42, 0, 8, 0, 0, 0, 2, 0];
+    t.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0]);
+    t.extend_from_slice(&o.to_le_bytes());
+    t.extend_from_slice(&[0, 0]);
+    t.extend_from_slice(&[0x25, 0x88, 4, 0, 1, 0, 0, 0, 38, 0, 0, 0]);
+    t.extend_from_slice(&[0, 0, 0, 0]);
+    t.extend_from_slice(&fuzz_payload(p));
+    t
+}
+
+fn fuzz_segment(out: &mut Vec<u8>, marker: u8, data: &[u8]) {
+    let data = &data[..data.len().min(65_533)];
+    out.extend_from_slice(&[0xFF, marker]);
+    out.extend_from_slice(
+        &u16::try_from(data.len() + 2)
+            .unwrap_or(u16::MAX)
+            .to_be_bytes(),
+    );
+    out.extend_from_slice(data);
+}
+
+fn fuzz_jpeg(p: &[u8]) -> Vec<u8> {
+    let mut b = vec![0xFF, 0xD8];
+    fuzz_segment(&mut b, 0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+    let mut exif = b"Exif\0\0".to_vec();
+    exif.extend_from_slice(&fuzz_tiff(p));
+    fuzz_segment(&mut b, 0xE1, &exif);
+    let mut xmp = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+    xmp.extend_from_slice(&fuzz_payload(p));
+    fuzz_segment(&mut b, 0xE1, &xmp);
+    let mut mpf = b"MPF\0".to_vec();
+    mpf.extend_from_slice(CANARY);
+    fuzz_segment(&mut b, 0xE2, &mpf);
+    let mut iptc = b"Photoshop 3.0\0".to_vec();
+    iptc.extend_from_slice(&fuzz_payload(p));
+    fuzz_segment(&mut b, 0xED, &iptc);
+    fuzz_segment(&mut b, 0xEC, &fuzz_payload(p));
+    fuzz_segment(&mut b, 0xFE, &fuzz_payload(p));
+    fuzz_segment(&mut b, 0xDB, &[0; 65]);
+    fuzz_segment(&mut b, 0xDA, &[1, 1, 0, 0, 63, 0]);
+    b.extend_from_slice(&[0x12, 0x34, 0x56, 0xFF, 0x00, 0x78, 0xFF, 0xD0, 0x9A]);
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    // A second picture after the end, with its own EXIF.
+    b.extend_from_slice(&[0xFF, 0xD8]);
+    fuzz_segment(&mut b, 0xE1, &exif);
+    b.extend_from_slice(&fuzz_payload(p));
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+fn fuzz_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(0).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&[0; 4]);
+}
+
+fn fuzz_png(p: &[u8]) -> Vec<u8> {
+    let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+    fuzz_chunk(&mut b, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+    fuzz_chunk(&mut b, b"eXIf", &fuzz_tiff(p));
+    fuzz_chunk(&mut b, b"tEXt", &fuzz_payload(p));
+    fuzz_chunk(&mut b, b"zTXt", &fuzz_payload(p));
+    fuzz_chunk(&mut b, b"iTXt", &fuzz_payload(p));
+    fuzz_chunk(&mut b, b"waSp", &fuzz_payload(p));
+    fuzz_chunk(&mut b, b"IDAT", b"pixels");
+    fuzz_chunk(&mut b, b"IEND", b"");
+    b.extend_from_slice(&fuzz_payload(p));
+    b
+}
+
+fn fuzz_riff(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(kind);
+    out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(data);
+    if data.len() % 2 == 1 {
+        out.push(0);
+    }
+}
+
+fn fuzz_webp(p: &[u8]) -> Vec<u8> {
+    let mut b = b"RIFF\0\0\0\0WEBP".to_vec();
+    fuzz_riff(&mut b, b"VP8X", &[0x0C, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    fuzz_riff(&mut b, b"VP8L", &[0x2F, 0, 0, 0, 0]);
+    fuzz_riff(&mut b, b"EXIF", &fuzz_tiff(p));
+    fuzz_riff(&mut b, b"XMP ", &fuzz_payload(p));
+    fuzz_riff(&mut b, b"zzzz", &fuzz_payload(p));
+    let size = u32::try_from(b.len() - 8).unwrap_or(0);
+    b[4..8].copy_from_slice(&size.to_le_bytes());
+    b.extend_from_slice(&fuzz_payload(p));
+    b
 }
 
 #[cfg(test)]
@@ -1090,6 +1248,57 @@ mod tests {
             got.len() - 8
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stripping_never_grows_never_keeps_metadata_and_is_the_same_twice() {
+        // A small xorshift: the same inputs every run.
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let payloads: [&[u8]; 4] = [b"", b"x", &[0xFF; 40], b"GPS 51.5N 0.1W, a camera, a name"];
+        for p in payloads {
+            for mode in 1u8..4 {
+                let mut data = vec![mode];
+                data.extend_from_slice(p);
+                fuzz_strip(&data);
+                let file = match mode {
+                    1 => fuzz_jpeg(p),
+                    2 => fuzz_png(p),
+                    _ => fuzz_webp(p),
+                };
+                assert!(strip_metadata(&file).is_some(), "mode {mode} is a picture");
+                // Every file cut short, and the same with bytes changed.
+                for cut in 0..=file.len() {
+                    fuzz_strip(&[&[0][..], &file[..cut]].concat());
+                }
+                for _ in 0..2000 {
+                    let mut m = file.clone();
+                    for _ in 0..1 + next() % 4 {
+                        let at = usize::try_from(next() % m.len() as u64).expect("index");
+                        m[at] = u8::try_from(next() & 0xFF).expect("byte");
+                    }
+                    fuzz_strip(&[&[0][..], &m].concat());
+                }
+            }
+        }
+        // Orientation from a crafted EXIF smaller than the one written is
+        // dropped, so the picture still doesn't grow.
+        let mut tiny = vec![0xFF, 0xD8];
+        fuzz_segment(
+            &mut tiny,
+            0xE1,
+            b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0",
+        );
+        fuzz_segment(&mut tiny, 0xDA, &[1, 1, 0, 0, 63, 0]);
+        tiny.extend_from_slice(&[0x12, 0xFF, 0xD9]);
+        let out = strip_metadata(&tiny).expect("JPEG");
+        assert!(out.len() <= tiny.len());
+        assert!(!out.windows(4).any(|w| w == b"Exif"));
     }
 
     #[test]

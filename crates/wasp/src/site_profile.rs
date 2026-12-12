@@ -387,7 +387,13 @@ fn picture_routes(acc: &Accounts) -> Vec<NexRoute> {
         if cx.not_modified(&format!("p{at:x}")) {
             return Ok(());
         }
-        cx.bytes(200, kind.media_type(), &bytes)
+        // Cleaned again as it goes out: a picture kept before uploads were
+        // cleaned is served without where it was taken, and the stored
+        // file stays as it is. One that doesn't add up isn't served.
+        let Some(clean) = crate::site_media::strip_metadata(&bytes) else {
+            return Err(web_net::Error::not_found("account.no_picture"));
+        };
+        cx.bytes(200, kind.media_type(), &clean)
     })
     .allow(SIGNED_IN)
     .name("account-picture-file");

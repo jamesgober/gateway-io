@@ -66,6 +66,20 @@ jobs:
       - name: Audit
         run: cargo audit
 
+  fuzz:
+    name: Fuzz picture cleaning
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz strip_metadata for three minutes
+        working-directory: fuzz
+        run: cargo fuzz run strip -- -max_total_time=180 -max_len=262144 -rss_limit_mb=2048
+
   app-versions:
     name: App versions
     if: github.event_name == 'pull_request'
