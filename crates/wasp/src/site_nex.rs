@@ -687,9 +687,19 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
 /// Client addresses tracked at once; past it the stalest entries go.
 const TRACKED: usize = 10_000;
 
-/// Passwords hashed at once (Argon2id, tens of milliseconds each): a flood
-/// of sign-ins holds at most this many workers, and the rest answer 503.
-pub const HASHING: usize = 2;
+/// The memory password hashing may hold at once by default
+/// (`auth.hash_memory`): 256 MiB.
+pub const HASH_MEMORY: u64 = 256 * 1024 * 1024;
+
+/// What one Argon2id hash holds while it runs: nex-db hashes with 19 MiB,
+/// and a little more for the rest of the work.
+pub const HASH_COST: u64 = 20 * 1024 * 1024;
+
+/// The smallest and largest `auth.hash_memory`: one hash, and 16 GiB.
+pub const HASH_MEMORY_RANGE: (u64, u64) = (HASH_COST, 16 * 1024 * 1024 * 1024);
+
+/// How often a note says sign-ins were answered busy.
+const BUSY_NOTE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Sign-in attempts per client address (`auth.lockout.address_attempts`
 /// per `address_window`): past it the address waits, before any password is
@@ -783,24 +793,103 @@ impl Pace {
     }
 }
 
-/// A slot for hashing one password, given back when dropped.
-pub(crate) struct HashSlot<'a>(&'a std::sync::atomic::AtomicUsize);
+/// Passwords hashed at once, for the whole process: every realm's site
+/// shares one. Argon2id takes CPU and memory both, so the limit is the
+/// smaller of the CPU pool's threads less a quarter kept for other work
+/// (saves), and `auth.hash_memory` over [`HASH_COST`]; at least one. A
+/// sign-in past it answers 503 at once, and a note says how many did, once a
+/// minute while it lasts.
+#[derive(Debug)]
+pub struct Hashing {
+    busy: std::sync::atomic::AtomicUsize,
+    limit: usize,
+    refused: std::sync::atomic::AtomicU64,
+    /// When the last note went out, and the count it gave.
+    noted: std::sync::Mutex<(Option<std::time::Instant>, u64)>,
+}
 
-pub(crate) fn hash_slot(busy: &std::sync::atomic::AtomicUsize) -> Option<HashSlot<'_>> {
+impl Hashing {
+    /// The limit for a CPU pool of `cpu_threads` (0 for none: the workers
+    /// hash, two at once) and `memory` bytes for hashing.
+    #[must_use]
+    pub fn new(cpu_threads: u16, memory: u64) -> Hashing {
+        let n = usize::from(cpu_threads);
+        let cpu = if n == 0 { 2 } else { n - n / 4 };
+        let by_memory = usize::try_from(memory / HASH_COST).unwrap_or(usize::MAX);
+        Hashing {
+            busy: std::sync::atomic::AtomicUsize::new(0),
+            limit: cpu.min(by_memory).max(1),
+            refused: std::sync::atomic::AtomicU64::new(0),
+            noted: std::sync::Mutex::new((None, 0)),
+        }
+    }
+
+    /// Passwords hashed at once, at most.
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Sign-ins (and other password checks) answered busy since the start.
+    #[must_use]
+    pub fn refused(&self) -> u64 {
+        self.refused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn refuse(&self) {
+        let total = self
+            .refused
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        // One note a minute at most; a refusal that finds another noting
+        // leaves it to that one.
+        let Ok(mut noted) = self.noted.try_lock() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if noted.0.is_some_and(|t| now.duration_since(t) < BUSY_NOTE) {
+            return;
+        }
+        let since = total - noted.1;
+        *noted = (Some(now), total);
+        drop(noted);
+        crate::events::warn(format!(
+            "password hashing is at its limit of {} at once: {since} answered busy (503) since the last note, {total} since the start; auth.hash_memory or gateway.cpu_threads raise it",
+            self.limit
+        ));
+    }
+}
+
+impl Default for Hashing {
+    fn default() -> Hashing {
+        Hashing::new(2, HASH_MEMORY)
+    }
+}
+
+/// A slot for hashing one password, given back when dropped.
+pub(crate) struct HashSlot<'a>(&'a Hashing);
+
+pub(crate) fn hash_slot(h: &Hashing) -> Option<HashSlot<'_>> {
     use std::sync::atomic::Ordering;
-    let mut n = busy.load(Ordering::Acquire);
-    while n < HASHING {
-        match busy.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Some(HashSlot(busy)),
+    let mut n = h.busy.load(Ordering::Acquire);
+    while n < h.limit {
+        match h
+            .busy
+            .compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return Some(HashSlot(h)),
             Err(now) => n = now,
         }
     }
+    h.refuse();
     None
 }
 
 impl Drop for HashSlot<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0
+            .busy
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -836,6 +925,7 @@ pub fn build(
     keys: SiteKeys,
     chat: Option<Arc<crate::chat::Chat>>,
     pictures: Option<crate::site_media::Pictures>,
+    hashing: Arc<Hashing>,
     ready: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<NexApp, String> {
     let csrf_key = keys.csrf;
@@ -994,7 +1084,7 @@ pub fn build(
         keys: keys.cookies,
         attempts: Arc::new(Attempts::default()),
         failures: Arc::default(),
-        hashing: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        hashing,
         boot,
         show: Arc::new(sign_in_form),
         spent: Arc::default(),
@@ -1174,12 +1264,31 @@ mod tests {
 
     #[test]
     fn hashing_slots_are_bounded_and_given_back() {
-        let busy = std::sync::atomic::AtomicUsize::new(0);
-        let held: Vec<_> = (0..HASHING)
-            .map(|_| hash_slot(&busy).expect("slot"))
+        let h = Hashing::default();
+        assert_eq!(h.limit(), 2);
+        let held: Vec<_> = (0..h.limit())
+            .map(|_| hash_slot(&h).expect("slot"))
             .collect();
-        assert!(hash_slot(&busy).is_none(), "all slots in use");
+        assert!(hash_slot(&h).is_none(), "all slots in use");
+        assert_eq!(h.refused(), 1);
         drop(held);
-        assert!(hash_slot(&busy).is_some());
+        assert!(hash_slot(&h).is_some());
+    }
+
+    #[test]
+    fn the_hashing_limit_follows_the_cpu_pool_and_the_memory_budget() {
+        let mib = 1024 * 1024;
+        // A quarter of the pool is kept for saves and other work.
+        assert_eq!(Hashing::new(8, HASH_MEMORY).limit(), 6);
+        assert_eq!(Hashing::new(4, HASH_MEMORY).limit(), 3);
+        assert_eq!(Hashing::new(2, HASH_MEMORY).limit(), 2);
+        assert_eq!(Hashing::new(1, HASH_MEMORY).limit(), 1);
+        // No pool: the workers hash, two at once.
+        assert_eq!(Hashing::new(0, HASH_MEMORY).limit(), 2);
+        // Memory binds before CPU: 100 MiB holds five hashes.
+        assert_eq!(Hashing::new(32, 100 * mib).limit(), 5);
+        assert_eq!(Hashing::new(32, HASH_MEMORY).limit(), 12);
+        // Always at least one.
+        assert_eq!(Hashing::new(8, mib).limit(), 1);
     }
 }

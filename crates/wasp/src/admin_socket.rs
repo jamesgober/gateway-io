@@ -744,6 +744,14 @@ fn status_line(realms: &[NexAuth]) -> String {
             o = o.num(&format!("db_{k}"), v);
         }
     }
+    for (k, v) in crate::save_stats::fields() {
+        o = o.num(&k, v);
+    }
+    if let Some((limit, busy)) = crate::status::hashing_now() {
+        o = o
+            .num("hash_limit", limit as u64)
+            .num("hash_busy_total", busy);
+    }
     let Some(s) = crate::status::snapshot() else {
         return o.end();
     };
@@ -954,6 +962,15 @@ mod tests {
         for (k, _) in auth.memory().fields() {
             let key = format!("db_{k}");
             assert!(numbers.get(&key).is_some(), "{key} missing from {said}");
+        }
+        // Where saves wait, counted since the start, always there.
+        for key in [
+            "save_lock_waits",
+            "save_store_us_total",
+            "save_live_us_max",
+            "publish_saves_total",
+        ] {
+            assert!(numbers.get(key).is_some(), "{key} missing from {said}");
         }
         let (_, without) = answer(&[], None, &request);
         assert!(!without.contains("db_"));

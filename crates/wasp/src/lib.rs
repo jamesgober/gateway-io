@@ -35,6 +35,7 @@ pub mod mail_health;
 pub mod nex;
 #[cfg(feature = "outbound")]
 pub mod outbound;
+mod save_stats;
 #[cfg(feature = "store-nex")]
 mod site_chat_mail;
 #[cfg(feature = "store-nex")]
@@ -1597,7 +1598,16 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
     (
         "auth",
         &[
-            "admin", "lockout", "mfa", "origin", "password", "role", "secret", "session", "store",
+            "admin",
+            "hash_memory",
+            "lockout",
+            "mfa",
+            "origin",
+            "password",
+            "role",
+            "secret",
+            "session",
+            "store",
         ],
     ),
     ("nex", &["lock_wait", "path"]),
@@ -1764,6 +1774,11 @@ fn wire_with(
         ));
     }
     let settings = site::SiteSettings::from_config(config)?;
+    // Password hashing at once, for every realm together.
+    #[cfg(feature = "store-nex")]
+    let hashing = Arc::new(hashing_from_config(config)?);
+    #[cfg(feature = "store-nex")]
+    status::hashing(&hashing);
     // Each site's API: `[api]`, or a host profile's `[host.<name>.api]`.
     let apis: Vec<api::ApiSettings> = match &profiles {
         None => vec![settings.api.clone()],
@@ -2360,6 +2375,7 @@ fn wire_with(
                     site_keys(config, secret_dir, boot)?,
                     chats.get(&realm_name).cloned(),
                     pictures,
+                    hashing.clone(),
                     ready,
                 )?);
                 // Its WebSocket routes, when it declares any: the echo route,
@@ -2479,6 +2495,24 @@ fn wire_with(
             },
         ),
     })
+}
+
+#[cfg(feature = "store-nex")]
+/// The password hashing limit: `gateway.cpu_threads` (the gateway's
+/// default when unset) and `auth.hash_memory` (bytes, 256 MiB by default).
+fn hashing_from_config(config: &Config) -> Result<site_nex::Hashing, String> {
+    let e = |e: wasp_core::suite::Error| e.to_string();
+    let threads: Option<u16> = config.get("gateway.cpu_threads").map_err(e)?;
+    let threads = threads.unwrap_or_else(|| gateway_io::Settings::default().cpu_threads);
+    let memory: Option<u64> = config.get("auth.hash_memory").map_err(e)?;
+    let memory = memory.unwrap_or(site_nex::HASH_MEMORY);
+    let (low, high) = site_nex::HASH_MEMORY_RANGE;
+    if !(low..=high).contains(&memory) {
+        return Err(format!(
+            "auth.hash_memory must be {low} to {high} bytes (20 MiB to 16 GiB)"
+        ));
+    }
+    Ok(site_nex::Hashing::new(threads, memory))
 }
 
 #[cfg(test)]

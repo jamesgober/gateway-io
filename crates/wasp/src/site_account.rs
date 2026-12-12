@@ -483,7 +483,7 @@ pub(crate) struct Accounts {
     /// Failed sign-ins' audit lines per client address.
     pub(crate) failures: Arc<FailLines>,
     /// Passwords being hashed now.
-    pub(crate) hashing: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) hashing: Arc<crate::site_nex::Hashing>,
     /// The boot account (`auth.admin`), never disabled or removed from here.
     pub(crate) boot: Option<String>,
     /// The sign-in form.
