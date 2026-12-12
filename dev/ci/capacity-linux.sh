@@ -157,7 +157,7 @@ case "$FRONT" in
     *) TARGET=127.0.0.1:3000 ;;
 esac
 cores="$(on_cpus "$SERVER_CPUS" nproc)"
-echo "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), $(nproc) CPUs: the site on ${SERVER_CPUS:-all} ($cores), the driver on ${DRIVER_CPUS:-all}. Gateway settings: $CONFIG ($(sed -n '/^\[gateway\]/,/^\[/p' wasp.conf | grep -E '^(workers|passports|cpu_threads) ' | tr '\n' ' ' | sed 's/ *$//')). Visitors go to the $([ "$FRONT" = direct ] && echo "wasp socket directly" || echo "start shim"). $ACCOUNTS accounts, $LISTINGS listings, devices on." >"$OUT/setup.txt"
+echo "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), $(nproc) CPUs: the site on ${SERVER_CPUS:-all} ($cores), the driver on ${DRIVER_CPUS:-all}. Gateway settings: $CONFIG ($(sed -n '/^\[gateway\]/,/^\[/p' wasp.conf | grep -E '^(workers|passports|cpu_threads) ' | tr '\n' ' ' | sed 's/ *$//')). Visitors go to the $([ "$FRONT" = direct ] && echo "wasp socket directly" || echo "start shim"). $ACCOUNTS accounts, $LISTINGS listings, devices on.$([ "${CAP_MIX:-}" = reads ] && echo " Guest reads only (reads only).")" >"$OUT/setup.txt"
 cat "$OUT/setup.txt"
 
 STOP_FILE="$WORK/sampler-stop"

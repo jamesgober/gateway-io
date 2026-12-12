@@ -6,8 +6,9 @@ driver's `step` and `class` lines (driver.log), the samples
 
 Per step: what was answered, latency by kind, errors, the database's
 commits, CPU, memory and threads. The knee is the first step where reads
-or writes pass 500 ms at p99, or more than 0.1% of requests go unanswered,
-answer 5xx, or are shed (503).
+or writes pass 500 ms at p99, more than 0.1% of requests go unanswered or
+answer 5xx, or any is shed (503); it holds up to the step before.
+setup.txt saying "reads only" marks a run of guest reads alone.
 
     capacity-report.py <output folder>
 """
@@ -51,7 +52,7 @@ def main():
         except ValueError:
             return default
 
-    rows, knee, why = [], None, ""
+    rows, knee, why, holds = [], None, "", None
     extra = []
     for st in steps:
         users = st["users"]
@@ -116,18 +117,25 @@ def main():
             total = answered + num(st, "no_answer")
             if total and bad / total > KNEE_SHARE:
                 reasons.append(f"{bad:.0f} unanswered or 5xx")
-            if total and shed / total > KNEE_SHARE:
+            if shed:
                 reasons.append(f"{shed:.0f} shed (503)")
             if reasons:
                 knee, why = users, ", ".join(reasons)
+            else:
+                holds = users
 
     lines = ["# Capacity", ""]
     if setup:
         lines += [setup, ""]
+    mix = (
+        "guest reads only"
+        if "reads only" in setup
+        else "90% guest reads, 5% sign-ins and account pages, 3% listing saves, 1% picture uploads, "
+        "1% large downloads"
+    )
     lines += [
         "Each visitor sends a request about once a second (exponential pauses, 1 s on average): "
-        "90% guest reads, 5% sign-ins and account pages, 3% listing saves, 1% picture uploads, "
-        "1% large downloads. Each step is measured after its first 30 s.",
+        f"{mix}. Each step is measured after its first 30 s.",
         "",
         "| Visitors | Answered/s | Reads p50 / p99 / p99.9 ms | Saves p50 / p99 / p99.9 ms | Sign-in p99 ms "
         "| Unanswered + 5xx | Shed 503 | Commits/s, mean ms | Commits > 100 ms / > 1 s | Longest commit ms "
@@ -136,6 +144,7 @@ def main():
     ] + rows
     lines += [
         "",
+        f"**Holds:** {f'up to {holds} visitors' if holds else 'no step'} with reads and saves under 500 ms at p99 and no 503. "
         f"**Knee:** {f'{knee} visitors ({why}).' if knee else 'not reached at these steps.'}",
         "",
         "Per kind of request, answered/s: p99 ms; the driver's CPU; backups that landed in the step; the last error:",

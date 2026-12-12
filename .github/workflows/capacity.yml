@@ -26,6 +26,11 @@ on:
         type: choice
         options: ["both", "shim", "direct"]
         default: both
+      mixes:
+        description: What visitors do (mixed, reads = guest reads only, or both)
+        type: choice
+        options: ["both", "mixed", "reads"]
+        default: both
 
 permissions:
   contents: read
@@ -36,13 +41,14 @@ env:
 
 jobs:
   capacity:
-    name: Capacity (${{ inputs.config || 'live' }}, ${{ matrix.front }})
+    name: Capacity (${{ inputs.config || 'live' }}, ${{ matrix.front }}, ${{ matrix.mix }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         front: ${{ fromJSON((inputs.fronts || 'both') == 'both' && '["shim","direct"]' || format('["{0}"]', inputs.fronts)) }}
+        mix: ${{ fromJSON((inputs.mixes || 'both') == 'both' && '["mixed","reads"]' || format('["{0}"]', inputs.mixes)) }}
     env:
       TARGET: x86_64-unknown-linux-musl
     steps:
@@ -67,6 +73,7 @@ jobs:
         env:
           CAP_CONFIG: ${{ inputs.config || 'live' }}
           CAP_FRONT: ${{ matrix.front }}
+          CAP_MIX: ${{ matrix.mix }}
           CAP_SERVER_CPUS: "0-1"
           CAP_DRIVER_CPUS: "2-3"
         run: bash dev/ci/capacity-linux.sh dist target/release/examples/capacity "${{ inputs.steps || '250,500,1000,2000,4000,8000' }}" "${{ inputs.step_seconds || '300' }}" capacity-out
@@ -79,5 +86,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: capacity-${{ inputs.config || 'live' }}-${{ matrix.front }}
+          name: capacity-${{ inputs.config || 'live' }}-${{ matrix.front }}-${{ matrix.mix }}
           path: capacity-out/

@@ -294,6 +294,9 @@ struct Shared {
     big_path: String,
     large_path: String,
     png: Vec<u8>,
+    /// Only guest reads (`CAP_MIX=reads`): visitors browsing, apart from
+    /// the save path.
+    reads_only: bool,
     step: Mutex<Step>,
     stop: AtomicBool,
 }
@@ -741,7 +744,11 @@ impl Visitor {
         let wait = self.rng.exp(self.shared.think_ms);
         std::thread::sleep(Duration::from_secs_f64(wait / 1000.0));
         while !self.shared.stop.load(Ordering::Relaxed) {
-            match self.rng.below(100) {
+            match if self.shared.reads_only {
+                0
+            } else {
+                self.rng.below(100)
+            } {
                 0..90 => self.guest(),
                 90..95 => self.account(),
                 95..98 => self.write(),
@@ -936,6 +943,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         big_path: env("CAP_BIG_PATH").unwrap_or_default(),
         large_path: env("CAP_LARGE_PATH").unwrap_or_default(),
         png: png(200_000),
+        reads_only: env("CAP_MIX").is_some_and(|m| m == "reads"),
         step: Mutex::new(Step::default()),
         stop: AtomicBool::new(false),
     });
