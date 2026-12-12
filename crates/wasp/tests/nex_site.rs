@@ -1472,8 +1472,8 @@ fn tiny_png(note: &[u8]) -> Vec<u8> {
     };
     let mut b = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10];
     b.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
-    b.extend(chunk(b"tEXt", note));
-    b.extend(chunk(b"IDAT", b"pixels"));
+    // Told apart by its data: text chunks are taken out when it is kept.
+    b.extend(chunk(b"IDAT", note));
     b.extend(chunk(b"IEND", b""));
     b
 }

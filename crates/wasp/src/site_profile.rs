@@ -321,11 +321,18 @@ fn picture_routes(acc: &Accounts) -> Vec<NexRoute> {
                 "That is a lot of new pictures for one day. Try again tomorrow.",
             );
         }
-        match s
-            .auth
-            .set_picture(user, form.image.bytes())
-            .map_err(store)?
-        {
+        // Where it was taken and the camera's details are taken out before
+        // it is kept; within the size only, so nothing big is parsed.
+        let sent = form.image.bytes();
+        let clean = if !sent.is_empty() && sent.len() <= PICTURE_MAX {
+            match crate::site_media::strip_metadata(sent) {
+                Some(clean) => clean,
+                None => return refuse(cx, "That file is not a PNG, JPEG or WebP picture."),
+            }
+        } else {
+            sent.to_vec()
+        };
+        match s.auth.set_picture(user, &clean).map_err(store)? {
             Ok(_) => {
                 let by = s.who(user);
                 crate::events::audit_with(s.auth.realm(), &by, "picture_changed", &by, "");

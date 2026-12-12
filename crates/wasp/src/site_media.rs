@@ -412,10 +412,7 @@ impl Pictures {
     }
 
     /// Keeps `bytes`, sent by `account`, as a picture: its file name under
-    /// `/media/`. A JPEG loses its camera details (EXIF, with where it was
-    /// taken, and other APP1 and APP13 segments), a PNG its `eXIf` chunk
-    /// and anything after its end, a WebP its `EXIF` and `XMP ` chunks; a
-    /// JPEG keeps which way up it goes.
+    /// `/media/`, without its camera details and text ([`strip_metadata`]).
     ///
     /// # Errors
     ///
@@ -425,12 +422,7 @@ impl Pictures {
             return Err(Refused::Size(self.max_bytes));
         }
         let ext = picture_kind(bytes).ok_or(Refused::Type)?.1;
-        let clean = match ext {
-            "jpg" => strip_jpeg(bytes).ok_or(Refused::Type)?,
-            "png" => strip_png(bytes).ok_or(Refused::Type)?,
-            "webp" => strip_webp(bytes).ok_or(Refused::Type)?,
-            _ => bytes.to_vec(),
-        };
+        let clean = strip_metadata(bytes).ok_or(Refused::Type)?;
         self.charge(account)?;
         let store = |e| match e {
             BlobError::TooBig => Refused::Size(self.max_bytes),
@@ -489,7 +481,39 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A JPEG without its APP1 (EXIF and XMP) and APP13 (IPTC) segments, and
+/// A picture without what a camera or an editor wrote into it besides the
+/// picture: where and when it was taken, the camera, the author, comments
+/// and other text. Only which way up it goes is kept, written new (never a
+/// copy of the old EXIF, so nothing else in it can come along), with any
+/// colour profile; the image data is copied as it is, never decoded.
+///
+/// Only parts known to be the picture are kept; anything else goes, so a
+/// new kind of metadata goes too:
+///
+/// - JPEG: APP0 (JFIF), APP2 when it is a colour profile, APP14 (Adobe) and
+///   the segments that make the picture. Every other APP segment (EXIF,
+///   XMP, IPTC and the rest), comments, and anything after the end (where
+///   phones keep more pictures, with their own EXIF) go.
+/// - PNG: `IHDR`, `PLTE`, `IDAT`, `IEND`, `tRNS`, the colour chunks
+///   (`cHRM`, `gAMA`, `iCCP`, `sBIT`, `sRGB`, `cICP`, `mDCV`, `cLLI`) and
+///   the animation chunks (`acTL`, `fcTL`, `fdAT`); every other chunk and
+///   anything after the end go.
+/// - WebP: `VP8 `, `VP8L`, `VP8X`, `ALPH`, `ANIM`, `ANMF` and `ICCP`; the
+///   `VP8X` flags and size are made to match.
+/// - GIF: as it is (it has no camera details).
+///
+/// `None` for anything else, or when its parts don't add up.
+#[must_use]
+pub fn strip_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
+    match picture_kind(bytes)?.1 {
+        "jpg" => strip_jpeg(bytes),
+        "png" => strip_png(bytes),
+        "webp" => strip_webp(bytes),
+        _ => Some(bytes.to_vec()),
+    }
+}
+
+/// A JPEG with only its picture segments, APP0, APP14 and a colour profile, and
 /// with a small EXIF of its own when the old one turned the picture: read
 /// segment by segment up to the scan, which is kept as it is. `None` when
 /// the segments don't add up.
@@ -528,15 +552,18 @@ fn strip_jpeg(b: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         if marker == 0xDA {
-            // The scan and whatever follows, as they are.
+            // The scans as they are, up to the end of the picture; what a
+            // file has after it (more pictures, with their own EXIF) goes.
+            let end = jpeg_end(b, end)?;
             kept.push(0xFF);
-            kept.extend_from_slice(&b[m..]);
+            kept.extend_from_slice(&b[m..end]);
             break;
         }
         let segment = &b[m + 3..end];
+        let profile = marker == 0xE2 && segment.starts_with(b"ICC_PROFILE\0");
         if marker == 0xE1 {
             turn = turn.or_else(|| orientation(segment));
-        } else if marker != 0xED {
+        } else if !matches!(marker, 0xE1..=0xEF | 0xFE) || profile || marker == 0xEE {
             kept.extend_from_slice(&[0xFF, marker]);
             kept.extend_from_slice(&b[m + 1..end]);
         }
@@ -551,10 +578,33 @@ fn strip_jpeg(b: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Where a JPEG's picture ends: just after the first end marker past
+/// `from` (the start of its first scan's data). Inside a scan a 0xFF byte
+/// is followed by 0x00, a restart marker or another 0xFF; any other marker
+/// between scans (tables, the next scan) is part of the picture.
+fn jpeg_end(b: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + 1 < b.len() {
+        if b[i] == 0xFF && b[i + 1] == 0xD9 {
+            return Some(i + 2);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// The EXIF orientation (2 to 8) in an APP1 segment's data, when it turns
 /// the picture.
 fn orientation(app1: &[u8]) -> Option<u16> {
-    let tiff = app1.strip_prefix(&[b'E', b'x', b'i', b'f', 0, 0])?;
+    orientation_in(app1.strip_prefix(&[b'E', b'x', b'i', b'f', 0, 0])?)
+}
+
+/// The same, in the TIFF data of a PNG `eXIf` or WebP `EXIF` chunk (some
+/// WebP writers put `Exif\0\0` before it).
+fn orientation_in(tiff: &[u8]) -> Option<u16> {
+    let tiff = tiff
+        .strip_prefix(&[b'E', b'x', b'i', b'f', 0, 0])
+        .unwrap_or(tiff);
     let big = match tiff.get(..2)? {
         b"MM" => true,
         b"II" => false,
@@ -594,17 +644,38 @@ fn orientation(app1: &[u8]) -> Option<u16> {
 
 /// An APP1 segment holding only an orientation.
 fn exif_turned(o: u16) -> Vec<u8> {
-    let mut s = vec![
-        0xFF, 0xE1, 0, 34, b'E', b'x', b'i', b'f', 0, 0, b'M', b'M', 0, 42, 0, 0, 0, 8,
-    ];
-    s.extend_from_slice(&[0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1]);
-    s.extend_from_slice(&o.to_be_bytes());
-    s.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    let mut s = vec![0xFF, 0xE1, 0, 34, b'E', b'x', b'i', b'f', 0, 0];
+    s.extend_from_slice(&tiff_turned(o));
     s
 }
 
-/// A WebP without its `EXIF` and `XMP ` chunks, its size and its `VP8X`
-/// flags made to match; `None` when the chunks don't add up.
+/// TIFF data holding only an orientation: one IFD with one entry, little
+/// endian.
+fn tiff_turned(o: u16) -> [u8; 26] {
+    let [lo, hi] = o.to_le_bytes();
+    [
+        b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, lo, hi, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
+/// The CRC of a PNG chunk's type and data.
+fn png_crc(bytes: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in bytes {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 == 1 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+/// A WebP with only its picture chunks and colour profile, its size and
+/// its `VP8X` flags made to match; `None` when the chunks don't add up.
 fn strip_webp(b: &[u8]) -> Option<Vec<u8>> {
     if b.get(..4)? != b"RIFF" || b.get(8..12)? != b"WEBP" {
         return None;
@@ -613,6 +684,8 @@ fn strip_webp(b: &[u8]) -> Option<Vec<u8>> {
     let body = b.get(12..total.checked_add(8)?)?;
     let mut out = b"RIFF\0\0\0\0WEBP".to_vec();
     let mut image = false;
+    let mut turn = None;
+    let mut flags = None;
     let mut i = 0;
     while i < body.len() {
         let len =
@@ -624,14 +697,18 @@ fn strip_webp(b: &[u8]) -> Option<Vec<u8>> {
         }
         image |= matches!(&chunk[..4], b"VP8 " | b"VP8L" | b"VP8X");
         match &chunk[..4] {
-            b"EXIF" | b"XMP " => {}
+            b"EXIF" => turn = turn.or_else(|| orientation_in(&chunk[8..8 + len])),
             b"VP8X" if len >= 1 => {
                 let at = out.len();
                 out.extend_from_slice(chunk);
                 // No metadata flags (EXIF 0x08, XMP 0x04) for chunks gone.
                 out[at + 8] &= !0x0C;
+                flags = flags.or(Some(at + 8));
             }
-            _ => out.extend_from_slice(chunk),
+            b"VP8 " | b"VP8L" | b"ALPH" | b"ANIM" | b"ANMF" | b"ICCP" => {
+                out.extend_from_slice(chunk);
+            }
+            _ => {}
         }
         i = end;
     }
@@ -639,18 +716,29 @@ fn strip_webp(b: &[u8]) -> Option<Vec<u8>> {
     if !image {
         return None;
     }
+    // Which way up, as an EXIF chunk of its own (only an extended WebP has
+    // one), after the image.
+    if let (Some(o), Some(at)) = (turn, flags) {
+        out[at] |= 0x08;
+        out.extend_from_slice(b"EXIF");
+        out.extend_from_slice(&26u32.to_le_bytes());
+        out.extend_from_slice(&tiff_turned(o));
+    }
     let size = u32::try_from(out.len() - 8).ok()?;
     out[4..8].copy_from_slice(&size.to_le_bytes());
     Some(out)
 }
 
-/// A PNG without its `eXIf` chunk, chunk by chunk; `None` when the chunks
-/// don't add up.
+/// A PNG with only its picture, colour and animation chunks, chunk by
+/// chunk, with an `eXIf` of its own before its data when the old one turned
+/// the picture; `None` when the chunks don't add up.
 fn strip_png(b: &[u8]) -> Option<Vec<u8>> {
     let mut out = b.get(..8)?.to_vec();
     if b.get(12..16)? != b"IHDR" {
         return None;
     }
+    let mut turn = None;
+    let mut first_data = None;
     let mut i = 8;
     let mut ended = false;
     while i < b.len() {
@@ -658,8 +746,16 @@ fn strip_png(b: &[u8]) -> Option<Vec<u8>> {
         let end = i.checked_add(12)?.checked_add(len)?;
         let chunk = b.get(i..end)?;
         let kind = &chunk[4..8];
-        if kind != b"eXIf" {
-            out.extend_from_slice(chunk);
+        if kind == b"IDAT" && first_data.is_none() {
+            first_data = Some(out.len());
+        }
+        match kind {
+            b"eXIf" => turn = turn.or_else(|| orientation_in(&chunk[8..8 + len])),
+            b"IHDR" | b"PLTE" | b"IDAT" | b"IEND" | b"tRNS" | b"cHRM" | b"gAMA" | b"iCCP"
+            | b"sBIT" | b"sRGB" | b"cICP" | b"mDCV" | b"cLLI" | b"acTL" | b"fcTL" | b"fdAT" => {
+                out.extend_from_slice(chunk);
+            }
+            _ => {}
         }
         i = end;
         if kind == b"IEND" {
@@ -667,7 +763,20 @@ fn strip_png(b: &[u8]) -> Option<Vec<u8>> {
             break;
         }
     }
-    ended.then_some(out)
+    if !ended {
+        return None;
+    }
+    if let Some(o) = turn {
+        let mut c = Vec::with_capacity(38);
+        c.extend_from_slice(&26u32.to_be_bytes());
+        c.extend_from_slice(b"eXIf");
+        c.extend_from_slice(&tiff_turned(o));
+        let crc = png_crc(&c[4..]);
+        c.extend_from_slice(&crc.to_be_bytes());
+        let at = first_data?;
+        out.splice(at..at, c);
+    }
+    Some(out)
 }
 
 /// The media type and file extension of a picture the site keeps, from its
@@ -908,14 +1017,59 @@ mod tests {
         let file = p.keep(1, &jpeg(&[exif(1, false)])).expect("JPEG");
         assert!(!kept(&dir, &file).windows(4).any(|w| w == b"Exif"));
 
-        // A PNG's eXIf chunk, and anything after its end.
+        // A JPEG's comment.
+        let file = p
+            .keep(
+                1,
+                &jpeg(&[
+                    segment(0xFE, b"taken at 51.5N"),
+                    segment(0xE2, b"ICC_PROFILE\0x"),
+                ]),
+            )
+            .expect("JPEG");
+        let got = kept(&dir, &file);
+        assert!(
+            !got.windows(5).any(|w| w == b"taken"),
+            "the comment is gone"
+        );
+        assert!(
+            got.windows(11).any(|w| w == b"ICC_PROFILE"),
+            "the colour profile stays"
+        );
+
+        // Other APP segments, and a second picture after the end with EXIF
+        // of its own, as phones write.
+        let mut photo = jpeg(&[segment(0xEC, b"Ducky GPS 51.5N"), segment(0xE2, b"MPF\0x")]);
+        photo.extend_from_slice(&jpeg(&[exif(1, false)]));
+        let got = kept(&dir, &p.keep(1, &photo).expect("JPEG"));
+        assert!(
+            !got.windows(5)
+                .any(|w| w == b"Ducky" || w == b"MPF\0x" || w == b"Exif\0")
+        );
+        assert!(got.ends_with(&[0xFF, 0xD9]));
+        assert_eq!(got, jpeg(&[]), "only the picture");
+
+        // A PNG's eXIf and text chunks, and anything after its end; its
+        // colour chunks stay.
         let mut with = png(&[
             png_chunk(b"eXIf", b"GPS 51.5N"),
             png_chunk(b"tEXt", b"Title\0x"),
+            png_chunk(b"zTXt", b"Author\0\0x"),
+            png_chunk(b"iTXt", b"GPS\0\0\0\0\0x"),
+            png_chunk(b"tIME", &[7, 234, 12, 12, 10, 0, 0]),
+            png_chunk(b"iCCP", b"sRGB\0\0x"),
+            png_chunk(b"gAMA", &[0, 0, 177, 143]),
+            png_chunk(b"waSp", b"a private chunk"),
         ]);
         with.extend_from_slice(b"<script>after the end</script>");
         let got = kept(&dir, &p.keep(1, &with).expect("PNG"));
-        assert_eq!(got, png(&[png_chunk(b"tEXt", b"Title\0x")]));
+        assert_eq!(
+            got,
+            png(&[
+                png_chunk(b"iCCP", b"sRGB\0\0x"),
+                png_chunk(b"gAMA", &[0, 0, 177, 143])
+            ])
+        );
 
         // A WebP's EXIF and XMP chunks, its size and flags to match.
         let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
@@ -935,6 +1089,61 @@ mod tests {
             u32::from_le_bytes(got[4..8].try_into().expect("4")) as usize,
             got.len() - 8
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn png_and_webp_keep_which_way_up_and_nothing_else_of_their_exif() {
+        let (p, dir) = pictures("turn", 1 << 16, 1 << 20);
+        // The TIFF data of an EXIF that turns the picture, with a make and
+        // a stand-in for GPS data.
+        let tiff = exif(8, true)[10..].to_vec();
+        let got = kept(
+            &dir,
+            &p.keep(1, &png(&[png_chunk(b"eXIf", &tiff)])).expect("PNG"),
+        );
+        let has = |got: &[u8], needle: &[u8]| got.windows(needle.len()).any(|w| w == needle);
+        assert!(!has(&got, b"GPS 51.5N") && !has(&got, b"Cam"));
+        // Before the data, here right after the header, with a good CRC.
+        let at = 8 + 25;
+        assert_eq!(&got[at + 4..at + 8], b"eXIf");
+        assert_eq!(&got[at + 8..at + 34], &tiff_turned(8));
+        assert_eq!(
+            u32::from_be_bytes(got[at + 34..at + 38].try_into().expect("4")),
+            png_crc(&got[at + 4..at + 34])
+        );
+        assert_eq!(orientation_in(&got[at + 8..at + 34]), Some(8));
+        // A PNG chunk's CRC, by the standard's own example: "IEND".
+        assert_eq!(png_crc(b"IEND"), 0xAE42_6082);
+
+        let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
+        webp.extend_from_slice(b"VP8X\x0a\x00\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        webp.extend_from_slice(b"VP8L\x05\x00\x00\x00\x2f\x00\x00\x00\x00\x00");
+        let mut exif_chunk = b"EXIF".to_vec();
+        let with_head = exif(3, false)[4..].to_vec();
+        exif_chunk.extend_from_slice(&u32::try_from(with_head.len()).expect("len").to_le_bytes());
+        exif_chunk.extend_from_slice(&with_head);
+        if with_head.len() % 2 == 1 {
+            exif_chunk.push(0);
+        }
+        webp.extend_from_slice(&exif_chunk);
+        let size = u32::try_from(webp.len() - 8).expect("size");
+        webp[4..8].copy_from_slice(&size.to_le_bytes());
+        let got = kept(&dir, &p.keep(1, &webp).expect("WebP"));
+        assert!(!has(&got, b"GPS 51.5N") && !has(&got, b"Cam"));
+        assert_eq!(got[20], 0x08, "the EXIF flag, for the new chunk only");
+        assert!(got.ends_with(&tiff_turned(3)));
+        assert_eq!(
+            u32::from_le_bytes(got[4..8].try_into().expect("4")) as usize,
+            got.len() - 8
+        );
+        // A simple WebP (no VP8X) can't hold EXIF: it is only dropped.
+        let mut simple = b"RIFF\0\0\0\0WEBPVP8L\x05\x00\x00\x00\x2f\x00\x00\x00\x00\x00".to_vec();
+        simple.extend_from_slice(&exif_chunk);
+        let size = u32::try_from(simple.len() - 8).expect("size");
+        simple[4..8].copy_from_slice(&size.to_le_bytes());
+        let got = kept(&dir, &p.keep(1, &simple).expect("WebP"));
+        assert!(!has(&got, b"EXIF"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1060,8 +1269,12 @@ mod tests {
     }
 
     /// A PNG of its own, told apart by `note`.
+    /// A PNG told apart by its data.
     fn png_of(note: &str) -> Vec<u8> {
-        png(&[png_chunk(b"tEXt", note.as_bytes())])
+        let mut b = png(&[]);
+        let at = b.len() - 12;
+        b.splice(at..at, png_chunk(b"IDAT", note.as_bytes()));
+        b
     }
 
     #[test]
