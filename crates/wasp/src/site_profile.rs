@@ -321,11 +321,18 @@ fn picture_routes(acc: &Accounts) -> Vec<NexRoute> {
                 "That is a lot of new pictures for one day. Try again tomorrow.",
             );
         }
-        match s
-            .auth
-            .set_picture(user, form.image.bytes())
-            .map_err(store)?
-        {
+        // Where it was taken and the camera's details are taken out before
+        // it is kept; within the size only, so nothing big is parsed.
+        let sent = form.image.bytes();
+        let clean = if !sent.is_empty() && sent.len() <= PICTURE_MAX {
+            match crate::site_media::strip_metadata(sent) {
+                Some(clean) => clean,
+                None => return refuse(cx, "That file is not a PNG, JPEG or WebP picture."),
+            }
+        } else {
+            sent.to_vec()
+        };
+        match s.auth.set_picture(user, &clean).map_err(store)? {
             Ok(_) => {
                 let by = s.who(user);
                 crate::events::audit_with(s.auth.realm(), &by, "picture_changed", &by, "");
@@ -380,7 +387,13 @@ fn picture_routes(acc: &Accounts) -> Vec<NexRoute> {
         if cx.not_modified(&format!("p{at:x}")) {
             return Ok(());
         }
-        cx.bytes(200, kind.media_type(), &bytes)
+        // Cleaned again as it goes out: a picture kept before uploads were
+        // cleaned is served without where it was taken, and the stored
+        // file stays as it is. One that doesn't add up isn't served.
+        let Some(clean) = crate::site_media::strip_metadata(&bytes) else {
+            return Err(web_net::Error::not_found("account.no_picture"));
+        };
+        cx.bytes(200, kind.media_type(), &clean)
     })
     .allow(SIGNED_IN)
     .name("account-picture-file");

@@ -5745,6 +5745,49 @@ mod tests {
     }
 
     #[test]
+    fn a_photo_sent_in_chat_goes_without_where_it_was_taken() {
+        use files::{FileKind, FileSettings};
+        let chat = chat(ChatSettings {
+            files: FileSettings {
+                max_bytes: 1024,
+                quota_bytes: 2048,
+                types: vec![FileKind::Image, FileKind::Text],
+            },
+            ..ChatSettings::default()
+        });
+        let m = crate::site_nex::MEMBER;
+        let ann = member(&chat, 1);
+        let _bob = member(&chat, 2);
+        let id = id_of(&ann.handle(r#"{"op":"open","with":"00000000000000000000000000000002"}"#));
+        let up = |who: u128, name: &str, bytes: &[u8]| chat.upload(who, m, &id, name, bytes);
+        // A photo is kept without its EXIF (where it was taken); text is
+        // kept as it was sent.
+        let mut photo = vec![0xFF, 0xD8, 0xFF, 0xE1, 0, 26];
+        photo.extend_from_slice(b"Exif\0\0GPS 51.5N 0.1W ...");
+        photo.extend_from_slice(&[0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0x12, 0x34, 0xFF, 0xD9]);
+        let pic = up(1, "me.jpg", &photo).expect("taken");
+        let mut kept = Vec::new();
+        std::io::Read::read_to_end(
+            &mut chat
+                .download(1, m, pic.id)
+                .expect("store")
+                .expect("there")
+                .body,
+            &mut kept,
+        )
+        .expect("read");
+        assert_eq!(
+            kept,
+            [
+                0xFF, 0xD8, 0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0x12, 0x34, 0xFF, 0xD9
+            ]
+        );
+        assert_eq!(pic.size, 16);
+        let note = up(1, "a.txt", b"Exif GPS as text").expect("taken");
+        assert_eq!(note.size, 16, "anything else is kept as it was sent");
+    }
+
+    #[test]
     fn files_go_only_where_they_were_sent_and_go_with_their_message() {
         use files::{FileKind, FileSettings, Refused};
         let chat = chat(ChatSettings {

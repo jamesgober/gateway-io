@@ -388,6 +388,14 @@ impl Chat {
         if !s.types.contains(&kind) {
             return Err(Refused::Type);
         }
+        // A photo goes without where it was taken, the camera and other
+        // details it carries, as a picture kept on the site does; any other
+        // file, or a picture whose parts don't add up, is kept as it was sent.
+        let cleaned = match media {
+            "image/jpeg" | "image/png" | "image/webp" => crate::site_media::strip_metadata(bytes),
+            _ => None,
+        };
+        let bytes = cleaned.as_deref().unwrap_or(bytes);
         let id: ConvId = conversation.parse().map_err(|()| Refused::Conversation)?;
         self.access(&id, account, rank(perms))
             .map_err(|_| Refused::Conversation)?;
