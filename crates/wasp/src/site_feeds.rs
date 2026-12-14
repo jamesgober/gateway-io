@@ -723,7 +723,13 @@ mod tests {
         let mut quiet_home = draft(Kind::Page, HOME, "Home", "");
         quiet_home.meta.robots = "noindex".into();
         m.save(&quiet_home).expect("quiet home");
-        let map = site(&m).docs().sitemap.clone().expect("sitemap").body;
+        let map = site(&m)
+            .docs()
+            .sitemap
+            .as_ref()
+            .expect("sitemap")
+            .body
+            .clone();
         assert!(
             !map.contains("<loc>https://example.com/blog/</loc>"),
             "{map}"
@@ -739,7 +745,13 @@ mod tests {
         let mut own = draft(Kind::Page, "own", "Own", "");
         own.meta.canonical = "/own".into();
         m.save(&own).expect("own");
-        let map = site(&m).docs().sitemap.clone().expect("sitemap").body;
+        let map = site(&m)
+            .docs()
+            .sitemap
+            .as_ref()
+            .expect("sitemap")
+            .body
+            .clone();
         assert!(!map.contains("/blog/copy"), "{map}");
         assert!(
             map.contains("<loc>https://example.com/blog/own</loc>"),
@@ -792,7 +804,7 @@ mod tests {
         d.body = "<script>alert('x')</script> & ]]>";
         m.save(&d).expect("tricky");
         let f = site(&m);
-        let feed = f.docs().feed.clone().expect("feed").body;
+        let feed = f.docs().feed.as_ref().expect("feed").body.clone();
         assert!(feed.contains(
             "<title>A &lt;b&gt;&amp;&quot;bold&quot;&lt;/b&gt; &apos;move&apos;</title>"
         ));
@@ -846,7 +858,7 @@ mod tests {
         for (s, d) in slugs.iter().zip(&dates) {
             m.save(&draft(Kind::Post, s, s, d)).expect("post");
         }
-        let feed = site(&m).docs().feed.clone().expect("feed").body;
+        let feed = site(&m).docs().feed.as_ref().expect("feed").body.clone();
         assert_eq!(feed.matches("<entry>").count(), FEED_MAX);
         // The newest first, the oldest five left out.
         let newest = format!("/posts/{}<", slugs[FEED_MAX + 4]);
@@ -930,7 +942,14 @@ mod tests {
         let after = f.docs();
         let full = site(&m).docs();
         assert_eq!((&after.feed, &after.sitemap), (&full.feed, &full.sitemap));
-        assert!(after.sitemap.as_ref().expect("a").body.contains("/posts/fresh"));
+        assert!(
+            after
+                .sitemap
+                .as_ref()
+                .expect("a")
+                .body
+                .contains("/posts/fresh")
+        );
 
         // Asked not to be indexed: out of both.
         let mut d = draft(Kind::Post, "fresh", "Fresh", "2030-01-01");
@@ -940,7 +959,14 @@ mod tests {
         let after = f.docs();
         let full = site(&m).docs();
         assert_eq!((&after.feed, &after.sitemap), (&full.feed, &full.sitemap));
-        assert!(!after.sitemap.as_ref().expect("a").body.contains("/posts/fresh"));
+        assert!(
+            !after
+                .sitemap
+                .as_ref()
+                .expect("a")
+                .body
+                .contains("/posts/fresh")
+        );
     }
 
     #[test]
@@ -963,7 +989,13 @@ mod tests {
         }
         assert!(lock(&f.pending).is_none(), "made on the feeds' thread");
         let made = f.docs.read().expect("docs").clone();
-        assert!(made.feed.as_ref().expect("feed").body.contains("/posts/later"));
+        assert!(
+            made.feed
+                .as_ref()
+                .expect("feed")
+                .body
+                .contains("/posts/later")
+        );
         // A read right after a change sees it.
         m.save(&draft(Kind::Post, "now", "Now", "2030-03-03"))
             .expect("now");
@@ -974,7 +1006,14 @@ mod tests {
                 whole: false,
             },
         );
-        assert!(f.docs().feed.as_ref().expect("feed").body.contains("/posts/now"));
+        assert!(
+            f.docs()
+                .feed
+                .as_ref()
+                .expect("feed")
+                .body
+                .contains("/posts/now")
+        );
     }
 
     #[test]
