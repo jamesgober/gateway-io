@@ -1701,7 +1701,19 @@ fn date_of(days: i64) -> String {
 }
 
 /// A hook given each next manifest before it goes live.
-type OnPublish = Box<dyn Fn(&Manifest) + Send + Sync>;
+type OnPublish = Box<dyn Fn(&Arc<Manifest>, &Change<'_>) + Send + Sync>;
+
+/// What a publish changed, for what is made from the content (the feed and
+/// sitemap): the slugs saved or deleted since the last publish, or `whole`
+/// when anything may have changed (the first publish, one after a failure,
+/// or scheduled entries that came due).
+#[derive(Debug)]
+pub(crate) struct Change<'a> {
+    /// The slugs changed.
+    pub(crate) touched: &'a [String],
+    /// Anything may have changed: make it all again.
+    pub(crate) whole: bool,
+}
 
 /// The content the site serves, shared by every request and the editor.
 ///
@@ -1786,9 +1798,12 @@ impl Content {
     }
 
     /// The same content, calling `f` with each next manifest just before
-    /// it goes live (one save at a time).
+    /// it goes live, and what changed (one publish at a time).
     #[must_use]
-    pub(crate) fn on_publish(mut self, f: impl Fn(&Manifest) + Send + Sync + 'static) -> Content {
+    pub(crate) fn on_publish(
+        mut self,
+        f: impl Fn(&Arc<Manifest>, &Change<'_>) + Send + Sync + 'static,
+    ) -> Content {
         self.built.push(Box::new(f));
         self
     }
@@ -1907,12 +1922,17 @@ impl Content {
             let touched: Vec<&str> = touched.iter().map(String::as_str).collect();
             self.search_index().change(&touched, |slug| next.find(slug))
         });
+        let next = Arc::new(next);
         let building = std::time::Instant::now();
+        let change = Change {
+            touched: &touched,
+            whole: whole || came_due,
+        };
         for f in &self.built {
-            f(&next);
+            f(&next, &change);
         }
         crate::save_stats::BUILT.add(building.elapsed());
-        *self.live.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+        *self.live.write().unwrap_or_else(PoisonError::into_inner) = next;
         *self.index.write().unwrap_or_else(PoisonError::into_inner) = index;
         crate::save_stats::PUBLISHED_SAVES.fetch_add(
             saves.saturating_sub(*published),
@@ -2697,7 +2717,7 @@ mod tests {
                 .on_change(move || {
                     seen.fetch_add(1, Ordering::SeqCst);
                 })
-                .on_publish(move |_| {
+                .on_publish(move |_, _| {
                     b.fetch_add(1, Ordering::SeqCst);
                 })
                 .with_clock(move || c.load(Ordering::SeqCst)),
@@ -2912,7 +2932,7 @@ mod tests {
         let trip = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let fails = trip.clone();
         let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"))
-            .on_publish(move |_| {
+            .on_publish(move |_, _| {
                 let first = fails.swap(false, std::sync::atomic::Ordering::SeqCst);
                 assert!(!first, "the first publish fails part way");
             });

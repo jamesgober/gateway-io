@@ -447,7 +447,8 @@ impl Pages {
             &content.snapshot(),
         ));
         let rebuild = feeds.clone();
-        let content = content.on_publish(move |next| rebuild.build(next));
+        // Made again off the publish, from what changed (G-172).
+        let content = content.on_publish(move |next, change| rebuild.changed(next, change));
         Pages {
             site: Arc::new(SiteInfo {
                 name: settings.name.clone(),
