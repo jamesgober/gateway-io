@@ -1304,7 +1304,7 @@ mod tests {
     fn a_save_makes_the_feed_and_sitemap_again() {
         let (p, _) = pages(Meta::default());
         assert_eq!(p.site.feed, "/blog/feed.xml");
-        let before = p.feeds.docs();
+        let before = p.feeds.fresh();
         assert!(!before.feed.as_ref().expect("feed").body.contains("fresh"));
         let draft = Draft {
             kind: Kind::Post,
@@ -1318,7 +1318,7 @@ mod tests {
             publish: crate::content::Publish::default(),
         };
         p.content.save(&draft, None).expect("save");
-        let after = p.feeds.docs();
+        let after = p.feeds.fresh();
         let feed = after.feed.as_ref().expect("feed");
         assert!(feed.body.contains("https://example.com/blog/posts/fresh"));
         assert_ne!(feed.tag, before.feed.as_ref().expect("feed").tag);
@@ -1332,8 +1332,8 @@ mod tests {
         );
         // Taking it away takes it out again.
         p.content.remove("fresh").expect("remove");
-        assert_eq!(p.feeds.docs().feed, before.feed);
-        assert_eq!(p.feeds.docs().sitemap, before.sitemap);
+        assert_eq!(p.feeds.fresh().feed, before.feed);
+        assert_eq!(p.feeds.fresh().sitemap, before.sitemap);
     }
 
     #[test]
@@ -1372,7 +1372,7 @@ mod tests {
         };
         save("unfinished", true, "");
         save("tomorrow", false, "2026-12-05T08:00");
-        let feeds = p.feeds.docs();
+        let feeds = p.feeds.fresh();
         let words = ["zebra".to_owned()];
         for slug in ["unfinished", "tomorrow"] {
             for doc in [&feeds.feed, &feeds.sitemap] {
@@ -1389,7 +1389,7 @@ mod tests {
         // still in none of them.
         clock.store(publish_time_of("2026-12-05T08:00"), Ordering::SeqCst);
         p.content.refresh();
-        let feeds = p.feeds.docs();
+        let feeds = p.feeds.fresh();
         for doc in [&feeds.feed, &feeds.sitemap] {
             let body = &doc.as_ref().expect("doc").body;
             assert!(

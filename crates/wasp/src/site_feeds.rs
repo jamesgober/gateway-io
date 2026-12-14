@@ -11,8 +11,9 @@
 //! second together and makes only what they changed. The sitemap keeps each
 //! entry's lines and is put together again only when one of them changed
 //! (a listing's text changing changes none), the feed only when its newest
-//! posts did. A request that comes while a change is waiting makes it
-//! there and then, so what it reads is never older than the content.
+//! posts did. A request reads them as last made and never makes them, so
+//! a read never waits on a build; they trail a save by about half a second
+//! and the time it takes to make them.
 //!
 //! The feed and the sitemap hold only what search holds: the home page's
 //! text and anything whose `robots` says `noindex` are left out, by the same
@@ -195,7 +196,7 @@ impl Feeds {
 
     /// Takes a publish: `next` is the content about to go live and
     /// `change` what changed. Made on the feeds' thread a moment later,
-    /// with any changes after it (or by the next request that reads them).
+    /// with any changes after it.
     pub(crate) fn changed(self: &Arc<Self>, next: &Arc<Manifest>, change: &Change<'_>) {
         if !self.open() {
             return;
@@ -296,15 +297,21 @@ impl Feeds {
         *self.docs.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(docs);
     }
 
-    /// The documents as they are now: a change still waiting is made first.
+    /// The documents as last made. A change still waiting isn't made here:
+    /// a request never waits on a build.
     pub(crate) fn docs(&self) -> Arc<Docs> {
-        if lock(&self.pending).is_some() {
-            self.settle();
-        }
         self.docs
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The documents with any change still waiting made first: what a
+    /// test reads right after a change.
+    #[cfg(test)]
+    pub(crate) fn fresh(&self) -> Arc<Docs> {
+        self.settle();
+        self.docs()
     }
 
     /// The feed's site path (base included), or empty when there is no
@@ -669,13 +676,13 @@ mod tests {
     fn the_feed_has_every_element_atom_requires() {
         let m = Manifest::sample();
         let f = site(&m);
-        let docs = f.docs();
+        let docs = f.fresh();
         let feed = &docs.feed.as_ref().expect("a feed").body;
         assert_atom(feed);
         assert!(feed.contains("<entry>"), "the sample has posts: {feed}");
         // An empty site's feed is still a valid feed.
         let empty = site(&Manifest::new());
-        assert_atom(&empty.docs().feed.as_ref().expect("a feed").body);
+        assert_atom(&empty.fresh().feed.as_ref().expect("a feed").body);
     }
 
     #[test]
@@ -694,7 +701,7 @@ mod tests {
         m.save(&draft(Kind::Page, HOME, "Home text", ""))
             .expect("home");
         let f = site(&m);
-        let docs = f.docs();
+        let docs = f.fresh();
         let feed = &docs.feed.as_ref().expect("feed").body;
         let map = &docs.sitemap.as_ref().expect("sitemap").body;
         assert!(feed.contains("/blog/posts/shown"));
@@ -724,7 +731,7 @@ mod tests {
         quiet_home.meta.robots = "noindex".into();
         m.save(&quiet_home).expect("quiet home");
         let map = site(&m)
-            .docs()
+            .fresh()
             .sitemap
             .as_ref()
             .expect("sitemap")
@@ -746,7 +753,7 @@ mod tests {
         own.meta.canonical = "/own".into();
         m.save(&own).expect("own");
         let map = site(&m)
-            .docs()
+            .fresh()
             .sitemap
             .as_ref()
             .expect("sitemap")
@@ -763,7 +770,7 @@ mod tests {
     fn addresses_are_absolute_from_the_configured_origin() {
         let m = Manifest::sample_at("/blog");
         let f = site(&m);
-        let docs = f.docs();
+        let docs = f.fresh();
         for body in [
             &docs.feed.as_ref().expect("feed").body,
             &docs.sitemap.as_ref().expect("sitemap").body,
@@ -785,7 +792,7 @@ mod tests {
         // A development site has no origin: no feed, no sitemap, and the
         // robots file names none.
         let dev = Feeds::new("Dev", "", "", false, &m);
-        let docs = dev.docs();
+        let docs = dev.fresh();
         assert!(docs.feed.is_none() && docs.sitemap.is_none());
         assert!(!docs.robots.body.contains("Sitemap"));
         assert_eq!(dev.feed_path(), "");
@@ -804,7 +811,7 @@ mod tests {
         d.body = "<script>alert('x')</script> & ]]>";
         m.save(&d).expect("tricky");
         let f = site(&m);
-        let feed = f.docs().feed.as_ref().expect("feed").body.clone();
+        let feed = f.fresh().feed.as_ref().expect("feed").body.clone();
         assert!(feed.contains(
             "<title>A &lt;b&gt;&amp;&quot;bold&quot;&lt;/b&gt; &apos;move&apos;</title>"
         ));
@@ -858,7 +865,7 @@ mod tests {
         for (s, d) in slugs.iter().zip(&dates) {
             m.save(&draft(Kind::Post, s, s, d)).expect("post");
         }
-        let feed = site(&m).docs().feed.as_ref().expect("feed").body.clone();
+        let feed = site(&m).fresh().feed.as_ref().expect("feed").body.clone();
         assert_eq!(feed.matches("<entry>").count(), FEED_MAX);
         // The newest first, the oldest five left out.
         let newest = format!("/posts/{}<", slugs[FEED_MAX + 4]);
@@ -875,7 +882,7 @@ mod tests {
     #[test]
     fn robots_keeps_crawlers_out_of_private_paths_and_names_the_sitemap() {
         let f = site(&Manifest::new());
-        let r = f.docs().robots.body.clone();
+        let r = f.fresh().robots.body.clone();
         assert!(r.starts_with("User-agent: *\n"));
         for p in ["/search", "/admin", "/account", "/sign-in", "/chat", "/api"] {
             for end in ["$", "/", "?"] {
@@ -897,7 +904,7 @@ mod tests {
     fn a_change_makes_only_what_it_changed_and_the_same_as_a_full_build() {
         let mut m = Manifest::sample();
         let f = Arc::new(site(&m));
-        let before = f.docs();
+        let before = f.fresh();
         let changed = |m: &Manifest, slug: &str| {
             f.changed(
                 &Arc::new(m.clone()),
@@ -918,7 +925,7 @@ mod tests {
         d.body = "Other words entirely.";
         m.save(&d).expect("saved");
         changed(&m, &first.slug);
-        let after = f.docs();
+        let after = f.fresh();
         assert!(Arc::ptr_eq(
             before.sitemap.as_ref().expect("b"),
             after.sitemap.as_ref().expect("a")
@@ -932,15 +939,15 @@ mod tests {
                 .contains("Other words entirely."),
             "the feed has the new words"
         );
-        let full = site(&m).docs();
+        let full = site(&m).fresh();
         assert_eq!((&after.feed, &after.sitemap), (&full.feed, &full.sitemap));
 
         // A new post: both are made again, as a full build makes them.
         m.save(&draft(Kind::Post, "fresh", "Fresh", "2030-01-01"))
             .expect("fresh");
         changed(&m, "fresh");
-        let after = f.docs();
-        let full = site(&m).docs();
+        let after = f.fresh();
+        let full = site(&m).fresh();
         assert_eq!((&after.feed, &after.sitemap), (&full.feed, &full.sitemap));
         assert!(
             after
@@ -956,8 +963,8 @@ mod tests {
         d.meta.robots = "noindex".to_owned();
         m.save(&d).expect("hidden");
         changed(&m, "fresh");
-        let after = f.docs();
-        let full = site(&m).docs();
+        let after = f.fresh();
+        let full = site(&m).fresh();
         assert_eq!((&after.feed, &after.sitemap), (&full.feed, &full.sitemap));
         assert!(
             !after
@@ -970,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn a_change_is_made_on_its_own_thread_and_read_at_once_if_asked() {
+    fn a_change_is_made_on_its_own_thread_and_never_by_a_read() {
         let mut m = Manifest::sample();
         let f = Arc::new(site(&m));
         m.save(&draft(Kind::Post, "later", "Later", "2030-02-02"))
@@ -996,9 +1003,12 @@ mod tests {
                 .body
                 .contains("/posts/later")
         );
-        // A read right after a change sees it.
+        // A read never makes a waiting change: with the thread held off
+        // (the memo taken here), it answers at once with what was last made
+        // and leaves the change waiting.
         m.save(&draft(Kind::Post, "now", "Now", "2030-03-03"))
             .expect("now");
+        let held = lock(&f.memo);
         f.changed(
             &Arc::new(m.clone()),
             &Change {
@@ -1006,8 +1016,19 @@ mod tests {
                 whole: false,
             },
         );
+        let read = f.docs();
         assert!(
-            f.docs()
+            !read
+                .feed
+                .as_ref()
+                .expect("feed")
+                .body
+                .contains("/posts/now")
+        );
+        assert!(lock(&f.pending).is_some(), "still waiting");
+        drop(held);
+        assert!(
+            f.fresh()
                 .feed
                 .as_ref()
                 .expect("feed")
@@ -1020,15 +1041,15 @@ mod tests {
     fn a_change_makes_new_documents_with_new_tags() {
         let mut m = Manifest::sample();
         let f = site(&m);
-        let before = f.docs();
+        let before = f.fresh();
         f.build(&m);
-        let same = f.docs();
+        let same = f.fresh();
         assert_eq!(before.feed, same.feed, "the same content, the same tag");
         assert_eq!(before.sitemap, same.sitemap);
         m.save(&draft(Kind::Post, "fresh", "Fresh", "2030-01-01"))
             .expect("fresh");
         f.build(&m);
-        let after = f.docs();
+        let after = f.fresh();
         let (b, a) = (
             before.feed.clone().expect("b"),
             after.feed.clone().expect("a"),
