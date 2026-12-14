@@ -769,7 +769,9 @@ fn strip_webp(b: &[u8]) -> Option<Vec<u8>> {
             b"EXIF" => {
                 turn = turn.or_else(|| orientation_in(&chunk[8..8 + len]).filter(|_| len >= 26));
             }
-            b"VP8X" if len >= 1 => {
+            // The extended header is 10 bytes: a shorter one isn't a WebP.
+            b"VP8X" if len < 10 => return None,
+            b"VP8X" => {
                 let at = out.len();
                 out.extend_from_slice(chunk);
                 // No metadata flags (EXIF 0x08, XMP 0x04) for chunks gone.
@@ -1375,6 +1377,30 @@ mod tests {
         let size = u32::try_from(b.len() - 8).expect("size");
         b[4..8].copy_from_slice(&size.to_le_bytes());
         assert_eq!(strip_metadata(&b), None);
+        // A VP8X shorter than its 10-byte header is refused, with or
+        // without a picture after it; a whole one is stable.
+        for len in 0..=10u32 {
+            for with_picture in [false, true] {
+                let mut w = b"RIFF\0\0\0\0WEBP".to_vec();
+                w.extend_from_slice(b"VP8X");
+                w.extend_from_slice(&len.to_le_bytes());
+                w.extend(std::iter::repeat_n(0u8, len as usize + len as usize % 2));
+                if with_picture {
+                    w.extend_from_slice(b"VP8L");
+                    w.extend_from_slice(&2u32.to_le_bytes());
+                    w.extend_from_slice(&[0x2F, 0]);
+                }
+                let size = u32::try_from(w.len() - 8).expect("size");
+                w[4..8].copy_from_slice(&size.to_le_bytes());
+                match strip_metadata(&w) {
+                    None => assert!(len < 10, "{len} {with_picture}"),
+                    Some(out) => {
+                        assert_eq!(len, 10, "{with_picture}");
+                        assert_eq!(strip_metadata(&out), Some(out.clone()));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
