@@ -447,7 +447,8 @@ fn csrf(body: &[u8]) -> Option<String> {
     Some(rest[..rest.find('"')?].to_owned())
 }
 
-/// A PNG of one pixel carrying a private chunk, `size` bytes in all.
+/// A PNG of `size` bytes in all, nearly all of it image data, so the
+/// picture kept after metadata is stripped is as big as the upload.
 fn png(size: usize) -> Vec<u8> {
     let chunk = |kind: &[u8; 4], data: &[u8]| {
         let mut c = u32::try_from(data.len())
@@ -461,11 +462,10 @@ fn png(size: usize) -> Vec<u8> {
     };
     let mut b = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10];
     b.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
-    let pad = size.saturating_sub(b.len() + 12 * 3 + 6);
+    let pad = size.saturating_sub(b.len() + 12 * 2);
     let mut fill = Rng(7);
     let data: Vec<u8> = (0..pad).map(|_| (fill.next() >> 56) as u8).collect();
-    b.extend(chunk(b"caPa", &data));
-    b.extend(chunk(b"IDAT", b"pixels"));
+    b.extend(chunk(b"IDAT", &data));
     b.extend(chunk(b"IEND", b""));
     b
 }
