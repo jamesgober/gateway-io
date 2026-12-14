@@ -10,13 +10,14 @@
 //! `f_avatar` field points at it with that time as a version, so a new
 //! picture is a new address.
 //!
-//! For now the record also keeps the image as base64 text (`data`), as
-//! every build before the store read it, so going back to one still shows
-//! every picture. A build before the store that changes a picture writes
-//! `data` and `at` only: `blob_at` no longer matches `at`, so this build
-//! serves `data` and moves it into the store at its next start
-//! ([`NexAuth::move_pictures_to_files`]). Writing `data` stops in a later
-//! release, once no build that needs it can be gone back to.
+//! The release before this one also kept the image in the record as base64
+//! text (`data`), so going back to a build before the store still showed
+//! every picture. That release reads the file, so going back to it needs
+//! no text copy: this build writes none, and takes the copy out of each
+//! record at start ([`NexAuth::move_pictures_to_files`]). A record with
+//! `data` and no file for its time (from before the store, or set by a
+//! build before it) is still served from the text until that start copies
+//! it into the store.
 //!
 //! A file no record names any more is removed by the store's sweep, after
 //! its grace, like a picture no entry shows.
@@ -242,10 +243,11 @@ impl NexAuth {
         })
     }
 
-    /// Copies into the picture store every picture whose record has no file
-    /// for its current time (one from before the store, or set by a build
-    /// before it), and names the file in the record: how many were copied.
-    /// Done at start; the text copy stays (see the module's notes).
+    /// Takes the text copy out of every picture record that has one: a
+    /// picture with no file for its current time (one from before the
+    /// store, or set by a build before it) is copied into the store first
+    /// and the record names the file. How many records lost their text
+    /// copy. Done at start (see the module's notes).
     ///
     /// # Errors
     ///
@@ -254,7 +256,7 @@ impl NexAuth {
         let store = self.picture_store()?.clone();
         let mut old = Vec::new();
         each_picture(&self.db, &self.pictures_site(), |e| {
-            if !text_of(e, "data").is_empty() && !in_store(e) {
+            if !text_of(e, "data").is_empty() {
                 old.push(e.id());
             }
         })?;
@@ -264,21 +266,26 @@ impl NexAuth {
             let Some(e) = content.get(rid).map_err(nex)? else {
                 continue;
             };
-            let Some(bytes) = decode(text_of(&e, "data")) else {
+            if text_of(&e, "data").is_empty() {
                 continue;
+            }
+            let patch = if in_store(&e) {
+                // The file is there already: only the text goes.
+                Patch::new().set("data", "")
+            } else {
+                // Text that doesn't decode is left as it is.
+                let Some(bytes) = decode(text_of(&e, "data")) else {
+                    continue;
+                };
+                let kept = store
+                    .put(&mut bytes.as_slice(), PICTURE_MAX as u64)
+                    .map_err(|e| StoreError::other(format!("keeping a picture: {e}")))?;
+                Patch::new()
+                    .set("blob", kept.id.to_string().as_str())
+                    .set("blob_at", text_of(&e, "at"))
+                    .set("data", "")
             };
-            let kept = store
-                .put(&mut bytes.as_slice(), PICTURE_MAX as u64)
-                .map_err(|e| StoreError::other(format!("keeping a picture: {e}")))?;
-            // `data` stays, for a build before the store.
-            content
-                .save_draft(
-                    rid,
-                    Patch::new()
-                        .set("blob", kept.id.to_string().as_str())
-                        .set("blob_at", text_of(&e, "at")),
-                )
-                .map_err(nex)?;
+            content.save_draft(rid, patch).map_err(nex)?;
             content.publish(rid).map_err(nex)?;
             moved += 1;
         }
@@ -319,8 +326,7 @@ impl NexAuth {
             ));
         }
         let at = now_ms();
-        // The image is a file the record names; the text copy is for a
-        // build before the store.
+        // The image is a file the record names, and nothing more.
         let kept = self
             .picture_store()?
             .put(&mut &bytes[..], PICTURE_MAX as u64)
@@ -339,7 +345,7 @@ impl NexAuth {
                             .set("type", kind.media_type())
                             .set("blob", blob.as_str())
                             .set("blob_at", at.to_string().as_str())
-                            .set("data", encode(bytes).as_str())
+                            .set("data", "")
                             .set("at", at.to_string().as_str()),
                     )
                     .map_err(nex)?;
@@ -352,7 +358,6 @@ impl NexAuth {
                     .field("type", kind.media_type().to_owned())
                     .field("blob", blob)
                     .field("blob_at", at.to_string())
-                    .field("data", encode(bytes))
                     .field("at", at.to_string());
                 content.put(entity).map_err(nex)?;
             }
@@ -481,8 +486,8 @@ mod tests {
             .expect("kept");
         let first = BlobId::of(&png(3));
         assert_eq!(field(&auth, user, "blob"), first.to_string());
-        // The text copy stays, for a build before the store.
-        assert_eq!(field(&auth, user, "data"), encode(&png(3)));
+        // No text copy.
+        assert_eq!(field(&auth, user, "data"), "");
         assert!(store.exists(&first).expect("store"));
         let (kind, bytes, _) = auth.picture(user.0).expect("store").expect("a picture");
         assert_eq!((kind, bytes), (PictureType::Png, png(3)));
@@ -526,7 +531,7 @@ mod tests {
             png(7)
         );
         assert_eq!(auth.move_pictures_to_files().expect("moved"), 1);
-        assert_eq!(field(&auth, user, "data"), encode(&png(7)));
+        assert_eq!(field(&auth, user, "data"), "", "the text copy is gone");
         let id = BlobId::of(&png(7));
         assert!(store.exists(&id).expect("store"));
         assert_eq!(shows.shown().expect("shown"), HashSet::from([id]));
@@ -577,6 +582,39 @@ mod tests {
             auth.picture(user.0).expect("store").expect("a picture").1,
             png(9)
         );
+    }
+
+    #[test]
+    fn the_text_copy_the_release_before_kept_goes_at_start() {
+        let (auth, user, _store, _shows) = realm();
+        auth.set_picture(user, &png(4))
+            .expect("store")
+            .expect("kept");
+        // As the release before wrote it: the file, and the text as well.
+        let content = auth.db.db().content();
+        let route = content
+            .resolve(
+                &auth.pictures_site(),
+                &format!("/{}", hex_of(account_of(user))),
+            )
+            .expect("resolve")
+            .expect("a record");
+        content
+            .save_draft(
+                route.entity(),
+                Patch::new().set("data", encode(&png(4)).as_str()),
+            )
+            .expect("draft");
+        content.publish(route.entity()).expect("publish");
+        let blob = field(&auth, user, "blob");
+        assert_eq!(auth.move_pictures_to_files().expect("moved"), 1);
+        assert_eq!(field(&auth, user, "data"), "");
+        assert_eq!(field(&auth, user, "blob"), blob, "the same file");
+        assert_eq!(
+            auth.picture(user.0).expect("store").expect("a picture").1,
+            png(4)
+        );
+        assert_eq!(auth.move_pictures_to_files().expect("moved"), 0);
     }
 
     #[test]
