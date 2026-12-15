@@ -6,8 +6,8 @@
 # so no Node is needed. The password probe runs at CAP_PROBE_PER_S (20 by
 # default) and the save probe at CAP_SAVE_PROBE_PER_S (30 by default, the
 # visitors' own save rate at 1000); 0 turns either off. The visitors' own
-# saves are sent as guest reads instead (CAP_SKIP=write by default; set
-# CAP_SKIP= to keep them), so the save probe carries the saves and the disk
+# saves are sent as guest reads instead (CAP_SKIP=write by default;
+# CAP_SKIP=none keeps them), so the save probe carries the saves and the disk
 # the same load. The results land in <results folder>.
 #
 # The run's work folder (wasp, its store, backups) is on tmpfs
@@ -64,6 +64,10 @@ if [ -n "${CAP_CRASH_AFTER:-}" ]; then
     : >"$SAVE_LOG"
 fi
 SYNCS="$OUT/syncs.txt"
+# WSLENV hands an unset Windows variable over as empty, so "unset" can't
+# mean anything here: write is the default, none keeps the visitors' saves.
+SKIP="${CAP_SKIP:-write}"
+[ "$SKIP" = none ] && SKIP=
 [ "${CAP_SYNC_COUNT:-1}" = 0 ] && SYNCS=
 GUARD=
 [ "${CAP_TMPFS:-1}" = 0 ] || GUARD="$OUT/guard.txt"
@@ -71,7 +75,7 @@ n_steps="$(echo "$STEPS" | tr ',' '\n' | grep -c .)"
 budget=$((n_steps * (SECS + 120) + 1200 + ${CAP_IO_GATE:-900}))
 code=0
 CAP_SYNC_COUNT="$SYNCS" CAP_IO_GATE="${CAP_IO_GATE:-900}" CAP_GUARD="$GUARD" CAP_CRASH_AFTER="${CAP_CRASH_AFTER:-}" CAP_SAVE_LOG="$SAVE_LOG" \
-CAP_PROBE_PER_S="${CAP_PROBE_PER_S:-20}" CAP_SAVE_PROBE_PER_S="${CAP_SAVE_PROBE_PER_S:-30}" CAP_SKIP="${CAP_SKIP-write}" CAP_WORKERS="$WORKERS" CAP_CPU_THREADS="$THREADS" CAP_MIX="$MIX" CAP_NO_SHIM=1 CAP_CONFIG="$CONFIG" \
+CAP_PROBE_PER_S="${CAP_PROBE_PER_S:-20}" CAP_SAVE_PROBE_PER_S="${CAP_SAVE_PROBE_PER_S:-30}" CAP_SKIP="$SKIP" CAP_WORKERS="$WORKERS" CAP_CPU_THREADS="$THREADS" CAP_MIX="$MIX" CAP_NO_SHIM=1 CAP_CONFIG="$CONFIG" \
     CAP_SERVER_CPUS="${CAP_SERVER_CPUS:-0-23}" CAP_DRIVER_CPUS="${CAP_DRIVER_CPUS:-24-31}" \
     timeout --kill-after=60 "$budget" bash dev/ci/capacity-linux.sh "$BUNDLE" "$BASE/target/release/examples/capacity" "$STEPS" "$SECS" "$OUT" >"$BASE/run.log" 2>&1 || code=$?
 if [ "$code" = 124 ] || [ "$code" = 137 ]; then
