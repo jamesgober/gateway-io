@@ -108,7 +108,7 @@ def main():
             f"| {users} | "
             + " | ".join(
                 f"{num(classes.get((users, k), {}), 'per_s'):.1f}: {num(classes.get((users, k), {}), 'p99_ms'):.0f}"
-                for k in ("read", "sign_in", "account", "write", "upload", "download")
+                for k in ("read", "sign_in", "sign_in_page", "password", "account", "write", "upload", "download")
             )
             + f" | {driver_cores:.2f} | "
             + (", ".join(f"{ms} ms{' (incremental)' if inc else ''}" for _, ms, inc in held) or "none")
@@ -153,10 +153,13 @@ def main():
         f"**Holds:** {f'up to {holds} visitors' if holds else 'no step'} with reads and saves under 500 ms at p99 and no 503. "
         f"**Knee:** {f'{knee} visitors ({why}).' if knee else 'not reached at these steps.'}",
         "",
-        "Per kind of request, answered/s: p99 ms; the driver's CPU; backups that landed in the step; the last error:",
+        "Per kind of request, answered/s: p99 ms (sign-in is every request of a sign-in; its page loads and its password "
+        "check, the form post that hashes, are also shown apart); the driver's CPU; backups that landed in the step; "
+        "the last error:",
         "",
-        "| Visitors | Reads | Sign-in | Account | Saves | Uploads | Downloads | Driver cores | Backups | Last error |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| Visitors | Reads | Sign-in | Sign-in pages | Password checks | Account | Saves | Uploads | Downloads "
+        "| Driver cores | Backups | Last error |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ] + extra
     lines += [
         "",

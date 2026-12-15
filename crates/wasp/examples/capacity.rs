@@ -39,7 +39,9 @@
 //! `CAP_HOST` is the Host every request names, `CAP_LISTINGS` how many
 //! listings were seeded (50000), and `CAP_WARM_S` how long each step runs
 //! before it is measured (30). Each step prints a `step` line and a `class`
-//! line per kind of request, as `key=value` pairs; a request that gets no
+//! line per kind of request, as `key=value` pairs (`sign_in` is every
+//! request of a sign-in, also shown apart as `sign_in_page`, the page
+//! loads, and `password`, the form post that hashes); a request that gets no
 //! answer within 30 s counts as `no_answer`. The run itself never fails on
 //! what it measures.
 
@@ -49,14 +51,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The kinds of request, as the report names them.
-const CLASSES: [&str; 6] = ["read", "sign_in", "account", "write", "upload", "download"];
+/// The kinds of request, as the report names them. The last two split
+/// `sign_in` (every request of a sign-in) into its page loads and the
+/// password check (the form post, which hashes); each sign-in request is
+/// counted in `sign_in` and in one of them, and only the first six count
+/// toward what was answered.
+const CLASSES: [&str; 8] = [
+    "read",
+    "sign_in",
+    "account",
+    "write",
+    "upload",
+    "download",
+    "sign_in_page",
+    "password",
+];
 const READ: usize = 0;
 const SIGN_IN: usize = 1;
 const ACCOUNT: usize = 2;
 const WRITE: usize = 3;
 const UPLOAD: usize = 4;
 const DOWNLOAD: usize = 5;
+const SIGN_IN_PAGE: usize = 6;
+const PASSWORD: usize = 7;
+/// The kinds that are requests of their own (the rest repeat `sign_in`).
+const OWN: usize = 6;
 
 /// How long a request may take before it counts as unanswered.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -75,7 +94,7 @@ struct Kind {
 
 #[derive(Default)]
 struct Step {
-    kinds: [Kind; 6],
+    kinds: [Kind; 8],
     bytes: u64,
     last_error: Option<String>,
 }
@@ -535,22 +554,31 @@ impl Visitor {
         }
         let took = u32::try_from(t.elapsed().as_micros()).unwrap_or(u32::MAX);
         let mut step = lock(&self.shared.step);
-        let k = &mut step.kinds[kind];
-        match &got {
-            Some(r) => {
-                k.took.push(took);
-                k.statuses[usize::from(r.status / 100).min(5)] += 1;
-                match r.status {
-                    429 => k.s429 += 1,
-                    503 => k.s503 += 1,
-                    _ => {}
+        let also = match kind {
+            SIGN_IN if method == "POST" => Some(PASSWORD),
+            SIGN_IN => Some(SIGN_IN_PAGE),
+            _ => None,
+        };
+        for kind in std::iter::once(kind).chain(also) {
+            let k = &mut step.kinds[kind];
+            match &got {
+                Some(r) => {
+                    k.took.push(took);
+                    k.statuses[usize::from(r.status / 100).min(5)] += 1;
+                    match r.status {
+                        429 => k.s429 += 1,
+                        503 => k.s503 += 1,
+                        _ => {}
+                    }
                 }
-                step.bytes += r.len;
-                if r.close {
-                    self.wire = None;
-                }
+                None => k.no_answer += 1,
             }
-            None => k.no_answer += 1,
+        }
+        if let Some(r) = &got {
+            step.bytes += r.len;
+            if r.close {
+                self.wire = None;
+            }
         }
         got
     }
@@ -798,11 +826,13 @@ fn report(users: usize, from: f64, to: f64, step: &mut Step) {
     let (mut s5xx, mut s503, mut s429, mut no_answer) = (0u64, 0u64, 0u64, 0u64);
     for (i, k) in step.kinds.iter_mut().enumerate() {
         k.took.sort_unstable();
-        answered += k.took.len();
-        s5xx += k.statuses[5];
-        s503 += k.s503;
-        s429 += k.s429;
-        no_answer += k.no_answer;
+        if i < OWN {
+            answered += k.took.len();
+            s5xx += k.statuses[5];
+            s503 += k.s503;
+            s429 += k.s429;
+            no_answer += k.no_answer;
+        }
         println!(
             "class users={users} class={} n={} per_s={:.1} p50_ms={:.1} p99_ms={:.1} p999_ms={:.1} max_ms={:.1} s2xx={} s3xx={} s4xx={} s429={} s5xx={} s503={} no_answer={}",
             CLASSES[i],
