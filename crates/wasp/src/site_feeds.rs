@@ -1,10 +1,19 @@
 //! The site's feed, sitemap and robots file (G-150): `GET /feed.xml` (an
 //! Atom feed of the newest posts), `GET /sitemap.xml` and `GET /robots.txt`.
 //!
-//! All three are made when the content is loaded and again each time it
+//! All three are made when the content is loaded and again after it
 //! changes (a save, an edit, a delete), never per request: a request reads
 //! the finished document and its tag. Each answers `304 Not Modified` to an
 //! `If-None-Match` that names its current tag.
+//!
+//! A change is made off the publish (G-172): the publish hands the new
+//! content to the feeds' own thread, which takes the changes of half a
+//! second together and makes only what they changed. The sitemap keeps each
+//! entry's lines and is put together again only when one of them changed
+//! (a listing's text changing changes none), the feed only when its newest
+//! posts did. A request reads them as last made and never makes them, so
+//! a read never waits on a build; they trail a save by about half a second
+//! and the time it takes to make them.
 //!
 //! The feed and the sitemap hold only what search holds: the home page's
 //! text and anything whose `robots` says `noindex` are left out, by the same
@@ -20,9 +29,11 @@
 //! Every value is escaped for XML, and characters XML can't hold are left
 //! out.
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
+use std::time::{Duration, Instant};
 
-use crate::content::{Entry, HOME, Manifest};
+use crate::content::{Change, Entry, HOME, Manifest};
 use crate::site_search::left_out;
 
 /// The most posts the feed lists, newest first.
@@ -33,6 +44,14 @@ pub(crate) const FEED_PATH: &str = "/feed.xml";
 
 /// The sitemap's path on the site.
 pub(crate) const SITEMAP_PATH: &str = "/sitemap.xml";
+
+/// How long the feeds' thread waits after a change for the next ones, so a
+/// burst of saves is made once.
+const SETTLE: Duration = Duration::from_millis(500);
+
+/// The longest the feeds' thread sleeps before it looks whether it is still
+/// wanted.
+const NAP: Duration = Duration::from_secs(60);
 
 /// The paths a crawler is asked to leave alone: search results, the editor,
 /// and everything that belongs to an account.
@@ -68,11 +87,33 @@ impl Doc {
 #[derive(Debug, Clone)]
 pub(crate) struct Docs {
     /// The Atom feed (none on a development site).
-    pub(crate) feed: Option<Doc>,
+    pub(crate) feed: Option<Arc<Doc>>,
     /// The sitemap (none on a development site).
-    pub(crate) sitemap: Option<Doc>,
+    pub(crate) sitemap: Option<Arc<Doc>>,
     /// The robots file.
-    pub(crate) robots: Doc,
+    pub(crate) robots: Arc<Doc>,
+}
+
+/// What the last build was made from, to make the next one from.
+#[derive(Debug, Default)]
+struct Memo {
+    /// The posts the feed lists, newest first.
+    feed: Vec<Arc<Entry>>,
+    /// Each live entry's sitemap lines, by slug (empty when it isn't
+    /// listed).
+    lines: HashMap<String, String>,
+    /// Whether the home page asks not to be indexed.
+    home_hidden: bool,
+}
+
+/// A change not made yet: the newest content and everything changed since
+/// the last build.
+#[derive(Debug)]
+struct Pending {
+    next: Arc<Manifest>,
+    touched: HashSet<String>,
+    whole: bool,
+    since: Instant,
 }
 
 /// The site's feed, sitemap and robots file, made again with each change.
@@ -88,6 +129,14 @@ pub(crate) struct Feeds {
     /// sitemap, and a robots file that keeps every crawler out.
     private: bool,
     docs: RwLock<Arc<Docs>>,
+    /// What they were made from; held while one is made, so one is made at
+    /// a time.
+    memo: Mutex<Memo>,
+    pending: Mutex<Option<Pending>>,
+    /// Wakes the feeds' thread for a change.
+    wake: Condvar,
+    /// The feeds' thread, started at the first change.
+    thread: OnceLock<()>,
 }
 
 impl Feeds {
@@ -108,31 +157,161 @@ impl Feeds {
             docs: RwLock::new(Arc::new(Docs {
                 feed: None,
                 sitemap: None,
-                robots: Doc::new(String::new()),
+                robots: Arc::new(Doc::new(String::new())),
             })),
+            memo: Mutex::new(Memo::default()),
+            pending: Mutex::new(None),
+            wake: Condvar::new(),
+            thread: OnceLock::new(),
         };
         feeds.build(manifest);
         feeds
     }
 
-    /// Makes the documents again from `manifest` (on every change).
+    /// Whether there is a feed and a sitemap: a site with an origin that
+    /// anyone may see.
+    fn open(&self) -> bool {
+        !self.origin.is_empty() && !self.private
+    }
+
+    /// Makes the documents again from `manifest`, all of them, now.
     pub(crate) fn build(&self, manifest: &Manifest) {
+        let mut memo = lock(&self.memo);
+        *lock(&self.pending) = None;
         let all = manifest.all();
-        let open = !self.origin.is_empty() && !self.private;
+        let open = self.open();
+        memo.home_hidden = home_hidden(&all);
+        memo.lines = all
+            .iter()
+            .map(|e| (e.slug.clone(), self.lines_of(e)))
+            .collect();
+        memo.feed = newest(&all);
         let docs = Docs {
-            feed: open.then(|| Doc::new(self.feed(&all))),
-            sitemap: open.then(|| Doc::new(self.sitemap(&all))),
-            robots: Doc::new(self.robots()),
+            feed: open.then(|| Arc::new(Doc::new(self.feed(&memo.feed)))),
+            sitemap: open.then(|| Arc::new(Doc::new(self.sitemap(&all, &memo)))),
+            robots: Arc::new(Doc::new(self.robots())),
         };
         *self.docs.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(docs);
     }
 
-    /// The documents as they are now.
+    /// Takes a publish: `next` is the content about to go live and
+    /// `change` what changed. Made on the feeds' thread a moment later,
+    /// with any changes after it.
+    pub(crate) fn changed(self: &Arc<Self>, next: &Arc<Manifest>, change: &Change<'_>) {
+        if !self.open() {
+            return;
+        }
+        {
+            let mut pending = lock(&self.pending);
+            match pending.as_mut() {
+                Some(p) => {
+                    p.next = next.clone();
+                    p.touched.extend(change.touched.iter().cloned());
+                    p.whole |= change.whole;
+                }
+                None => {
+                    *pending = Some(Pending {
+                        next: next.clone(),
+                        touched: change.touched.iter().cloned().collect(),
+                        whole: change.whole,
+                        since: Instant::now(),
+                    });
+                }
+            }
+        }
+        if self.thread.get().is_none() {
+            let me = Arc::downgrade(self);
+            let started = std::thread::Builder::new()
+                .name("wasp-feeds".into())
+                .spawn(move || feeds_loop(&me));
+            if started.is_err() {
+                // No thread: made here, as before.
+                self.settle();
+                return;
+            }
+            let _ = self.thread.set(());
+        }
+        self.wake.notify_one();
+    }
+
+    /// Makes the change waiting, if one is.
+    fn settle(&self) {
+        let mut memo = lock(&self.memo);
+        let Some(p) = lock(&self.pending).take() else {
+            return;
+        };
+        if p.whole {
+            drop(memo);
+            self.build(&p.next);
+            return;
+        }
+        let old = self.docs();
+        // The feed: its newest posts, made again only when one of them is
+        // another entry than before (a new one, or one saved again).
+        let all = p.next.all();
+        let feed_posts = newest(&all);
+        let feed_changed = feed_posts.len() != memo.feed.len()
+            || feed_posts
+                .iter()
+                .zip(&memo.feed)
+                .any(|(a, b)| !Arc::ptr_eq(a, b));
+        // The sitemap: only the lines of what changed are made again.
+        let mut sitemap_changed = false;
+        for slug in &p.touched {
+            let now = p
+                .next
+                .find(slug)
+                .map(|e| self.lines_of(&e))
+                .unwrap_or_default();
+            let before = memo.lines.get(slug.as_str()).map_or("", String::as_str);
+            if now != before {
+                sitemap_changed = true;
+                if now.is_empty() {
+                    memo.lines.remove(slug.as_str());
+                } else {
+                    memo.lines.insert(slug.clone(), now);
+                }
+            }
+            if slug == HOME {
+                let hidden = home_hidden(&all);
+                sitemap_changed |= hidden != memo.home_hidden;
+                memo.home_hidden = hidden;
+            }
+        }
+        let feed = if feed_changed {
+            memo.feed = feed_posts;
+            Some(Arc::new(Doc::new(self.feed(&memo.feed))))
+        } else {
+            old.feed.clone()
+        };
+        let sitemap = if sitemap_changed {
+            Some(Arc::new(Doc::new(self.sitemap(&all, &memo))))
+        } else {
+            old.sitemap.clone()
+        };
+        let docs = Docs {
+            feed,
+            sitemap,
+            robots: old.robots.clone(),
+        };
+        *self.docs.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(docs);
+    }
+
+    /// The documents as last made. A change still waiting isn't made here:
+    /// a request never waits on a build.
     pub(crate) fn docs(&self) -> Arc<Docs> {
         self.docs
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The documents with any change still waiting made first: what a
+    /// test reads right after a change.
+    #[cfg(test)]
+    pub(crate) fn fresh(&self) -> Arc<Docs> {
+        self.settle();
+        self.docs()
     }
 
     /// The feed's site path (base included), or empty when there is no
@@ -151,12 +330,7 @@ impl Feeds {
     }
 
     /// The Atom feed of the newest [`FEED_MAX`] posts search would show.
-    fn feed(&self, all: &[Arc<Entry>]) -> String {
-        let posts: Vec<&Arc<Entry>> = all
-            .iter()
-            .filter(|e| e.kind == "post" && !left_out(e))
-            .take(FEED_MAX)
-            .collect();
+    fn feed(&self, posts: &[Arc<Entry>]) -> String {
         let home = self.absolute(&format!("{}/", self.base));
         let me = self.absolute(&format!("{}{FEED_PATH}", self.base));
         // The newest post's date; with no posts, the start of the clock, so
@@ -206,14 +380,11 @@ impl Feeds {
 
     /// The sitemap: the root, then every entry search would show whose
     /// canonical address is its own.
-    fn sitemap(&self, all: &[Arc<Entry>]) -> String {
+    fn sitemap(&self, all: &[Arc<Entry>], memo: &Memo) -> String {
         let mut out = String::with_capacity(256 + all.len() * 128);
         out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
         out.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
-        let home_hidden = all.iter().any(|e| {
-            e.kind == "page" && e.slug == HOME && e.meta.robots.to_lowercase().contains("noindex")
-        });
-        if !home_hidden {
+        if !memo.home_hidden {
             out.push_str("  <url>\n");
             tag(
                 &mut out,
@@ -223,19 +394,32 @@ impl Feeds {
             );
             out.push_str("  </url>\n");
         }
-        for e in all.iter().filter(|e| !left_out(e)) {
-            let at = self.absolute(&e.url);
-            if self.canonical(e).is_some_and(|c| c != at) {
-                continue;
+        for e in all {
+            if let Some(lines) = memo.lines.get(e.slug.as_str()) {
+                out.push_str(lines);
             }
-            out.push_str("  <url>\n");
-            tag(&mut out, "    ", "loc", &at);
-            if e.kind == "post" && crate::content::date_ok(&e.date) {
-                tag(&mut out, "    ", "lastmod", &e.date);
-            }
-            out.push_str("  </url>\n");
         }
         out.push_str("</urlset>\n");
+        out
+    }
+
+    /// `e`'s lines in the sitemap: empty when search leaves it out or its
+    /// canonical address is somewhere else.
+    fn lines_of(&self, e: &Entry) -> String {
+        if left_out(e) {
+            return String::new();
+        }
+        let at = self.absolute(&e.url);
+        if self.canonical(e).is_some_and(|c| c != at) {
+            return String::new();
+        }
+        let mut out = String::with_capacity(96);
+        out.push_str("  <url>\n");
+        tag(&mut out, "    ", "loc", &at);
+        if e.kind == "post" && crate::content::date_ok(&e.date) {
+            tag(&mut out, "    ", "lastmod", &e.date);
+        }
+        out.push_str("  </url>\n");
         out
     }
 
@@ -276,6 +460,51 @@ impl Feeds {
             out.push('\n');
         }
         out
+    }
+}
+
+/// The newest posts search would show, as many as the feed lists.
+fn newest(all: &[Arc<Entry>]) -> Vec<Arc<Entry>> {
+    all.iter()
+        .filter(|e| e.kind == "post" && !left_out(e))
+        .take(FEED_MAX)
+        .cloned()
+        .collect()
+}
+
+/// Whether the home page asks not to be indexed.
+fn home_hidden(all: &[Arc<Entry>]) -> bool {
+    all.iter().any(|e| {
+        e.kind == "page" && e.slug == HOME && e.meta.robots.to_lowercase().contains("noindex")
+    })
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The feeds' thread: makes each change once it has settled, until the
+/// feeds are gone.
+fn feeds_loop(me: &Weak<Feeds>) {
+    loop {
+        let Some(feeds) = me.upgrade() else {
+            return;
+        };
+        let since = {
+            let pending = lock(&feeds.pending);
+            let (pending, _) = feeds
+                .wake
+                .wait_timeout_while(pending, NAP, |p| p.is_none())
+                .unwrap_or_else(PoisonError::into_inner);
+            pending.as_ref().map(|p| p.since)
+        };
+        if let Some(since) = since {
+            // The changes right after this one are made with it.
+            if let Some(left) = SETTLE.checked_sub(since.elapsed()) {
+                std::thread::sleep(left);
+            }
+            feeds.settle();
+        }
     }
 }
 
@@ -447,13 +676,13 @@ mod tests {
     fn the_feed_has_every_element_atom_requires() {
         let m = Manifest::sample();
         let f = site(&m);
-        let docs = f.docs();
+        let docs = f.fresh();
         let feed = &docs.feed.as_ref().expect("a feed").body;
         assert_atom(feed);
         assert!(feed.contains("<entry>"), "the sample has posts: {feed}");
         // An empty site's feed is still a valid feed.
         let empty = site(&Manifest::new());
-        assert_atom(&empty.docs().feed.as_ref().expect("a feed").body);
+        assert_atom(&empty.fresh().feed.as_ref().expect("a feed").body);
     }
 
     #[test]
@@ -472,7 +701,7 @@ mod tests {
         m.save(&draft(Kind::Page, HOME, "Home text", ""))
             .expect("home");
         let f = site(&m);
-        let docs = f.docs();
+        let docs = f.fresh();
         let feed = &docs.feed.as_ref().expect("feed").body;
         let map = &docs.sitemap.as_ref().expect("sitemap").body;
         assert!(feed.contains("/blog/posts/shown"));
@@ -501,7 +730,13 @@ mod tests {
         let mut quiet_home = draft(Kind::Page, HOME, "Home", "");
         quiet_home.meta.robots = "noindex".into();
         m.save(&quiet_home).expect("quiet home");
-        let map = site(&m).docs().sitemap.clone().expect("sitemap").body;
+        let map = site(&m)
+            .fresh()
+            .sitemap
+            .as_ref()
+            .expect("sitemap")
+            .body
+            .clone();
         assert!(
             !map.contains("<loc>https://example.com/blog/</loc>"),
             "{map}"
@@ -517,7 +752,13 @@ mod tests {
         let mut own = draft(Kind::Page, "own", "Own", "");
         own.meta.canonical = "/own".into();
         m.save(&own).expect("own");
-        let map = site(&m).docs().sitemap.clone().expect("sitemap").body;
+        let map = site(&m)
+            .fresh()
+            .sitemap
+            .as_ref()
+            .expect("sitemap")
+            .body
+            .clone();
         assert!(!map.contains("/blog/copy"), "{map}");
         assert!(
             map.contains("<loc>https://example.com/blog/own</loc>"),
@@ -529,7 +770,7 @@ mod tests {
     fn addresses_are_absolute_from_the_configured_origin() {
         let m = Manifest::sample_at("/blog");
         let f = site(&m);
-        let docs = f.docs();
+        let docs = f.fresh();
         for body in [
             &docs.feed.as_ref().expect("feed").body,
             &docs.sitemap.as_ref().expect("sitemap").body,
@@ -551,7 +792,7 @@ mod tests {
         // A development site has no origin: no feed, no sitemap, and the
         // robots file names none.
         let dev = Feeds::new("Dev", "", "", false, &m);
-        let docs = dev.docs();
+        let docs = dev.fresh();
         assert!(docs.feed.is_none() && docs.sitemap.is_none());
         assert!(!docs.robots.body.contains("Sitemap"));
         assert_eq!(dev.feed_path(), "");
@@ -570,7 +811,7 @@ mod tests {
         d.body = "<script>alert('x')</script> & ]]>";
         m.save(&d).expect("tricky");
         let f = site(&m);
-        let feed = f.docs().feed.clone().expect("feed").body;
+        let feed = f.fresh().feed.as_ref().expect("feed").body.clone();
         assert!(feed.contains(
             "<title>A &lt;b&gt;&amp;&quot;bold&quot;&lt;/b&gt; &apos;move&apos;</title>"
         ));
@@ -624,7 +865,7 @@ mod tests {
         for (s, d) in slugs.iter().zip(&dates) {
             m.save(&draft(Kind::Post, s, s, d)).expect("post");
         }
-        let feed = site(&m).docs().feed.clone().expect("feed").body;
+        let feed = site(&m).fresh().feed.as_ref().expect("feed").body.clone();
         assert_eq!(feed.matches("<entry>").count(), FEED_MAX);
         // The newest first, the oldest five left out.
         let newest = format!("/posts/{}<", slugs[FEED_MAX + 4]);
@@ -641,7 +882,7 @@ mod tests {
     #[test]
     fn robots_keeps_crawlers_out_of_private_paths_and_names_the_sitemap() {
         let f = site(&Manifest::new());
-        let r = f.docs().robots.body.clone();
+        let r = f.fresh().robots.body.clone();
         assert!(r.starts_with("User-agent: *\n"));
         for p in ["/search", "/admin", "/account", "/sign-in", "/chat", "/api"] {
             for end in ["$", "/", "?"] {
@@ -660,18 +901,155 @@ mod tests {
     }
 
     #[test]
+    fn a_change_makes_only_what_it_changed_and_the_same_as_a_full_build() {
+        let mut m = Manifest::sample();
+        let f = Arc::new(site(&m));
+        let before = f.fresh();
+        let changed = |m: &Manifest, slug: &str| {
+            f.changed(
+                &Arc::new(m.clone()),
+                &Change {
+                    touched: &[slug.to_owned()],
+                    whole: false,
+                },
+            );
+        };
+        // A post's words change: its sitemap lines don't, so the sitemap is
+        // the very same document; the feed lists it, so it is made again.
+        let first = m
+            .all()
+            .into_iter()
+            .find(|e| e.kind == "post" && !left_out(e))
+            .expect("a post");
+        let mut d = draft(Kind::Post, &first.slug, &first.title, &first.date);
+        d.body = "Other words entirely.";
+        m.save(&d).expect("saved");
+        changed(&m, &first.slug);
+        let after = f.fresh();
+        assert!(Arc::ptr_eq(
+            before.sitemap.as_ref().expect("b"),
+            after.sitemap.as_ref().expect("a")
+        ));
+        assert!(
+            after
+                .feed
+                .as_ref()
+                .expect("a")
+                .body
+                .contains("Other words entirely."),
+            "the feed has the new words"
+        );
+        let full = site(&m).fresh();
+        assert_eq!((&after.feed, &after.sitemap), (&full.feed, &full.sitemap));
+
+        // A new post: both are made again, as a full build makes them.
+        m.save(&draft(Kind::Post, "fresh", "Fresh", "2030-01-01"))
+            .expect("fresh");
+        changed(&m, "fresh");
+        let after = f.fresh();
+        let full = site(&m).fresh();
+        assert_eq!((&after.feed, &after.sitemap), (&full.feed, &full.sitemap));
+        assert!(
+            after
+                .sitemap
+                .as_ref()
+                .expect("a")
+                .body
+                .contains("/posts/fresh")
+        );
+
+        // Asked not to be indexed: out of both.
+        let mut d = draft(Kind::Post, "fresh", "Fresh", "2030-01-01");
+        d.meta.robots = "noindex".to_owned();
+        m.save(&d).expect("hidden");
+        changed(&m, "fresh");
+        let after = f.fresh();
+        let full = site(&m).fresh();
+        assert_eq!((&after.feed, &after.sitemap), (&full.feed, &full.sitemap));
+        assert!(
+            !after
+                .sitemap
+                .as_ref()
+                .expect("a")
+                .body
+                .contains("/posts/fresh")
+        );
+    }
+
+    #[test]
+    fn a_change_is_made_on_its_own_thread_and_never_by_a_read() {
+        let mut m = Manifest::sample();
+        let f = Arc::new(site(&m));
+        m.save(&draft(Kind::Post, "later", "Later", "2030-02-02"))
+            .expect("later");
+        f.changed(
+            &Arc::new(m.clone()),
+            &Change {
+                touched: &["later".to_owned()],
+                whole: false,
+            },
+        );
+        // Left alone, the thread makes it once the change has settled.
+        let until = Instant::now() + Duration::from_secs(10);
+        while lock(&f.pending).is_some() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(lock(&f.pending).is_none(), "made on the feeds' thread");
+        let made = f.docs.read().expect("docs").clone();
+        assert!(
+            made.feed
+                .as_ref()
+                .expect("feed")
+                .body
+                .contains("/posts/later")
+        );
+        // A read never makes a waiting change: with the thread held off
+        // (the memo taken here), it answers at once with what was last made
+        // and leaves the change waiting.
+        m.save(&draft(Kind::Post, "now", "Now", "2030-03-03"))
+            .expect("now");
+        let held = lock(&f.memo);
+        f.changed(
+            &Arc::new(m.clone()),
+            &Change {
+                touched: &["now".to_owned()],
+                whole: false,
+            },
+        );
+        let read = f.docs();
+        assert!(
+            !read
+                .feed
+                .as_ref()
+                .expect("feed")
+                .body
+                .contains("/posts/now")
+        );
+        assert!(lock(&f.pending).is_some(), "still waiting");
+        drop(held);
+        assert!(
+            f.fresh()
+                .feed
+                .as_ref()
+                .expect("feed")
+                .body
+                .contains("/posts/now")
+        );
+    }
+
+    #[test]
     fn a_change_makes_new_documents_with_new_tags() {
         let mut m = Manifest::sample();
         let f = site(&m);
-        let before = f.docs();
+        let before = f.fresh();
         f.build(&m);
-        let same = f.docs();
+        let same = f.fresh();
         assert_eq!(before.feed, same.feed, "the same content, the same tag");
         assert_eq!(before.sitemap, same.sitemap);
         m.save(&draft(Kind::Post, "fresh", "Fresh", "2030-01-01"))
             .expect("fresh");
         f.build(&m);
-        let after = f.docs();
+        let after = f.fresh();
         let (b, a) = (
             before.feed.clone().expect("b"),
             after.feed.clone().expect("a"),
