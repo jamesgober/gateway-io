@@ -71,6 +71,33 @@ Set before the runs that use it, not after:
   limit yet for the step it is reported, not gated. Since 2026-12-15; it
   adds 10 saves a second (a third more than the visitors' 30 at 1000) to
   both halves alike.
+- The host's disk, decided 2026-12-15 before the next runs. A 7-pair A/A
+  at 1000 under the disk gate with the save probe at 10/s gave save probe
+  ratios 0.34 to 3.47 and password probe ratios 0.32 to 4.14: 10 of 14
+  halves ran with saves at about 1.1 to 1.7 s p99, against about 0.45 s,
+  some from their first minute with nothing left to write in the VM. The
+  VM's disk is a file on the host's C: drive, an SSD other work shares, so
+  the next steps, in order:
+  0. Test the drive's write cache, with the machine otherwise idle: write
+     about 4 GB in WSL to the file system the store uses (64 MB direct
+     writes), logging each write's speed and the host's C: counters, then
+     1 GB bursts after 30 s, 60 s, 2, 5 and 10 minutes idle. If writes
+     slow sharply after a few GB and recover with idle time, the time
+     they take to recover is the host quiet window in step 3.
+  1. Visitors stop saving (`CAP_SKIP=write`, those requests are guest
+     reads instead) and the save probe runs at 30/s, the visitors' old
+     save rate, so the disk carries what it did before the save probe.
+  2. The host sampler records C:'s write latency, write bytes/s and idle
+     %, and the judge prints each half's host disk state.
+  3. Before each half, after the disk gate in WSL, a host gate waits until
+     C: has been quiet for the window from step 0, at most 15 minutes; a
+     timeout makes the pair invalid, as at the disk gate.
+  4. A 7-pair A/A at 1000 under all of that sets both probes' limits by
+     the second-largest rule.
+  If either limit comes out above 1.25, this machine can't give a verdict
+  on saves at 1000: the change's saves are then judged at 500 under the
+  same setup (with its own 7-pair A/A there), and its password result at
+  1000 stands from the probe.
 - Limits set so far: 1000 visitors, 1.21, from a 7-pair A/A on
   2026-12-15 (fa5f1b2 against itself): probe ratios 0.78, 0.96, 1.01,
   1.08, 1.11, 1.21 and 3.07. In the 3.07 pair the second half was slower
