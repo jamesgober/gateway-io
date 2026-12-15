@@ -388,7 +388,7 @@ Search reads a word index the site keeps beside its content and updates whenever
 
 ### Feed, sitemap and robots.txt
 
-`/feed.xml` is an Atom feed of the 20 newest posts, each with its title, date, summary and text. `/sitemap.xml` lists the site's root and every post and page. Both hold only what search holds: the home page's text and anything whose robots field says `noindex` stay out, and the root does too when the home page says `noindex`. The sitemap also leaves out an entry whose canonical address points somewhere else.
+`/feed.xml` is an Atom feed of the 20 newest posts, each with its title, date, summary and text. `/sitemap.xml` lists the site's root and every post and page. Both hold only what search holds: the home page's text and anything whose robots field says `noindex` stay out, and the root does too when the home page says `noindex`. The sitemap also leaves out an entry whose canonical address points somewhere else. Both are made ahead, never per request. A save doesn't wait for them: they are brought up to date about half a second later, together with any other saves in that time, and only the parts a save changed are made again (editing a post's text leaves the sitemap as it was). A request for either in between gets them as they were last made, so reading them never waits on that work.
 
 Every address in them is a full `https://` address made from the first of `site.hosts`, whatever host the request came in on. A development site has no hosts to make one from, so it serves neither and its pages don't link to a feed.
 
