@@ -66,7 +66,11 @@ export WSLENV="${WSLENV:+$WSLENV:}CAP_TMPFS:CAP_SYNC_COUNT:CAP_IO_GATE:CAP_CRASH
 distro=()
 [ -n "${PERF_WSL_DISTRO:-}" ] && distro=(-d "$PERF_WSL_DISTRO")
 log "run starts (cap $budget s)"
-MSYS_NO_PATHCONV=1 timeout --kill-after=60 "$budget" wsl "${distro[@]}" --exec bash -l "$(wsl_path "$HARNESS")/dev/perf/wsl-capacity.sh" \
+# The login profile read by hand, then the script exec'd in its place: a
+# login shell (bash -l) ends with the profile's logout step's status, not
+# the script's, and the exit codes 3 and 4 have to come through.
+MSYS_NO_PATHCONV=1 timeout --kill-after=60 "$budget" wsl "${distro[@]}" --exec bash -c '. ~/.profile >/dev/null 2>&1; exec bash "$@"' bash \
+    "$(wsl_path "$HARNESS")/dev/perf/wsl-capacity.sh" \
     "$(wsl_path "$D")/bundle-$C" live "$STEPS" "$SECS" mixed 8 8 "$(wsl_path "$D")/cap-src-$TAG.tar" "$(wsl_path "$D")/wsl-cap-$TAG"
 code=$?
 if [ "$code" = 124 ] || [ "$code" = 137 ]; then
@@ -88,4 +92,5 @@ if [ -s "$D/wsl-cap-$TAG/durability.txt" ]; then
     log "durability: every acknowledged save is there after the restart"
     exit 0
 fi
+grep -q '^| [0-9]' "$D/wsl-cap-$TAG/summary.md" 2>/dev/null || { log "no result row in the summary: the run failed ($(grep -a -m1 -i 'error' "$D/wsl-cap-$TAG/driver.log" 2>/dev/null))"; exit 1; }
 head -14 "$D/wsl-cap-$TAG/summary.md" 2>/dev/null || { log "no summary: the run failed"; exit 1; }

@@ -48,10 +48,12 @@ def main():
         print("no acknowledged saves in the log: nothing was checked")
         return 1
     missing = []
-    for slug, (thread, seq) in sorted(last.items()):
+    for i, (slug, (thread, seq)) in enumerate(sorted(last.items())):
         c = UnixConnection(sock)
+        # An address of its own per page, as the driver's visitors have, so
+        # the site's limits per address don't answer for the check.
         c.request("GET", f"/posts/{slug}", headers={
-            "Host": host, "X-Forwarded-For": "192.0.2.1", "X-Forwarded-Proto": "https"})
+            "Host": host, "X-Forwarded-For": f"10.252.{i >> 8}.{i & 255}", "X-Forwarded-Proto": "https"})
         r = c.getresponse()
         body = r.read().decode("utf-8", "replace")
         c.close()

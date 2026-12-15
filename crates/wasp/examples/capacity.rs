@@ -1196,7 +1196,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_default(),
         step: Mutex::new(Step::default()),
         stop: AtomicBool::new(false),
-        save_log: match env("CAP_SAVE_LOG") {
+        save_log: match env("CAP_SAVE_LOG").filter(|p| !p.is_empty()) {
             Some(p) => Some(Mutex::new(
                 std::fs::OpenOptions::new()
                     .create(true)
