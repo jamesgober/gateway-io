@@ -78,6 +78,9 @@ pub struct Door {
     /// Checks the certificate files for a change.
     #[cfg(feature = "tls")]
     _tls_watch: Option<crate::tls::Watcher>,
+    /// A second pool the size of the CPU pool that is never given work: a
+    /// capacity control for what idle threads alone cost.
+    _idle: Option<Arc<crate::offload::CpuPool>>,
 }
 
 impl Door {
@@ -303,6 +306,11 @@ impl Door {
                 .map_err(|e| OpenError(format!("tls.reload: {e}")))?,
             None => None,
         };
+        let idle = match settings.driver {
+            Driver::Blocking => None,
+            Driver::Reactor => crate::offload::CpuPool::start(settings.cpu_threads)
+                .map_err(|e| OpenError(format!("gateway.cpu_threads: {e}")))?,
+        };
         Ok(Door {
             stages,
             tickets,
@@ -317,6 +325,7 @@ impl Door {
             tls,
             #[cfg(feature = "tls")]
             _tls_watch: tls_watch,
+            _idle: idle,
         })
     }
 
