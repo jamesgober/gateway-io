@@ -48,7 +48,7 @@ cp "$HARNESS"/dev/ci/capacity-linux.sh "$HARNESS"/dev/ci/capacity-report.py "$HA
 tar --force-local -cf "$D/cap-src-$TAG.tar" -C "$T" . && rm -rf "$T"
 
 # Windows paths as WSL sees them.
-wsl_path() { echo "$1" | sed -E 's|^([A-Za-z]):|/mnt/\L\1|; s|\\|/|g'; }
+wsl_path() { cygpath -m "$1" | sed -E 's|^([A-Za-z]):|/mnt/\L\1|'; }
 n_steps="$(echo "$STEPS" | tr ',' '\n' | grep -c .)"
 budget=$((n_steps * (SECS + 120) + 1200 + 3600 + 2400))
 distro=()
