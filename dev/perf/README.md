@@ -46,8 +46,12 @@ Set before the runs that use it, not after:
   off. Sign-ins can't be told apart by file, since the store puts sessions
   and saves through one commit log, and the visitors' sign-ins run as fast
   as the site answers, so a change that speeds them up would add syncs
-  that aren't a save's. The judge divides every sync call by the saves the
-  store made (`syncs.txt` by file, the `saves` counter). A step fails when
+  that aren't a save's. The judge divides every sync call by the save
+  probe's saves answered 303 (`syncs.txt` by file, `driver.log`). Both
+  sides' counting halves run the same probe rate and length, so the
+  store's group commit batches alike, and the judge prints both; halves
+  more than 2% apart in rate, or of different lengths, are run again
+  before the step can pass. A step fails when
   the change's syncs per save are under 0.98 of main's (a skipped sync is
   free on tmpfs and would look faster), and is flagged for a look on a
   real disk when they are over 1.10 of main's. The first tmpfs A/A ran

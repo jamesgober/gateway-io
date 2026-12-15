@@ -22,8 +22,11 @@
 # Syncs per save, from the counting halves (wsl-cap-<prefix>-<step>-sync-main
 # and -sync-<arm>, dev/perf/pair-run.sh): wasp under strace with the save
 # probe its only writer, so sign-ins, which go through the same commit log,
-# don't mix in. Every sync call to any file (syncs.txt) over the saves the
-# store made (the `saves` counter). A step fails when the arm's ratio to
+# don't mix in. Every sync call to any file (syncs.txt) over the save
+# probe's saves answered 303 (driver.log). Both halves must have run the
+# same probe rate (within 2%) and length, so the store's group commit
+# batches alike; if not the step is OVER until they are run again. A step
+# fails when the arm's ratio to
 # main is under SYNC_FLOOR (a save that skips a sync is free on tmpfs and
 # would look faster), and is flagged for a look on a real disk when it is
 # over SYNC_FLAG. Without counting halves the step has no sync check, and
@@ -129,8 +132,9 @@ SYNC_CALLS = ("fsync", "fdatasync", "sync_file_range")
 
 
 def counted(d):
-    """A counting half: (syncs, saves, syncs per save, writes per save, the
-    files with the most syncs), or None."""
+    """A counting half: (syncs, saves answered 303, syncs per save, writes
+    per save, the files with the most syncs, saves per second, seconds),
+    or None."""
     try:
         syncs, writes, files = 0, 0, {}
         for line in open(os.path.join(d, "syncs.txt"), errors="replace"):
@@ -142,12 +146,18 @@ def counted(d):
                 files[c[2]] = files.get(c[2], 0) + int(c[1])
             else:
                 writes += int(c[1])
-        with open(os.path.join(d, "samples.csv")) as f:
-            saves = max(int(float(r["saves"])) for r in csv.DictReader(f) if r.get("saves"))
+        saves, rate, secs = 0, 0.0, None
+        for line in open(os.path.join(d, "driver.log"), errors="replace"):
+            f = dict(x.split("=", 1) for x in line.split() if "=" in x)
+            if line.startswith("class ") and f.get("class") == "save_probe":
+                saves, rate = int(f["s3xx"]), float(f["per_s"])
+            m = re.match(r"step users=\d+ from=(\d+) to=(\d+)", line)
+            if m:
+                secs = int(m[2]) - int(m[1])
         if not saves:
             return None
         top = sorted(files.items(), key=lambda x: -x[1])[:4]
-        return (syncs, saves, syncs / saves, writes / saves, top)
+        return (syncs, saves, syncs / saves, writes / saves, top, rate, secs)
     except (OSError, ValueError, KeyError):
         return None
 
@@ -322,11 +332,15 @@ for step, rs in sorted(ratios.items(), key=lambda x: int(x[0])):
     cb = counted(os.path.join(root, f"wsl-cap-{PREFIX}-{step}-sync-{ARM}"))
     if ca and cb:
         files = lambda c: ", ".join(f"{p or '?'} {n}" for p, n in c[4])
-        print(f"  counting halves: syncs per save main {ca[2]:.3f} ({ca[0]} over {ca[1]} saves; {files(ca)}), "
+        print(f"  counting halves: syncs per save main {ca[2]:.3f} ({ca[0]} over {ca[1]} saves answered 303; {files(ca)}), "
               f"{ARM} {cb[2]:.3f} ({cb[0]} over {cb[1]}; {files(cb)}); "
-              f"positioned writes per save main {ca[3]:.2f}, {ARM} {cb[3]:.2f}")
+              f"positioned writes per save main {ca[3]:.2f}, {ARM} {cb[3]:.2f}; "
+              f"save probe main {ca[5]:.1f}/s for {ca[6]} s, {ARM} {cb[5]:.1f}/s for {cb[6]} s")
     sync_note = "; no counting halves, syncs not checked"
-    if ca and cb:
+    if ca and cb and (ca[6] != cb[6] or abs(cb[5] - ca[5]) > 0.02 * ca[5]):
+        sync_note = "; counting halves at different probe rates or lengths, not comparable: run them again"
+        gated.append(float("inf"))
+    elif ca and cb:
         ym = cb[2] / ca[2]
         if ym < SYNC_FLOOR:
             sync_note = f"; syncs per save {ym:.3f} of main's, under {SYNC_FLOOR}: FAIL"

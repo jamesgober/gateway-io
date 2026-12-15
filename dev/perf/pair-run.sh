@@ -16,7 +16,8 @@
 # and -sync-<arm>, PERF_SYNC_SECONDS long, 300 by default), kept out of the
 # timings: wasp under strace (CAP_SYNC_COUNT=1), the save probe the only
 # writer (the visitors' sign-ins, saves, uploads and downloads sent as
-# reads, the password probe off), so each sync it counts belongs to a save.
+# reads, the password probe off, the save probe at 30/s on both sides), so
+# each sync it counts belongs to a save.
 # The judge gates syncs per save on these. Already on disk, it is kept.
 #
 # The host disk sampler (dev/perf/host-disk.ps1, C: every 5 s, reported
@@ -187,7 +188,8 @@ for side in main "$ARM"; do
     [ -s "$D/wsl-cap-$tag/syncs.txt" ] && continue
     if [ "$side" = main ]; then sha=$M; wt=$MW; else sha=$P; wt=$PW; fi
     log "counting half: $side"
-    if ! CAP_SYNC_COUNT=1 CAP_SKIP=write,account,upload,download CAP_PROBE_PER_S=0 CAP_STEP_SECONDS="${PERF_SYNC_SECONDS:-300}" \
+    # Both sides at the same save rate and length, so group commit batches alike.
+    if ! CAP_SYNC_COUNT=1 CAP_SKIP=write,account,upload,download CAP_PROBE_PER_S=0 CAP_SAVE_PROBE_PER_S=30 CAP_STEP_SECONDS="${PERF_SYNC_SECONDS:-300}" \
         bash "$HERE/run-half.sh" "$sha" "$wt" "$tag" >"$D/$tag.log" 2>&1; then
         log "STOP: the counting half of $side failed: $(grep -a 'STOP\|INVALID\|no result' "$D/$tag.log" | tail -1)"
         exit 1
