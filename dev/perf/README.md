@@ -43,6 +43,11 @@ Set before the runs that use it, not after:
   With fewer than 7 valid pairs, or no limit yet for the step, the probe
   is reported, not gated. For the visitors' password checks and the
   combined sign-in (older results) the limit stays 1.10.
+- Limits set so far: 1000 visitors, 1.21, from a 7-pair A/A on
+  2026-12-15 (fa5f1b2 against itself): probe ratios 0.78, 0.96, 1.01,
+  1.08, 1.11, 1.21 and 3.07. In the 3.07 pair the second half was slower
+  on everything (reads 1.24, saves 1.70), with no more CPU in use outside
+  WSL than the first. The same run gave saves 0.85 to 1.70, median 1.10.
 - History: on 2026-12-15 a 3-pair A/A at 250 (fa5f1b2 against itself)
   gave probe ratios 0.78, 1.28 and 0.54. The same build's probe p99 ran
   from 32 to 58 ms between halves with 5,400 checks in each, so the

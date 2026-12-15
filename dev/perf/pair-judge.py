@@ -23,7 +23,7 @@ LIMIT, SPREAD, BAR, PROBE_MIN = 25.0, 5.0, 1.10, 5000
 # The probe's limit: set from the A/A run under the probe (README, "The
 # check") before any change is judged on it.
 # Per step, from a 7-pair A/A; a step not here has the probe reported only.
-PROBE_BAR = {}
+PROBE_BAR = {"1000": 1.21}
 # Valid pairs the probe needs before it gates (README, "The check").
 PROBE_PAIRS = 7
 host = []
