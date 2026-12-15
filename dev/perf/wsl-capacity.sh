@@ -13,9 +13,10 @@
 # The run's work folder (wasp, its store, backups) is on tmpfs
 # (/dev/shm/cap-run-tmp) unless CAP_TMPFS=0, so the disk's sync times stay
 # out of the measurement; the sampler stops the run when /dev/shm passes 75%
-# or available memory drops under 8 GB (guard.txt, exit code 3). wasp's
-# sync calls are counted under strace (syncs.txt; CAP_SYNC_COUNT=0 turns it
-# off). Before the driver starts, after the build, seed and compaction, the
+# or available memory drops under 8 GB (guard.txt, exit code 3).
+# CAP_SYNC_COUNT=1 makes it a counting half: wasp runs under strace, its
+# sync calls and positioned writes summed by file (syncs.txt, the calls in
+# syncs.txt.calls.gz); the tracing slows wasp, so its timings aren't used. Before the driver starts, after the build, seed and compaction, the
 # disk gate waits up to CAP_IO_GATE seconds (900) for the disk to settle
 # (iogate.txt; on a timeout exit code 3). CAP_CRASH_AFTER=<seconds> makes
 # it the crash test (wasp killed that long into the step, started again,
@@ -68,7 +69,7 @@ SYNCS="$OUT/syncs.txt"
 # mean anything here: write is the default, none keeps the visitors' saves.
 SKIP="${CAP_SKIP:-write}"
 [ "$SKIP" = none ] && SKIP=
-[ "${CAP_SYNC_COUNT:-1}" = 0 ] && SYNCS=
+[ "${CAP_SYNC_COUNT:-0}" = 1 ] || SYNCS=
 GUARD=
 [ "${CAP_TMPFS:-1}" = 0 ] || GUARD="$OUT/guard.txt"
 n_steps="$(echo "$STEPS" | tr ',' '\n' | grep -c .)"
@@ -92,7 +93,7 @@ pkill -KILL -f "$BASE/" 2>/dev/null || true
 rm -rf "$RESULTS"
 mkdir -p "$RESULTS"
 cp "$OUT"/summary.md "$OUT"/setup.txt "$OUT"/driver.log "$OUT"/samples.csv "$BASE/run.log" "$RESULTS/" 2>/dev/null || true
-cp "$OUT"/syncs.txt "$OUT"/iogate.txt "$OUT"/guard.txt "$OUT"/durability.txt "$OUT"/acknowledged.txt "$RESULTS/" 2>/dev/null || true
+cp "$OUT"/syncs.txt "$OUT"/syncs.txt.calls.gz "$OUT"/iogate.txt "$OUT"/guard.txt "$OUT"/durability.txt "$OUT"/acknowledged.txt "$RESULTS/" 2>/dev/null || true
 rm -rf "${BASE:?}/out" "${BASE:?}/tmp" "${SHM_TMP:?}"
 tail -3 "$BASE/run.log"
 echo "C: free $(df -h /mnt/c | tail -1 | awk '{print $4}'), /dev/shm free $(df -h /dev/shm | tail -1 | awk '{print $4}')"

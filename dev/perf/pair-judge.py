@@ -19,11 +19,16 @@
 # pairs, and the visitors' saves are reported; without it the visitors'
 # saves at 1.10. Everything else printed is reported, not gated.
 #
-# Syncs per save: wasp's sync calls over its run (syncs.txt, counted under
-# strace) over the saves its store made (the `saves` counter). A step fails
-# when the arm's median ratio to main is under SYNC_FLOOR (a save that
-# skips a sync is free on tmpfs and would look faster), and is flagged for a
-# look on a real disk when it is over SYNC_FLAG.
+# Syncs per save, from the counting halves (wsl-cap-<prefix>-<step>-sync-main
+# and -sync-<arm>, dev/perf/pair-run.sh): wasp under strace with the save
+# probe its only writer, so sign-ins, which go through the same commit log,
+# don't mix in. Every sync call to any file (syncs.txt) over the saves the
+# store made (the `saves` counter). A step fails when the arm's ratio to
+# main is under SYNC_FLOOR (a save that skips a sync is free on tmpfs and
+# would look faster), and is flagged for a look on a real disk when it is
+# over SYNC_FLAG. Without counting halves the step has no sync check, and
+# says so. Pairs from before the counting halves carry their own count
+# (sessions mixed in), shown per pair and reported only.
 #
 # Each half also shows the disk gate's wait before its driver started
 # (iogate.txt; <half>.iogate for runs before the gate moved), the store's
@@ -55,22 +60,24 @@ SAVE_PROBE_BAR = {}
 PROBE_BAR_TMPFS = {}
 SAVE_PROBE_BAR_TMPFS = {}
 SAVE_PROBE_MIN = 2500
+def rows_of(path):
+    """A sampler CSV's rows; a sampler killed mid-line can leave NUL bytes."""
+    with open(path, errors="replace") as f:
+        return list(csv.DictReader(line.replace("\0", "") for line in f))
+
+
 disk = []
-if os.path.exists(DISK):
-    with open(DISK) as f:
-        for r in csv.DictReader(f):
-            try:
-                disk.append((int(r["t"]), float(r["write_ms"]), float(r["write_mbps"]), float(r["idle_pct"])))
-            except (ValueError, KeyError, TypeError):
-                pass
+for r in rows_of(DISK) if os.path.exists(DISK) else []:
+    try:
+        disk.append((int(r["t"]), float(r["write_ms"]), float(r["write_mbps"]), float(r["idle_pct"])))
+    except (ValueError, KeyError, TypeError):
+        pass
 host = []
-if os.path.exists(CPU):
-    with open(CPU) as f:
-        for r in csv.DictReader(f):
-            try:
-                host.append((int(r["t"]), float(r["total_pct"]) - float(r["vm_pct"])))
-            except (ValueError, KeyError, TypeError):
-                pass
+for r in rows_of(CPU) if os.path.exists(CPU) else []:
+    try:
+        host.append((int(r["t"]), float(r["total_pct"]) - float(r["vm_pct"])))
+    except (ValueError, KeyError, TypeError):
+        pass
 
 
 def half(d, step):
@@ -114,6 +121,33 @@ def syncs(d):
         with open(os.path.join(d, "samples.csv")) as f:
             saves = max(int(float(r["saves"])) for r in csv.DictReader(f) if r.get("saves"))
         return (total, saves, total / saves if saves else float("nan"), calls)
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+SYNC_CALLS = ("fsync", "fdatasync", "sync_file_range")
+
+
+def counted(d):
+    """A counting half: (syncs, saves, syncs per save, writes per save, the
+    files with the most syncs), or None."""
+    try:
+        syncs, writes, files = 0, 0, {}
+        for line in open(os.path.join(d, "syncs.txt"), errors="replace"):
+            c = line.rstrip("\n").split("\t")
+            if len(c) != 3 or not c[1].isdigit():
+                continue
+            if c[0] in SYNC_CALLS:
+                syncs += int(c[1])
+                files[c[2]] = files.get(c[2], 0) + int(c[1])
+            else:
+                writes += int(c[1])
+        with open(os.path.join(d, "samples.csv")) as f:
+            saves = max(int(float(r["saves"])) for r in csv.DictReader(f) if r.get("saves"))
+        if not saves:
+            return None
+        top = sorted(files.items(), key=lambda x: -x[1])[:4]
+        return (syncs, saves, syncs / saves, writes / saves, top)
     except (OSError, ValueError, KeyError):
         return None
 
@@ -177,6 +211,8 @@ for t in sorted(glob.glob(os.path.join(root, f"{PREFIX}-*-iogate.log")) + glob.g
     print(f"pair {key}: invalid, {open(t, errors='replace').read().strip()}")
 for d in sorted(glob.glob(os.path.join(root, f"wsl-cap-{PREFIX}-*-main"))):
     key = os.path.basename(d)[len(f"wsl-cap-{PREFIX}-"):-len("-main")]
+    if key.endswith("-sync"):
+        continue
     step = key.split("-")[0]
     a, b = half(d, step), half(d[: -len("main")] + ARM, step)
     if a is None or b is None:
@@ -213,7 +249,8 @@ for d in sorted(glob.glob(os.path.join(root, f"wsl-cap-{PREFIX}-*-main"))):
     if ya and yb:
         by = lambda y: ", ".join(f"{k} {v}" for k, v in sorted(y[3].items()))
         print(f"  syncs per save main {ya[2]:.2f} ({ya[0]} over {ya[1]} saves: {by(ya)}), "
-              f"{ARM} {yb[2]:.2f} ({yb[0]} over {yb[1]}: {by(yb)}); ratio {yr:.3f}")
+              f"{ARM} {yb[2]:.2f} ({yb[0]} over {yb[1]}: {by(yb)}); ratio {yr:.3f} "
+              "(sign-ins mixed in, reported only)")
     if ta and tb:
         print(f"  store up to {ta[0]:.0f} / {tb[0]:.0f} MB, /dev/shm up to {ta[1]:.0f}% / {tb[1]:.0f}%, "
               f"least memory free {ta[2]:.0f} / {tb[2]:.0f} MB (main / {ARM})")
@@ -281,10 +318,16 @@ for step, rs in sorted(ratios.items(), key=lambda x: int(x[0])):
             gated.append(sq * BAR / sbar)
         saves = f"visitors' saves {med[1]:.2f} (not gated), save probe {sq:.2f} (pairs {each}; {slimit})"
     t = timeouts.get(step, [])
-    yrs = [x[6] for x in rs if x[6] == x[6]]
-    sync_note = ""
-    if yrs:
-        ym = statistics.median(yrs)
+    ca = counted(os.path.join(root, f"wsl-cap-{PREFIX}-{step}-sync-main"))
+    cb = counted(os.path.join(root, f"wsl-cap-{PREFIX}-{step}-sync-{ARM}"))
+    if ca and cb:
+        files = lambda c: ", ".join(f"{p or '?'} {n}" for p, n in c[4])
+        print(f"  counting halves: syncs per save main {ca[2]:.3f} ({ca[0]} over {ca[1]} saves; {files(ca)}), "
+              f"{ARM} {cb[2]:.3f} ({cb[0]} over {cb[1]}; {files(cb)}); "
+              f"positioned writes per save main {ca[3]:.2f}, {ARM} {cb[3]:.2f}")
+    sync_note = "; no counting halves, syncs not checked"
+    if ca and cb:
+        ym = cb[2] / ca[2]
         if ym < SYNC_FLOOR:
             sync_note = f"; syncs per save {ym:.3f} of main's, under {SYNC_FLOOR}: FAIL"
             gated.append(float("inf"))

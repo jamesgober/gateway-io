@@ -55,7 +55,7 @@ rm -rf "$T" && mkdir -p "$T"
 git -C "$REPO" archive --format=tar "$SHA" | tar --force-local -xf - -C "$T"
 cp "$HARNESS/crates/wasp/examples/capacity.rs" "$T/crates/wasp/examples/"
 cp "$HARNESS"/dev/ci/capacity-linux.sh "$HARNESS"/dev/ci/capacity-report.py "$HARNESS"/dev/ci/capacity-sample.py \
-    "$HARNESS"/dev/ci/capacity-durability.py "$T/dev/ci/"
+    "$HARNESS"/dev/ci/capacity-durability.py "$HARNESS"/dev/ci/capacity-syncs.py "$T/dev/ci/"
 tar --force-local -cf "$D/cap-src-$TAG.tar" -C "$T" . && rm -rf "$T"
 
 # Windows paths as WSL sees them.

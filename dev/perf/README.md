@@ -36,14 +36,25 @@ Set before the runs that use it, not after:
   5 against 15 ms a save and the halves slow from their first second, and
   no wait can remove it. What saves cost on a real disk is out of scope on
   this machine.
-- So that tmpfs can't hide a change to durability, wasp runs under strace
-  counting only its sync calls (fsync, fdatasync, sync_file_range, msync,
-  syncfs, sync), and the judge divides them by the saves its store made
-  (`syncs.txt`, the `saves` counter). A step fails when the change's
-  median syncs per save is under 0.98 of main's (a skipped sync is free on
-  tmpfs and would look faster), and is flagged for a look on a real disk
-  when it is over 1.10 of main's. A change to the save path also needs the
-  crash test on the VM's own disk (ext4), pass or fail with no timing:
+- So that tmpfs can't hide a change to durability, syncs per save are
+  counted, in a counting half of each side run after the pairs and kept
+  out of the timings (`<prefix>-<step>-sync-main` and `-sync-<arm>`,
+  300 s). In it wasp runs under strace, which logs each sync call (fsync,
+  fdatasync, sync_file_range) and positioned write with the file it went
+  to, and the save probe is the only writer: the visitors' sign-ins,
+  saves, uploads and downloads are sent as reads and the password probe is
+  off. Sign-ins can't be told apart by file, since the store puts sessions
+  and saves through one commit log, and the visitors' sign-ins run as fast
+  as the site answers, so a change that speeds them up would add syncs
+  that aren't a save's. The judge divides every sync call by the saves the
+  store made (`syncs.txt` by file, the `saves` counter). A step fails when
+  the change's syncs per save are under 0.98 of main's (a skipped sync is
+  free on tmpfs and would look faster), and is flagged for a look on a
+  real disk when they are over 1.10 of main's. The first tmpfs A/A ran
+  strace in its measured halves, with sign-ins mixed in; its two finished
+  pairs are not used, and the A/A started again without it. A change to
+  the save path also needs the crash test on the VM's own disk (ext4),
+  pass or fail with no timing:
   `CAP_TMPFS=0 CAP_CRASH_AFTER=90` for one half of the change at 1000
   (the save probe logs every save answered 303 with a mark in its text;
   wasp is killed with SIGKILL 90 s into the step, started again, and every

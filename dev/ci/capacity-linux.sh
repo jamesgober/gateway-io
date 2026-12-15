@@ -23,9 +23,12 @@
 # own CPUs. CAP_NO_SHIM=1 starts wasp on its socket without the shim, as
 # the shim would (for a machine without Node); visitors then go direct.
 # For paired runs (wasp on its socket, CAP_NO_SHIM=1) three more settings:
-# CAP_SYNC_COUNT=<file> runs the measured wasp under strace, counting only
-# its sync calls (fsync, fdatasync, sync_file_range, msync, syncfs, sync)
-# into that file; CAP_IO_GATE=<seconds> waits, after the seed and before
+# CAP_SYNC_COUNT=<file> runs the run's wasp under strace, logging each
+# of its sync calls (fsync, fdatasync, sync_file_range) and positioned
+# writes (pwrite64, pwritev, pwritev2) with the file it went to, and sums
+# them by file into that file (capacity-syncs.py; the calls themselves,
+# gzipped, in <file>.calls.gz). The tracing slows wasp, so a half run with
+# it is for counting, not for timings; CAP_IO_GATE=<seconds> waits, after the seed and before
 # the driver starts, for the disk to settle (a plain `sync`, then Writeback
 # at most 1 MB, Dirty at most 32 MB and io pressure `some avg60` under 1%),
 # and gives up after that many seconds with "io gate timeout" in
@@ -149,8 +152,8 @@ start() {
         chmod 700 "$APP/run"
         local trace=()
         if [ -n "${COUNT_SYNCS:-}" ]; then
-            trace=(strace -f --seccomp-bpf -qq -c -U name,calls -o "$CAP_SYNC_COUNT"
-                -e trace=fsync,fdatasync,sync_file_range,msync,syncfs,sync)
+            trace=(strace -f -y -qq -s 0 --seccomp-bpf -e signal=none -o "$CAP_SYNC_COUNT.calls"
+                -e trace=fsync,fdatasync,sync_file_range,pwrite64,pwritev,pwritev2)
         fi
         (cd "$APP" && exec env WASP_SOCKET="$APP/run/wasp.sock" WASP_CONFIG="$APP/wasp.conf" MALLOC_ARENA_MAX=2 "$@" \
             taskset -c "${SERVER_CPUS:-0-$(($(nproc) - 1))}" "${trace[@]}" ./wasp) <"$WORK/stdin" >>"$LOG" 2>&1 &
@@ -179,8 +182,7 @@ start() {
     exit 1
 }
 stop() {
-    # Under strace the signal goes to wasp itself; strace ends with it and
-    # writes its counts.
+    # Under strace the signal goes to wasp itself; strace ends with it.
     kill -TERM "${TRACED_PID:-$PID}"
     local code=0
     wait_capped "$PID" 60 "wasp, after the stop signal," || code=$?
@@ -291,6 +293,10 @@ wait_capped "$SAMPLER" 60 "the sampler" || true
 echo "error lines: $(grep -a -c '"level":"error"' "$LOG" || true)"
 grep -a '"level":"error"' "$LOG" | head -5 || true
 stop || true
+if [ -n "${COUNT_SYNCS:-}" ] && [ -f "$CAP_SYNC_COUNT.calls" ]; then
+    python3 "$here/capacity-syncs.py" "$CAP_SYNC_COUNT.calls" >"$CAP_SYNC_COUNT"
+    gzip -f "$CAP_SYNC_COUNT.calls"
+fi
 ls -la "$WORK/backups" >"$OUT/backups.txt" 2>&1 || true
 python3 "$here/capacity-report.py" "$OUT"
 if [ -n "${CAP_GUARD:-}" ] && [ -s "$CAP_GUARD" ]; then

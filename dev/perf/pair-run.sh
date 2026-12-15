@@ -12,6 +12,13 @@
 # reason, never run anyway; the judge counts it invalid and the run goes on
 # with the next pair.
 #
+# After the pairs, one counting half per side (<prefix>-<step>-sync-main
+# and -sync-<arm>, PERF_SYNC_SECONDS long, 300 by default), kept out of the
+# timings: wasp under strace (CAP_SYNC_COUNT=1), the save probe the only
+# writer (the visitors' sign-ins, saves, uploads and downloads sent as
+# reads, the password probe off), so each sync it counts belongs to a save.
+# The judge gates syncs per save on these. Already on disk, it is kept.
+#
 # The host disk sampler (dev/perf/host-disk.ps1, C: every 5 s, reported
 # only) is started if it isn't writing.
 # The host sampler (dev/perf/host-cpu.ps1) is started if it isn't writing.
@@ -26,6 +33,7 @@
 # Environment: PERF_DIR (required), PERF_CPU_CSV (default
 # $PERF_DIR/host-cpu.csv), PERF_PAIRS (14), PERF_VALID (3), PERF_QUIET (18),
 # PERF_GATE_HOURS (16), PERF_DISK_CSV ($PERF_DIR/host-disk.csv),
+# PERF_SYNC_SECONDS (300),
 # PERF_CI_WAIT (10800 s), and run-half.sh's own.
 #
 # Usage: dev/perf/pair-run.sh <step> <prefix> <arm> <main sha> <main worktree> <arm sha> <arm worktree>
@@ -56,7 +64,8 @@ sample_age() {
     python - "$CSV" <<'PY'
 import sys, time
 try:
-    rows = [l for l in open(sys.argv[1]).read().splitlines()[1:] if l.count(",") == 2]
+    # A sampler killed mid-line (a crash, a restart) can leave NUL bytes.
+    rows = [l for l in open(sys.argv[1]).read().replace("\0", "").splitlines()[1:] if l.count(",") == 2]
     print(int(time.time()) - int(rows[-1].split(",")[0]) if rows else 10**9)
 except (OSError, ValueError):
     print(10**9)
@@ -87,9 +96,15 @@ check_sampler() {
 quiet() {
     python - "$CSV" "$QUIET" <<'PY'
 import sys, time
-rows = [l.split(",") for l in open(sys.argv[1]).read().splitlines()[1:] if l.count(",") == 2]
+rows = [l.split(",") for l in open(sys.argv[1]).read().replace("\0", "").splitlines()[1:] if l.count(",") == 2]
 now = time.time()
-o = [float(t) - float(v) for s, t, v in rows if now - int(s) <= 180]
+o = []
+for s, t, v in rows:
+    try:
+        if now - int(s) <= 180:
+            o.append(float(t) - float(v))
+    except ValueError:
+        pass
 sys.exit(0 if len(o) >= 20 and sum(o) / len(o) < float(sys.argv[2]) else 1)
 PY
 }
@@ -111,7 +126,7 @@ disk_age() {
     python - "$DISK_CSV" <<'PY'
 import sys, time
 try:
-    rows = [l for l in open(sys.argv[1]).read().splitlines()[1:] if l.count(",") == 3]
+    rows = [l for l in open(sys.argv[1]).read().replace("\0", "").splitlines()[1:] if l.count(",") == 3]
     print(int(time.time()) - int(rows[-1].split(",")[0]) if rows else 10**9)
 except (OSError, ValueError):
     print(10**9)
@@ -167,4 +182,15 @@ for i in $(seq 1 "$PAIRS"); do
         check_sampler
     done
 done
-python "$HERE/pair-judge.py" "$D" "$PREFIX" "$ARM" "$CSV"
+for side in main "$ARM"; do
+    tag="$PREFIX-$STEP-sync-$side"
+    [ -s "$D/wsl-cap-$tag/syncs.txt" ] && continue
+    if [ "$side" = main ]; then sha=$M; wt=$MW; else sha=$P; wt=$PW; fi
+    log "counting half: $side"
+    if ! CAP_SYNC_COUNT=1 CAP_SKIP=write,account,upload,download CAP_PROBE_PER_S=0 CAP_STEP_SECONDS="${PERF_SYNC_SECONDS:-300}" \
+        bash "$HERE/run-half.sh" "$sha" "$wt" "$tag" >"$D/$tag.log" 2>&1; then
+        log "STOP: the counting half of $side failed: $(grep -a 'STOP\|INVALID\|no result' "$D/$tag.log" | tail -1)"
+        exit 1
+    fi
+done
+python "$HERE/pair-judge.py" "$D" "$PREFIX" "$ARM" "$CSV" "$DISK_CSV"
