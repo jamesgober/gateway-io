@@ -60,8 +60,9 @@ pub struct Settings {
     /// Stage timing (`[gateway] stage_timing`, default off).
     pub stage_timing: bool,
     /// Threads that answer the routes marked `WorkClass::Cpu` (password
-    /// hashing) off the reactor workers (`[gateway] cpu_threads`, default
-    /// 2; 0 answers them on the worker).
+    /// hashing) off the reactor workers, and as many again in a pool of
+    /// their own for the routes marked `WorkClass::Io` (saves)
+    /// (`[gateway] cpu_threads`, default 2; 0 answers both on the worker).
     pub cpu_threads: u16,
     /// A line per request in the log (`[gateway] access_log`, default off).
     pub access_log: bool,

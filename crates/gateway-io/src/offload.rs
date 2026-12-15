@@ -1,7 +1,8 @@
-//! The gateway's CPU pool: a few threads that answer the requests whose
-//! route is marked `WorkClass::Cpu` (password hashing), so the reactor
-//! worker that holds the connection goes straight back to its other
-//! connections.
+//! The gateway's pools: a few threads that answer the requests whose route
+//! is marked `WorkClass::Cpu` (password hashing), and as many again for the
+//! routes marked `WorkClass::Io` (saves that wait on the database), so the
+//! reactor worker that holds the connection goes straight back to its other
+//! connections, and a burst of one kind never takes the other's threads.
 //!
 //! The queue is bounded: a request is placed only after a place in the queue
 //! is reserved, and a full queue is answered 503 on the worker instead.
@@ -70,8 +71,8 @@ impl Place<'_> {
 }
 
 impl CpuPool {
-    /// `threads` threads named `gateway-cpu-<n>`; `None` for none.
-    pub(crate) fn start(threads: u16) -> std::io::Result<Option<Arc<CpuPool>>> {
+    /// `threads` threads named `<name>-<n>`; `None` for none.
+    pub(crate) fn start(threads: u16, name: &str) -> std::io::Result<Option<Arc<CpuPool>>> {
         if threads == 0 {
             return Ok(None);
         }
@@ -82,7 +83,7 @@ impl CpuPool {
             let rx = Arc::clone(&rx);
             let pending = Arc::clone(&pending);
             std::thread::Builder::new()
-                .name(format!("gateway-cpu-{n}"))
+                .name(format!("{name}-{n}"))
                 .spawn(move || work(&rx, &pending))?;
         }
         Ok(Some(Arc::new(CpuPool {
@@ -145,7 +146,9 @@ mod tests {
 
     #[test]
     fn the_queue_is_bounded_and_places_come_back() {
-        let pool = CpuPool::start(1).expect("start").expect("a pool");
+        let pool = CpuPool::start(1, "gateway-cpu")
+            .expect("start")
+            .expect("a pool");
         let (hold, wait) = std::sync::mpsc::channel::<()>();
         let wait = Arc::new(Mutex::new(wait));
         // Fill every place: the first job blocks the thread.
@@ -186,6 +189,6 @@ mod tests {
             .map_err(|_| ())
             .expect("placed");
         assert!(got.recv_timeout(Duration::from_secs(5)).is_ok());
-        assert!(CpuPool::start(0).expect("none").is_none());
+        assert!(CpuPool::start(0, "gateway-cpu").expect("none").is_none());
     }
 }

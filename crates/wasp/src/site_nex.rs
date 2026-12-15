@@ -661,9 +661,10 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
     .allow(EDITING)
     .template("admin/edit")
     .name("admin-save")
-    // A save makes the listing, feed and sitemap again: on the CPU pool,
-    // so a reactor worker never waits on it while pages queue.
-    .work(serve_net::WorkClass::Cpu);
+    // A save waits on the database and on going live: on the gateway's
+    // pool for saves, so a reactor worker never waits on it while pages
+    // queue, and a burst of sign-ins never takes its threads.
+    .work(serve_net::WorkClass::Io);
     let save = match limits {
         Some(limits) => save.form_limits(limits),
         None => save,
@@ -679,7 +680,7 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
     })
     .allow(EDITING)
     .name("admin-delete")
-    .work(serve_net::WorkClass::Cpu);
+    .work(serve_net::WorkClass::Io);
 
     [list, new_entry, edit, save, delete]
 }
@@ -803,8 +804,8 @@ impl Pace {
 
 /// Passwords hashed at once, for the whole process: every realm's site
 /// shares one. Argon2id takes CPU and memory both, so the limit is the
-/// smaller of the CPU pool's threads less a quarter kept for other work
-/// (saves), and `auth.hash_memory` over [`hash_cost`]; at least one. A
+/// smaller of the CPU pool's threads (saves have a pool of their own) and
+/// `auth.hash_memory` over [`hash_cost`]; at least one. A
 /// sign-in past it answers 503 at once, and a note says how many did, once a
 /// minute while it lasts.
 #[derive(Debug)]
@@ -822,7 +823,7 @@ impl Hashing {
     #[must_use]
     pub fn new(cpu_threads: u16, memory: u64) -> Hashing {
         let n = usize::from(cpu_threads);
-        let cpu = if n == 0 { 2 } else { n - n / 4 };
+        let cpu = if n == 0 { 2 } else { n };
         let by_memory = usize::try_from(memory / hash_cost()).unwrap_or(usize::MAX);
         Hashing {
             busy: std::sync::atomic::AtomicUsize::new(0),
@@ -1288,9 +1289,9 @@ mod tests {
         let mib = 1024 * 1024;
         // Argon2id's memory cost, as crypt-io hashes today, and 1 MiB.
         assert_eq!(hash_cost(), 20 * mib);
-        // A quarter of the pool is kept for saves and other work.
-        assert_eq!(Hashing::new(8, HASH_MEMORY).limit(), 6);
-        assert_eq!(Hashing::new(4, HASH_MEMORY).limit(), 3);
+        // The whole pool: saves have a pool of their own.
+        assert_eq!(Hashing::new(8, HASH_MEMORY).limit(), 8);
+        assert_eq!(Hashing::new(4, HASH_MEMORY).limit(), 4);
         assert_eq!(Hashing::new(2, HASH_MEMORY).limit(), 2);
         assert_eq!(Hashing::new(1, HASH_MEMORY).limit(), 1);
         // No pool: the workers hash, two at once.

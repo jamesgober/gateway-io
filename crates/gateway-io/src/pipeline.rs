@@ -101,6 +101,8 @@ pub struct Pipeline {
     bodies: Option<(u64, Vec<crate::settings::LargeBody>)>,
     /// The pool that answers `WorkClass::Cpu` routes off the worker.
     cpu: Option<Arc<crate::offload::CpuPool>>,
+    /// The pool that answers `WorkClass::Io` routes off the worker.
+    io: Option<Arc<crate::offload::CpuPool>>,
     /// The open WebSockets; `None` turns upgrades off.
     ws: Option<Arc<crate::ws::WsHub>>,
     /// HSTS and the HTTPS redirect, when the gateway terminates TLS.
@@ -225,6 +227,7 @@ impl Pipeline {
             budgeted: [false; 6],
             bodies: None,
             cpu: None,
+            io: None,
             ws: None,
             tls: None,
         }
@@ -297,17 +300,24 @@ impl Pipeline {
         HeadAction::Upgrade(service.target(accept.origins).into())
     }
 
-    /// Answers the routes marked `WorkClass::Cpu` on `pool` instead of the
-    /// worker; `None` answers everything on the worker.
+    /// Answers the routes marked `WorkClass::Cpu` on `cpu` and those marked
+    /// `WorkClass::Io` on `io` instead of the worker; `None` answers that
+    /// kind on the worker.
     #[must_use]
-    pub(crate) fn with_cpu(mut self, pool: Option<Arc<crate::offload::CpuPool>>) -> Pipeline {
-        self.cpu = pool;
+    pub(crate) fn with_pools(
+        mut self,
+        cpu: Option<Arc<crate::offload::CpuPool>>,
+        io: Option<Arc<crate::offload::CpuPool>>,
+    ) -> Pipeline {
+        self.cpu = cpu;
+        self.io = io;
         self
     }
 
-    /// A request whose route is marked `WorkClass::Cpu`, handed to the CPU
-    /// pool: `Some(outcome)` when it was taken off the worker (or refused
-    /// because the pool is full), `None` to answer it here. The reply is
+    /// A request whose route is marked `WorkClass::Cpu` or `WorkClass::Io`,
+    /// handed to that kind's pool: `Some(outcome)` when it was taken off the
+    /// worker (or refused because the pool is full), `None` to answer it
+    /// here. The reply is
     /// deferred and completed by the pool thread, which runs the whole
     /// pipeline on an owned copy of the request.
     fn offload(
@@ -316,15 +326,19 @@ impl Pipeline {
         env: &Envelope,
         reply: &mut HttpReply,
     ) -> Option<Outcome> {
-        let cpu = self.cpu.as_ref()?;
+        if self.cpu.is_none() && self.io.is_none() {
+            return None;
+        }
         if env.user_word() == 0 {
             return None;
         }
         let web = self.web.get(ServiceTag(env.tag()))?;
-        if web.classify(req.head()) != serve_net::WorkClass::Cpu {
-            return None;
-        }
-        let Some(place) = cpu.reserve() else {
+        let pool = match web.classify(req.head()) {
+            serve_net::WorkClass::Cpu => self.cpu.as_ref()?,
+            serve_net::WorkClass::Io => self.io.as_ref()?,
+            _ => return None,
+        };
+        let Some(place) = pool.reserve() else {
             reply
                 .text(503, wasp_core::refusal_text(503))
                 .retry_after(Duration::from_secs(1));

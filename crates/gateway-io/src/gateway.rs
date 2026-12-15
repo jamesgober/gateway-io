@@ -275,12 +275,10 @@ impl Door {
                 .with_lane_rates(&settings.lane_rates)
                 .with_bodies(settings.max_body, &settings.large_bodies)
                 .with_ws(Some(ws.clone()))
-                .with_cpu(match settings.driver {
-                    // One thread per connection already: nothing to gain.
-                    Driver::Blocking => None,
-                    Driver::Reactor => crate::offload::CpuPool::start(settings.cpu_threads)
-                        .map_err(|e| OpenError(format!("gateway.cpu_threads: {e}")))?,
-                }),
+                .with_pools(
+                    pool(settings, "gateway-cpu")?,
+                    pool(settings, "gateway-io")?,
+                ),
             )
             .map_err(|e| OpenError(e.to_string()))?;
         // The port the redirect names, now that it is known (`:0` binds any).
@@ -446,6 +444,21 @@ fn log_tls(foundation: &wasp_core::suite::Foundation, note: &crate::tls::TlsNote
                 reason = why.as_str()
             );
         }
+    }
+}
+
+/// One of the pools that answer slow routes off the reactor workers, of
+/// `gateway.cpu_threads` threads named `<name>-<n>`: password checks get one
+/// and saves another, so a burst of either never takes the other's threads.
+/// None under the blocking driver, which has a thread per connection already.
+fn pool(
+    settings: &Settings,
+    name: &str,
+) -> Result<Option<Arc<crate::offload::CpuPool>>, OpenError> {
+    match settings.driver {
+        Driver::Blocking => Ok(None),
+        Driver::Reactor => crate::offload::CpuPool::start(settings.cpu_threads, name)
+            .map_err(|e| OpenError(format!("gateway.cpu_threads: {e}"))),
     }
 }
 

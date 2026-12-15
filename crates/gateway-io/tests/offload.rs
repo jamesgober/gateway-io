@@ -1,6 +1,8 @@
 //! A route marked `WorkClass::Cpu` (password hashing) runs on the gateway's
 //! CPU pool: while it works, the reactor worker that holds its connection
-//! answers other connections at once (G-80).
+//! answers other connections at once (G-80). A route marked `WorkClass::Io`
+//! (a save) runs on a pool of its own, so it is answered while every CPU
+//! thread is held (G-174).
 //!
 //! No clock decides these tests: the slow route holds its thread until the
 //! test releases it, and each test checks what was answered while it was
@@ -87,11 +89,21 @@ fn open(cpu_threads: u16, gate: &Arc<Gate>) -> (Door, SocketAddr) {
     .public()
     .csrf_exempt("a test route")
     .work(WorkClass::Cpu);
+    let save: Route<Who, Rule> = post("/save", |cx: &mut Context<'_, Who>| {
+        cx.text(
+            200,
+            &format!("saved on {}", std::thread::current().name().unwrap_or("?")),
+        )
+    })
+    .public()
+    .csrf_exempt("a test route")
+    .work(WorkClass::Io);
     let page: Route<Who, Rule> =
         get("/", |cx: &mut Context<'_, Who>| cx.text(200, "page")).public();
     let app: App<WaspGate> = App::with_gate(WaspGate::new(core.access().clone()))
         .development()
         .route(slow)
+        .route(save)
         .route(page)
         .build()
         .expect("app");
@@ -129,6 +141,8 @@ fn send(addr: SocketAddr, request: &str) -> (u16, String) {
 const SIGN_IN: &str =
     "POST /sign-in HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const PAGE: &str = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+const SAVE: &str =
+    "POST /save HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 #[test]
 fn a_page_view_is_answered_while_a_sign_in_hashes() {
@@ -198,5 +212,33 @@ fn the_pool_answers_as_the_worker_would() {
     );
     assert_eq!(status, 200, "{body}");
     assert!(body.starts_with("hashed on gateway-cpu-"), "{body}");
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn a_save_is_answered_on_its_own_pool_while_every_cpu_thread_is_held() {
+    let gate = Arc::new(Gate::default());
+    let (door, addr) = open(1, &gate);
+    let slow = std::thread::spawn(move || send(addr, SIGN_IN));
+    gate.wait_started(1);
+    // The one CPU thread is held by the sign-in; the save has its own.
+    let (status, body) = send(addr, SAVE);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.starts_with("saved on gateway-io-"), "{body}");
+    assert!(!gate.is_open(), "answered while the sign-in was still held");
+    gate.release();
+    let (status, body) = slow.join().expect("sign-in");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.starts_with("hashed on gateway-cpu-"), "{body}");
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn with_no_cpu_threads_a_save_is_answered_on_the_worker() {
+    let gate = Arc::new(Gate::default());
+    let (door, addr) = open(0, &gate);
+    let (status, body) = send(addr, SAVE);
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("gateway-io-"), "{body}");
     let _ = door.close(Duration::from_secs(2));
 }
