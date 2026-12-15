@@ -39,7 +39,7 @@ mkdir -p "$TMPDIR"
 n_steps="$(echo "$STEPS" | tr ',' '\n' | grep -c .)"
 budget=$((n_steps * (SECS + 120) + 1200))
 code=0
-CAP_WORKERS="$WORKERS" CAP_CPU_THREADS="$THREADS" CAP_MIX="$MIX" CAP_NO_SHIM=1 CAP_CONFIG="$CONFIG" \
+CAP_PROBE_PER_S="${CAP_PROBE_PER_S:-20}" CAP_WORKERS="$WORKERS" CAP_CPU_THREADS="$THREADS" CAP_MIX="$MIX" CAP_NO_SHIM=1 CAP_CONFIG="$CONFIG" \
     CAP_SERVER_CPUS="${CAP_SERVER_CPUS:-0-23}" CAP_DRIVER_CPUS="${CAP_DRIVER_CPUS:-24-31}" \
     timeout --kill-after=60 "$budget" bash dev/ci/capacity-linux.sh "$BUNDLE" "$BASE/target/release/examples/capacity" "$STEPS" "$SECS" "$OUT" >"$BASE/run.log" 2>&1 || code=$?
 if [ "$code" = 124 ] || [ "$code" = 137 ]; then

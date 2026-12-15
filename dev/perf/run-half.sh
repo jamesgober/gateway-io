@@ -8,8 +8,11 @@
 # default), the download 10 minutes, the WSL run its steps plus 40 minutes.
 #
 # Environment: PERF_DIR (a Windows folder for bundles and results),
-# CAP_STEPS (visitors per step, default 250,500,1000,2000), CAP_STEP_SECONDS
-# (default 300), PERF_WSL_DISTRO (default: WSL's default distribution).
+# CAP_STEPS (visitors per step, required: a half run by hand, a retry
+# above all, must name its step, never fall back to the whole ladder),
+# CAP_STEP_SECONDS (default 300), PERF_WSL_DISTRO (default: WSL's default
+# distribution). Retry a failed pair by running pair-run.sh again: it
+# exports CAP_STEPS and starts a whole new pair.
 #
 # Usage: dev/perf/run-half.sh <full commit sha> <worktree with that commit> <tag>
 set -u
@@ -17,7 +20,7 @@ SHA="${1:?full commit sha}"
 REPO="${2:?worktree with that commit}"
 TAG="${3:?tag}"
 D="${PERF_DIR:?PERF_DIR: a folder for bundles and results}"
-STEPS="${CAP_STEPS:-250,500,1000,2000}"
+STEPS="${CAP_STEPS:?CAP_STEPS: the visitors per step, e.g. 250 or 250,500,1000,2000}"
 SECS="${CAP_STEP_SECONDS:-300}"
 CI_WAIT="${PERF_CI_WAIT:-10800}"
 HARNESS="$(cd "$(dirname "$0")/../.." && pwd)"

@@ -41,8 +41,13 @@
 //! before it is measured (30). Each step prints a `step` line and a `class`
 //! line per kind of request, as `key=value` pairs (`sign_in` is every
 //! request of a sign-in, also shown apart as `sign_in_page`, the page
-//! loads, and `password`, the form post that hashes); a request that gets no
-//! answer within 30 s counts as `no_answer`. The run itself never fails on
+//! loads, and `password`, the form post that hashes). `CAP_PROBE_PER_S`
+//! adds a password probe beside the visitors: that many sign-ins a second
+//! at a fixed rate, whatever the answers take, from 16 threads and 2048
+//! addresses of its own on the last 256 accounts of the file (which no
+//! visitor may use), counted as `probe_page` and `probe`, so each build's
+//! password-check tail is read over the same, large number of checks. A
+//! request that gets no answer within 30 s counts as `no_answer`. The run itself never fails on
 //! what it measures.
 
 use std::io::{Read, Write};
@@ -55,8 +60,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// `sign_in` (every request of a sign-in) into its page loads and the
 /// password check (the form post, which hashes); each sign-in request is
 /// counted in `sign_in` and in one of them, and only the first six count
-/// toward what was answered.
-const CLASSES: [&str; 8] = [
+/// toward what was answered. `probe_page` and `probe` are the password
+/// probe's own sign-ins (`CAP_PROBE_PER_S`), apart from every visitor's.
+const CLASSES: [&str; 10] = [
     "read",
     "sign_in",
     "account",
@@ -65,6 +71,8 @@ const CLASSES: [&str; 8] = [
     "download",
     "sign_in_page",
     "password",
+    "probe_page",
+    "probe",
 ];
 const READ: usize = 0;
 const SIGN_IN: usize = 1;
@@ -74,8 +82,17 @@ const UPLOAD: usize = 4;
 const DOWNLOAD: usize = 5;
 const SIGN_IN_PAGE: usize = 6;
 const PASSWORD: usize = 7;
-/// The kinds that are requests of their own (the rest repeat `sign_in`).
-const OWN: usize = 6;
+const PROBE_PAGE: usize = 8;
+const PROBE: usize = 9;
+/// How many threads the password probe sends from, and how many accounts
+/// each signs in with in turn.
+const PROBE_THREADS: usize = 16;
+const PROBE_ACCOUNTS: usize = 16;
+/// The addresses the probe's sign-ins come from, in turn (10.250.0.0 up):
+/// at 20 a second each is used about every 100 s, six times in wasp's
+/// default window of ten attempts per address in ten minutes, and well
+/// under the 10,000 addresses it tracks.
+const PROBE_ADDRESSES: usize = 2048;
 
 /// How long a request may take before it counts as unanswered.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -94,7 +111,7 @@ struct Kind {
 
 #[derive(Default)]
 struct Step {
-    kinds: [Kind; 8],
+    kinds: [Kind; 10],
     bytes: u64,
     last_error: Option<String>,
 }
@@ -499,6 +516,9 @@ struct Visitor {
     fields: String,
     session: Option<String>,
     made: usize,
+    /// One of the password probe's threads: its sign-ins count as
+    /// `probe_page` and `probe`.
+    probe: bool,
 }
 
 impl Visitor {
@@ -554,10 +574,12 @@ impl Visitor {
         }
         let took = u32::try_from(t.elapsed().as_micros()).unwrap_or(u32::MAX);
         let mut step = lock(&self.shared.step);
-        let also = match kind {
-            SIGN_IN if method == "POST" => Some(PASSWORD),
-            SIGN_IN => Some(SIGN_IN_PAGE),
-            _ => None,
+        let (kind, also) = match kind {
+            SIGN_IN if self.probe && method == "POST" => (PROBE, None),
+            SIGN_IN if self.probe => (PROBE_PAGE, None),
+            SIGN_IN if method == "POST" => (SIGN_IN, Some(PASSWORD)),
+            SIGN_IN => (SIGN_IN, Some(SIGN_IN_PAGE)),
+            k => (k, None),
         };
         for kind in std::iter::once(kind).chain(also) {
             let k = &mut step.kinds[kind];
@@ -806,6 +828,40 @@ impl Visitor {
     }
 }
 
+/// The password probe: one thread of `PROBE_THREADS`, signing in with its
+/// accounts in turn at a fixed rate whatever the answers take, so every
+/// build is measured over the same number of password checks.
+fn probe(
+    mut v: Visitor,
+    k: usize,
+    accounts: Vec<(String, String)>,
+    every: Duration,
+    offset: Duration,
+) {
+    let mut next = Instant::now() + offset;
+    let mut i = 0;
+    let host = v.shared.host.clone();
+    while !v.shared.stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        }
+        next += every;
+        let (email, password) = &accounts[i % accounts.len()];
+        let a = (k + PROBE_THREADS * i) % PROBE_ADDRESSES;
+        v.fields = format!(
+            "Host: {host}\r\nX-Forwarded-For: 10.250.{}.{}\r\nX-Forwarded-Proto: https\r\n",
+            a >> 8,
+            a & 0xff
+        );
+        i += 1;
+        v.email.clone_from(email);
+        v.password.clone_from(password);
+        v.sign_in();
+        v.session = None;
+    }
+}
+
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -826,7 +882,7 @@ fn report(users: usize, from: f64, to: f64, step: &mut Step) {
     let (mut s5xx, mut s503, mut s429, mut no_answer) = (0u64, 0u64, 0u64, 0u64);
     for (i, k) in step.kinds.iter_mut().enumerate() {
         k.took.sort_unstable();
-        if i < OWN {
+        if !matches!(i, SIGN_IN_PAGE | PASSWORD) {
             answered += k.took.len();
             s5xx += k.statuses[5];
             s503 += k.s503;
@@ -1031,8 +1087,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Result<_, _>>()?;
     let step_secs: u64 = arg(2).parse()?;
     let accounts = read_accounts(&arg(3))?;
-    if accounts.len() < steps.iter().copied().max().unwrap_or(0) {
-        return Err("fewer accounts than visitors".into());
+    let probe_per_s: f64 = env("CAP_PROBE_PER_S")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let probe_accounts = if probe_per_s > 0.0 {
+        PROBE_THREADS * PROBE_ACCOUNTS
+    } else {
+        0
+    };
+    if accounts.len() < steps.iter().copied().max().unwrap_or(0) + probe_accounts {
+        return Err("fewer accounts than visitors (and the probe's)".into());
     }
     let warm: u64 = env("CAP_WARM_S").and_then(|s| s.parse().ok()).unwrap_or(30);
     let shared = Arc::new(Shared {
@@ -1054,6 +1118,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         step: Mutex::new(Step::default()),
         stop: AtomicBool::new(false),
     });
+    if probe_per_s > 0.0 {
+        // The probe signs in with the last accounts of the file, which no
+        // visitor uses, each thread from an address of its own.
+        let every = Duration::from_secs_f64(PROBE_THREADS as f64 / probe_per_s);
+        for k in 0..PROBE_THREADS {
+            let mine: Vec<(String, String)> = (0..PROBE_ACCOUNTS)
+                .map(|m| accounts[accounts.len() - 1 - (k + PROBE_THREADS * m)].clone())
+                .collect();
+            let v = Visitor {
+                n: usize::MAX - k,
+                email: String::new(),
+                password: String::new(),
+                shared: shared.clone(),
+                rng: Rng(0x5DEE_CE66_D1CE_4E5B ^ ((k as u64 + 1) * 0xC2B2_AE35)),
+                wire: None,
+                fields: String::new(),
+                session: None,
+                made: 0,
+                probe: true,
+            };
+            let offset = every * u32::try_from(k)? / u32::try_from(PROBE_THREADS)?;
+            std::thread::Builder::new()
+                .stack_size(256 * 1024)
+                .spawn(move || probe(v, k, mine, every, offset))?;
+        }
+    }
     let mut threads = Vec::new();
     for &users in &steps {
         // The new visitors start over the first ten seconds.
@@ -1075,6 +1165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ),
                 session: None,
                 made: 0,
+                probe: false,
             };
             threads.push(
                 std::thread::Builder::new()

@@ -15,6 +15,8 @@
 # workers. CAP_FRONT: `shim` sends the
 # visitors to the start shim as Passenger does, `direct` straight to
 # wasp's socket, to tell the shim's limit from wasp's. CAP_SERVER_CPUS and
+# CAP_PROBE_PER_S adds the driver's fixed-rate password probe (sign-ins
+# per second on accounts no visitor uses; off by default). CAP_SERVER_CPUS and
 # CAP_DRIVER_CPUS (taskset lists) keep the site and the driver on their
 # own CPUs. CAP_NO_SHIM=1 starts wasp on its socket without the shim, as
 # the shim would (for a machine without Node); visitors then go direct.
@@ -193,11 +195,11 @@ case "$FRONT" in
     *) TARGET=127.0.0.1:3000 ;;
 esac
 cores="$(on_cpus "$SERVER_CPUS" nproc)"
-echo "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), $(nproc) CPUs: the site on ${SERVER_CPUS:-all} ($cores), the driver on ${DRIVER_CPUS:-all}. Gateway settings: $CONFIG ($(sed -n '/^\[gateway\]/,/^\[/p' wasp.conf | grep -E '^(workers|passports|cpu_threads) ' | tr '\n' ' ' | sed 's/ *$//')). Visitors go to the $([ "$FRONT" = direct ] && echo "wasp socket directly" || echo "start shim"). $ACCOUNTS accounts, $LISTINGS listings, devices on.$([ "${CAP_MIX:-}" = reads ] && echo " Guest reads only (reads only).")" >"$OUT/setup.txt"
+echo "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), $(nproc) CPUs: the site on ${SERVER_CPUS:-all} ($cores), the driver on ${DRIVER_CPUS:-all}. Gateway settings: $CONFIG ($(sed -n '/^\[gateway\]/,/^\[/p' wasp.conf | grep -E '^(workers|passports|cpu_threads) ' | tr '\n' ' ' | sed 's/ *$//')). Visitors go to the $([ "$FRONT" = direct ] && echo "wasp socket directly" || echo "start shim"). $ACCOUNTS accounts, $LISTINGS listings, devices on.$([ "${CAP_MIX:-}" = reads ] && echo " Guest reads only (reads only).")$([ -n "${CAP_PROBE_PER_S:-}" ] && echo " Password probe: ${CAP_PROBE_PER_S} sign-ins/s.")" >"$OUT/setup.txt"
 cat "$OUT/setup.txt"
 
 STOP_FILE="$WORK/sampler-stop"
-CAP_HOST="$HOST" CAP_LISTINGS="$LISTINGS" CAP_BIG_PATH=/theme/cap-big.bin CAP_LARGE_PATH=/theme/cap-large.bin \
+CAP_PROBE_PER_S="${CAP_PROBE_PER_S:-}" CAP_HOST="$HOST" CAP_LISTINGS="$LISTINGS" CAP_BIG_PATH=/theme/cap-big.bin CAP_LARGE_PATH=/theme/cap-large.bin \
     exec_on_cpus "$DRIVER_CPUS" "$DRIVER" "$TARGET" "$STEPS" "$STEP_SECONDS" accounts.txt >"$OUT/driver.log" 2>&1 &
 DRIVER_PID=$!
 python3 "$here/capacity-sample.py" "$APP/run/admin.sock" "$WASP_PID" "$SHIM_PID" "$DRIVER_PID" "$OUT/samples.csv" "$STOP_FILE" &

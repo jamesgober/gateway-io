@@ -11,7 +11,9 @@
 # 5 minutes later the run stops with "sampler dead". Every other wait has a
 # cap too: CI, the quiet window (PERF_GATE_HOURS, 16 by default) and each
 # half (dev/perf/run-half.sh). A half that fails stops the run, so one
-# side never runs alone.
+# side never runs alone. Run it again to retry: pair numbers with results
+# already on disk (whole or half) are skipped, never run over, so a new
+# pair is always whole and the judge leaves a lone half out.
 #
 # Environment: PERF_DIR (required), PERF_CPU_CSV (default
 # $PERF_DIR/host-cpu.csv), PERF_PAIRS (14), PERF_VALID (3), PERF_QUIET (18),
@@ -107,6 +109,10 @@ done
 
 gate_end=$(($(now) + GATE_HOURS * 3600))
 for i in $(seq 1 "$PAIRS"); do
+    # A number already used, by a whole pair or a failed half, is kept as is.
+    if compgen -G "$D/wsl-cap-$PREFIX-$STEP-$i-*" >/dev/null || compgen -G "$D/$PREFIX-$STEP-$i-*.log" >/dev/null; then
+        continue
+    fi
     v=$(valid)
     log "valid pairs at $STEP: $v"
     [ "$v" -ge "$VALID" ] && break

@@ -24,22 +24,46 @@ Set before the runs that use it, not after:
 
 - A pair is valid when each half had at most 25% of the machine's CPU in
   use outside WSL over the step, and the two halves are within 5 points.
+- A half counts only when it ran the pair's one step and nothing else.
+  `run-half.sh` refuses to start without `CAP_STEPS`, and a failed pair is
+  retried by running `pair-run.sh` again, which leaves numbers already used
+  alone and runs a whole new pair; a lone half is never judged.
 - A step passes when, over at least 3 valid pairs, the median p99 ratio
-  (change over main) is at most 1.10 for reads, saves and password checks.
-- Password checks are the sign-in form posts, the requests that hash a
-  password. Since 2026-12-15 the driver counts them on their own
-  (`password`), and the sign-in page loads on their own (`sign_in_page`).
-  The gate uses the password checks, because the combined sign-in p99 falls
-  where the page loads (well under a millisecond) meet the hashing, so it
-  jumps between runs of the same build.
-- Printed next to it and not gated: the combined sign-in p99 (the check
-  before the split, so a change in the result stays visible), the password
-  check's p99.9, and each half's completed requests and password checks per
-  second. The visitors are a closed loop with a 1 s pause, so a faster build
-  sends a little more; the counts show whether two halves carried the same
+  (change over main) is at most 1.10 for reads and saves, and the password
+  check's median ratio is within its limit.
+- The probe's limit comes from the probe's own noise, measured before any
+  change is judged on it: an A/A run (main against itself, 3 valid pairs at
+  250) under the probe. The limit is the larger of 1.10 and the A/A's
+  largest single-pair probe ratio, and is written here and in
+  `pair-judge.py` (`PROBE_BAR`) before the next run. Until then the probe
+  is reported, not gated. For the visitors' password checks and the
+  combined sign-in (older results) the limit stays 1.10.
+- The password check is read from a fixed-rate probe beside the visitors.
+  Paired runs set `CAP_PROBE_PER_S=20` (in `wsl-capacity.sh`): 20 sign-ins a
+  second whatever the answers take, from 16 threads and 2,048 addresses of
+  its own (each used about six times in wasp's default limit of ten sign-in
+  attempts per address in ten minutes), on the last 256 accounts of the
+  file, which no visitor uses. Over a
+  step's 270 measured seconds that is about 5,400 password checks per half,
+  so about 54 lie above the p99. A half with fewer than 5,000 probe checks
+  doesn't count for the probe. Since 2026-12-15; the probe adds about 0.6 of
+  a core of hashing and the session writes of 20 sign-ins a second to both
+  halves alike.
+- Before the probe, the gate used the visitors' own password checks, the
+  sign-in form posts (`password`, apart from the page loads,
+  `sign_in_page`), because the combined sign-in p99 falls where the page
+  loads (well under a millisecond) meet the hashing, so it jumps between
+  runs of the same build. At about 1,240 posts per half at 500 visitors
+  (650 at 250) their p99 still rests on a dozen values, so the probe
+  replaced them.
+- Printed next to it and not gated: the combined sign-in p99 and the
+  visitors' password p99 (the earlier checks, so a change in the result
+  stays visible), the probe's p99.9 and refusals (429 and 503), and each
+  half's completed requests and password checks per second. The visitors are a closed loop with a 1 s pause, so a
+  faster build sends a little more; the counts show whether two halves carried the same
   load.
-- Results from before the split have no password check and are judged on
-  the combined sign-in, as they were.
+- Results without the probe are judged on the visitors' password checks,
+  and results from before the split on the combined sign-in, as they were.
 
 ## Caps
 
