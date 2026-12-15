@@ -8,6 +8,7 @@ whether a change makes wasp faster or slower under the capacity mix
   each only when the machine is quiet.
 - `run-half.sh` is one half: CI, the bundle, the run in WSL.
 - `wsl-capacity.sh` is the WSL side: builds the driver, runs the harness.
+- `wsl-io-gate.sh` is the disk gate before each half (see "The check").
 - `pair-judge.py` reads the results: a pair counts when both halves had
   little other load on the machine, and the median p99 ratio over valid
   pairs is held against the limits in "The check" below.
@@ -24,6 +25,18 @@ Set before the runs that use it, not after:
 
 - A pair is valid when each half had at most 25% of the machine's CPU in
   use outside WSL over the step, and the two halves are within 5 points.
+- Before each half, `pair-run.sh` runs the disk gate in WSL: a plain
+  `sync`, then a reading every 5 s until Writeback is at most 1 MB, Dirty
+  at most 32 MB and io pressure over the last minute (`some avg60` in
+  `/proc/pressure/io`) under 1%. It waits at most 15 minutes
+  (`PERF_IO_CAP`). When the disk doesn't settle in time the pair is
+  invalid ("io gate timeout", in `<prefix>-<step>-<n>-iogate.log`), is never
+  run anyway, and the run goes on with the next pair; the judge counts
+  these. Each half's wait is kept in `<half>.iogate` and printed by the
+  judge. Nothing beyond `sync` is done to the VM, which other work shares.
+- The judge also prints each half's store time per save over its first
+  measured minute (from `samples.csv`), reported, not gated, so a half
+  that started on a busy disk shows.
 - A half counts only when it ran the pair's one step and nothing else.
   `run-half.sh` refuses to start without `CAP_STEPS`, and a failed pair is
   retried by running `pair-run.sh` again, which leaves numbers already used
@@ -43,11 +56,29 @@ Set before the runs that use it, not after:
   With fewer than 7 valid pairs, or no limit yet for the step, the probe
   is reported, not gated. For the visitors' password checks and the
   combined sign-in (older results) the limit stays 1.10.
+- Saves are read from a fixed-rate save probe the same way. Paired runs
+  set `CAP_SAVE_PROBE_PER_S=10` (in `wsl-capacity.sh`): 10 saves a second
+  whatever the answers take, from 10 threads, each signed in with an
+  account of its own (the 10 before the password probe's) and saving its
+  own 16 listings at the top of the seeded range in turn, so about 2,700
+  saves per half; a half with fewer than 2,500 doesn't count for it. Its
+  limit per step comes from a 7-pair A/A under the disk gate by the same
+  rule as the password probe's (the larger of 1.10 and the second-largest
+  single-pair ratio), written here and in `pair-judge.py`
+  (`SAVE_PROBE_BAR`) before any change is judged on it. With the save
+  probe in the results it gates saves in place of the visitors' saves,
+  which are then reported, not gated; with fewer than 7 valid pairs or no
+  limit yet for the step it is reported, not gated. Since 2026-12-15; it
+  adds 10 saves a second (a third more than the visitors' 30 at 1000) to
+  both halves alike.
 - Limits set so far: 1000 visitors, 1.21, from a 7-pair A/A on
   2026-12-15 (fa5f1b2 against itself): probe ratios 0.78, 0.96, 1.01,
   1.08, 1.11, 1.21 and 3.07. In the 3.07 pair the second half was slower
   on everything (reads 1.24, saves 1.70), with no more CPU in use outside
   WSL than the first. The same run gave saves 0.85 to 1.70, median 1.10.
+  That half's store time per save was 15 ms from its first minute, where
+  normal halves start near 5 ms and reach 15 only near their end: it
+  started while the disk was still busy, which led to the disk gate.
 - History: on 2026-12-15 a 3-pair A/A at 250 (fa5f1b2 against itself)
   gave probe ratios 0.78, 1.28 and 0.54. The same build's probe p99 ran
   from 32 to 58 ms between halves with 5,400 checks in each, so the
@@ -55,12 +86,15 @@ Set before the runs that use it, not after:
   tell a 1.1 to 1.3 effect from it. The likely cause is where the WSL
   VM's virtual CPUs land on the host's two core groups, which hash at
   different speeds.
-- Inconclusive so far: an idle second pool (a control, closed unmerged),
-  at 250 against its main: probe 1.28, 0.82 and 1.33 (median 1.28), reads
-  median 1.17, saves 1.03, and in an earlier run on the visitors' checks
-  password 1.14, 1.33 and 0.81. Its halves had 2 to 5 points more CPU
-  in use outside WSL in all 6 pairs. To be run again at 7 pairs, with the
-  save lane's retry at 1000 visitors.
+- An idle second pool (a control, closed unmerged), at 250 against its
+  main: probe 1.28, 0.82 and 1.33 (median 1.28), reads median 1.17, saves
+  1.03, and in an earlier run on the visitors' checks password 1.14, 1.33
+  and 0.81; its halves had 2 to 5 points more CPU in use outside WSL in
+  all 6 pairs. At 1000 with 7 pairs (before the disk gate): probe 2.84,
+  0.68, 1.24, 2.22, 3.99, 0.78, 0.97 (median 1.24), all of the excess from
+  three pairs whose idle-pool half started with the store at 15 ms per
+  save. Its threads didn't wake during a run. Closed as a control; to be looked
+  at again only if the save lane shows a slowdown under the disk gate.
 - The password check is read from a fixed-rate probe beside the visitors.
   Paired runs set `CAP_PROBE_PER_S=20` (in `wsl-capacity.sh`): 20 sign-ins a
   second whatever the answers take, from 16 threads and 2,048 addresses of
@@ -94,7 +128,8 @@ Nothing waits without a cap, and each cap says what ran out in the log.
 A sampler with no new sample for 10 minutes is restarted once, and the run
 stops with `sampler dead` if it still writes nothing 5 minutes later. CI
 waits 3 hours (`PERF_CI_WAIT`), the quiet window 16 hours
-(`PERF_GATE_HOURS`), the bundle download 10 minutes, the driver build 60
-minutes, and a run its steps plus 20 minutes, after which anything left of
+(`PERF_GATE_HOURS`), the bundle download 10 minutes, the disk gate 15
+minutes before each half (`PERF_IO_CAP`; the pair is then invalid, not
+run), the driver build 60 minutes, and a run its steps plus 20 minutes, after which anything left of
 it is killed. A half that fails stops the whole run, so one side never runs
 alone.

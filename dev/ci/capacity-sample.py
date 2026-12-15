@@ -3,7 +3,10 @@
 file appears, one CSV row each: the time, each CPU's busy share, the CPU
 wasp, the start shim and the driver used (in cores), wasp's RssAnon and
 threads, the shim's RssAnon, wasp's status counters from the admin socket
-(where saves wait, publishes, password hashing) and its writes to storage.
+(where saves wait, publishes, password hashing), its writes to storage,
+and the machine's disk state: dirty and writeback memory (/proc/meminfo)
+and io pressure (/proc/pressure/io, the share of time some task waited on
+storage over the last 10 s, and the total in microseconds).
 
     capacity-sample.py <admin socket> <wasp pid> <shim pid> <driver pid> <csv> <stop file>
 """
@@ -36,6 +39,8 @@ STATUS = [
 ]
 # From /proc/<wasp>/io: bytes written to storage and write calls made.
 IO = ["write_bytes", "syscw"]
+# The machine's disk state, for every process on it, not only wasp's.
+DISK = ["vm_dirty_kb", "vm_writeback_kb", "io_some_avg10", "io_some_us"]
 
 
 def cpus():
@@ -98,6 +103,28 @@ def io(pid):
         return [""] * len(IO)
 
 
+def disk():
+    got = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                if k in ("Dirty", "Writeback"):
+                    got[k] = v.split()[0]
+    except OSError:
+        pass
+    some = ["", ""]
+    try:
+        with open("/proc/pressure/io") as f:
+            for line in f:
+                if line.startswith("some "):
+                    fields = dict(x.split("=", 1) for x in line.split()[1:])
+                    some = [fields.get("avg10", ""), fields.get("total", "")]
+    except OSError:
+        pass
+    return [got.get("Dirty", ""), got.get("Writeback", "")] + some
+
+
 def main():
     sock, wasp, shim, driver, out, stop = sys.argv[1:7]
     pids = [wasp, shim, driver]
@@ -106,7 +133,7 @@ def main():
         f.write(
             ",".join(
                 ["t", "cpu_each_pct", "cpu_busy_pct", "wasp_cores", "shim_cores", "driver_cores",
-                 "wasp_anon_kb", "wasp_threads", "shim_anon_kb"] + STATUS + ["wasp_" + k for k in IO]
+                 "wasp_anon_kb", "wasp_threads", "shim_anon_kb"] + STATUS + ["wasp_" + k for k in IO] + DISK
             )
             + "\n"
         )
@@ -131,6 +158,7 @@ def main():
                     str(status_field(shim, "RssAnon") if shim != "0" else 0)]
             row += [str(v) for v in db(sock)]
             row += io(wasp)
+            row += disk()
             f.write(",".join(row) + "\n")
             f.flush()
             last_cpu, last_proc, last_t = now_cpu, now_proc, now_t
