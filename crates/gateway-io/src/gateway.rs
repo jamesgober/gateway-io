@@ -276,8 +276,8 @@ impl Door {
                 .with_bodies(settings.max_body, &settings.large_bodies)
                 .with_ws(Some(ws.clone()))
                 .with_pools(
-                    pool(settings, "gateway-cpu")?,
-                    pool(settings, "gateway-io")?,
+                    slow_pool(settings, "gateway-cpu")?,
+                    slow_pool(settings, "gateway-io")?,
                 ),
             )
             .map_err(|e| OpenError(e.to_string()))?;
@@ -451,7 +451,7 @@ fn log_tls(foundation: &wasp_core::suite::Foundation, note: &crate::tls::TlsNote
 /// `gateway.cpu_threads` threads named `<name>-<n>`: password checks get one
 /// and saves another, so a burst of either never takes the other's threads.
 /// None under the blocking driver, which has a thread per connection already.
-fn pool(
+fn slow_pool(
     settings: &Settings,
     name: &str,
 ) -> Result<Option<Arc<crate::offload::CpuPool>>, OpenError> {
