@@ -10,7 +10,7 @@ whether a change makes wasp faster or slower under the capacity mix
 - `wsl-capacity.sh` is the WSL side: builds the driver, runs the harness.
 - `pair-judge.py` reads the results: a pair counts when both halves had
   little other load on the machine, and the median p99 ratio over valid
-  pairs is held against 1.10 (see below).
+  pairs is held against the limits in "The check" below.
 - `host-cpu.ps1` samples the machine's CPU and the WSL VM's share every 5 s.
 
 ```sh
@@ -31,17 +31,31 @@ Set before the runs that use it, not after:
 - A step passes when, over at least 3 valid pairs, the median p99 ratio
   (change over main) is at most 1.10 for reads and saves, and the password
   check's median ratio is within its limit.
+- A change that may touch password checks (hashing, the pools, threads,
+  scheduling, sign-in) needs 7 valid pairs per step, not 3, and the probe
+  gates it at that step. Reads and saves keep 3 valid pairs unless their
+  own A/A spread says otherwise. Run `pair-run.sh` with `PERF_VALID=7`.
 - The probe's limit comes from the probe's own noise, measured before any
-  change is judged on it: an A/A run (main against itself, 3 valid pairs at
-  250) under the probe. The limit is the larger of 1.10 and the A/A's
-  largest single-pair probe ratio, and is written here and in
-  `pair-judge.py` (`PROBE_BAR`) before the next run. Until then the probe
+  change is judged on it: an A/A run (main against itself, 7 valid pairs)
+  at the same step on the same machine. The limit is the larger of 1.10
+  and the A/A's second-largest single-pair probe ratio, and is written
+  here and in `pair-judge.py` (`PROBE_BAR`, per step) before the next run.
+  With fewer than 7 valid pairs, or no limit yet for the step, the probe
   is reported, not gated. For the visitors' password checks and the
   combined sign-in (older results) the limit stays 1.10.
-- Set 2026-12-15 from main (fa5f1b2) against itself at 250: single-pair
-  probe ratios 0.78, 1.28 and 0.54, so the probe's limit is 1.28. The same
-  build's probe p99 ran from 32 to 58 ms between halves with 5,400 checks
-  in each, so the spread is between runs, not from too few samples.
+- History: on 2026-12-15 a 3-pair A/A at 250 (fa5f1b2 against itself)
+  gave probe ratios 0.78, 1.28 and 0.54. The same build's probe p99 ran
+  from 32 to 58 ms between halves with 5,400 checks in each, so the
+  spread is between runs, not from too few samples, and 3 pairs can't
+  tell a 1.1 to 1.3 effect from it. The likely cause is where the WSL
+  VM's virtual CPUs land on the host's two core groups, which hash at
+  different speeds.
+- Inconclusive so far: an idle second pool (a control, closed unmerged),
+  at 250 against its main: probe 1.28, 0.82 and 1.33 (median 1.28), reads
+  median 1.17, saves 1.03, and in an earlier run on the visitors' checks
+  password 1.14, 1.33 and 0.81. Its halves had 2 to 5 points more CPU
+  in use outside WSL in all 6 pairs. To be run again at 7 pairs, with the
+  save lane's retry at 1000 visitors.
 - The password check is read from a fixed-rate probe beside the visitors.
   Paired runs set `CAP_PROBE_PER_S=20` (in `wsl-capacity.sh`): 20 sign-ins a
   second whatever the answers take, from 16 threads and 2,048 addresses of

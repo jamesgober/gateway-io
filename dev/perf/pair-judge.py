@@ -9,8 +9,9 @@
 # valid pairs is at most 1.10 for reads and saves, and the password check
 # is within its own limit. The password check is the fixed-rate probe's p99
 # when the results have one (at least 5,000 probe sign-ins in each half),
-# gated at PROBE_BAR, which comes from an A/A run under the probe and is
-# None (reported, not gated) until then; else the visitors' own password
+# gated at PROBE_BAR for the step, which comes from a 7-pair A/A run under
+# the probe, once there are 7 valid pairs (reported, not gated, until
+# then); else the visitors' own password
 # posts at 1.10; else (results from before the split) the combined sign-in
 # at 1.10. Everything else printed is reported, not gated.
 #
@@ -21,7 +22,10 @@ root, PREFIX, ARM, CPU = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 LIMIT, SPREAD, BAR, PROBE_MIN = 25.0, 5.0, 1.10, 5000
 # The probe's limit: set from the A/A run under the probe (README, "The
 # check") before any change is judged on it.
-PROBE_BAR = 1.28  # A/A of fa5f1b2 at 250, 2026-12-15: pairs 0.78, 1.28, 0.54
+# Per step, from a 7-pair A/A; a step not here has the probe reported only.
+PROBE_BAR = {}
+# Valid pairs the probe needs before it gates (README, "The check").
+PROBE_PAIRS = 7
 host = []
 if os.path.exists(CPU):
     with open(CPU) as f:
@@ -121,12 +125,15 @@ for step, rs in sorted(ratios.items(), key=lambda x: int(x[0])):
         pq = statistics.median(r[4] for r in rs)
         gated = [med[0], med[1]]
         each = ", ".join(f"{r[4]:.2f}" for r in rs)
-        if PROBE_BAR is None:
-            limit = "no limit yet, not gated"
+        bar = PROBE_BAR.get(step)
+        if bar is None:
+            limit = "no limit for this step yet, not gated"
+        elif len(rs) < PROBE_PAIRS:
+            limit = f"limit {bar:.2f} needs {PROBE_PAIRS} valid pairs, not gated"
         else:
-            limit = f"limit {PROBE_BAR:.2f}"
-            # Scaled so one bar judges all: within when pq <= PROBE_BAR.
-            gated.append(pq * BAR / PROBE_BAR)
+            limit = f"limit {bar:.2f}"
+            # Scaled so one bar judges all: within when pq <= bar.
+            gated.append(pq * BAR / bar)
         tail = (
             f"sign-in combined {med[2]:.2f} and visitors' password {pw:.2f} (not gated), "
             f"probe {pq:.2f} (pairs {each}; {limit})"
