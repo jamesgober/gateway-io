@@ -8,11 +8,11 @@ whether a change makes wasp faster or slower under the capacity mix
   each only when the machine is quiet.
 - `run-half.sh` is one half: CI, the bundle, the run in WSL.
 - `wsl-capacity.sh` is the WSL side: builds the driver, runs the harness.
-- `wsl-io-gate.sh` is the disk gate before each half (see "The check").
 - `pair-judge.py` reads the results: a pair counts when both halves had
   little other load on the machine, and the median p99 ratio over valid
   pairs is held against the limits in "The check" below.
-- `host-cpu.ps1` samples the machine's CPU and the WSL VM's share every 5 s.
+- `host-cpu.ps1` samples the machine's CPU and the WSL VM's share every 5 s,
+  `host-disk.ps1` the host's C: drive (reported only).
 
 ```sh
 export PERF_DIR=C:/perf PERF_WSL_DISTRO=Ubuntu
@@ -25,18 +25,45 @@ Set before the runs that use it, not after:
 
 - A pair is valid when each half had at most 25% of the machine's CPU in
   use outside WSL over the step, and the two halves are within 5 points.
-- Before each half, `pair-run.sh` runs the disk gate in WSL: a plain
-  `sync`, then a reading every 5 s until Writeback is at most 1 MB, Dirty
-  at most 32 MB and io pressure over the last minute (`some avg60` in
-  `/proc/pressure/io`) under 1%. It waits at most 15 minutes
-  (`PERF_IO_CAP`). When the disk doesn't settle in time the pair is
-  invalid ("io gate timeout", in `<prefix>-<step>-<n>-iogate.log`), is never
-  run anyway, and the run goes on with the next pair; the judge counts
-  these. Each half's wait is kept in `<half>.iogate` and printed by the
-  judge. Nothing beyond `sync` is done to the VM, which other work shares.
+- Since 2026-12-16 the store is measured on its code path, not on this
+  machine's disk: each half's work folder (wasp, its store, backups) is on
+  tmpfs in the VM (`/dev/shm`). Two tests showed why. Large direct writes
+  ran at a steady 1 GB/s with no slowdown after 4 GB and none to recover
+  from, but small writes each followed by a sync, like the store's,
+  switch by themselves between about 1.3 ms and about 4.7 ms a sync, every
+  few tens of seconds, whatever the idle time before; Windows' own disk
+  counters don't see it (they leave flushes out). That matched the store's
+  5 against 15 ms a save and the halves slow from their first second, and
+  no wait can remove it. What saves cost on a real disk is out of scope on
+  this machine.
+- So that tmpfs can't hide a change to durability, wasp runs under strace
+  counting only its sync calls (fsync, fdatasync, sync_file_range, msync,
+  syncfs, sync), and the judge divides them by the saves its store made
+  (`syncs.txt`, the `saves` counter). A step fails when the change's
+  median syncs per save is under 0.98 of main's (a skipped sync is free on
+  tmpfs and would look faster), and is flagged for a look on a real disk
+  when it is over 1.10 of main's. A change to the save path also needs the
+  crash test on the VM's own disk (ext4), pass or fail with no timing:
+  `CAP_TMPFS=0 CAP_CRASH_AFTER=90` for one half of the change at 1000
+  (the save probe logs every save answered 303 with a mark in its text;
+  wasp is killed with SIGKILL 90 s into the step, started again, and every
+  listing must show its last acknowledged mark or a later one).
+- A tmpfs guard stops a half as invalid when `/dev/shm` passes 75% or the
+  VM's available memory drops under 8 GB (`guard.txt`); the judge prints
+  each half's largest store size, most `/dev/shm` use and least memory.
+- After the build, the seed and its compaction, and wasp's start, and
+  before the driver starts, the disk gate in WSL runs a plain `sync` and
+  waits until Writeback is at most 1 MB, Dirty at most 32 MB and io
+  pressure over the last minute (`some avg60`) under 1%, at most 15
+  minutes. A timeout makes the half and its pair invalid
+  (`<prefix>-<step>-<n>-invalid.log`), never run anyway, and the run goes
+  on with the next pair; the judge counts these and prints each half's
+  wait (`iogate.txt`). Nothing beyond `sync` is done to the VM, which other
+  work shares. The driver is built before all of it, so no build lands in
+  a half. The host's C: drive is sampled every 5 s and printed per half,
+  reported only: there is nothing on it to wait for.
 - The judge also prints each half's store time per save over its first
-  measured minute (from `samples.csv`), reported, not gated, so a half
-  that started on a busy disk shows.
+  measured minute, reported, not gated.
 - A half counts only when it ran the pair's one step and nothing else.
   `run-half.sh` refuses to start without `CAP_STEPS`, and a failed pair is
   retried by running `pair-run.sh` again, which leaves numbers already used
@@ -57,48 +84,33 @@ Set before the runs that use it, not after:
   is reported, not gated. For the visitors' password checks and the
   combined sign-in (older results) the limit stays 1.10.
 - Saves are read from a fixed-rate save probe the same way. Paired runs
-  set `CAP_SAVE_PROBE_PER_S=10` (in `wsl-capacity.sh`): 10 saves a second
-  whatever the answers take, from 10 threads, each signed in with an
-  account of its own (the 10 before the password probe's) and saving its
-  own 16 listings at the top of the seeded range in turn, so about 2,700
-  saves per half; a half with fewer than 2,500 doesn't count for it. Its
-  limit per step comes from a 7-pair A/A under the disk gate by the same
-  rule as the password probe's (the larger of 1.10 and the second-largest
-  single-pair ratio), written here and in `pair-judge.py`
-  (`SAVE_PROBE_BAR`) before any change is judged on it. With the save
-  probe in the results it gates saves in place of the visitors' saves,
-  which are then reported, not gated; with fewer than 7 valid pairs or no
-  limit yet for the step it is reported, not gated. Since 2026-12-15; it
-  adds 10 saves a second (a third more than the visitors' 30 at 1000) to
-  both halves alike.
-- The host's disk, decided 2026-12-15 before the next runs. A 7-pair A/A
-  at 1000 under the disk gate with the save probe at 10/s gave save probe
-  ratios 0.34 to 3.47 and password probe ratios 0.32 to 4.14: 10 of 14
-  halves ran with saves at about 1.1 to 1.7 s p99, against about 0.45 s,
-  some from their first minute with nothing left to write in the VM. The
-  VM's disk is a file on the host's C: drive, an SSD other work shares, so
-  the next steps, in order:
-  0. Test the drive's write cache, with the machine otherwise idle: write
-     about 4 GB in WSL to the file system the store uses (64 MB direct
-     writes), logging each write's speed and the host's C: counters, then
-     1 GB bursts after 30 s, 60 s, 2, 5 and 10 minutes idle. If writes
-     slow sharply after a few GB and recover with idle time, the time
-     they take to recover is the host quiet window in step 3.
-  1. Visitors stop saving (`CAP_SKIP=write`, those requests are guest
-     reads instead) and the save probe runs at 30/s, the visitors' old
-     save rate, so the disk carries what it did before the save probe.
-  2. The host sampler records C:'s write latency, write bytes/s and idle
-     %, and the judge prints each half's host disk state.
-  3. Before each half, after the disk gate in WSL, a host gate waits until
-     C: has been quiet for the window from step 0, at most 15 minutes; a
-     timeout makes the pair invalid, as at the disk gate.
-  4. A 7-pair A/A at 1000 under all of that sets both probes' limits by
-     the second-largest rule.
-  If either limit comes out above 1.25, this machine can't give a verdict
-  on saves at 1000: the change's saves are then judged at 500 under the
-  same setup (with its own 7-pair A/A there), and its password result at
-  1000 stands from the probe.
-- Limits set so far: 1000 visitors, 1.21, from a 7-pair A/A on
+  set `CAP_SAVE_PROBE_PER_S=30` and `CAP_SKIP=write` (in
+  `wsl-capacity.sh`): the visitors' own saves become guest reads and the
+  probe makes the 30 saves a second they made at 1000, whatever the
+  answers take, from 10 threads, each signed in with an account of its own
+  (the 10 before the password probe's) and saving its own 16 listings at
+  the top of the seeded range in turn: about 8,100 saves per half; a half
+  with fewer than 2,500 doesn't count for it. Its limit per step comes
+  from a 7-pair A/A by the same rule as the password probe's (the larger
+  of 1.10 and the second-largest single-pair ratio), written here and in
+  `pair-judge.py` before any change is judged on it. With the save probe
+  in the results it gates saves in place of the visitors' saves, which are
+  then reported, not gated; with fewer than 7 valid pairs or no limit yet
+  for the step it is reported, not gated. Results with the store on tmpfs
+  are judged on their own limits (`PROBE_BAR_TMPFS`,
+  `SAVE_PROBE_BAR_TMPFS`), from a 7-pair A/A on tmpfs, never on limits
+  from runs on the disk.
+- The fallback, decided before the A/A: if either probe's limit at 1000
+  on tmpfs comes out above 1.25, this machine can't give a verdict on
+  saves at 1000. The change's saves are then judged at 500 under the same
+  setup, with its own 7-pair A/A there, and its password result at 1000
+  stands from the probe.
+- History, 2026-12-15: a 7-pair A/A at 1000 on the disk with the save
+  probe at 10/s on top of the visitors' saves gave save probe ratios 0.34
+  to 3.47 and password probe ratios 0.32 to 4.14; 10 of 14 halves had
+  saves at about 1.1 to 1.7 s p99 against about 0.45 s. That led to the
+  two disk tests above and to tmpfs.
+- Limits set so far, store on the disk: 1000 visitors, 1.21, from a 7-pair A/A on
   2026-12-15 (fa5f1b2 against itself): probe ratios 0.78, 0.96, 1.01,
   1.08, 1.11, 1.21 and 3.07. In the 3.07 pair the second half was slower
   on everything (reads 1.24, saves 1.70), with no more CPU in use outside
@@ -155,8 +167,8 @@ Nothing waits without a cap, and each cap says what ran out in the log.
 A sampler with no new sample for 10 minutes is restarted once, and the run
 stops with `sampler dead` if it still writes nothing 5 minutes later. CI
 waits 3 hours (`PERF_CI_WAIT`), the quiet window 16 hours
-(`PERF_GATE_HOURS`), the bundle download 10 minutes, the disk gate 15
-minutes before each half (`PERF_IO_CAP`; the pair is then invalid, not
-run), the driver build 60 minutes, and a run its steps plus 20 minutes, after which anything left of
+(`PERF_GATE_HOURS`), the bundle download 10 minutes, the driver build 60
+minutes, the disk gate 15 minutes before the driver starts (`CAP_IO_GATE`;
+the pair is then invalid, not run further), and a run its steps plus 20 minutes, after which anything left of
 it is killed. A half that fails stops the whole run, so one side never runs
 alone.

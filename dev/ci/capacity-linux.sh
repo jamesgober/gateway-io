@@ -22,6 +22,21 @@
 # CAP_DRIVER_CPUS (taskset lists) keep the site and the driver on their
 # own CPUs. CAP_NO_SHIM=1 starts wasp on its socket without the shim, as
 # the shim would (for a machine without Node); visitors then go direct.
+# For paired runs (wasp on its socket, CAP_NO_SHIM=1) three more settings:
+# CAP_SYNC_COUNT=<file> runs the measured wasp under strace, counting only
+# its sync calls (fsync, fdatasync, sync_file_range, msync, syncfs, sync)
+# into that file; CAP_IO_GATE=<seconds> waits, after the seed and before
+# the driver starts, for the disk to settle (a plain `sync`, then Writeback
+# at most 1 MB, Dirty at most 32 MB and io pressure `some avg60` under 1%),
+# and gives up after that many seconds with "io gate timeout" in
+# iogate.txt and exit code 3; CAP_GUARD=<file> has the sampler stop the run
+# (the driver killed, the reading in that file) when /dev/shm passes 75%
+# or the machine's available memory drops under 8 GB, for a run with its
+# work folder on tmpfs. CAP_CRASH_AFTER=<seconds> makes the run a crash
+# test instead: with CAP_SAVE_LOG naming the driver's log of acknowledged
+# saves, wasp is killed with SIGKILL that long into the step, started
+# again, and capacity-durability.py checks that every acknowledged save is
+# there (durability.txt, exit code 4 when one is missing).
 # Every wait has a cap and says so in the log when it runs out: the
 # driver gets its steps and 10 minutes more, a stop or the sampler 60 s.
 #
@@ -132,7 +147,13 @@ start() {
     if [ -n "$NO_SHIM" ]; then
         mkdir -p "$APP/run"
         chmod 700 "$APP/run"
-        (cd "$APP" && exec env WASP_SOCKET="$APP/run/wasp.sock" WASP_CONFIG="$APP/wasp.conf" MALLOC_ARENA_MAX=2 "$@"             taskset -c "${SERVER_CPUS:-0-$(($(nproc) - 1))}" ./wasp) <"$WORK/stdin" >>"$LOG" 2>&1 &
+        local trace=()
+        if [ -n "${COUNT_SYNCS:-}" ]; then
+            trace=(strace -f --seccomp-bpf -qq -c -U name,calls -o "$CAP_SYNC_COUNT"
+                -e trace=fsync,fdatasync,sync_file_range,msync,syncfs,sync)
+        fi
+        (cd "$APP" && exec env WASP_SOCKET="$APP/run/wasp.sock" WASP_CONFIG="$APP/wasp.conf" MALLOC_ARENA_MAX=2 "$@" \
+            taskset -c "${SERVER_CPUS:-0-$(($(nproc) - 1))}" "${trace[@]}" ./wasp) <"$WORK/stdin" >>"$LOG" 2>&1 &
         PID=$!
         local i
         for i in $(seq 1 600); do
@@ -158,7 +179,9 @@ start() {
     exit 1
 }
 stop() {
-    kill -TERM "$PID"
+    # Under strace the signal goes to wasp itself; strace ends with it and
+    # writes its counts.
+    kill -TERM "${TRACED_PID:-$PID}"
     local code=0
     wait_capped "$PID" 60 "wasp, after the stop signal," || code=$?
     echo "stopped with $code"
@@ -178,9 +201,16 @@ for i in range(n):
 du -sh data/nex
 
 t=$(date +%s)
+[ -n "${CAP_SYNC_COUNT:-}" ] && [ -n "$NO_SHIM" ] && COUNT_SYNCS=1
 start
 echo "ready with $LISTINGS listings in $(($(date +%s) - t)) s"
-if [ -n "$NO_SHIM" ]; then
+if [ -n "${COUNT_SYNCS:-}" ]; then
+    # wasp runs as strace's child.
+    TRACED_PID="$(pgrep -P "$PID" -x wasp || true)"
+    [ -n "$TRACED_PID" ] || { echo "wasp under strace not found" >&2; stop; exit 1; }
+    WASP_PID="$TRACED_PID"
+    SHIM_PID=0
+elif [ -n "$NO_SHIM" ]; then
     WASP_PID="$PID"
     SHIM_PID=0
 else
@@ -197,17 +227,63 @@ case "$FRONT" in
     *) TARGET=127.0.0.1:3000 ;;
 esac
 cores="$(on_cpus "$SERVER_CPUS" nproc)"
-echo "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), $(nproc) CPUs: the site on ${SERVER_CPUS:-all} ($cores), the driver on ${DRIVER_CPUS:-all}. Gateway settings: $CONFIG ($(sed -n '/^\[gateway\]/,/^\[/p' wasp.conf | grep -E '^(workers|passports|cpu_threads) ' | tr '\n' ' ' | sed 's/ *$//')). Visitors go to the $([ "$FRONT" = direct ] && echo "wasp socket directly" || echo "start shim"). $ACCOUNTS accounts, $LISTINGS listings, devices on.$([ "${CAP_MIX:-}" = reads ] && echo " Guest reads only (reads only).")$([ -n "${CAP_PROBE_PER_S:-}" ] && echo " Password probe: ${CAP_PROBE_PER_S} sign-ins/s.")$([ -n "${CAP_SAVE_PROBE_PER_S:-}" ] && echo " Save probe: ${CAP_SAVE_PROBE_PER_S} saves/s.")" >"$OUT/setup.txt"
+echo "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //'), $(nproc) CPUs: the site on ${SERVER_CPUS:-all} ($cores), the driver on ${DRIVER_CPUS:-all}. Gateway settings: $CONFIG ($(sed -n '/^\[gateway\]/,/^\[/p' wasp.conf | grep -E '^(workers|passports|cpu_threads) ' | tr '\n' ' ' | sed 's/ *$//')). Visitors go to the $([ "$FRONT" = direct ] && echo "wasp socket directly" || echo "start shim"). $ACCOUNTS accounts, $LISTINGS listings, devices on.$([ "${CAP_MIX:-}" = reads ] && echo " Guest reads only (reads only).")$([ -n "${CAP_PROBE_PER_S:-}" ] && echo " Password probe: ${CAP_PROBE_PER_S} sign-ins/s.")$([ -n "${CAP_SAVE_PROBE_PER_S:-}" ] && echo " Save probe: ${CAP_SAVE_PROBE_PER_S} saves/s.")$([ -n "${CAP_SKIP:-}" ] && echo " Sent as guest reads instead: ${CAP_SKIP}.")" >"$OUT/setup.txt"
 cat "$OUT/setup.txt"
+
+# The disk settled before measuring: after the build, the seed and its
+# compaction, and wasp's own start.
+if [ -n "${CAP_IO_GATE:-}" ]; then
+    gate_start=$(date +%s)
+    sync
+    while :; do
+        dirty=$(awk '/^Dirty:/ {print $2}' /proc/meminfo)
+        writeback=$(awk '/^Writeback:/ {print $2}' /proc/meminfo)
+        avg60=$(awk '/^some / {for (i = 2; i <= NF; i++) if ($i ~ /^avg60=/) {sub("avg60=", "", $i); print $i}}' /proc/pressure/io 2>/dev/null)
+        waited=$(($(date +%s) - gate_start))
+        reading="dirty ${dirty:-?} kB, writeback ${writeback:-?} kB, io avg60 ${avg60:-?}%"
+        if awk -v d="${dirty:-x}" -v w="${writeback:-x}" -v p="${avg60:-x}" \
+            'BEGIN { exit !(d != "x" && w != "x" && p != "x" && d + 0 <= 32768 && w + 0 <= 1024 && p + 0 < 1.00) }'; then
+            echo "io gate open after $waited s: $reading" | tee "$OUT/iogate.txt"
+            break
+        fi
+        if [ "$waited" -ge "$CAP_IO_GATE" ]; then
+            echo "io gate timeout after $waited s: $reading" | tee "$OUT/iogate.txt"
+            stop || true
+            exit 3
+        fi
+        sleep 5
+    done
+fi
 
 STOP_FILE="$WORK/sampler-stop"
 CAP_PROBE_PER_S="${CAP_PROBE_PER_S:-}" CAP_SAVE_PROBE_PER_S="${CAP_SAVE_PROBE_PER_S:-}" CAP_HOST="$HOST" CAP_LISTINGS="$LISTINGS" CAP_BIG_PATH=/theme/cap-big.bin CAP_LARGE_PATH=/theme/cap-large.bin \
     exec_on_cpus "$DRIVER_CPUS" "$DRIVER" "$TARGET" "$STEPS" "$STEP_SECONDS" accounts.txt >"$OUT/driver.log" 2>&1 &
 DRIVER_PID=$!
-python3 "$here/capacity-sample.py" "$APP/run/admin.sock" "$WASP_PID" "$SHIM_PID" "$DRIVER_PID" "$OUT/samples.csv" "$STOP_FILE" &
+python3 "$here/capacity-sample.py" "$APP/run/admin.sock" "$WASP_PID" "$SHIM_PID" "$DRIVER_PID" "$OUT/samples.csv" "$STOP_FILE" \
+    "$APP/data" "${CAP_GUARD:-}" &
 SAMPLER=$!
 driver_code=0
 n_steps="$(echo "$STEPS" | tr ',' '\n' | grep -c .)"
+if [ -n "${CAP_CRASH_AFTER:-}" ]; then
+    # The crash test: wasp killed mid-load, started again, every save the
+    # driver saw answered 303 looked for.
+    sleep "$CAP_CRASH_AFTER"
+    echo "killing wasp ($WASP_PID) with SIGKILL, $CAP_CRASH_AFTER s into the step"
+    kill -KILL "$WASP_PID"
+    wait_capped "$PID" 30 "wasp, after SIGKILL," || true
+    kill -TERM "$DRIVER_PID" 2>/dev/null || true
+    wait_capped "$DRIVER_PID" 30 "the capacity driver" || true
+    touch "$STOP_FILE"
+    wait_capped "$SAMPLER" 60 "the sampler" || true
+    unset COUNT_SYNCS TRACED_PID
+    start
+    echo "started again after the kill"
+    dura=0
+    python3 "$here/capacity-durability.py" "$APP/run/wasp.sock" "$HOST" "$CAP_SAVE_LOG" >"$OUT/durability.txt" 2>&1 || dura=$?
+    cat "$OUT/durability.txt"
+    stop || true
+    exit $((dura == 0 ? 0 : 4))
+fi
 wait_capped "$DRIVER_PID" "$((n_steps * STEP_SECONDS + 600))" "the capacity driver" || driver_code=$?
 echo "driver exited with $driver_code"
 touch "$STOP_FILE"
@@ -217,3 +293,7 @@ grep -a '"level":"error"' "$LOG" | head -5 || true
 stop || true
 ls -la "$WORK/backups" >"$OUT/backups.txt" 2>&1 || true
 python3 "$here/capacity-report.py" "$OUT"
+if [ -n "${CAP_GUARD:-}" ] && [ -s "$CAP_GUARD" ]; then
+    echo "stopped by the tmpfs guard: $(cat "$CAP_GUARD")"
+    exit 3
+fi

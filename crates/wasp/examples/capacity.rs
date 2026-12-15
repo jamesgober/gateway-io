@@ -53,7 +53,10 @@
 //! listings at the top of the seeded range in turn, counted as
 //! `save_probe_page` (sign-ins and edit pages) and `save_probe` (the save
 //! itself), so each build's save tail is read over the same number of
-//! saves. A
+//! saves. Each probe save carries a mark (`Probe mark m<thread>x<n>`, `n`
+//! rising), and with `CAP_SAVE_LOG` set every save answered 303 is
+//! appended there as `<slug> <mark>`, so a crash test can check that each
+//! acknowledged save is still there after a restart. A
 //! request that gets no answer within 30 s counts as `no_answer`. The run itself never fails on
 //! what it measures.
 
@@ -357,6 +360,8 @@ struct Shared {
     skip: Vec<String>,
     step: Mutex<Step>,
     stop: AtomicBool,
+    /// Where the save probe appends each save answered 303 (`CAP_SAVE_LOG`).
+    save_log: Option<Mutex<std::fs::File>>,
 }
 
 /// A small, fast generator (xorshift64*), one per visitor.
@@ -765,7 +770,15 @@ impl Visitor {
         let (title, summary, body, date) =
             listing(self.n.wrapping_mul(7919).wrapping_add(self.made));
         let price = 90 + self.rng.below(1400);
-        let body = format!("{body}\n\nPrice now ${price},000.");
+        let mut body = format!("{body}\n\nPrice now ${price},000.");
+        let mark = if self.save_probe {
+            self.made += 1;
+            let mark = format!("m{}x{}", self.n, self.made);
+            body.push_str(&format!("\n\nProbe mark {mark}."));
+            Some(mark)
+        } else {
+            None
+        };
         let fields = format!(
             "kind=post&slug={}&was={}&title={}&summary={}&date={}&body={}&status=live&publish_at=&csrf_token={}",
             encode(slug),
@@ -776,11 +789,14 @@ impl Visitor {
             encode(&body),
             encode(&token)
         );
-        if let Some(r) = self.form(WRITE, "/admin/save", &fields)
-            && r.status != 303
-            && r.status != 503
-            && r.status != 429
-        {
+        let Some(r) = self.form(WRITE, "/admin/save", &fields) else {
+            return;
+        };
+        if r.status == 303 {
+            if let (Some(mark), Some(log)) = (mark, &self.shared.save_log) {
+                let _ = writeln!(lock(log), "{slug} {mark}");
+            }
+        } else if r.status != 503 && r.status != 429 {
             self.error(format!("save of {slug} answered {}", r.status));
         }
     }
@@ -1180,6 +1196,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_default(),
         step: Mutex::new(Step::default()),
         stop: AtomicBool::new(false),
+        save_log: match env("CAP_SAVE_LOG") {
+            Some(p) => Some(Mutex::new(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)?,
+            )),
+            None => None,
+        },
     });
     if probe_per_s > 0.0 {
         // The probe signs in with the last accounts of the file, which no

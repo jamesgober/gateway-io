@@ -4,14 +4,16 @@
 # PERF_VALID pairs are valid (dev/perf/pair-judge.py) or PERF_PAIRS have run.
 # Each pair starts only once host CPU outside WSL has averaged under
 # PERF_QUIET % for 3 minutes, so other work on the machine doesn't skew a
-# pair; the judge then checks each half on its own. Before each half the
-# disk gate (dev/perf/wsl-io-gate.sh) runs `sync` in WSL and waits, up to
-# PERF_IO_CAP seconds (900), until the previous half's writes are on disk
-# and io pressure is low; what it waited is kept in <half>.iogate. When the
-# disk doesn't settle in time the pair is left as it is, marked
-# <prefix>-<step>-<n>-iogate.log ("io gate timeout"), never run anyway, and
-# the judge counts it invalid; the run goes on with the next pair.
+# pair; the judge then checks each half on its own. Inside each half, after
+# the build, the seed and its compaction, the disk gate waits for the disk
+# to settle before the driver starts (dev/ci/capacity-linux.sh). A half that
+# ends invalid (the disk gate timed out, or the tmpfs guard stopped it)
+# leaves its pair as it is, marked <prefix>-<step>-<n>-invalid.log with the
+# reason, never run anyway; the judge counts it invalid and the run goes on
+# with the next pair.
 #
+# The host disk sampler (dev/perf/host-disk.ps1, C: every 5 s, reported
+# only) is started if it isn't writing.
 # The host sampler (dev/perf/host-cpu.ps1) is started if it isn't writing.
 # With no fresh sample for 10 minutes it is restarted once; with still none
 # 5 minutes later the run stops with "sampler dead". Every other wait has a
@@ -23,8 +25,8 @@
 #
 # Environment: PERF_DIR (required), PERF_CPU_CSV (default
 # $PERF_DIR/host-cpu.csv), PERF_PAIRS (14), PERF_VALID (3), PERF_QUIET (18),
-# PERF_GATE_HOURS (16), PERF_IO_CAP (900 s), PERF_CI_WAIT (10800 s), and
-# run-half.sh's own.
+# PERF_GATE_HOURS (16), PERF_DISK_CSV ($PERF_DIR/host-disk.csv),
+# PERF_CI_WAIT (10800 s), and run-half.sh's own.
 #
 # Usage: dev/perf/pair-run.sh <step> <prefix> <arm> <main sha> <main worktree> <arm sha> <arm worktree>
 set -u
@@ -43,7 +45,7 @@ VALID="${PERF_VALID:-3}"
 QUIET="${PERF_QUIET:-18}"
 GATE_HOURS="${PERF_GATE_HOURS:-16}"
 CI_WAIT="${PERF_CI_WAIT:-10800}"
-IO_CAP="${PERF_IO_CAP:-900}"
+DISK_CSV="${PERF_DISK_CSV:-$D/host-disk.csv}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 export CAP_STEPS="$STEP"
 log() { echo "$(date -u +%H:%M:%S) $*"; }
@@ -91,21 +93,6 @@ o = [float(t) - float(v) for s, t, v in rows if now - int(s) <= 180]
 sys.exit(0 if len(o) >= 20 and sum(o) / len(o) < float(sys.argv[2]) else 1)
 PY
 }
-# Windows paths as WSL sees them.
-wsl_path() { cygpath -m "$1" | sed -E 's|^([A-Za-z]):|/mnt/\L\1|'; }
-distro=()
-[ -n "${PERF_WSL_DISTRO:-}" ] && distro=(-d "$PERF_WSL_DISTRO")
-# The disk gate before the half $1: true when it opened. Its line goes to
-# $D/$1.iogate either way; the outer cap only matters if WSL itself hangs.
-io_gate() {
-    local out code=0
-    out=$(MSYS_NO_PATHCONV=1 timeout --kill-after=30 $((IO_CAP + 120)) wsl "${distro[@]}" --exec bash -l \
-        "$(wsl_path "$HERE")/wsl-io-gate.sh" "$IO_CAP" 2>&1) || code=$?
-    [ -n "$out" ] || out="io gate timeout: no answer from WSL (exit $code)"
-    echo "$out" >"$D/$1.iogate"
-    log "$1: $out"
-    [ "$code" = 0 ]
-}
 valid() { python "$HERE/pair-judge.py" "$D" "$PREFIX" "$ARM" "$CSV" | grep -c "^pair $STEP-[0-9]*: valid"; }
 
 log "pairs at $STEP: main ${M:0:7}, $ARM ${P:0:7}"
@@ -118,6 +105,21 @@ if [ "$(sample_age)" -gt 60 ]; then
         sleep 10
     done
     [ "$(sample_age)" -le 60 ] || { log "STOP: sampler dead: no CPU sample 5 minutes after starting it ($CSV)"; exit 2; }
+fi
+# The host disk sampler: report only, started if it isn't writing.
+disk_age() {
+    python - "$DISK_CSV" <<'PY'
+import sys, time
+try:
+    rows = [l for l in open(sys.argv[1]).read().splitlines()[1:] if l.count(",") == 3]
+    print(int(time.time()) - int(rows[-1].split(",")[0]) if rows else 10**9)
+except (OSError, ValueError):
+    print(10**9)
+PY
+}
+if [ "$(disk_age)" -gt 60 ]; then
+    log "the host disk sampler isn't writing: starting it"
+    powershell.exe -NoProfile -Command "Start-Process -WindowStyle Hidden powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','$(cygpath -w "$HERE/host-disk.ps1")','-Out','$(cygpath -w "$DISK_CSV")','-Stop','$(cygpath -w "${DISK_CSV%.csv}.stop")','-Hours','24'"
 fi
 # Both commits need green CI, or every half of the red one would fail.
 for H in "$M" "$P"; do
@@ -151,13 +153,15 @@ for i in $(seq 1 "$PAIRS"); do
     if [ $((i % 2)) -eq 0 ]; then order=(main "$ARM"); else order=("$ARM" main); fi
     for side in "${order[@]}"; do
         if [ "$side" = main ]; then sha=$M; wt=$MW; else sha=$P; wt=$PW; fi
-        if ! io_gate "$PREFIX-$STEP-$i-$side"; then
-            echo "io gate timeout before the $side half: $(cat "$D/$PREFIX-$STEP-$i-$side.iogate")" >"$D/$PREFIX-$STEP-$i-iogate.log"
-            log "pair $i invalid: io gate timeout before the $side half"
+        rc=0
+        bash "$HERE/run-half.sh" "$sha" "$wt" "$PREFIX-$STEP-$i-$side" >"$D/$PREFIX-$STEP-$i-$side.log" 2>&1 || rc=$?
+        if [ "$rc" = 3 ]; then
+            echo "the $side half: $(grep -a 'INVALID' "$D/$PREFIX-$STEP-$i-$side.log" | tail -1)" >"$D/$PREFIX-$STEP-$i-invalid.log"
+            log "pair $i invalid: $(cat "$D/$PREFIX-$STEP-$i-invalid.log")"
             continue 2
         fi
-        if ! bash "$HERE/run-half.sh" "$sha" "$wt" "$PREFIX-$STEP-$i-$side" >"$D/$PREFIX-$STEP-$i-$side.log" 2>&1; then
-            log "STOP: the $side half of pair $i failed: $(grep -a 'STOP\|no summary' "$D/$PREFIX-$STEP-$i-$side.log" | tail -1)"
+        if [ "$rc" != 0 ]; then
+            log "STOP: the $side half of pair $i failed: $(grep -a 'STOP\|no summary\|DURABILITY' "$D/$PREFIX-$STEP-$i-$side.log" | tail -1)"
             exit 1
         fi
         check_sampler

@@ -8,10 +8,16 @@ and the machine's disk state: dirty and writeback memory (/proc/meminfo)
 and io pressure (/proc/pressure/io, the share of time some task waited on
 storage over the last 10 s, and the total in microseconds).
 
-    capacity-sample.py <admin socket> <wasp pid> <shim pid> <driver pid> <csv> <stop file>
+With a store folder it also records the store's size, /dev/shm's use and
+the machine's available memory; with a guard file too, it stops the run
+when /dev/shm passes 75% or available memory drops under 8 GB (a work
+folder on tmpfs): the driver is killed and the reading written there.
+
+    capacity-sample.py <admin socket> <wasp pid> <shim pid> <driver pid> <csv> <stop file> [<store folder> [<guard file>]]
 """
 import json
 import os
+import signal
 import socket
 import sys
 import time
@@ -21,7 +27,8 @@ TICK = os.sysconf("SC_CLK_TCK")
 # From the admin socket's status line, counted since wasp started: the
 # database's sessions and cached routes, where saves wait (the writer's
 # lock, the store, going live), the publishes and the saves they took, and
-# the password hashing limit with the checks answered busy.
+# the password hashing limit with the checks answered busy, and the store's
+# runs, compaction and write buffer.
 STATUS = [
     "db_sessions",
     "db_routes_cached",
@@ -36,6 +43,13 @@ STATUS = [
     "publish_saves",
     "hash_limit",
     "hash_busy_total",
+    # The store's own state: its sorted runs (and those retired, waiting to
+    # go), a running compaction's buffers and the write buffer, to line up
+    # flushes and compactions with the time saves take.
+    "db_store_runs",
+    "db_store_retired_runs",
+    "db_store_compaction_bytes",
+    "db_store_write_buffer_bytes",
 ]
 # From /proc/<wasp>/io: bytes written to storage and write calls made.
 IO = ["write_bytes", "syscw"]
@@ -125,8 +139,44 @@ def disk():
     return [got.get("Dirty", ""), got.get("Writeback", "")] + some
 
 
+SHM_LIMIT_PCT = 75
+MEM_FLOOR_MB = 8192
+
+
+def store_kb(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.stat(os.path.join(root, name)).st_blocks * 512
+            except OSError:
+                pass
+    return total // 1024
+
+
+def memory():
+    """/dev/shm's use in % and the machine's available memory in MB."""
+    try:
+        st = os.statvfs("/dev/shm")
+        shm = 100 * (st.f_blocks - st.f_bfree) / max(st.f_blocks, 1)
+    except OSError:
+        shm = 0.0
+    avail = 0
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) // 1024
+    except (OSError, ValueError):
+        pass
+    return shm, avail
+
+
 def main():
     sock, wasp, shim, driver, out, stop = sys.argv[1:7]
+    store = sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] else None
+    guard = sys.argv[8] if len(sys.argv) > 8 and sys.argv[8] else None
+    tripped = False
     pids = [wasp, shim, driver]
     last_cpu, last_proc, last_t = cpus(), [proc_cpu(p) for p in pids], time.time()
     with open(out, "w") as f:
@@ -134,6 +184,7 @@ def main():
             ",".join(
                 ["t", "cpu_each_pct", "cpu_busy_pct", "wasp_cores", "shim_cores", "driver_cores",
                  "wasp_anon_kb", "wasp_threads", "shim_anon_kb"] + STATUS + ["wasp_" + k for k in IO] + DISK
+                + (["store_kb", "shm_used_pct", "mem_avail_mb"] if store else [])
             )
             + "\n"
         )
@@ -159,6 +210,17 @@ def main():
             row += [str(v) for v in db(sock)]
             row += io(wasp)
             row += disk()
+            if store:
+                shm, avail = memory()
+                row += [str(store_kb(store)), f"{shm:.1f}", str(avail)]
+                if guard and not tripped and (shm > SHM_LIMIT_PCT or avail < MEM_FLOOR_MB):
+                    tripped = True
+                    with open(guard, "w") as g:
+                        g.write(f"/dev/shm {shm:.1f}% used, {avail} MB available (limits {SHM_LIMIT_PCT}%, {MEM_FLOOR_MB} MB)\n")
+                    try:
+                        os.kill(int(driver), signal.SIGKILL)
+                    except (OSError, ValueError):
+                        pass
             f.write(",".join(row) + "\n")
             f.flush()
             last_cpu, last_proc, last_t = now_cpu, now_proc, now_t

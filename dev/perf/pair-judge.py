@@ -19,15 +19,27 @@
 # pairs, and the visitors' saves are reported; without it the visitors'
 # saves at 1.10. Everything else printed is reported, not gated.
 #
-# Each half also shows the disk gate's wait before it (<half>.iogate, from
-# pair-run.sh) and the store's mean ms per save over its first measured
-# minute (from samples.csv). A pair stopped at the disk gate
-# (<prefix>-<step>-<n>-iogate.log) is invalid and counted as such.
+# Syncs per save: wasp's sync calls over its run (syncs.txt, counted under
+# strace) over the saves its store made (the `saves` counter). A step fails
+# when the arm's median ratio to main is under SYNC_FLOOR (a save that
+# skips a sync is free on tmpfs and would look faster), and is flagged for a
+# look on a real disk when it is over SYNC_FLAG.
 #
-# Usage: python pair-judge.py <results dir> <prefix> <arm> <host CPU csv>
+# Each half also shows the disk gate's wait before its driver started
+# (iogate.txt; <half>.iogate for runs before the gate moved), the store's
+# mean ms per save over its first measured minute, its largest size, the
+# most of /dev/shm in use and the least memory available (samples.csv), and
+# the host's C: drive over the step (host-disk.csv, reported only). A pair
+# stopped at the disk gate or by the tmpfs guard
+# (<prefix>-<step>-<n>-invalid.log, or -iogate.log from before) is invalid
+# and counted as such.
+#
+# Usage: python pair-judge.py <results dir> <prefix> <arm> <host CPU csv> [<host disk csv>]
 import csv, glob, os, re, statistics, sys
 
 root, PREFIX, ARM, CPU = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+DISK = sys.argv[5] if len(sys.argv) > 5 else os.path.join(root, "host-disk.csv")
+SYNC_FLOOR, SYNC_FLAG = 0.98, 1.10
 LIMIT, SPREAD, BAR, PROBE_MIN = 25.0, 5.0, 1.10, 5000
 # The probe's limit: set from the A/A run under the probe (README, "The
 # check") before any change is judged on it.
@@ -38,7 +50,19 @@ PROBE_PAIRS = 7
 # The save probe's limit per step, from a 7-pair A/A under the disk gate
 # (README, "The check"); a step not here has the save probe reported only.
 SAVE_PROBE_BAR = {}
+# The same for runs with the store on tmpfs (since 2026-12-16), from their
+# own A/A: a step's pairs all on tmpfs are judged on these.
+PROBE_BAR_TMPFS = {}
+SAVE_PROBE_BAR_TMPFS = {}
 SAVE_PROBE_MIN = 2500
+disk = []
+if os.path.exists(DISK):
+    with open(DISK) as f:
+        for r in csv.DictReader(f):
+            try:
+                disk.append((int(r["t"]), float(r["write_ms"]), float(r["write_mbps"]), float(r["idle_pct"])))
+            except (ValueError, KeyError, TypeError):
+                pass
 host = []
 if os.path.exists(CPU):
     with open(CPU) as f:
@@ -72,7 +96,37 @@ def half(d, step):
         return None
     row = rows[0][1]
     s = [o for t, o in host if st[0] <= t <= st[1]]
-    return (statistics.mean(s) if s else None, row, driver(d), first_minute(d, st[0]), gate(d))
+    k = [x for x in disk if st[0] <= x[0] <= st[1]]
+    hd = tuple(statistics.mean(x[i] for x in k) for i in (1, 2, 3)) if k else None
+    return (statistics.mean(s) if s else None, row, driver(d), first_minute(d, st[0]), gate(d),
+            syncs(d), tmpfs(d), hd)
+
+
+def syncs(d):
+    """(sync calls, saves, calls per save, by name) over wasp's run, or None."""
+    try:
+        calls = {}
+        for line in open(os.path.join(d, "syncs.txt"), errors="replace"):
+            c = line.split()
+            if len(c) == 2 and c[1].isdigit():
+                calls[c[0]] = int(c[1])
+        total = calls.pop("total", sum(calls.values()))
+        with open(os.path.join(d, "samples.csv")) as f:
+            saves = max(int(float(r["saves"])) for r in csv.DictReader(f) if r.get("saves"))
+        return (total, saves, total / saves if saves else float("nan"), calls)
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def tmpfs(d):
+    """(largest store MB, most /dev/shm %, least available MB), or None."""
+    try:
+        with open(os.path.join(d, "samples.csv")) as f:
+            rows = [r for r in csv.DictReader(f) if r.get("store_kb")]
+        return (max(float(r["store_kb"]) for r in rows) / 1024, max(float(r["shm_used_pct"]) for r in rows),
+                min(float(r["mem_avail_mb"]) for r in rows))
+    except (OSError, ValueError, KeyError):
+        return None
 
 
 def first_minute(d, start):
@@ -90,10 +144,12 @@ def first_minute(d, start):
 def gate(d):
     """The disk gate's line before this half (pair-run.sh), or None."""
     tag = os.path.basename(d)[len("wsl-cap-"):]
-    try:
-        return open(os.path.join(root, tag + ".iogate"), errors="replace").read().strip() or None
-    except OSError:
-        return None
+    for p in (os.path.join(d, "iogate.txt"), os.path.join(root, tag + ".iogate")):
+        try:
+            return open(p, errors="replace").read().strip() or None
+        except OSError:
+            pass
+    return None
 
 
 def driver(d):
@@ -115,8 +171,8 @@ def driver(d):
 
 
 ratios, split, timeouts = {}, {}, {}
-for t in sorted(glob.glob(os.path.join(root, f"{PREFIX}-*-iogate.log"))):
-    key = os.path.basename(t)[len(f"{PREFIX}-"):-len("-iogate.log")]
+for t in sorted(glob.glob(os.path.join(root, f"{PREFIX}-*-iogate.log")) + glob.glob(os.path.join(root, f"{PREFIX}-*-invalid.log"))):
+    key = os.path.basename(t)[len(f"{PREFIX}-"):].rsplit("-", 1)[0]
     timeouts.setdefault(key.split("-")[0], []).append(key)
     print(f"pair {key}: invalid, {open(t, errors='replace').read().strip()}")
 for d in sorted(glob.glob(os.path.join(root, f"wsl-cap-{PREFIX}-*-main"))):
@@ -125,7 +181,8 @@ for d in sorted(glob.glob(os.path.join(root, f"wsl-cap-{PREFIX}-*-main"))):
     a, b = half(d, step), half(d[: -len("main")] + ARM, step)
     if a is None or b is None:
         continue
-    (oa, ra, (pa, qa, sa, da), fa, ga), (ob, rb, (pb, qb, sb, db), fb, gb) = a, b
+    (oa, ra, (pa, qa, sa, da), fa, ga, ya, ta, ha), (ob, rb, (pb, qb, sb, db), fb, gb, yb, tb, hb) = a, b
+    yr = yb[2] / ya[2] if ya and yb and ya[2] else float("nan")
     ok = oa is not None and ob is not None and oa <= LIMIT and ob <= LIMIT and abs(oa - ob) <= SPREAD
     r = [rb[k] / ra[k] if ra[k] else float("nan") for k in range(3)]
     has = pa is not None and pb is not None
@@ -153,6 +210,16 @@ for d in sorted(glob.glob(os.path.join(root, f"wsl-cap-{PREFIX}-*-main"))):
     print(f"  first-minute store ms per save main {ms(fa)}, {ARM} {ms(fb)}")
     if ga or gb:
         print(f"  disk gate main: {ga or 'none'}; {ARM}: {gb or 'none'}")
+    if ya and yb:
+        by = lambda y: ", ".join(f"{k} {v}" for k, v in sorted(y[3].items()))
+        print(f"  syncs per save main {ya[2]:.2f} ({ya[0]} over {ya[1]} saves: {by(ya)}), "
+              f"{ARM} {yb[2]:.2f} ({yb[0]} over {yb[1]}: {by(yb)}); ratio {yr:.3f}")
+    if ta and tb:
+        print(f"  store up to {ta[0]:.0f} / {tb[0]:.0f} MB, /dev/shm up to {ta[1]:.0f}% / {tb[1]:.0f}%, "
+              f"least memory free {ta[2]:.0f} / {tb[2]:.0f} MB (main / {ARM})")
+    if ha and hb:
+        print(f"  host C: write ms {ha[0]:.2f} / {hb[0]:.2f}, MB/s {ha[1]:.1f} / {hb[1]:.1f}, "
+              f"idle {ha[2]:.0f}% / {hb[2]:.0f}% (main / {ARM}, reported only)")
     if qa is not None and qb is not None:
         print(
             f"  probe p99 / p99.9 ms main {qa[0]:.1f} / {qa[1]:.1f}, {ARM} {qb[0]:.1f} / {qb[1]:.1f}; "
@@ -167,16 +234,18 @@ for d in sorted(glob.glob(os.path.join(root, f"wsl-cap-{PREFIX}-*-main"))):
     elif da is not None and db is not None:
         print(f"  completed/s main {da:.1f}, {ARM} {db:.1f}")
     if ok:
-        ratios.setdefault(step, []).append(r + [pr, qr, sr])
-        split.setdefault(step, []).append((has, probed, saved))
+        ratios.setdefault(step, []).append(r + [pr, qr, sr, yr])
+        split.setdefault(step, []).append((has, probed, saved, ta is not None and tb is not None))
 for step, rs in sorted(ratios.items(), key=lambda x: int(x[0])):
     med = [statistics.median(r[k] for r in rs) for k in range(3)]
-    if all(p for _, p, _ in split[step]):
+    on_tmpfs = all(x[3] for x in split[step])
+    bars, save_bars = (PROBE_BAR_TMPFS, SAVE_PROBE_BAR_TMPFS) if on_tmpfs else (PROBE_BAR, SAVE_PROBE_BAR)
+    if all(x[1] for x in split[step]):
         pw = statistics.median(r[3] for r in rs)
         pq = statistics.median(r[4] for r in rs)
         gated = [med[0], med[1]]
         each = ", ".join(f"{r[4]:.2f}" for r in rs)
-        bar = PROBE_BAR.get(step)
+        bar = bars.get(step)
         if bar is None:
             limit = "no limit for this step yet, not gated"
         elif len(rs) < PROBE_PAIRS:
@@ -189,7 +258,7 @@ for step, rs in sorted(ratios.items(), key=lambda x: int(x[0])):
             f"sign-in combined {med[2]:.2f} and visitors' password {pw:.2f} (not gated), "
             f"probe {pq:.2f} (pairs {each}; {limit})"
         )
-    elif all(h for h, _, _ in split[step]):
+    elif all(x[0] for x in split[step]):
         pw = statistics.median(r[3] for r in rs)
         gated = [med[0], med[1], pw]
         tail = f"sign-in combined {med[2]:.2f} (not gated), password {pw:.2f}"
@@ -197,12 +266,12 @@ for step, rs in sorted(ratios.items(), key=lambda x: int(x[0])):
         gated = med
         tail = f"sign-in {med[2]:.2f} (no password split in these results)"
     saves = f"saves {med[1]:.2f}"
-    if all(v for _, _, v in split[step]):
+    if all(x[2] for x in split[step]):
         sq = statistics.median(r[5] for r in rs)
         each = ", ".join(f"{r[5]:.2f}" for r in rs)
         # The save probe judges saves in place of the visitors' own.
         gated.remove(med[1])
-        sbar = SAVE_PROBE_BAR.get(step)
+        sbar = save_bars.get(step)
         if sbar is None:
             slimit = "no limit for this step yet, not gated"
         elif len(rs) < PROBE_PAIRS:
@@ -212,9 +281,20 @@ for step, rs in sorted(ratios.items(), key=lambda x: int(x[0])):
             gated.append(sq * BAR / sbar)
         saves = f"visitors' saves {med[1]:.2f} (not gated), save probe {sq:.2f} (pairs {each}; {slimit})"
     t = timeouts.get(step, [])
+    yrs = [x[6] for x in rs if x[6] == x[6]]
+    sync_note = ""
+    if yrs:
+        ym = statistics.median(yrs)
+        if ym < SYNC_FLOOR:
+            sync_note = f"; syncs per save {ym:.3f} of main's, under {SYNC_FLOOR}: FAIL"
+            gated.append(float("inf"))
+        elif ym > SYNC_FLAG:
+            sync_note = f"; syncs per save {ym:.3f} of main's, over {SYNC_FLAG}: look on a real disk"
+        else:
+            sync_note = f"; syncs per save {ym:.3f} of main's"
     print(
-        f"step {step}: {len(rs)} valid pairs"
+        f"step {step}{' (store on tmpfs)' if on_tmpfs else ''}: {len(rs)} valid pairs"
         + (f" ({len(t)} invalid at the disk gate)" if t else "")
         + f", median ratio reads {med[0]:.2f}, {saves}, "
-        f"{tail}; {'within' if max(gated) <= BAR else 'OVER'} {BAR:.2f}"
+        f"{tail}{sync_note}; {'within' if max(gated) <= BAR else 'OVER'} {BAR:.2f}"
     )
