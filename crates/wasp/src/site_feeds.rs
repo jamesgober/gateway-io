@@ -989,20 +989,23 @@ mod tests {
                 whole: false,
             },
         );
-        // Left alone, the thread makes it once the change has settled.
+        // Left alone, the thread makes it once the change has settled. The
+        // thread takes the change before it writes the new feed, so wait for
+        // the feed itself.
+        let has_later = || {
+            f.docs
+                .read()
+                .expect("docs")
+                .feed
+                .as_ref()
+                .is_some_and(|d| d.body.contains("/posts/later"))
+        };
         let until = Instant::now() + Duration::from_secs(10);
-        while lock(&f.pending).is_some() && Instant::now() < until {
+        while !has_later() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(lock(&f.pending).is_none(), "made on the feeds' thread");
-        let made = f.docs.read().expect("docs").clone();
-        assert!(
-            made.feed
-                .as_ref()
-                .expect("feed")
-                .body
-                .contains("/posts/later")
-        );
+        assert!(has_later(), "made on the feeds' thread");
+        assert!(lock(&f.pending).is_none(), "nothing left waiting");
         // A read never makes a waiting change: with the thread held off
         // (the memo taken here), it answers at once with what was last made
         // and leaves the change waiting.
