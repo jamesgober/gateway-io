@@ -21,7 +21,7 @@ root, PREFIX, ARM, CPU = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 LIMIT, SPREAD, BAR, PROBE_MIN = 25.0, 5.0, 1.10, 5000
 # The probe's limit: set from the A/A run under the probe (README, "The
 # check") before any change is judged on it.
-PROBE_BAR = None
+PROBE_BAR = 1.28  # A/A of fa5f1b2 at 250, 2026-12-15: pairs 0.78, 1.28, 0.54
 host = []
 if os.path.exists(CPU):
     with open(CPU) as f:

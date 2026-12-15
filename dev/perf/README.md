@@ -38,6 +38,10 @@ Set before the runs that use it, not after:
   `pair-judge.py` (`PROBE_BAR`) before the next run. Until then the probe
   is reported, not gated. For the visitors' password checks and the
   combined sign-in (older results) the limit stays 1.10.
+- Set 2026-12-15 from main (fa5f1b2) against itself at 250: single-pair
+  probe ratios 0.78, 1.28 and 0.54, so the probe's limit is 1.28. The same
+  build's probe p99 ran from 32 to 58 ms between halves with 5,400 checks
+  in each, so the spread is between runs, not from too few samples.
 - The password check is read from a fixed-rate probe beside the visitors.
   Paired runs set `CAP_PROBE_PER_S=20` (in `wsl-capacity.sh`): 20 sign-ins a
   second whatever the answers take, from 16 threads and 2,048 addresses of
