@@ -11,12 +11,15 @@
 # CAP_CONFIG: `live` keeps the host's gateway settings (2 workers, 64
 # passports each, 2 threads for sign-ins), `tuned` gives wasp the
 # machine's CPUs for workers and sign-ins; CAP_CPU_THREADS with `live`
-# changes only the CPU pool's threads. CAP_FRONT: `shim` sends the
+# changes only the CPU pool's threads, and CAP_WORKERS with it the
+# workers. CAP_FRONT: `shim` sends the
 # visitors to the start shim as Passenger does, `direct` straight to
 # wasp's socket, to tell the shim's limit from wasp's. CAP_SERVER_CPUS and
 # CAP_DRIVER_CPUS (taskset lists) keep the site and the driver on their
 # own CPUs. CAP_NO_SHIM=1 starts wasp on its socket without the shim, as
 # the shim would (for a machine without Node); visitors then go direct.
+# Every wait has a cap and says so in the log when it runs out: the
+# driver gets its steps and 10 minutes more, a stop or the sampler 60 s.
 #
 # Usage: dev/ci/capacity-linux.sh <bundle folder> <capacity driver> <steps> <step seconds> <output folder>
 set -euo pipefail
@@ -52,6 +55,26 @@ exec_on_cpus() {
 
 secret() { head -c 18 /dev/urandom | base64 | tr -d '/+='; }
 
+# Waits up to $2 seconds for process $1 ($3 names it in the log), then
+# kills it and says so. Returns the process's exit code, or 124 when it
+# was killed.
+wait_capped() {
+    local pid="$1" secs="$2" what="$3" i
+    for ((i = 0; i < secs; i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "$what still running after $secs s: killed" >&2
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        return 124
+    fi
+    local code=0
+    wait "$pid" || code=$?
+    return "$code"
+}
+
 ulimit -n 65536 || ulimit -n "$(ulimit -Hn)"
 cd "$WORK"
 tar -xzf "$BUNDLE"/*.tar.gz
@@ -65,8 +88,9 @@ if [ "$CONFIG" = tuned ]; then
     n="$(on_cpus "$SERVER_CPUS" nproc)"
     sed -i "s|^workers = 2$|workers = $n\ncpu_threads = $n|; s|^passports = 64$|passports = 256|" wasp.conf
 elif [ -n "${CAP_CPU_THREADS:-}" ]; then
-    # The host's settings with only the CPU pool's threads changed.
-    sed -i "s|^workers = 2$|workers = 2\ncpu_threads = $CAP_CPU_THREADS|" wasp.conf
+    # The host's settings with only the CPU pool's threads (and, with
+    # CAP_WORKERS, the workers) changed.
+    sed -i "s|^workers = 2$|workers = ${CAP_WORKERS:-2}\ncpu_threads = $CAP_CPU_THREADS|" wasp.conf
 fi
 cat >>wasp.conf <<EOF
 
@@ -132,7 +156,7 @@ start() {
 stop() {
     kill -TERM "$PID"
     local code=0
-    wait "$PID" || code=$?
+    wait_capped "$PID" 60 "wasp, after the stop signal," || code=$?
     echo "stopped with $code"
 }
 
@@ -179,10 +203,11 @@ DRIVER_PID=$!
 python3 "$here/capacity-sample.py" "$APP/run/admin.sock" "$WASP_PID" "$SHIM_PID" "$DRIVER_PID" "$OUT/samples.csv" "$STOP_FILE" &
 SAMPLER=$!
 driver_code=0
-wait "$DRIVER_PID" || driver_code=$?
+n_steps="$(echo "$STEPS" | tr ',' '\n' | grep -c .)"
+wait_capped "$DRIVER_PID" "$((n_steps * STEP_SECONDS + 600))" "the capacity driver" || driver_code=$?
 echo "driver exited with $driver_code"
 touch "$STOP_FILE"
-wait "$SAMPLER" || true
+wait_capped "$SAMPLER" 60 "the sampler" || true
 echo "error lines: $(grep -a -c '"level":"error"' "$LOG" || true)"
 grep -a '"level":"error"' "$LOG" | head -5 || true
 stop || true
