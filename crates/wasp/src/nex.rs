@@ -690,7 +690,7 @@ impl NexDb {
             // this open's recovery changes it.
             match unclean::before_open(dir) {
                 Ok(None) => {}
-                Ok(Some((copy, why))) => crate::events::warn(format!(
+                Ok(Some((copy, why))) => crate::events::warn_always(format!(
                     "{}: {why}; the folder was copied to {} before this open",
                     dir.display(),
                     copy.display()
