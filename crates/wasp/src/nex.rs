@@ -42,15 +42,6 @@ mod keys;
 mod pictures;
 mod unclean;
 
-/// Whether a store engine error is a damaged store: lsm-db refuses to open
-/// one and removes nothing, and only a person, working on a copy, goes on.
-fn damaged_store(source: &(dyn std::error::Error + 'static)) -> bool {
-    matches!(
-        source.downcast_ref::<lsm_db::Error>(),
-        Some(lsm_db::Error::Corruption { .. })
-    )
-}
-
 /// The refusal of a database with a damaged store, copy first.
 fn damaged(dir: &std::path::Path, says: &str) -> StoreError {
     StoreError::unavailable(format!(
@@ -782,14 +773,10 @@ impl NexDb {
                     )));
                 }
                 // A damaged store: never retried, a person copies the folder
-                // first. NEX-1018 is the case with a run beside the damaged
-                // ones that may hold their data; damaged runs alone still
-                // come as lsm-db's refusal inside a storage error.
+                // first. Every store that fails its check at open comes as
+                // NEX-1018, with nothing in it removed.
                 Err(nex_db::Error::StoreDamaged { store, reason }) => {
                     return Err(damaged(dir, &format!("{}: {reason}", store.display())));
-                }
-                Err(nex_db::Error::Storage { source, .. }) if damaged_store(source.as_ref()) => {
-                    return Err(damaged(dir, &source.to_string()));
                 }
                 Err(other) => {
                     return Err(StoreError::new(
@@ -2106,8 +2093,7 @@ mod tests {
             bytes[..n].fill(0);
             std::fs::write(run, bytes).expect("damage");
         }
-        // Runs damaged with no other run beside them are lsm-db's own
-        // refusal inside NEX-1008, not NEX-1018: both read copy-first.
+        // Runs damaged with no other run beside them: NEX-1018, copy-first.
         let refused = NexDb::open(&db).expect_err("a damaged store opens");
         let said = refused.to_string();
         assert!(
