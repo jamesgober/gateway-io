@@ -200,6 +200,19 @@ jobs:
       - name: Every account read as itself, nothing of root's on the page
         run: sudo bash dev/ci/rehearse-whm.sh dist
 
+  roll-rehearsal:
+    name: Roll rehearsal (one install at a time)
+    needs: musl
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasp-bundle-x86_64-linux-musl
+          path: dist
+      - name: Roll, clean, lock, quiet hours and roll back on two made-up servers
+        run: sudo bash dev/ci/rehearse-roll.sh dist
+
   app-rehearsal:
     name: wasp app rehearsal (wchat as a bundle)
     runs-on: ubuntu-latest
