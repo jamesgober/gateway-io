@@ -895,11 +895,12 @@ dependencies = [
 
 [[package]]
 name = "lsm-db"
-version = "1.12.1"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a51f78abf861e0ebaef6b540273502fdb0f58f20ae0f0d9c55a559baef8778d5"
+checksum = "d98b6a8be7df958fb71c3add0d780680fe38d15b63088d3107d4a8e022579845"
 dependencies = [
  "error-forge",
+ "outage",
 ]
 
 [[package]]

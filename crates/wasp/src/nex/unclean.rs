@@ -247,6 +247,35 @@ fn copy_tree(from: &Path, to: &Path, top: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Records a finished restore in `dir` as a clean close: every file and
+/// folder in it synced to disk first, the record only after. A restore cut
+/// short never gets here, so its first open still copies the folder.
+pub(super) fn record_restored(dir: &Path) -> io::Result<()> {
+    sync_tree(dir)?;
+    drop(CloseRecord::new(dir));
+    Ok(())
+}
+
+/// Every file and folder in `dir`, synced to disk.
+fn sync_tree(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            sync_tree(&entry.path())?;
+        } else if kind.is_file() {
+            // Opened for writing: Windows flushes no file opened to read.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(entry.path())?
+                .sync_all()?;
+        }
+    }
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 /// Removes the oldest copies past [`KEEP`]. Names sort by time.
 fn prune(copies: &Path) {
     let Ok(entries) = fs::read_dir(copies) else {
@@ -355,8 +384,28 @@ mod tests {
         drop(open);
         let into = dir.0.join("restored");
         crate::nex::restore(&dir.0.join("backup"), &into).expect("restore");
+        assert!(
+            !dir.0.join("backup").join(RECORD).exists(),
+            "the backup read is never written to"
+        );
         drop(NexDb::open(&into).expect("open the restored copy"));
         assert!(copies(&into).is_empty(), "a restore is no crash");
+    }
+
+    #[test]
+    fn a_restore_cut_short_is_copied_before_it_opens() {
+        let dir = folder("cut-short");
+        let db = dir.0.join("nex");
+        let open = NexDb::open(&db).expect("open");
+        open.backup(&dir.0.join("backup")).expect("backup");
+        drop(open);
+        // The files are back, but the restore stopped before its record.
+        let into = dir.0.join("restored");
+        nex_db::restore(dir.0.join("backup"), &into, nex_db::RestorePoint::Latest)
+            .expect("restore");
+        assert!(!into.join(RECORD).exists());
+        drop(NexDb::open(&into).expect("open the restored copy"));
+        assert_eq!(copies(&into).len(), 1, "copied before its first open");
     }
 
     #[test]
