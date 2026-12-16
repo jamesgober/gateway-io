@@ -347,6 +347,19 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_database_opens_without_a_copy() {
+        let dir = folder("restored");
+        let db = dir.0.join("nex");
+        let open = NexDb::open(&db).expect("open");
+        open.backup(&dir.0.join("backup")).expect("backup");
+        drop(open);
+        let into = dir.0.join("restored");
+        crate::nex::restore(&dir.0.join("backup"), &into).expect("restore");
+        drop(NexDb::open(&into).expect("open the restored copy"));
+        assert!(copies(&into).is_empty(), "a restore is no crash");
+    }
+
+    #[test]
     fn a_database_stopped_by_a_failed_sync_records_no_clean_close() {
         let dir = folder("sync-failed");
         let db = dir.0.join("nex");

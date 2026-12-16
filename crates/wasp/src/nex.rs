@@ -947,9 +947,11 @@ impl NexDb {
 ///
 /// When `into` is not empty or the backup fails nex-db's checks.
 pub fn restore(backup: &std::path::Path, into: &std::path::Path) -> Result<(), StoreError> {
-    nex_db::restore(backup, into, nex_db::RestorePoint::Latest)
-        .map(|_| ())
-        .map_err(nex)
+    nex_db::restore(backup, into, nex_db::RestorePoint::Latest).map_err(nex)?;
+    // A finished restore is a whole database, not one left by a crash: its
+    // first open has nothing to copy.
+    drop(unclean::CloseRecord::new(into));
+    Ok(())
 }
 
 impl std::fmt::Debug for NexDb {
