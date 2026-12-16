@@ -28,7 +28,7 @@
 #
 #   <time> rolled <commit> from <commit>   upgraded
 #   <time> failed <commit> rc=<n>          the upgrade stopped and put the old files back
-#   <time> stopped <commit> <why>          upgraded, then a check after it failed
+#   <time> stopped <commit> <why>          a check after an upgrade failed, or a rollback stopped
 #   <time> clean <commit>                  ran its soak time clean
 #   <time> accepted <commit>               an operator went on after a stop
 #   <time> back to <commit> from <commit>  rolled back
@@ -211,7 +211,13 @@ back)
     [ -x "$DIR/previous/wasp" ] || die "$NAME: nothing in previous/"
     wasp_root "$DIR/wasp" rollback --dir "$DIR" ${SERVICE:+--service "$SERVICE"} ${1:+"$1"}
     rc=$?
-    [ "$rc" = 0 ] || die "$NAME: wasp rollback stopped (rc=$rc)"
+    if [ "$rc" != 0 ]; then
+        # It may have moved files before it stopped: say what runs now, and
+        # hold further rolls until someone looks.
+        C="$(commit_of "$DIR/wasp")"
+        record "stopped ${C:-unnamed} wasp rollback stopped rc=$rc"
+        die "STOP: $NAME: wasp rollback stopped (rc=$rc); it runs ${C:-a build naming no commit} now"
+    fi
     C="$(commit_of "$DIR/wasp")"
     record "back to ${C:-unnamed} from ${NOW_C:-unnamed}"
     say "back      $NAME on ${C:-unnamed}"

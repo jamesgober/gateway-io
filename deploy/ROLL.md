@@ -63,7 +63,7 @@ Keep the bundle's `.sha256` beside it, as `wasp upgrade` needs.
 
 `clean` is your word that the build ran well: look at the site, its log and its readings first. The script only holds you to the time.
 
-When a check after an upgrade fails, the script says `STOP`, records the stop, and leaves the new build running. It refuses `up` and `clean` for that install until you either roll back (`back`) or decide to keep the build (`accept`).
+When a check after an upgrade fails, or `wasp rollback` itself stops, the script says `STOP`, records the stop, and leaves the install as it is. It refuses `up` and `clean` for that install until you either roll back (`back`) or decide to keep the build (`accept`).
 
 An install upgraded without `roll.sh` still works with it. `status` notes when the build an install runs differs from what its record says. For an install that has no record yet, `clean` counts its time from when its `wasp` binary was put in place.
 
@@ -76,4 +76,4 @@ An install upgraded without `roll.sh` still works with it. `status` notes when t
 2026-12-16T15:57:02Z clean cee56f4
 ```
 
-The events are `rolled`, `failed` (the upgrade stopped and put the old files back), `stopped` (a check after the upgrade failed), `clean`, `accepted` and `back to`.
+The events are `rolled`, `failed` (the upgrade stopped and put the old files back), `stopped` (a check after the upgrade failed, or a rollback stopped), `clean`, `accepted` and `back to`.
