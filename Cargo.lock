@@ -895,9 +895,9 @@ dependencies = [
 
 [[package]]
 name = "lsm-db"
-version = "1.13.1"
+version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d98b6a8be7df958fb71c3add0d780680fe38d15b63088d3107d4a8e022579845"
+checksum = "b1d94385d3555ee1015f807c1cb767d4ae040beb3dc500cc8e5e1c8fb11616a7"
 dependencies = [
  "error-forge",
  "outage",
@@ -958,7 +958,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1626,9 +1626,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wal-db"
-version = "1.8.1"
+version = "1.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0576d4c67590f0c311f65aadf106b46d468c04a00bcba4ad0e2a2019d6af50d4"
+checksum = "c74f356a95a2a27d13db093e7b26ad42925d30d760f32d8184edc505f425f229"
 dependencies = [
  "error-forge",
  "loom",
@@ -1652,6 +1652,7 @@ dependencies = [
  "gateway-io",
  "http-net",
  "key-vault",
+ "lsm-db",
  "luminess",
  "net-io",
  "nex-db",
