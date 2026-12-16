@@ -18,7 +18,6 @@
 #   quiet  = 06:05-08:25         UTC hours with no `up` (a nightly web server restart, say)
 #   service = wasp               the systemd unit, when systemd runs it
 #   config = /etc/wasp/wasp.conf its configuration (default: wasp.conf in dir)
-#   user   = wasp                the account it runs as (default: the owner of dir)
 #
 # `wasp upgrade` and `wasp rollback` wait for every site of the install to
 # answer /ready; this script adds the checks around them.
@@ -64,7 +63,6 @@ install_file() {
     [ -n "$DIR" ] || die "$1: no dir in its file"
     [ -x "$DIR/wasp" ] || die "$1: no wasp in $DIR"
     CONF="$(key "$1" config "$DIR/wasp.conf")"
-    USR="$(key "$1" user "$(stat -c %U "$DIR")")"
     SERVICE="$(key "$1" service)"
     RECORD="$STATE/records/$1.log"
 }
@@ -89,9 +87,11 @@ lock() {
 # not hold the lock after this script ends.
 wasp_root() { env ${ROOT:+WASP_INSTALL_ROOT="$ROOT"} PATH="${XPATH:+$XPATH:}$PATH" "$@" 9>&-; }
 
-# `wasp check` on the install's configuration, as its account.
+# `wasp check` on the install's configuration, run as `wasp rollback` runs
+# it: in the application folder, as root (check opens nothing). What it
+# said goes in CHECKED.
 check_with() {
-    (cd "$DIR" && runuser -u "$USR" -- env ${ROOT:+WASP_INSTALL_ROOT="$ROOT"} WASP_CONFIG="$CONF" "$1" check) 9>&- > /dev/null 2>&1
+    CHECKED="$(cd "$DIR" && env ${ROOT:+WASP_INSTALL_ROOT="$ROOT"} WASP_CONFIG="$CONF" "$1" check 2>&1 9>&-)"
 }
 
 # Whether the time is inside a UTC window HH:MM-HH:MM.
@@ -114,7 +114,7 @@ show() {
     if [ -f "$RECORD" ]; then
         local last rc
         last="$(grep -E ' (rolled|back) ' "$RECORD" | tail -1)"
-        rc="$(set -- $last; case "$2" in rolled) say "$3" ;; back) say "$4" ;; esac)"
+        rc="$(set -- $last x x x x; case "$2" in rolled) say "$3" ;; back) say "$4" ;; esac)"
         [ -z "$rc" ] || same "$rc" "$c" || say "  the record says $rc, but $DIR/wasp is ${c:-unnamed}: rolled outside this script"
     fi
 }
@@ -183,9 +183,9 @@ up)
     fi
     record "rolled $C from ${NOW_C:-unnamed}"
     same "$(commit_of "$DIR/wasp")" "$C" || { record "stopped $C the install runs another build"; die "STOP: $DIR/wasp is not $C"; }
-    check_with "$DIR/wasp" || { record "stopped $C wasp check refuses the configuration"; die "STOP: wasp check refuses $CONF"; }
+    check_with "$DIR/wasp" || { record "stopped $C wasp check refuses the configuration"; die "STOP: wasp check refuses $CONF: $(printf '%s' "$CHECKED" | tail -2)"; }
     if [ -x "$DIR/previous/wasp" ]; then
-        check_with "$DIR/previous/wasp" || { record "stopped $C previous/ refuses the configuration"; die "STOP: the build in previous/ refuses $CONF, so a rollback would not start"; }
+        check_with "$DIR/previous/wasp" || { record "stopped $C previous/ refuses the configuration"; die "STOP: the build in previous/ refuses $CONF, so a rollback would not start: $(printf '%s' "$CHECKED" | tail -2)"; }
         say "checked   previous/ reads the configuration"
     fi
     say "rolled    $NAME to $C; clean from $(date -u -d "+$(key "$NAME" soak 120) minutes" +"%Y-%m-%d %H:%MZ") at the earliest"

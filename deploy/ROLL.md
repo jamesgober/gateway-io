@@ -45,7 +45,6 @@ Here staging takes a build only after it ran clean on live, and it must run a da
 | `quiet` | A UTC window, `HH:MM-HH:MM`, with no upgrades |
 | `service` | The systemd unit, when systemd runs the install |
 | `config` | Its configuration, when it isn't `wasp.conf` in `dir` |
-| `user` | The account it runs as, when it isn't the owner of `dir` |
 
 The locks and records go in `locks/` and `records/` beside the script, or in `WASP_ROLL_DIR` when that is set.
 

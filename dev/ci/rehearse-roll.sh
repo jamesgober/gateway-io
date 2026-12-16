@@ -70,7 +70,7 @@ X
     env WASP_INSTALL_ROOT="$R" PATH="$S:$PATH" "$BUNDLE/wasp" install --domain a.test --admin admin@a.test \
         --listen "127.0.0.1:$port" --yes > "$T/install-$name.log" 2>&1
     want 0 $?
-    printf 'dir = %s\nservice = wasp\nconfig = %s\nuser = wasp\nroot = %s\npath = %s\n' \
+    printf 'dir = %s\nservice = wasp\nconfig = %s\nroot = %s\npath = %s\n' \
         "$R/opt/wasp" "$R/etc/wasp/wasp.conf" "$R" "$S" > "$T/roll/installs/$name.conf"
 }
 serving() {
