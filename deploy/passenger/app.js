@@ -39,6 +39,12 @@
 // for a clean stop (SIGTERM, and its standard input closes), waits for it to
 // exit, and then exits with its code. wasp also stops by itself if this
 // shim dies first: its standard input is a pipe held by this process.
+//
+// wasp runs in a process group of its own. When Passenger's core shuts down
+// (an Apache restart), its watchdog kills the core's whole process group,
+// which holds this shim; in the same group, wasp could be killed while it
+// closes its database. Out of it, wasp sees this shim go (its standard
+// input closes, its parent changes) and finishes its stop by itself.
 'use strict';
 
 const fs = require('fs');
@@ -142,6 +148,9 @@ async function main() {
     cwd: here,
     stdio: ['pipe', 'inherit', 'inherit'],
     env,
+    // Its own process group (see the top): a kill aimed at this shim's
+    // group never lands on wasp while it closes its database.
+    detached: true,
   });
   let server = null;
   let exited = false;
