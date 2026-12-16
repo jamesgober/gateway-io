@@ -55,8 +55,11 @@ Backups made by older versions of wasp hold the master secret as `gate.key`, and
 A backup on the same disk as the site doesn't survive the disk. Copy the folder somewhere else on a schedule, for example with cron on the server:
 
 ```bash
-rsync -a --delete /home/you/wasp-backups/ backup-host:wasp-backups/
+rsync -a --delete --exclude=synced /home/you/wasp-backups/ backup-host:wasp-backups/ \
+  && rsync -a --delete /home/you/wasp-backups/ backup-host:wasp-backups/
 ```
+
+The first pass copies everything but the log folders' `synced` marks, and the second adds them, so a mark never arrives before the files it speaks for. Copy the folder the same way with any other tool: `synced` files last.
 
 A copy can catch a backup being appended. The next copy fixes that, and a restore checks the backup first and refuses a damaged one.
 

@@ -220,10 +220,17 @@ fn create_private(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The mark a log folder keeps of what in it is on disk. A copy of the
+/// folder takes it after every other file and folder beside it, so a copy
+/// cut short never holds the mark without what it speaks for.
+const SYNCED: &str = "synced";
+
 /// Copies every file and folder in `from` into the empty folder `to`, each
-/// file and folder synced to disk. The database's own `LOCK` (at the `top`)
-/// is left out: it only names the holder, and this process holds it.
+/// file and folder synced to disk, a [`SYNCED`] mark last in its folder.
+/// The database's own `LOCK` (at the `top`) is left out: it only names the
+/// holder, and this process holds it.
 fn copy_tree(from: &Path, to: &Path, top: bool) -> io::Result<()> {
+    let mut mark = None;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -232,19 +239,26 @@ fn copy_tree(from: &Path, to: &Path, top: bool) -> io::Result<()> {
             create_private(&target)?;
             copy_tree(&entry.path(), &target, false)?;
         } else if top && entry.file_name() == "LOCK" {
+        } else if kind.is_file() && entry.file_name() == SYNCED {
+            mark = Some((entry.path(), target));
         } else if kind.is_file() {
-            fs::copy(entry.path(), &target)?;
-            // Opened for writing: Windows flushes no file opened to read.
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&target)?
-                .sync_all()?;
+            copy_file(&entry.path(), &target)?;
         }
+    }
+    if let Some((from, target)) = mark {
+        copy_file(&from, &target)?;
     }
     // Windows opens no folder as a file, and its folders need no sync.
     #[cfg(unix)]
     fs::File::open(to)?.sync_all()?;
     Ok(())
+}
+
+/// Copies the file `from` to `to`, synced to disk.
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to)?;
+    // Opened for writing: Windows flushes no file opened to read.
+    fs::OpenOptions::new().write(true).open(to)?.sync_all()
 }
 
 /// Records a finished restore in `dir` as a clean close: every file and
@@ -447,6 +461,44 @@ mod tests {
         drop(open);
         drop(NexDb::open(&db).expect("open after a clean close"));
         assert_eq!(copies(&db).len(), 1, "no second copy");
+    }
+
+    #[test]
+    fn a_copy_takes_the_logs_synced_mark_last() {
+        let dir = folder("mark");
+        let (from, to) = (dir.0.join("from"), dir.0.join("to"));
+        let log = from.join("core").join("log");
+        fs::create_dir_all(&log).expect("log");
+        for name in ["a.seg", "synced", "z.seg", "zz"] {
+            fs::write(log.join(name), name.repeat(1_000)).expect("file");
+        }
+        fs::write(from.join("LOCK"), "holder").expect("lock");
+        create_private(&to).expect("to");
+
+        copy_tree(&from, &to, true).expect("copy");
+
+        let copied = to.join("core").join("log");
+        for name in ["a.seg", "synced", "z.seg", "zz"] {
+            assert_eq!(
+                fs::read(copied.join(name)).expect("copied"),
+                name.repeat(1_000).into_bytes(),
+                "{name} copied whole"
+            );
+        }
+        assert!(!to.join("LOCK").exists(), "the holder's LOCK left out");
+        // Each file is synced as it is copied, so the mark, copied last,
+        // is the newest. (Windows keeps a copy's time from the original.)
+        #[cfg(target_os = "linux")]
+        {
+            let at = |n: &str| {
+                fs::metadata(copied.join(n))
+                    .and_then(|m| m.modified())
+                    .expect("time")
+            };
+            for name in ["a.seg", "z.seg", "zz"] {
+                assert!(at("synced") > at(name), "synced copied after {name}");
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
