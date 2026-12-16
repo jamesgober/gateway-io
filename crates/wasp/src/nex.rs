@@ -41,6 +41,10 @@ pub mod devices;
 mod keys;
 mod pictures;
 mod unclean;
+
+/// What nex-db leaves in `<database>/core` when a sync to disk failed: every
+/// open refuses until a person copies the folder and removes it.
+const SYNC_FAILED: &str = "SYNC_FAILED";
 pub use accounts::{
     AccountRow, Added, CodeCheck, EmailChange, LEVELS, SessionRow, SignInFrom, level_of,
 };
@@ -743,6 +747,20 @@ impl NexDb {
                 Err(nex_db::Error::KeyUnavailable) => {
                     return Err(StoreError::unavailable(format!(
                         "nex-db {}: {KEY_REFUSED}",
+                        dir.display()
+                    )));
+                }
+                // Never retried: a person copies the folder first.
+                Err(nex_db::Error::SyncFailed) => {
+                    return Err(StoreError::unavailable(format!(
+                        "the database {} stopped because writing it to disk failed, and it is not opened again until someone looks: copy the whole folder somewhere safe first, check the disk, then remove {} and start again",
+                        dir.display(),
+                        dir.join("core").join(SYNC_FAILED).display()
+                    )));
+                }
+                Err(nex_db::Error::LogDamaged { at }) => {
+                    return Err(StoreError::unavailable(format!(
+                        "the database {} has a damaged record in its log at byte {at}, with good records after it, so it is not opened and nothing in it was changed: copy the whole folder, and follow the log recovery steps on the copy only (see BACKUP.md)",
                         dir.display()
                     )));
                 }

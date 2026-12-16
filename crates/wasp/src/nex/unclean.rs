@@ -92,6 +92,12 @@ impl CloseRecord {
 
 impl Drop for CloseRecord {
     fn drop(&mut self) {
+        // A database stopped by a failed sync to disk did not close
+        // cleanly, whatever its close said: no record, so the next start
+        // copies the folder before anything opens it.
+        if self.0.join("core").join(super::SYNC_FAILED).exists() {
+            return;
+        }
         // One that can't be written makes the next open copy the folder,
         // which is the safe side.
         let text = format!(
@@ -338,6 +344,20 @@ mod tests {
         assert!(db.join(RECORD).exists(), "the close is recorded");
         drop(NexDb::open(&db).expect("open again"));
         assert!(copies(&db).is_empty(), "no copy after a clean close");
+    }
+
+    #[test]
+    fn a_database_stopped_by_a_failed_sync_records_no_clean_close() {
+        let dir = folder("sync-failed");
+        let db = dir.0.join("nex");
+        let open = NexDb::open(&db).expect("open");
+        // What nex-db leaves when a sync failed (the database stops then).
+        fs::write(db.join("core").join(super::super::SYNC_FAILED), b"").expect("mark");
+        drop(open);
+        assert!(
+            !db.join(RECORD).exists(),
+            "a failed sync is never recorded as a clean close"
+        );
     }
 
     #[test]
