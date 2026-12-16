@@ -128,12 +128,19 @@ const SHORT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// file is not exactly [`LEN`] bytes, or (on Unix) when others may read it.
 #[cfg(feature = "store-nex")]
 pub fn read_or_create(path: &Path) -> Result<Zeroizing<[u8; LEN]>, String> {
-    use std::io::Read;
-
-    let fail = |e: std::io::Error| format!("auth.secret {}: {e}", path.display());
     if !path.exists() {
         create(path)?;
     }
+    read(path)
+}
+
+/// The secret in `path`, read where it is: nothing is made or written.
+/// Refused as [`read_or_create`] refuses.
+#[cfg(feature = "store-nex")]
+pub fn read(path: &Path) -> Result<Zeroizing<[u8; LEN]>, String> {
+    use std::io::Read;
+
+    let fail = |e: std::io::Error| format!("auth.secret {}: {e}", path.display());
     let until = std::time::Instant::now() + SHORT_WAIT;
     let bytes = loop {
         let mut file = std::fs::File::open(path).map_err(fail)?;

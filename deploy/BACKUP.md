@@ -85,6 +85,20 @@ On the restored site:
 - the pages and posts are there;
 - in `/chat`, conversations, groups and their messages are there, and so are rooms with their settings. Rooms are empty, since nobody is in them yet.
 
+## Checking a backup without restoring it
+
+```bash
+./wasp restore --verify /home/you/wasp-backups --secret /path/to/gate.key
+```
+
+This restores the database into a new temporary folder, opens it with the key that comes from the master secret, reads every realm's accounts and every content space, and removes the folder, whether the check passed or not. The secret is read where it is: nothing is written next to the copy, and a secret file that isn't there is never made. It prints what it read, in counts, and exits non-zero when the backup doesn't restore, doesn't open with that secret, or a realm or space can't be read. It runs fine next to a running site. It checks the database only, not the files sent in chat.
+
+## After a crash
+
+When wasp closes the database it writes `CLOSED` in the database folder, with the machine's boot id, and every open removes it first. So a wasp that was killed, crashed, or lost its machine, whether while the database was open, opening or closing, leaves the folder without it. The next start that finds it missing, or finds one from before the machine last started, copies the database folder before opening it. Opening is what repairs the files, and a repair can succeed and still remove what a later fix would need. The copy goes to `nex.crash-copies/<time>/` beside the database: owner-only, written to disk before the open, and the newest five are kept. The start says why in the log, with `the folder was copied to`. The first start of a version with this check copies the folder once too, since nothing says how the last one stopped. If the copy can't be made (a full disk, permissions), the start refuses to open the database and says why: free the space and start again.
+
+Stop wasp with a signal it can act on (`SIGTERM`, or the application server's own restart) and never with `kill -9`: it closes the database before it exits.
+
 ## What a restore can't bring back
 
 - **Anything after the last backup.** Up to `every` of writes can be lost: new accounts, posts, messages. A shorter `every` loses less.

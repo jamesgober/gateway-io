@@ -84,12 +84,33 @@ fn main() -> ExitCode {
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("restore") {
         let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        // `--verify`: restores into a temporary folder, opens and reads it,
+        // and removes it; nothing is kept and no key is written.
+        let check = match rest.as_slice() {
+            ["--verify", from] => Some((*from, None)),
+            ["--verify", from, "--secret", file] => {
+                Some((*from, Some(std::path::Path::new(*file))))
+            }
+            _ => None,
+        };
+        if let Some((from, secret)) = check {
+            return match wasp::backup::verify(std::path::Path::new(from), secret) {
+                Ok(done) => {
+                    wasp::outln!("{done}");
+                    ExitCode::SUCCESS
+                }
+                Err(reason) => {
+                    wasp::errln!("backup check failed: {reason}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         let (from, into, secret) = match rest.as_slice() {
             [from, into] => (*from, *into, None),
             [from, into, "--secret", file] => (*from, *into, Some(std::path::Path::new(*file))),
             _ => {
                 wasp::errln!(
-                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>]"
+                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>]\n       wasp restore --verify <backup folder> [--secret <master secret>]"
                 );
                 return ExitCode::from(64);
             }
@@ -683,23 +704,34 @@ fn main() -> ExitCode {
     // Parked until a stop signal; then the shutdown order runs in reverse of
     // the start order: gateway, core, members, kernel.
     let code = system.run();
-    wasp::status::stopped();
+    // The stop is clean only once the database has closed: a process killed
+    // while closing it says so at the next start.
     #[cfg(feature = "store-nex")]
-    if let Some(nex) = nex {
-        close_database(nex);
+    let closed = nex.is_none_or(close_database);
+    #[cfg(not(feature = "store-nex"))]
+    let closed = true;
+    if closed {
+        wasp::status::stopped();
     }
     code
 }
 
 /// Closes the database after the stop: its checkpoint means the next start
 /// replays nothing. Said on standard error, since the log has stopped.
+/// `false` when it did not close.
 #[cfg(feature = "store-nex")]
-fn close_database(nex: wasp::nex::NexDb) {
+fn close_database(nex: wasp::nex::NexDb) -> bool {
     match nex.close(std::time::Duration::from_secs(5)) {
-        Ok(()) => wasp::errln!("wasp: the database closed cleanly"),
-        Err(held) => wasp::errln!(
-            "wasp: the database did not close: {held} handle(s) still held after the stop; the next start replays its log"
-        ),
+        Ok(()) => {
+            wasp::errln!("wasp: the database closed cleanly");
+            true
+        }
+        Err(held) => {
+            wasp::errln!(
+                "wasp: the database did not close: {held} handle(s) still held after the stop; the next start copies its folder and replays its log"
+            );
+            false
+        }
     }
 }
 

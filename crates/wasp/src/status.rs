@@ -102,7 +102,7 @@ pub fn began(data: &Path) {
     });
 }
 
-/// Notes a clean stop: the next start says so.
+/// Notes a clean stop, once the database has closed: the next start says so.
 pub fn stopped() {
     if let Some(s) = STATE.get() {
         let _ = write(
