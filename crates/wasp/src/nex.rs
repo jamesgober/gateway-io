@@ -51,6 +51,14 @@ fn damaged_store(source: &(dyn std::error::Error + 'static)) -> bool {
     )
 }
 
+/// The refusal of a database with a damaged store, copy first.
+fn damaged(dir: &std::path::Path, says: &str) -> StoreError {
+    StoreError::unavailable(format!(
+        "the database {} has a damaged store, so it is not opened, and nothing in it was removed: copy the whole folder first, and recover on the copy only, keeping the original (see BACKUP.md). The store says: {says}",
+        dir.display()
+    ))
+}
+
 /// What nex-db leaves in `<database>/core` when a sync to disk failed: every
 /// open refuses until a person copies the folder and removes it.
 const SYNC_FAILED: &str = "SYNC_FAILED";
@@ -773,11 +781,15 @@ impl NexDb {
                         dir.display()
                     )));
                 }
+                // A damaged store: never retried, a person copies the folder
+                // first. NEX-1018 is the case with a run beside the damaged
+                // ones that may hold their data; damaged runs alone still
+                // come as lsm-db's refusal inside a storage error.
+                Err(nex_db::Error::StoreDamaged { store, reason }) => {
+                    return Err(damaged(dir, &format!("{}: {reason}", store.display())));
+                }
                 Err(nex_db::Error::Storage { source, .. }) if damaged_store(source.as_ref()) => {
-                    return Err(StoreError::unavailable(format!(
-                        "the database {} has a damaged store, so it is not opened, and nothing in it was removed: copy the whole folder first, and recover on the copy only, keeping the original (see BACKUP.md). The store says: {source}",
-                        dir.display()
-                    )));
+                    return Err(damaged(dir, &source.to_string()));
                 }
                 Err(other) => {
                     return Err(StoreError::new(
@@ -2094,6 +2106,8 @@ mod tests {
             bytes[..n].fill(0);
             std::fs::write(run, bytes).expect("damage");
         }
+        // Runs damaged with no other run beside them are lsm-db's own
+        // refusal inside NEX-1008, not NEX-1018: both read copy-first.
         let refused = NexDb::open(&db).expect_err("a damaged store opens");
         let said = refused.to_string();
         assert!(
