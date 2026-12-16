@@ -895,11 +895,12 @@ dependencies = [
 
 [[package]]
 name = "lsm-db"
-version = "1.12.1"
+version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a51f78abf861e0ebaef6b540273502fdb0f58f20ae0f0d9c55a559baef8778d5"
+checksum = "b1d94385d3555ee1015f807c1cb767d4ae040beb3dc500cc8e5e1c8fb11616a7"
 dependencies = [
  "error-forge",
+ "outage",
 ]
 
 [[package]]
@@ -940,8 +941,8 @@ checksum = "c1ce6aeaf581c70ed93b6fbecf728d84a75be3442a41a9be6e002cef15423a61"
 
 [[package]]
 name = "nex-db"
-version = "0.9.38"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.38#fe8eab85beab6ab8beaed073fda095c1af882ab9"
+version = "0.9.42"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.42#16f9270fc1513a104e6534f25a513934e936b822"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -957,7 +958,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1625,12 +1626,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wal-db"
-version = "1.7.0"
+version = "1.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45590e99baaa90addc9540e98d04679e1f27c7dd20c2c41bd81ac86c906a3338"
+checksum = "c74f356a95a2a27d13db093e7b26ad42925d30d760f32d8184edc505f425f229"
 dependencies = [
  "error-forge",
  "loom",
+ "outage",
 ]
 
 [[package]]
@@ -1650,6 +1652,7 @@ dependencies = [
  "gateway-io",
  "http-net",
  "key-vault",
+ "lsm-db",
  "luminess",
  "net-io",
  "nex-db",

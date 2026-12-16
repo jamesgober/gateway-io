@@ -21,6 +21,7 @@ key-vault = { workspace = true, optional = true }
 crypt-io = { workspace = true, features = ["std", "hash-sha2"] }
 # nex-db: one embedded database for content and accounts (`store-nex`).
 nex-db = { workspace = true, optional = true }
+lsm-db = { workspace = true, optional = true }
 # The web site: site, url, router, handlers.
 web-net = { workspace = true }
 serve-net = { workspace = true }
@@ -56,7 +57,7 @@ tls = ["gateway-io/tls"]
 # nex-db as a store: `content.store = "nex"` and `auth.store = "nex"`.
 # Optional: no part of the process outside its adapter depends on it.
 store-nex = [
-    "dep:nex-db",
+    "dep:nex-db", "dep:lsm-db",
     "crypt-io/std", "crypt-io/zeroize", "crypt-io/aead-chacha20", "crypt-io/aead-aes-gcm",
     "crypt-io/hash-blake3", "crypt-io/hash-sha2", "crypt-io/mac-hmac", "crypt-io/mac-blake3",
     "crypt-io/kdf-hkdf", "crypt-io/kdf-argon2", "crypt-io/stream",

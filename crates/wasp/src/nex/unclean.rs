@@ -92,6 +92,12 @@ impl CloseRecord {
 
 impl Drop for CloseRecord {
     fn drop(&mut self) {
+        // A database stopped by a failed sync to disk did not close
+        // cleanly, whatever its close said: no record, so the next start
+        // copies the folder before anything opens it.
+        if self.0.join("core").join(super::SYNC_FAILED).exists() {
+            return;
+        }
         // One that can't be written makes the next open copy the folder,
         // which is the safe side.
         let text = format!(
@@ -241,6 +247,35 @@ fn copy_tree(from: &Path, to: &Path, top: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Records a finished restore in `dir` as a clean close: every file and
+/// folder in it synced to disk first, the record only after. A restore cut
+/// short never gets here, so its first open still copies the folder.
+pub(super) fn record_restored(dir: &Path) -> io::Result<()> {
+    sync_tree(dir)?;
+    drop(CloseRecord::new(dir));
+    Ok(())
+}
+
+/// Every file and folder in `dir`, synced to disk.
+fn sync_tree(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            sync_tree(&entry.path())?;
+        } else if kind.is_file() {
+            // Opened for writing: Windows flushes no file opened to read.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(entry.path())?
+                .sync_all()?;
+        }
+    }
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 /// Removes the oldest copies past [`KEEP`]. Names sort by time.
 fn prune(copies: &Path) {
     let Ok(entries) = fs::read_dir(copies) else {
@@ -338,6 +373,53 @@ mod tests {
         assert!(db.join(RECORD).exists(), "the close is recorded");
         drop(NexDb::open(&db).expect("open again"));
         assert!(copies(&db).is_empty(), "no copy after a clean close");
+    }
+
+    #[test]
+    fn a_restored_database_opens_without_a_copy() {
+        let dir = folder("restored");
+        let db = dir.0.join("nex");
+        let open = NexDb::open(&db).expect("open");
+        open.backup(&dir.0.join("backup")).expect("backup");
+        drop(open);
+        let into = dir.0.join("restored");
+        crate::nex::restore(&dir.0.join("backup"), &into).expect("restore");
+        assert!(
+            !dir.0.join("backup").join(RECORD).exists(),
+            "the backup read is never written to"
+        );
+        drop(NexDb::open(&into).expect("open the restored copy"));
+        assert!(copies(&into).is_empty(), "a restore is no crash");
+    }
+
+    #[test]
+    fn a_restore_cut_short_is_copied_before_it_opens() {
+        let dir = folder("cut-short");
+        let db = dir.0.join("nex");
+        let open = NexDb::open(&db).expect("open");
+        open.backup(&dir.0.join("backup")).expect("backup");
+        drop(open);
+        // The files are back, but the restore stopped before its record.
+        let into = dir.0.join("restored");
+        nex_db::restore(dir.0.join("backup"), &into, nex_db::RestorePoint::Latest)
+            .expect("restore");
+        assert!(!into.join(RECORD).exists());
+        drop(NexDb::open(&into).expect("open the restored copy"));
+        assert_eq!(copies(&into).len(), 1, "copied before its first open");
+    }
+
+    #[test]
+    fn a_database_stopped_by_a_failed_sync_records_no_clean_close() {
+        let dir = folder("sync-failed");
+        let db = dir.0.join("nex");
+        let open = NexDb::open(&db).expect("open");
+        // What nex-db leaves when a sync failed (the database stops then).
+        fs::write(db.join("core").join(super::super::SYNC_FAILED), b"").expect("mark");
+        drop(open);
+        assert!(
+            !db.join(RECORD).exists(),
+            "a failed sync is never recorded as a clean close"
+        );
     }
 
     #[test]

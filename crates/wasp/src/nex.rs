@@ -41,6 +41,18 @@ pub mod devices;
 mod keys;
 mod pictures;
 mod unclean;
+
+/// The refusal of a database with a damaged store, copy first.
+fn damaged(dir: &std::path::Path, says: &str) -> StoreError {
+    StoreError::unavailable(format!(
+        "the database {} has a damaged store, so it is not opened, and nothing in it was removed: copy the whole folder first, and recover on the copy only, keeping the original (see BACKUP.md). The store says: {says}",
+        dir.display()
+    ))
+}
+
+/// What nex-db leaves in `<database>/core` when a sync to disk failed: every
+/// open refuses until a person copies the folder and removes it.
+const SYNC_FAILED: &str = "SYNC_FAILED";
 pub use accounts::{
     AccountRow, Added, CodeCheck, EmailChange, LEVELS, SessionRow, SignInFrom, level_of,
 };
@@ -746,6 +758,26 @@ impl NexDb {
                         dir.display()
                     )));
                 }
+                // Never retried: a person copies the folder first.
+                Err(nex_db::Error::SyncFailed) => {
+                    return Err(StoreError::unavailable(format!(
+                        "the database {} stopped because writing it to disk failed, and it is not opened again until someone looks: copy the whole folder somewhere safe first, check the disk, then remove {} and start again",
+                        dir.display(),
+                        dir.join("core").join(SYNC_FAILED).display()
+                    )));
+                }
+                Err(nex_db::Error::LogDamaged { at }) => {
+                    return Err(StoreError::unavailable(format!(
+                        "the database {} has a damaged record in its log at byte {at}, with good records after it, so it is not opened and nothing in it was changed: copy the whole folder, and follow the log recovery steps on the copy only (see BACKUP.md)",
+                        dir.display()
+                    )));
+                }
+                // A damaged store: never retried, a person copies the folder
+                // first. Every store that fails its check at open comes as
+                // NEX-1018, with nothing in it removed.
+                Err(nex_db::Error::StoreDamaged { store, reason }) => {
+                    return Err(damaged(dir, &format!("{}: {reason}", store.display())));
+                }
                 Err(other) => {
                     return Err(StoreError::new(
                         kind_of(&other),
@@ -929,9 +961,15 @@ impl NexDb {
 ///
 /// When `into` is not empty or the backup fails nex-db's checks.
 pub fn restore(backup: &std::path::Path, into: &std::path::Path) -> Result<(), StoreError> {
-    nex_db::restore(backup, into, nex_db::RestorePoint::Latest)
-        .map(|_| ())
-        .map_err(nex)
+    nex_db::restore(backup, into, nex_db::RestorePoint::Latest).map_err(nex)?;
+    // A finished restore is a whole database, not one left by a crash: once
+    // it is all on disk, its first open has nothing to copy.
+    unclean::record_restored(into).map_err(|e| {
+        StoreError::other(format!(
+            "the database was restored into {}, but it could not be written to disk: {e}",
+            into.display()
+        ))
+    })
 }
 
 impl std::fmt::Debug for NexDb {
@@ -2029,6 +2067,44 @@ mod tests {
     use super::bearer;
     use super::{NexDb, Upgrading, upgrading};
     use std::time::Duration;
+
+    #[test]
+    fn a_damaged_store_is_refused_with_copy_first_steps() {
+        let dir = std::env::temp_dir().join(format!("wasp-nex-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("nex");
+        drop(NexDb::open(&db).expect("open"));
+        let mut runs = Vec::new();
+        let mut todo = vec![db.clone()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).expect("read").flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    todo.push(p);
+                } else if p.extension().is_some_and(|x| x == "sst") {
+                    runs.push(p);
+                }
+            }
+        }
+        assert!(!runs.is_empty(), "no sorted run to damage");
+        for run in &runs {
+            let mut bytes = std::fs::read(run).expect("run");
+            let n = bytes.len().min(16);
+            bytes[..n].fill(0);
+            std::fs::write(run, bytes).expect("damage");
+        }
+        // Runs damaged with no other run beside them: NEX-1018, copy-first.
+        let refused = NexDb::open(&db).expect_err("a damaged store opens");
+        let said = refused.to_string();
+        assert!(
+            said.contains("damaged store") && said.contains("copy the whole folder first"),
+            "{said}"
+        );
+        for run in &runs {
+            assert!(run.exists(), "a refused open removed {}", run.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_start_waits_while_the_database_is_upgraded() {

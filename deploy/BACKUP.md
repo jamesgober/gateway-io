@@ -99,6 +99,12 @@ When wasp closes the database it writes `CLOSED` in the database folder, with th
 
 Stop wasp with a signal it can act on (`SIGTERM`, or the application server's own restart) and never with `kill -9`: it closes the database before it exits.
 
+Two refusals need a person, never a retry:
+
+- **Writing to disk failed.** The database stops, leaves `core/SYNC_FAILED` in its folder, and every start refuses until that file is gone. Copy the whole database folder somewhere safe first, check the disk (space, errors in the system log), then remove `core/SYNC_FAILED` and start again.
+- **A damaged store.** The start refuses, removes nothing, and names the damaged files. Copy the whole database folder and keep the original as it is. On the copy, move the damaged files out and rebuild the store's list of files, as the message says, then open the copy and compare it with the newest backup before anything replaces the live folder.
+- **A damaged record in the log, with good records after it.** The start refuses and changes nothing. Copy the folder, and work on the copy only: nex-db's recovery steps show what cutting the log there would drop before anything is cut. Replace the live folder only once the copy opens and you have compared it with the newest backup.
+
 ## What a restore can't bring back
 
 - **Anything after the last backup.** Up to `every` of writes can be lost: new accounts, posts, messages. A shorter `every` loses less.
