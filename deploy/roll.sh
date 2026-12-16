@@ -195,7 +195,7 @@ clean)
     [ "$(last_event)" = stopped ] && die "$NAME: its last roll stopped; roll back or accept it first"
     SOAK="$(key "$NAME" soak 120)"
     SINCE="$(grep -E ' (rolled|back) ' "$RECORD" 2> /dev/null | tail -1 | cut -d' ' -f1)"
-    if [ -n "$SINCE" ]; then SINCE="$(date -u -d "$SINCE" +%s)"; else SINCE="$(stat -c %Y "$DIR/wasp")"; fi
+    if [ -n "$SINCE" ]; then SINCE="$(date -u -d "$SINCE" +%s)"; else SINCE="$(stat -c %Z "$DIR/wasp")"; fi  # ctime: tar keeps the build's mtime
     RAN=$((($(date -u +%s) - SINCE) / 60))
     [ "$RAN" -ge "$SOAK" ] || die "$NAME: $NOW_C has run $RAN of its $SOAK minutes"
     record "clean $NOW_C"
