@@ -247,7 +247,8 @@ echo "ok: the end of standard input stopped it cleanly"
 step "5c. Passenger's watchdog kills the shim's process group: wasp closes its database by itself"
 # The shim leads its own group here, as Passenger's core does; the watchdog
 # ends a shutdown by killing that whole group.
-copies() { find "$APP/data/nex.crash-copies" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l; }
+# No copies folder yet is none (find fails there, and pipefail would stop the script).
+copies() { { find "$APP/data/nex.crash-copies" -mindepth 1 -maxdepth 1 2>/dev/null || true; } | wc -l; }
 start_grouped() {
     # A killed shim leaves Passenger's socket file behind; Passenger makes a
     # new one for each start.
