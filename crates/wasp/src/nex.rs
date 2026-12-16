@@ -40,6 +40,7 @@ mod contact;
 pub mod devices;
 mod keys;
 mod pictures;
+mod unclean;
 pub use accounts::{
     AccountRow, Added, CodeCheck, EmailChange, LEVELS, SessionRow, SignInFrom, level_of,
 };
@@ -48,6 +49,7 @@ pub use keys::{
     DEFAULT_EXPIRY, EXPIRIES, KeyRow, MAX_KEYS, MAX_LABEL, NewKey, SCOPES, SESSION, Scope, Scopes,
 };
 pub use pictures::{PICTURE_MAX, PictureRefused, PictureType, ShownByAccounts};
+pub use unclean::copies_of as crash_copies_of;
 
 /// The site in nex-db's routes.
 const SITE: &str = nex_db::DEFAULT_SITE;
@@ -430,8 +432,24 @@ fn kind_of(e: &nex_db::Error) -> StoreErrorKind {
 pub struct NexDb {
     // Dropped before `temporary`: the last handle closes the database, then
     // removes its folder.
-    db: Arc<nex_db::Database>,
+    db: Arc<Held>,
     temporary: Option<Arc<TemporaryFolder>>,
+}
+
+/// The open database and the record of its clean close. Fields drop in
+/// order: the database closes first, and only then is the record written,
+/// so a process killed while closing leaves none for the next open to find.
+struct Held {
+    db: nex_db::Database,
+    _closed: unclean::CloseRecord,
+}
+
+impl std::ops::Deref for Held {
+    type Target = nex_db::Database;
+
+    fn deref(&self) -> &nex_db::Database {
+        &self.db
+    }
 }
 
 /// What the database holds in memory now, by structure (nex-db's report,
@@ -668,6 +686,22 @@ impl NexDb {
                     wait.as_secs()
                 )));
             }
+            // Not closed cleanly on this boot: the folder is copied before
+            // this open's recovery changes it.
+            match unclean::before_open(dir) {
+                Ok(None) => {}
+                Ok(Some((copy, why))) => crate::events::warn_always(format!(
+                    "{}: {why}; the folder was copied to {} before this open",
+                    dir.display(),
+                    copy.display()
+                )),
+                Err(why) => {
+                    return Err(StoreError::unavailable(format!(
+                        "the database {} was not closed cleanly, and it is not opened before its folder is copied, which failed: {why}. Free space or fix the folders' permissions and start again",
+                        dir.display()
+                    )));
+                }
+            }
             let keys = match key {
                 Some(k) => {
                     let mut copy = *k;
@@ -722,7 +756,10 @@ impl NexDb {
         };
         match db.health() {
             Health::Ready => Ok(NexDb {
-                db: Arc::new(db),
+                db: Arc::new(Held {
+                    db,
+                    _closed: unclean::CloseRecord::new(dir),
+                }),
                 temporary: None,
             }),
             other => Err(StoreError::unavailable(format!(
@@ -829,6 +866,31 @@ impl NexDb {
     /// The database, for this adapter only: nothing outside it names nex-db.
     fn db(&self) -> &nex_db::Database {
         &self.db
+    }
+
+    /// The realms' and the content spaces' names, each sorted.
+    #[must_use]
+    pub fn collections(&self) -> (Vec<String>, Vec<String>) {
+        let (mut realms, mut spaces) = (Vec::new(), Vec::new());
+        for c in self.db.collections() {
+            match c.kind() {
+                nex_db::CollectionKind::Realm => realms.push(c.name().to_owned()),
+                nex_db::CollectionKind::Space => spaces.push(c.name().to_owned()),
+                _ => {}
+            }
+        }
+        realms.sort();
+        spaces.sort();
+        (realms, spaces)
+    }
+
+    /// Opens the content space `name`: refused when its key can't be had.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such space or it can't be read.
+    pub fn check_space(&self, name: &str) -> Result<(), StoreError> {
+        self.db.content_space(name).map(|_| ()).map_err(nex)
     }
 
     /// What the database holds in memory now.

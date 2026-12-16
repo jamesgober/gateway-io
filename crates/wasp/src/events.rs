@@ -428,6 +428,18 @@ pub fn warn(message: String) {
     push(Line::Warn(message));
 }
 
+/// [`warn`], or on standard error when no log is connected (a command such
+/// as `wasp upgrade` or `wasp password` opening the database), so the
+/// warning is never lost.
+#[cfg(feature = "store-nex")]
+pub fn warn_always(message: String) {
+    if QUEUE_TX.get().is_some() {
+        warn(message);
+    } else {
+        crate::errln!("warning: {message}");
+    }
+}
+
 /// The audit file in the data folder (see [`crate::audit`]).
 #[cfg(feature = "store-nex")]
 pub const AUDIT_FILE: &str = crate::audit::FILE;

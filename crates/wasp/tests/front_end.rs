@@ -386,6 +386,70 @@ fn closing_standard_input_stops_it_cleanly_and_a_restart_overlapping_the_drain_c
     drop(new.stdin.take());
     let status = stops(&mut new, &log_of(&dir, 2), "the new process did not stop");
     assert!(status.success(), "{status}");
+    assert!(
+        !dir.0.join("data/nex.crash-copies").exists(),
+        "a restart overlapping a clean stop copies nothing\n{}",
+        tail(&log_of(&dir, 2))
+    );
+}
+
+/// Whether the database's folder holds the record of a clean close.
+fn closed_cleanly(dir: &Folder) -> bool {
+    dir.0.join("data/nex/CLOSED").exists()
+}
+
+fn crash_copies(dir: &Folder) -> usize {
+    std::fs::read_dir(dir.0.join("data/nex.crash-copies")).map_or(0, |e| e.count())
+}
+
+#[test]
+fn a_process_killed_with_the_database_open_has_it_copied_before_the_next_start() {
+    let dir = folder("killed");
+    let mut first = spawn(wasp(&dir, 1).stdin(Stdio::piped()));
+    wait_ready(&socket(&dir, 1), &mut first, &log_of(&dir, 1));
+    assert!(!closed_cleanly(&dir), "no record while it runs");
+    // Killed with the database open: the record is written only after the
+    // close, so this is what a kill at any point before the close finished
+    // leaves.
+    first.kill().expect("kill");
+    let _ = first.wait();
+    assert!(!closed_cleanly(&dir), "a kill records no clean close");
+
+    let mut second = spawn(wasp(&dir, 2).stdin(Stdio::piped()));
+    wait_ready(&socket(&dir, 2), &mut second, &log_of(&dir, 2));
+    assert!(
+        logged(&log_of(&dir, 2), &["not closed cleanly", "copied to"]),
+        "the start says it copied the folder\n{}",
+        tail(&log_of(&dir, 2))
+    );
+    assert_eq!(crash_copies(&dir), 1, "one copy before the open");
+
+    // A clean stop records it, and the next start copies nothing.
+    drop(second.stdin.take());
+    let status = stops(
+        &mut second,
+        &log_of(&dir, 2),
+        "the second process did not stop",
+    );
+    assert!(status.success(), "{status}");
+    assert!(closed_cleanly(&dir), "a clean stop records it");
+    let mut third = spawn(wasp(&dir, 3).stdin(Stdio::piped()));
+    wait_ready(&socket(&dir, 3), &mut third, &log_of(&dir, 3));
+    drop(third.stdin.take());
+    let status = stops(
+        &mut third,
+        &log_of(&dir, 3),
+        "the third process did not stop",
+    );
+    assert!(status.success(), "{status}");
+    assert_eq!(crash_copies(&dir), 1, "no copy after a clean stop");
+    assert!(
+        !std::fs::read_to_string(log_of(&dir, 3))
+            .unwrap_or_default()
+            .contains("copied to"),
+        "{}",
+        tail(&log_of(&dir, 3))
+    );
 }
 
 #[test]

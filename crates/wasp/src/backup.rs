@@ -374,30 +374,7 @@ fn set_aside_backups(to: &Path) -> Vec<(u64, PathBuf)> {
 /// the one given, the database opens only with a master secret and none
 /// was given, or the backup fails nex-db's checks.
 pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<String, String> {
-    // A change's folder holds every backup from before it: the one that
-    // undoes the last upgrade that made it is the one its RESTORE names.
-    let is_aside = backup
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(crate::format::by_aside)
-        .is_some();
-    let from = if is_aside {
-        to_restore(backup).ok_or_else(|| {
-            format!(
-                "{}: the last upgrade found no backup to put there (RESTORE says none)",
-                backup.display()
-            )
-        })?
-    } else {
-        backup.join("nex")
-    };
-    if !from.join("BACKUP").exists() {
-        return Err(format!(
-            "{} holds no backup (no {}/BACKUP)",
-            backup.display(),
-            from.file_name().unwrap_or_default().to_string_lossy()
-        ));
-    }
+    let (from, is_aside) = database_in(backup)?;
     let into = data.join("nex");
     if into.read_dir().is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!(
@@ -460,6 +437,109 @@ pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<Stri
         "restored {} into {}, {said}, with {audit} audit file(s) and {blobs} file(s) sent in chat",
         backup.display(),
         into.display()
+    ))
+}
+
+/// The database backup in the backup folder `backup`, and whether the
+/// folder is one put aside before a change.
+fn database_in(backup: &Path) -> Result<(PathBuf, bool), String> {
+    // A change's folder holds every backup from before it: the one that
+    // undoes the last upgrade that made it is the one its RESTORE names.
+    let is_aside = backup
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(crate::format::by_aside)
+        .is_some();
+    let from = if is_aside {
+        to_restore(backup).ok_or_else(|| {
+            format!(
+                "{}: the last upgrade found no backup to put there (RESTORE says none)",
+                backup.display()
+            )
+        })?
+    } else {
+        backup.join("nex")
+    };
+    if !from.join("BACKUP").exists() {
+        return Err(format!(
+            "{} holds no backup (no {}/BACKUP)",
+            backup.display(),
+            from.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    }
+    Ok((from, is_aside))
+}
+
+/// Checks that the backup in `backup` restores and opens, without making a
+/// data folder: the database is restored into a new temporary folder,
+/// opened with the key derived from the master secret read where it is
+/// (`secret`, never copied or written anywhere), every realm's accounts and
+/// every content space read, and the folder removed after, whatever
+/// happened. What it found, in counts.
+///
+/// # Errors
+///
+/// When the backup fails nex-db's checks, the database doesn't open with
+/// the secret given (or without one, when none was), or a realm or space
+/// can't be read.
+pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
+    /// The temporary folder, removed however the check ends.
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let (from, _) = database_in(backup)?;
+    let key = match secret {
+        Some(s) => {
+            let master = crate::secret::read(s)?;
+            Some(crate::secret::derive(&master, crate::secret::DATABASE_KEY)?)
+        }
+        None => None,
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let scratch = Scratch(
+        std::env::temp_dir().join(format!("wasp-verify-{}-{nanos:08x}", std::process::id())),
+    );
+    std::fs::create_dir(&scratch.0).map_err(|e| format!("{}: {e}", scratch.0.display()))?;
+    private(&scratch.0);
+    let into = scratch.0.join("nex");
+    crate::nex::restore(&from, &into).map_err(|e| e.to_string())?;
+    let db = crate::nex::NexDb::open_keyed(&into, Duration::ZERO, key.as_deref())
+        .map_err(|e| format!("the restored database did not open: {e}"))?;
+    let (realms, spaces) = db.collections();
+    let mut found = Vec::new();
+    for realm in &realms {
+        let auth = crate::nex::NexAuth::new(db.clone())
+            .in_realm(realm)
+            .map_err(|e| format!("realm {realm}: {e}"))?;
+        let accounts = auth
+            .account_rows()
+            .map_err(|e| format!("realm {realm}: {e}"))?;
+        found.push(format!("{realm} {} account(s)", accounts.len()));
+    }
+    for space in &spaces {
+        db.check_space(space)
+            .map_err(|e| format!("space {space}: {e}"))?;
+    }
+    drop(db);
+    let at = scratch.0.display().to_string();
+    drop(scratch);
+    Ok(format!(
+        "{} restores and opens{}: {} realm(s) read ({}), {} content space(s) read; the copy in {at} is removed, and no key was written",
+        backup.display(),
+        if secret.is_some() {
+            " with the master secret"
+        } else {
+            ""
+        },
+        realms.len(),
+        found.join(", "),
+        spaces.len()
     ))
 }
 
@@ -935,6 +1015,74 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["nex", "nex.300.old", "nex.400.old"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_check_restores_opens_and_reads_it_then_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("wasp-backup-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let secret = dir.join("gate.key");
+        crate::secret::create(&secret).expect("secret");
+        let before = std::fs::read(&secret).expect("read");
+        let master = crate::secret::read(&secret).expect("master");
+        let key = crate::secret::derive(&master, crate::secret::DATABASE_KEY).expect("key");
+        {
+            let db =
+                NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, Some(&key)).expect("open");
+            crate::nex::NexAuth::new(db.clone())
+                .add_account(
+                    "one@example.com",
+                    "One",
+                    "member",
+                    Some("a long password here"),
+                )
+                .expect("account");
+            db.backup(&dir.join("backup/nex")).expect("backup");
+        }
+        let scratch = || {
+            std::fs::read_dir(std::env::temp_dir())
+                .map(|e| {
+                    e.flatten()
+                        .filter(|e| {
+                            e.file_name()
+                                .to_string_lossy()
+                                .starts_with(&format!("wasp-verify-{}-", std::process::id()))
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+
+        let said = verify(&dir.join("backup"), Some(&secret)).expect("verified");
+        assert!(
+            said.contains("restores and opens with the master secret"),
+            "{said}"
+        );
+        assert!(said.contains("users 1 account(s)"), "{said}");
+        assert_eq!(scratch(), 0, "the temporary copy is gone");
+        assert_eq!(
+            std::fs::read(&secret).expect("read"),
+            before,
+            "the secret untouched"
+        );
+
+        let refused = verify(&dir.join("backup"), None).expect_err("needs the secret");
+        assert!(refused.contains("did not open"), "{refused}");
+        let other = dir.join("other.key");
+        crate::secret::create(&other).expect("other");
+        assert!(
+            verify(&dir.join("backup"), Some(&other)).is_err(),
+            "a wrong secret fails"
+        );
+        assert!(verify(&dir.join("nothing"), Some(&secret)).is_err());
+        assert!(
+            verify(&dir.join("backup"), Some(&dir.join("missing.key"))).is_err(),
+            "a missing secret is never made"
+        );
+        assert!(!dir.join("missing.key").exists());
+        assert_eq!(scratch(), 0, "nothing left after a failure either");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

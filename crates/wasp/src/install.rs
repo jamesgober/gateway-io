@@ -1098,6 +1098,14 @@ pub(crate) mod unix {
                 last_lines(&String::from_utf8_lossy(&out.stderr), 2)
             ));
         }
+        // Its warnings (a copy of the folder made before the open, after an
+        // unclean stop) are said here too, not lost with the rest.
+        for line in String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|l| l.starts_with("warning: "))
+        {
+            crate::outln!("database  {line}");
+        }
         Ok(last_lines(&String::from_utf8_lossy(&out.stdout), 1))
     }
 
