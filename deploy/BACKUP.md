@@ -72,7 +72,7 @@ A copy can catch a backup being appended. The next copy fixes that, and a restor
    ./wasp restore /home/you/wasp-backups /home/you/wasp-data-restored --secret /path/to/site-secret.key
    ```
 
-   `--secret` is the file `wasp secret export` wrote. This writes `nex/`, `gate.key` and the audit files into the new folder and prints what it did. Without `--secret`, a restore refuses a backup whose database opens only with the master secret, and leaves nothing behind. Delete the copy of the secret you brought to the server once the site runs, if `auth.secret` keeps it elsewhere.
+   `--secret` is the file `wasp secret export` wrote. This writes `nex/`, `gate.key` and the audit files into the new folder and prints what it did. To restore with the secret already on the server, where `auth.secret` names it, use `--secret-in-place /path/to/that/file` instead. That writes no copy of the secret, checks that the database opens with it, and leaves a folder that opens with `auth.secret` as it is. Without `--secret`, a restore refuses a backup whose database opens only with the master secret, and leaves nothing behind. Delete the copy of the secret you brought to the server once the site runs, if `auth.secret` keeps it elsewhere.
 3. Point the site at the new folder (`nex.path = "/home/you/wasp-data-restored/nex"`) and start it. With `auth.secret` set, the secret moves from the new folder to that place at the first start.
 
 If a revocation happened after the last backup (a sign-out everywhere, a ban, a password change, a revoked key), it's applied again when the restored database first opens. A restore never brings back access that was taken away.
@@ -110,11 +110,24 @@ When wasp closes the database it writes `CLOSED` in the database folder, with th
 
 Stop wasp with a signal it can act on (`SIGTERM`, or the application server's own restart) and never with `kill -9`: it closes the database before it exits.
 
-Two refusals need a person, never a retry:
+Some refusals need a person, never a retry. wasp logs each one with its kind (`"refusal":"database-log-damaged"`, `database-sync-failed` or `database-store-damaged`) and exits with 78. Behind the Passenger start shim (`deploy/passenger/app.js`), the shim then stays up and answers every request with `503`, the kind in an `x-wasp-refused` header and `Retry-After: 3600`, instead of starting wasp again and again. The reason is in wasp's log and in `run/wasp.refused`, never in the answer. A keep-warm or health check sees that header. Once it's fixed, restart the application (in cPanel, **Restart** on its page).
 
 - **Writing to disk failed.** The database stops, leaves `core/SYNC_FAILED` in its folder, and every start refuses until that file is gone. Copy the whole database folder somewhere safe first, check the disk (space, errors in the system log), then remove `core/SYNC_FAILED` and start again.
 - **A damaged store.** The start refuses, removes nothing, and names the damaged files. Copy the whole database folder and keep the original as it is. On the copy, move the damaged files out and rebuild the store's list of files, as the message says, then open the copy and compare it with the newest backup before anything replaces the live folder.
-- **A damaged record in the log, with good records after it.** The start refuses and changes nothing. Copy the folder, and work on the copy only: nex-db's recovery steps show what cutting the log there would drop before anything is cut. Replace the live folder only once the copy opens and you have compared it with the newest backup.
+- **A damaged record in the log, with good records after it** (`database-log-damaged`, nex-db's NEX-1016). The start refuses and changes nothing. After a power cut this is most often a group of commits torn while it was written, none of them acknowledged, so a cut at the damage loses nothing anyone was told was saved. Damage to the files can look the same, though, and then a cut can drop saved commits. So decide with the newest backup, not by guessing:
+  1. Keep wasp stopped. Copy the whole database folder somewhere safe and leave that copy alone until you're done.
+  2. Preview the cut:
+
+     ```bash
+     ./wasp db log-cut /home/you/log-cut
+     ```
+
+     This copies the commit log to `/home/you/log-cut` (a folder that must not exist yet), cuts the copy at the damage, and changes nothing in the database. It prints where the damage is, how much the cut removes, the last commit it keeps, and how that compares with the newest backup. It restores the backup into a temporary folder for that, with the master secret read where it is.
+  3. If it says the cut keeps everything the newest backup holds, move `<nex.path>/core/log` aside (don't delete it) and move `/home/you/log-cut` into its place as `<nex.path>/core/log`. Then restart the application.
+  4. If it says the newest backup holds more than the cut keeps, or it can't read a backup, don't cut. Restore the newest backup instead (above, or with `--secret-in-place` to leave the secret where `auth.secret` keeps it), and keep the damaged folder for a look later.
+  5. If the start after a cut refuses with a corrupt store (`Corrupt`, NEX-1007), the cut dropped commits the stores already hold: put the original log back and restore as in step 4.
+
+  nex-db's own `docs/RECOVERY.md` gives the full reasoning.
 
 ## What a restore can't bring back
 

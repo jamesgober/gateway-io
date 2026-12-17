@@ -269,13 +269,34 @@ fn main() -> ExitCode {
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("db") {
         let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        // `wasp db log-cut <scratch>`: what cutting a damaged commit log
+        // would drop, on a copy of the log (see `wasp::preview_log_cut`).
+        if let ["log-cut", scratch] = rest.as_slice() {
+            let data = boot.foundation().paths().data().to_path_buf();
+            return match wasp::preview_log_cut(
+                &boot.foundation().config(),
+                &data,
+                std::path::Path::new(scratch),
+            ) {
+                Ok(said) => {
+                    wasp::outln!("{said}");
+                    ExitCode::SUCCESS
+                }
+                Err(why) => {
+                    wasp::errln!("no log cut previewed: {why}");
+                    ExitCode::from(REFUSED)
+                }
+            };
+        }
         let (devices, stop) = match rest.as_slice() {
             ["upgrade"] => (false, false),
             ["upgrade", "--stop"] => (false, true),
             ["devices"] => (true, false),
             ["devices", "--stop"] => (true, true),
             _ => {
-                wasp::errln!("usage: wasp db upgrade [--stop], or wasp db devices [--stop]");
+                wasp::errln!(
+                    "usage: wasp db upgrade [--stop], wasp db devices [--stop], or wasp db log-cut <new scratch folder>"
+                );
                 return ExitCode::from(64);
             }
         };
@@ -604,14 +625,23 @@ fn main() -> ExitCode {
     let data = boot.foundation().paths().data().to_path_buf();
     #[cfg_attr(not(feature = "store-nex"), allow(unused_mut))]
     let mut wiring = match wasp::wire_in(&boot.foundation().config(), &data) {
-        Ok(wiring) => wiring,
+        Ok(wiring) => {
+            refusal_record(None, "");
+            wiring
+        }
         Err(reason) => {
+            #[cfg(feature = "store-nex")]
+            let kind = wasp::nex::refusal().unwrap_or("refused-to-load");
+            #[cfg(not(feature = "store-nex"))]
+            let kind = "refused-to-load";
             log::error!(
                 boot.foundation().log(),
                 "refused to load",
                 reason = reason.as_str(),
+                refusal = kind,
                 exit_code = u64::from(REFUSED)
             );
+            refusal_record(Some(kind), &reason);
             return ExitCode::from(REFUSED);
         }
     };
@@ -804,6 +834,39 @@ fn owner_of_this_install() -> String {
 /// The exit code when the configuration names something that cannot be
 /// loaded (`EX_CONFIG`).
 const REFUSED: u8 = 78;
+
+/// The record a refused start leaves for its front end, at the path in
+/// `WASP_REFUSED_FILE` (the Passenger start shim sets it): the kind of
+/// refusal on the first line (`database-log-damaged`, `database-sync-failed`,
+/// `database-store-damaged`, or `refused-to-load`), the reason on the second.
+/// The shim then answers 503 with the kind in `x-wasp-refused` instead of
+/// starting wasp again and again. A start that loads removes it.
+fn refusal_record(kind: Option<&str>, reason: &str) {
+    let Some(path) = std::env::var_os("WASP_REFUSED_FILE") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(path);
+    match kind {
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+        Some(kind) => {
+            let reason: String = reason
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(1000)
+                .collect();
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            if let Ok(mut f) = options.open(&path) {
+                use std::io::Write;
+                let _ = writeln!(f, "{kind}\n{reason}");
+            }
+        }
+    }
+}
 
 /// Sends `request` to the running site's admin socket and says what it
 /// answered: `None` when no site answers there (it is stopped), so the

@@ -1158,6 +1158,79 @@ pub fn upgrade_database(
     Ok(said.join("; "))
 }
 
+/// `wasp db log-cut <scratch>`: for a database that refuses to open with a
+/// damaged record in its commit log (NEX-1016), shows what cutting the log
+/// at the damage would drop, and whether that is safe against the newest
+/// backup. The log is copied to `scratch` (a new folder) and only the copy
+/// is cut; the database is only read, and wasp must be stopped. The cut
+/// copy is left in `scratch` for the step that replaces the log (see
+/// deploy/BACKUP.md).
+///
+/// # Errors
+///
+/// When there is no database, a wasp still holds it, `scratch` exists, or
+/// the log can't be read or copied.
+#[cfg(feature = "store-nex")]
+pub fn preview_log_cut(
+    config: &Config,
+    data_dir: &std::path::Path,
+    scratch: &std::path::Path,
+) -> Result<String, String> {
+    let path: Option<std::path::PathBuf> = config.get("nex.path").map_err(|e| e.to_string())?;
+    let dir = path.unwrap_or_else(|| data_dir.join("nex"));
+    if !dir.join("core").is_dir() {
+        return Err(format!("no nex-db database in {}", dir.display()));
+    }
+    if let Some(pid) = nex::holder_pid(&dir) {
+        return Err(format!(
+            "wasp (pid {pid}) still holds {}: stop it first",
+            dir.display()
+        ));
+    }
+    let cut = nex::preview_log_cut(&dir, scratch)?;
+    let mut said = vec![match cut.damaged_at {
+        Some(at) => format!(
+            "the log of {} has a damaged record at byte {at}; the cut removes {} byte(s) and keeps {} record(s)",
+            dir.display(),
+            cut.cut_bytes,
+            cut.kept_records
+        ),
+        None => format!(
+            "the log of {} has no damaged record; the cut removes {} byte(s) of an unfinished last record and keeps {} record(s)",
+            dir.display(),
+            cut.cut_bytes,
+            cut.kept_records
+        ),
+    }];
+    let kept = cut.last_kept.unwrap_or(0);
+    said.push(format!("the last commit the cut keeps: {kept}"));
+    let backups: Option<std::path::PathBuf> =
+        config.get("backup.path").map_err(|e| e.to_string())?;
+    let secret = settled_secret_path(config, Some(data_dir))?.filter(|p| p.exists());
+    match backups.filter(|b| b.join("nex").join("BACKUP").exists()) {
+        None => said.push(
+            "no backup to compare with: treat the cut as dropping saved commits, and restore instead".to_owned(),
+        ),
+        Some(b) => match backup::newest_position(&b, secret.as_deref()) {
+            Ok(held) if kept >= held => said.push(format!(
+                "the newest backup holds commits up to {held}: the cut keeps all of them. Commits saved after that backup are lost only if the damage is to the files rather than a power cut"
+            )),
+            Ok(held) => said.push(format!(
+                "the newest backup holds commits up to {held}, past what the cut keeps: do not cut, restore the newest backup instead"
+            )),
+            Err(why) => said.push(format!(
+                "the newest backup could not be read ({why}): treat the cut as dropping saved commits"
+            )),
+        },
+    }
+    said.push(format!(
+        "the cut copy is in {}: to use it, move {} aside and put the copy in its place, then start wasp. If that start refuses with NEX-1007, the stores hold commits the cut dropped: put the log back and restore the newest backup",
+        scratch.display(),
+        dir.join("core").join("log").display()
+    ));
+    Ok(said.join("\n"))
+}
+
 /// `wasp password <account> [realm]`: sets an account's password in the
 /// nex-db database, for someone who has lost it. A running site does it
 /// through its admin socket (`admin_socket`, on Unix); this is the way for a
