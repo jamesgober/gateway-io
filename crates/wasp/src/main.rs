@@ -270,20 +270,42 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("db") {
         let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
         // `wasp db log-cut <scratch>`: what cutting a damaged commit log
-        // would drop, on a copy of the log (see `wasp::preview_log_cut`).
-        if let ["log-cut", scratch] = rest.as_slice() {
+        // would drop, on a copy of the log (see `wasp::preview_log_cut`);
+        // nothing is cut. `... --cut-at <commit>`: the cut, only at the
+        // point the preview names (see `wasp::cut_log`).
+        let cut = match rest.as_slice() {
+            ["log-cut", scratch] => Some((*scratch, None)),
+            ["log-cut", scratch, "--cut-at", at] => match at.parse::<u64>() {
+                Ok(at) => Some((*scratch, Some(at))),
+                Err(_) => {
+                    wasp::errln!("--cut-at takes the commit number the preview names, not {at:?}");
+                    return ExitCode::from(64);
+                }
+            },
+            _ => None,
+        };
+        if let Some((scratch, at)) = cut {
             let data = boot.foundation().paths().data().to_path_buf();
-            return match wasp::preview_log_cut(
-                &boot.foundation().config(),
-                &data,
-                std::path::Path::new(scratch),
-            ) {
+            let config = boot.foundation().config();
+            let scratch = std::path::Path::new(scratch);
+            let done = match at {
+                None => wasp::preview_log_cut(&config, &data, scratch),
+                Some(at) => wasp::cut_log(&config, &data, scratch, at),
+            };
+            return match done {
                 Ok(said) => {
                     wasp::outln!("{said}");
                     ExitCode::SUCCESS
                 }
                 Err(why) => {
-                    wasp::errln!("no log cut previewed: {why}");
+                    wasp::errln!(
+                        "{}: {why}",
+                        if at.is_some() {
+                            "no log cut"
+                        } else {
+                            "no log cut previewed"
+                        }
+                    );
                     ExitCode::from(REFUSED)
                 }
             };
@@ -295,7 +317,7 @@ fn main() -> ExitCode {
             ["devices", "--stop"] => (true, true),
             _ => {
                 wasp::errln!(
-                    "usage: wasp db upgrade [--stop], wasp db devices [--stop], or wasp db log-cut <new scratch folder>"
+                    "usage: wasp db upgrade [--stop], wasp db devices [--stop], or wasp db log-cut <new scratch folder> [--cut-at <commit>]"
                 );
                 return ExitCode::from(64);
             }

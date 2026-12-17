@@ -1162,9 +1162,8 @@ pub fn upgrade_database(
 /// damaged record in its commit log (NEX-1016), shows what cutting the log
 /// at the damage would drop, and whether that is safe against the newest
 /// backup. The log is copied to `scratch` (a new folder) and only the copy
-/// is cut; the database is only read, and wasp must be stopped. The cut
-/// copy is left in `scratch` for the step that replaces the log (see
-/// deploy/BACKUP.md).
+/// is cut; the database is only read, and wasp must be stopped. Nothing is
+/// cut: that takes [`cut_log`], with the cut point this names.
 ///
 /// # Errors
 ///
@@ -1176,6 +1175,119 @@ pub fn preview_log_cut(
     data_dir: &std::path::Path,
     scratch: &std::path::Path,
 ) -> Result<String, String> {
+    let cut = log_cut(config, data_dir, scratch)?;
+    let mut said = cut.said;
+    said.push(format!(
+        "nothing is cut yet. To cut, with a new scratch folder on the same disk as the database: wasp db log-cut <scratch> --cut-at {}",
+        cut.kept
+    ));
+    Ok(said.join("\n"))
+}
+
+/// `wasp db log-cut <scratch> --cut-at <commit>`: the cut itself. The
+/// preview is made again (into `scratch`, a new folder on the same disk as
+/// the database) and shown; the cut goes ahead only when the last commit it
+/// keeps is `cut_at`, the one the preview named, and no backup holds
+/// commits past it. The log from before the cut is kept whole beside the
+/// database folder (`<database>.log-before-cut-<seconds>`), the removed
+/// tail with it, and the cut copy takes its place.
+///
+/// # Errors
+///
+/// What the preview refuses, a cut point other than the preview's, a backup
+/// that holds more than the cut keeps, or a failed move (the log is then
+/// where it was).
+#[cfg(feature = "store-nex")]
+pub fn cut_log(
+    config: &Config,
+    data_dir: &std::path::Path,
+    scratch: &std::path::Path,
+    cut_at: u64,
+) -> Result<String, String> {
+    let cut = log_cut(config, data_dir, scratch)?;
+    let shown = cut.said.join("\n");
+    let refuse = |why: String| {
+        let _ = std::fs::remove_dir_all(scratch);
+        Err(format!("{shown}\nnothing was cut: {why}"))
+    };
+    if cut.kept != cut_at {
+        return refuse(format!(
+            "the cut keeps commits up to {}, not {cut_at}",
+            cut.kept
+        ));
+    }
+    if cut.backup_holds_more {
+        return refuse(
+            "the newest backup holds commits past the cut: restore it instead".to_owned(),
+        );
+    }
+    if let Some(pid) = nex::holder_pid(&cut.dir) {
+        return refuse(format!("wasp (pid {pid}) holds the database"));
+    }
+    let log = cut.dir.join("core").join("log");
+    let incoming = cut.dir.join("core").join("log.cut");
+    let name = cut
+        .dir
+        .file_name()
+        .map_or_else(|| "nex".into(), |n| n.to_string_lossy().into_owned());
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let aside = cut
+        .dir
+        .with_file_name(format!("{name}.log-before-cut-{secs}"));
+    if aside.exists() || incoming.exists() {
+        return refuse(format!(
+            "{} or {} is in the way",
+            aside.display(),
+            incoming.display()
+        ));
+    }
+    // First the cut copy beside the log: a scratch folder on another disk
+    // fails here, with nothing changed.
+    if let Err(e) = std::fs::rename(scratch, &incoming) {
+        return refuse(format!(
+            "moving the cut copy next to the log: {e} (the scratch folder must be on the same disk)"
+        ));
+    }
+    if let Err(e) = std::fs::rename(&log, &aside) {
+        let _ = std::fs::remove_dir_all(&incoming);
+        return Err(format!(
+            "{shown}\nnothing was cut: moving the log aside: {e}"
+        ));
+    }
+    if let Err(e) = std::fs::rename(&incoming, &log) {
+        let back = std::fs::rename(&aside, &log);
+        return Err(format!(
+            "{shown}\nthe cut failed putting the copy in place ({e}); the log {}",
+            match back {
+                Ok(()) => "is back where it was".to_owned(),
+                Err(b) => format!("is in {} and could not be put back: {b}", aside.display()),
+            }
+        ));
+    }
+    Ok(format!(
+        "{shown}\ncut: the log now keeps commits up to {cut_at}. The log from before the cut, with the removed tail, is in {}: keep it until the site is checked. Start wasp; if it refuses with NEX-1007, the stores hold commits the cut dropped: put that log back as {} and restore the newest backup",
+        aside.display(),
+        log.display()
+    ))
+}
+
+#[cfg(feature = "store-nex")]
+struct LogCut {
+    dir: std::path::PathBuf,
+    said: Vec<String>,
+    kept: u64,
+    backup_holds_more: bool,
+}
+
+/// The preview both [`preview_log_cut`] and [`cut_log`] show.
+#[cfg(feature = "store-nex")]
+fn log_cut(
+    config: &Config,
+    data_dir: &std::path::Path,
+    scratch: &std::path::Path,
+) -> Result<LogCut, String> {
     let path: Option<std::path::PathBuf> = config.get("nex.path").map_err(|e| e.to_string())?;
     let dir = path.unwrap_or_else(|| data_dir.join("nex"));
     if !dir.join("core").is_dir() {
@@ -1207,6 +1319,7 @@ pub fn preview_log_cut(
     let backups: Option<std::path::PathBuf> =
         config.get("backup.path").map_err(|e| e.to_string())?;
     let secret = settled_secret_path(config, Some(data_dir))?.filter(|p| p.exists());
+    let mut backup_holds_more = false;
     match backups.filter(|b| b.join("nex").join("BACKUP").exists()) {
         None => said.push(
             "no backup to compare with: treat the cut as dropping saved commits, and restore instead".to_owned(),
@@ -1215,20 +1328,27 @@ pub fn preview_log_cut(
             Ok(held) if kept >= held => said.push(format!(
                 "the newest backup holds commits up to {held}: the cut keeps all of them. Commits saved after that backup are lost only if the damage is to the files rather than a power cut"
             )),
-            Ok(held) => said.push(format!(
-                "the newest backup holds commits up to {held}, past what the cut keeps: do not cut, restore the newest backup instead"
-            )),
+            Ok(held) => {
+                backup_holds_more = true;
+                said.push(format!(
+                    "the newest backup holds commits up to {held}, past what the cut keeps: do not cut, restore the newest backup instead"
+                ));
+            }
             Err(why) => said.push(format!(
                 "the newest backup could not be read ({why}): treat the cut as dropping saved commits"
             )),
         },
     }
     said.push(format!(
-        "the cut copy is in {}: to use it, move {} aside and put the copy in its place, then start wasp. If that start refuses with NEX-1007, the stores hold commits the cut dropped: put the log back and restore the newest backup",
-        scratch.display(),
-        dir.join("core").join("log").display()
+        "the cut copy is in {}; if a start after the cut refuses with NEX-1007, the stores hold commits the cut dropped: put the log back and restore the newest backup",
+        scratch.display()
     ));
-    Ok(said.join("\n"))
+    Ok(LogCut {
+        dir,
+        said,
+        kept,
+        backup_holds_more,
+    })
 }
 
 /// `wasp password <account> [realm]`: sets an account's password in the

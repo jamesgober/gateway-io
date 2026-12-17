@@ -910,22 +910,69 @@ fn a_damaged_log_is_refused_by_kind_and_its_cut_checked_against_the_backup() {
     assert!(refused.message().contains("damaged record"), "{refused}");
     assert_eq!(wasp::nex::refusal(), Some("database-log-damaged"));
 
-    // The preview: the cut keeps everything the backup holds.
+    // The preview: the cut keeps everything the backup holds, and nothing is
+    // cut without the flag.
     let scratch = data.0.join("log-cut");
     let said = wasp::preview_log_cut(&conf, &data.0, &scratch).expect("preview");
     assert!(said.contains("damaged record at byte"), "{said}");
     assert!(said.contains("keeps all of them"), "{said}");
+    assert!(said.contains("nothing is cut yet"), "{said}");
     assert!(scratch.is_dir());
+    assert_eq!(
+        std::fs::read(&segment).expect("segment"),
+        bytes,
+        "the preview changed the log"
+    );
     // A second preview into the same folder is refused.
     assert!(wasp::preview_log_cut(&conf, &data.0, &scratch).is_err());
+    let point: u64 = said
+        .split("--cut-at ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect("the preview names the cut point");
 
-    // The steps: the log aside, the cut copy in its place. Here the damage
-    // is in commits the stores already hold (a clean close wrote them), so
-    // the start after the cut refuses: the log goes back, and the newest
-    // backup is restored instead, with everything it held.
-    let aside = dir.join("core").join("log.damaged");
-    std::fs::rename(&log, &aside).expect("aside");
-    std::fs::rename(&scratch, &log).expect("in place");
+    // A cut point other than the preview's cuts nothing.
+    let wrong = data.0.join("log-cut-wrong");
+    let refused = wasp::cut_log(&conf, &data.0, &wrong, point + 1).expect_err("a wrong cut point");
+    assert!(refused.contains("nothing was cut"), "{refused}");
+    assert!(!wrong.exists(), "the refused cut left its copy");
+    assert_eq!(
+        std::fs::read(&segment).expect("segment"),
+        bytes,
+        "a refused cut changed the log"
+    );
+    let parent = dir.parent().expect("parent");
+    let asides = |p: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(p)
+            .expect("parent")
+            .map(|e| e.expect("entry").path())
+            .filter(|p| p.to_string_lossy().contains(".log-before-cut-"))
+            .collect()
+    };
+    assert!(asides(parent).is_empty());
+
+    // The cut at the preview's point: the log from before it kept whole,
+    // the removed tail with it. Here the damage is in commits the stores
+    // already hold (a clean close wrote them), so the start after the cut
+    // refuses: that log goes back, and the newest backup is restored
+    // instead, with everything it held.
+    let cut_scratch = data.0.join("log-cut-2");
+    let said = wasp::cut_log(&conf, &data.0, &cut_scratch, point).expect("the cut");
+    assert!(
+        said.contains(&format!("keeps commits up to {point}")),
+        "{said}"
+    );
+    let kept = asides(parent);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let aside = kept[0].clone();
+    let name = segment.file_name().expect("name");
+    assert_eq!(
+        std::fs::read(aside.join(name)).expect("kept segment"),
+        bytes,
+        "the tail was not kept"
+    );
+    assert!(!cut_scratch.exists());
     let after = open_db(&dir).expect_err("the stores hold more than the cut log");
     assert!(after.message().contains("NEX-1007"), "{after}");
     std::fs::remove_dir_all(&log).expect("the cut copy");

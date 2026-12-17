@@ -114,7 +114,7 @@ Some refusals need a person, never a retry. wasp logs each one with its kind (`"
 
 - **Writing to disk failed.** The database stops, leaves `core/SYNC_FAILED` in its folder, and every start refuses until that file is gone. Copy the whole database folder somewhere safe first, check the disk (space, errors in the system log), then remove `core/SYNC_FAILED` and start again.
 - **A damaged store.** The start refuses, removes nothing, and names the damaged files. Copy the whole database folder and keep the original as it is. On the copy, move the damaged files out and rebuild the store's list of files, as the message says, then open the copy and compare it with the newest backup before anything replaces the live folder.
-- **A damaged record in the log, with good records after it** (`database-log-damaged`, nex-db's NEX-1016). The start refuses and changes nothing. After a power cut this is most often a group of commits torn while it was written, none of them acknowledged, so a cut at the damage loses nothing anyone was told was saved. Damage to the files can look the same, though, and then a cut can drop saved commits. So decide with the newest backup, not by guessing:
+- **A damaged record in the log, with good records after it** (`database-log-damaged`, nex-db's NEX-1016). The start refuses and changes nothing. After a power cut this is most often a group of commits torn while it was written, none of them acknowledged, so a cut at the damage loses nothing anyone was told was saved. Damage to the files can look the same, though, and then a cut can drop saved commits. So decide with the newest backup, not by guessing. On a live site the cut is the site owner's call alone: nobody cuts or replaces a live site's log or stores without the owner's word, whatever the preview says.
   1. Keep wasp stopped. Copy the whole database folder somewhere safe and leave that copy alone until you're done.
   2. Preview the cut:
 
@@ -122,10 +122,16 @@ Some refusals need a person, never a retry. wasp logs each one with its kind (`"
      ./wasp db log-cut /home/you/log-cut
      ```
 
-     This copies the commit log to `/home/you/log-cut` (a folder that must not exist yet), cuts the copy at the damage, and changes nothing in the database. It prints where the damage is, how much the cut removes, the last commit it keeps, and how that compares with the newest backup. It restores the backup into a temporary folder for that, with the master secret read where it is.
-  3. If it says the cut keeps everything the newest backup holds, move `<nex.path>/core/log` aside (don't delete it) and move `/home/you/log-cut` into its place as `<nex.path>/core/log`. Then restart the application.
+     This copies the commit log to `/home/you/log-cut` (a folder that must not exist yet), cuts the copy at the damage, and changes nothing in the database. It prints where the damage is, how much the cut removes, the last commit it keeps, and how that compares with the newest backup. It restores the backup into a temporary folder for that, with the master secret read where it is. Without `--cut-at` it never cuts.
+  3. If it says the cut keeps everything the newest backup holds, and the owner agrees, cut at the commit the preview named:
+
+     ```bash
+     ./wasp db log-cut /home/you/log-cut-2 --cut-at <the last commit the cut keeps>
+     ```
+
+     The scratch folder is again a new one, on the same disk as the database. The command shows the preview again and cuts only when the last commit it keeps is the one you named and no backup holds commits past it. The log from before the cut is kept whole, the removed tail with it, beside the database folder as `<nex.path>.log-before-cut-<seconds>`: keep it until the site is checked. Then restart the application.
   4. If it says the newest backup holds more than the cut keeps, or it can't read a backup, don't cut. Restore the newest backup instead (above, or with `--secret-in-place` to leave the secret where `auth.secret` keeps it), and keep the damaged folder for a look later.
-  5. If the start after a cut refuses with a corrupt store (`Corrupt`, NEX-1007), the cut dropped commits the stores already hold: put the original log back and restore as in step 4.
+  5. If the start after a cut refuses with a corrupt store (`Corrupt`, NEX-1007), the cut dropped commits the stores already hold: put the original log back (from `<nex.path>.log-before-cut-<seconds>`) and restore as in step 4.
 
   nex-db's own `docs/RECOVERY.md` gives the full reasoning.
 
