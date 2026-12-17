@@ -634,6 +634,107 @@ fn a_declared_form_checks_and_keeps_submissions() {
     let _ = door.close(Duration::from_secs(2));
 }
 
+/// Where a database's commit log starts: 0 until a checkpoint drops its
+/// first records (wal-db's `head` marker, an 8-byte offset).
+fn log_start(nex: &Path) -> u64 {
+    std::fs::read(nex.join("core").join("log").join("head"))
+        .ok()
+        .and_then(|b| b.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()))
+        .map_or(0, u64::from_le_bytes)
+}
+
+/// Stops a site the way `wasp` stops on SIGTERM: the door closes, then the
+/// database, which checkpoints.
+fn stop(door: Door, db: wasp::nex::NexDb) {
+    let _ = door.close(Duration::from_secs(2));
+    if let Err(held) = db.close(Duration::from_secs(10)) {
+        panic!("the database did not close: {held} handle(s) held");
+    }
+}
+
+#[test]
+fn a_form_declared_on_a_database_whose_log_was_trimmed_survives_restarts() {
+    let data = temp_dir("form-trimmed");
+    let nex = data.0.join("nex");
+    // A database that has run a while: its log no longer starts at 1.
+    let plain = config_with(&data.0, "", "");
+    let (door, _, db) = open_db(&plain);
+    let auth = NexAuth::new(db.clone());
+    for i in 0..20 {
+        auth.ensure_account(&format!("user{i}@example.com"), PASSWORD, &[MEMBER_ROLE])
+            .expect("account");
+    }
+    drop(auth);
+    stop(door, db);
+    let trimmed = log_start(&nex);
+    assert!(trimmed > 0, "the clean close dropped the log's start");
+
+    // The form added: open, one submission, stop.
+    let with_form = config_with(
+        &data.0,
+        "[host.blog.form.waitlist.fields.email]\ntype = \"email\"\nrequired = true\n",
+        "",
+    );
+    let submit = |addr: SocketAddr, email: &str| {
+        let first = get(addr, "blog.test", "/form/waitlist", &[]);
+        let pre = first.cookie("__Host-nexpre").expect("pre");
+        let form = get(addr, "blog.test", "/form/waitlist", &[&pre]);
+        assert_eq!(form.status, 200, "{form:?}");
+        std::thread::sleep(Duration::from_millis(3100));
+        let sent = post(
+            addr,
+            "blog.test",
+            "/form/waitlist",
+            &[&pre],
+            &format!(
+                "f_email={}&website=&ticket={}&csrf_token={}",
+                encode(email),
+                encode(&hidden(&form, "ticket")),
+                encode(&form.csrf())
+            ),
+        );
+        assert_eq!(sent.status, 303, "{sent:?}");
+    };
+    let (door, addr, db) = open_db(&with_form);
+    submit(addr, "ann@example.com");
+    stop(door, db);
+
+    // It opens again with the submission, takes another, and opens again.
+    let (door, addr, db) = open_db(&with_form);
+    let kept = NexAuth::new(db.clone())
+        .submissions("waitlist", 10)
+        .expect("kept");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(
+        kept[0].values,
+        [("email".to_owned(), "ann@example.com".to_owned())]
+    );
+    submit(addr, "bo@example.com");
+    stop(door, db);
+    assert!(log_start(&nex) >= trimmed, "the log only moves forward");
+    let (door, _, db) = open_db(&with_form);
+    let auth = NexAuth::new(db.clone());
+    assert_eq!(auth.submissions("waitlist", 10).expect("kept").len(), 2);
+    assert!(
+        auth.known("user19@example.com").expect("find").is_some(),
+        "the accounts from before the form are all there"
+    );
+    drop(auth);
+    stop(door, db);
+
+    // And the form taken out again: the site still opens, the submissions
+    // kept where they were.
+    let (door, _, db) = open_db(&plain);
+    assert_eq!(
+        NexAuth::new(db.clone())
+            .submissions("waitlist", 10)
+            .expect("kept")
+            .len(),
+        2
+    );
+    stop(door, db);
+}
+
 #[test]
 fn a_contact_form_keeps_messages_for_the_admins_until_done() {
     let data = temp_dir("contact");
