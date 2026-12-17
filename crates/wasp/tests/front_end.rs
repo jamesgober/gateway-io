@@ -522,3 +522,164 @@ fn a_parent_that_dies_takes_it_down() {
     drop(next.stdin.take());
     stops(&mut next, &log_of(&dir, 2), "the next process did not stop");
 }
+
+/// One request through process `n`'s socket: the status, the head's
+/// fields and the body.
+fn ask(socket: &Path, request: &str) -> (u16, Vec<(String, String)>, String) {
+    let mut s = start(|| UnixStream::connect(socket)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    s.write_all(request.as_bytes()).expect("write");
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.get(9..12))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let fields = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
+        .collect();
+    (status, fields, body.to_owned())
+}
+
+/// The value of hidden field `name` on a page.
+fn field(body: &str, name: &str) -> String {
+    let key = format!("name=\"{name}\" value=\"");
+    let at = body.find(&key).expect("field") + key.len();
+    body[at..at + body[at..].find('"').expect("end")].to_owned()
+}
+
+/// One submission of the `waitlist` form through `socket`.
+fn submit_waitlist(socket: &Path, email: &str) {
+    let get = |cookie: &str| {
+        ask(
+            socket,
+            &format!(
+                "GET /form/waitlist HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.10\r\n{cookie}Connection: close\r\n\r\n"
+            ),
+        )
+    };
+    let (status, fields, _) = get("");
+    assert_eq!(status, 303, "the pre-session cookie first");
+    let pre = fields
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie"))
+        .find_map(|(_, v)| v.strip_prefix("__Host-nexpre="))
+        .map(|v| format!("__Host-nexpre={}", v.split(';').next().unwrap_or_default()))
+        .expect("pre cookie");
+    let cookie = format!("Cookie: {pre}\r\n");
+    let (status, _, page) = get(&cookie);
+    assert_eq!(status, 200, "{page}");
+    std::thread::sleep(Duration::from_millis(3100));
+    let encode = |v: &str| -> String {
+        v.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    };
+    let body = format!(
+        "f_email={}&website=&ticket={}&csrf_token={}",
+        encode(email),
+        encode(&field(&page, "ticket")),
+        encode(&field(&page, "csrf_token"))
+    );
+    let (status, _, said) = ask(
+        socket,
+        &format!(
+            "POST /form/waitlist HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.10\r\n{cookie}Sec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert_eq!(status, 303, "{said}");
+}
+
+/// Where the database's commit log starts: 0 until a checkpoint drops its
+/// first records (wal-db's `head` marker, an 8-byte offset).
+fn log_start(dir: &Folder) -> u64 {
+    std::fs::read(dir.0.join("data/nex/core/log/head"))
+        .ok()
+        .and_then(|b| b.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()))
+        .map_or(0, u64::from_le_bytes)
+}
+
+#[test]
+fn a_form_added_to_a_trimmed_database_survives_a_kill_after_its_first_submission() {
+    let dir = folder("form-killed");
+    // A database that has run and stopped cleanly: its log starts past 1.
+    let mut first = spawn(wasp(&dir, 1).stdin(Stdio::piped()));
+    wait_ready(&socket(&dir, 1), &mut first, &log_of(&dir, 1));
+    drop(first.stdin.take());
+    let status = stops(
+        &mut first,
+        &log_of(&dir, 1),
+        "the first process did not stop",
+    );
+    assert!(status.success(), "{status}");
+    assert!(closed_cleanly(&dir));
+    assert!(
+        log_start(&dir) > 0,
+        "the clean close dropped the log's start"
+    );
+
+    // The form declared; one submission, then a kill before any close.
+    let conf = dir.0.join("wasp.conf");
+    let mut text = std::fs::read_to_string(&conf).expect("config");
+    text.push_str("\n[form.waitlist.fields.email]\ntype = \"email\"\nrequired = true\n");
+    std::fs::write(&conf, text).expect("config");
+    let mut second = spawn(wasp(&dir, 2).stdin(Stdio::piped()));
+    wait_ready(&socket(&dir, 2), &mut second, &log_of(&dir, 2));
+    submit_waitlist(&socket(&dir, 2), "ann@example.com");
+    second.kill().expect("kill");
+    let _ = second.wait();
+    assert!(!closed_cleanly(&dir), "a kill records no clean close");
+
+    // It starts again, takes a second submission, and stops cleanly.
+    let mut third = spawn(wasp(&dir, 3).stdin(Stdio::piped()));
+    wait_ready(&socket(&dir, 3), &mut third, &log_of(&dir, 3));
+    submit_waitlist(&socket(&dir, 3), "bo@example.com");
+    drop(third.stdin.take());
+    let status = stops(
+        &mut third,
+        &log_of(&dir, 3),
+        "the third process did not stop",
+    );
+    assert!(status.success(), "{status}\n{}", tail(&log_of(&dir, 3)));
+
+    // And once more, with both submissions there.
+    let mut fourth = spawn(wasp(&dir, 4).stdin(Stdio::piped()));
+    wait_ready(&socket(&dir, 4), &mut fourth, &log_of(&dir, 4));
+    drop(fourth.stdin.take());
+    let status = stops(
+        &mut fourth,
+        &log_of(&dir, 4),
+        "the fourth process did not stop",
+    );
+    assert!(status.success(), "{status}");
+    let secret = dir.0.join("data/gate.key");
+    let key = secret.exists().then(|| {
+        let master = wasp::secret::read_or_create(&secret).expect("secret");
+        wasp::secret::derive(&master, wasp::secret::DATABASE_KEY).expect("key")
+    });
+    let db = wasp::nex::NexDb::open_keyed(
+        &dir.0.join("data/nex"),
+        Duration::from_secs(5),
+        key.as_deref(),
+    )
+    .expect("opens");
+    let kept = wasp::nex::NexAuth::new(db.clone())
+        .submissions("waitlist", 10)
+        .expect("kept");
+    let emails: Vec<&str> = kept.iter().map(|s| s.values[0].1.as_str()).collect();
+    assert_eq!(emails, ["bo@example.com", "ann@example.com"], "{kept:?}");
+    let _ = db.close(Duration::from_secs(5));
+}
