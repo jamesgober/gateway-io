@@ -71,6 +71,11 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("contact", include_str!("../admin/pages/contact.html")),
     ("form", include_str!("../admin/pages/form.html")),
     ("inbox", include_str!("../admin/pages/inbox.html")),
+    ("forms", include_str!("../admin/pages/forms.html")),
+    (
+        "form-submissions",
+        include_str!("../admin/pages/form-submissions.html"),
+    ),
     ("search", include_str!("../admin/pages/search.html")),
     (
         "email-alerts",
@@ -271,6 +276,8 @@ pub struct Editor {
     pub chat: bool,
     /// Whether the site has a contact form (a link to its messages).
     pub contact: bool,
+    /// Whether the site declares forms (a link to their submissions).
+    pub forms: bool,
     /// Where the home page's text is edited (or started).
     pub home: String,
     /// The largest picture an editor may add, in KB, or empty when the site
@@ -349,6 +356,7 @@ luminess::view!(Editor as "editor" {
     admin: bool,
     chat: bool,
     contact: bool,
+    forms: bool,
     home: text,
     picture_kb: text,
 });
@@ -517,6 +525,12 @@ pub struct Security {
     pub chat: bool,
     /// Whether the site has a contact form (its admin page: the messages).
     pub contact: bool,
+    /// Whether the site declares forms (its admin page: the submissions).
+    pub forms: bool,
+    /// Each declared form, on the forms page (administrator only).
+    pub form_list: Arc<Vec<Arc<FormSummary>>>,
+    /// One form's submissions, on its page (administrator only).
+    pub form_admin: Option<Arc<FormAdmin>>,
     /// What came through the contact form, the newest first
     /// (administrator only).
     pub contacts: Arc<Vec<Arc<ContactView>>>,
@@ -669,6 +683,121 @@ luminess::view!(RecentView as "recent" {
     text: text,
     edited: bool,
     earlier: list(object(EarlierView)),
+});
+
+/// One declared form on the forms page (`page.security.form_list`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormSummary {
+    /// Its name.
+    pub name: String,
+    /// Its heading.
+    pub title: String,
+    /// Its page on the site.
+    pub path: String,
+    /// Its submissions page.
+    pub admin: String,
+    /// Submissions kept.
+    pub total: i64,
+    /// Submissions still `new`.
+    pub new: i64,
+}
+
+luminess::view!(FormSummary as "form_summary" {
+    name: text,
+    title: text,
+    path: text,
+    admin: text,
+    total: int,
+    new: int,
+});
+
+/// One cell of a submission row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cell {
+    /// What it holds (a `multi`'s options one a line).
+    pub value: String,
+}
+
+luminess::view!(Cell as "cell" { value: text });
+
+/// One kept submission on a form's page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubmissionView {
+    /// Its id, for the buttons.
+    pub id: String,
+    /// When it came, in words (UTC).
+    pub when: String,
+    /// The account that sent it, in words, or empty for a guest.
+    pub account: String,
+    /// Its status.
+    pub status: String,
+    /// The statuses it can move to, its own selected.
+    pub statuses: Vec<Choice>,
+    /// Each field's value, in the form's order.
+    pub cells: Vec<Cell>,
+}
+
+luminess::view!(SubmissionView as "submission" {
+    id: text,
+    when: text,
+    account: text,
+    status: text,
+    statuses: list(object(Choice)),
+    cells: list(object(Cell)),
+});
+
+/// One form's submissions page (`page.security.form_admin`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormAdmin {
+    /// The form's name.
+    pub name: String,
+    /// Its heading.
+    pub title: String,
+    /// The status shown, or empty for all.
+    pub status: String,
+    /// Each status with how many are in it, the shown one selected.
+    pub filters: Vec<StatusCount>,
+    /// The fields' labels, the table's columns.
+    pub columns: Vec<Cell>,
+    /// The submissions shown, the newest first.
+    pub rows: Vec<SubmissionView>,
+    /// Submissions kept, whatever their status.
+    pub total: i64,
+    /// Where the status buttons post.
+    pub set_status: String,
+    /// Where the delete buttons post.
+    pub delete: String,
+    /// The CSV of what is shown.
+    pub export: String,
+    /// This page, for the status filter.
+    pub here: String,
+}
+
+/// One status and how many submissions are in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatusCount {
+    /// The status.
+    pub value: String,
+    /// How many.
+    pub count: i64,
+    /// It is the one shown.
+    pub selected: bool,
+}
+
+luminess::view!(StatusCount as "status_count" { value: text, count: int, selected: bool });
+
+luminess::view!(FormAdmin as "form_admin" {
+    name: text,
+    title: text,
+    status: text,
+    filters: list(object(StatusCount)),
+    columns: list(object(Cell)),
+    rows: list(object(SubmissionView)),
+    total: int,
+    set_status: text,
+    delete: text,
+    export: text,
+    here: text,
 });
 
 /// One message from the contact form (`page.security.contacts`).
@@ -830,6 +959,9 @@ luminess::view!(Security as "security" {
     max_keys: int,
     chat: bool,
     contact: bool,
+    forms: bool,
+    form_list: list(object(FormSummary)),
+    form_admin: object(FormAdmin),
     contacts: list(object(ContactView)),
     reports: list(object(ReportView)),
     dismiss: text,

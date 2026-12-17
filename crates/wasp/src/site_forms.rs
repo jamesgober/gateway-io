@@ -9,6 +9,16 @@
 //! when the form was shown, so a bot is thanked and nothing kept; at most
 //! `keep` submissions kept; an audit line for each one kept and each
 //! refusal past the typos.
+//!
+//! Administrators read what came in at `/admin/forms`:
+//!
+//! | Path | What |
+//! |---|---|
+//! | `GET /admin/forms` | each form, with how many submissions it keeps and how many are new |
+//! | `GET /admin/forms/<name>?status=` | its submissions, the newest first, all or one status |
+//! | `POST /admin/forms/<name>/status` | `submission`, `status`: moves one on |
+//! | `POST /admin/forms/<name>/delete` | `submission`: deletes it |
+//! | `GET /admin/forms/<name>/export.csv?status=` | the same list as CSV |
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,11 +28,13 @@ use web_net::form_net;
 use web_net::{get, post};
 
 use crate::forms::{FormDecl, check};
-use crate::nex::{PRE_COOKIE, Submission};
-use crate::site_account::{Accounts, me, now_secs, open, seal, store};
+use crate::nex::{PRE_COOKIE, STATUSES, Submission};
+use crate::site_account::{ADMINING, Accounts, guard, me, now_secs, open, seal, store, when};
 use crate::site_nex::{Attempts, NexCx, NexRoute, Pace};
 use crate::site_register::address_key;
-use crate::theme::{Choice, DeclaredForm, FormField};
+use crate::theme::{
+    Cell, Choice, DeclaredForm, FormAdmin, FormField, FormSummary, StatusCount, SubmissionView,
+};
 
 /// A form sent back sooner than this after it was shown is a bot's.
 const TICKET_MIN: u64 = 3;
@@ -384,4 +396,349 @@ fn submit(s: &Accounts, f: &FormState, cx: &mut NexCx<'_>) -> web_net::Result {
     drop(kept);
     audit("form_received", &format!("{:032x}", submission.id));
     cx.redirect(303, &format!("{}?sent=1", d.path))
+}
+
+form_net::form! {
+    /// A status button or a delete button on one submission.
+    struct SubmissionForm {
+        submission: String,
+        status: String,
+    }
+    ignore = ["csrf_token"];
+}
+
+/// The submission id a button posts: 32 hex digits.
+fn submission_id(text: &str) -> Result<u128, web_net::Error> {
+    let t = text.trim();
+    u128::from_str_radix(t, 16)
+        .ok()
+        .filter(|_| t.len() == 32)
+        .ok_or_else(|| web_net::Error::unprocessable("admin.form"))
+}
+
+/// The status a page or an export asks for: one of [`STATUSES`], or empty
+/// for all.
+fn status_asked(cx: &NexCx<'_>) -> Result<String, web_net::Error> {
+    let asked = cx.query("status")?.unwrap_or_default();
+    Ok(if STATUSES.contains(&asked.as_ref()) {
+        asked.into_owned()
+    } else {
+        String::new()
+    })
+}
+
+/// A CSV cell: quoted when it must be, and a value a spreadsheet would run
+/// as a formula (`=`, `+`, `-`, `@`, a tab or a carriage return first) kept
+/// as text with a leading `'`.
+fn csv_cell(v: &str) -> String {
+    let v = if v.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{v}")
+    } else {
+        v.to_owned()
+    };
+    if v.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", v.replace('"', "\"\""))
+    } else {
+        v
+    }
+}
+
+/// The CSV of `rows`: a header of when, status, account and each field's
+/// label, then a line each; a `multi`'s options joined by `; `.
+fn csv(decl: &FormDecl, rows: &[(Submission, String)]) -> String {
+    let mut out = String::new();
+    let mut header = vec!["when".to_owned(), "status".to_owned(), "account".to_owned()];
+    header.extend(decl.fields.iter().map(|f| f.label.clone()));
+    out.push_str(
+        &header
+            .iter()
+            .map(|h| csv_cell(h))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    out.push_str("\r\n");
+    for (sub, account) in rows {
+        let mut line = vec![
+            csv_cell(&when(
+                SystemTime::UNIX_EPOCH + Duration::from_millis(sub.at_ms),
+            )),
+            csv_cell(&sub.status),
+            csv_cell(account),
+        ];
+        for f in &decl.fields {
+            let v = sub
+                .values
+                .iter()
+                .find(|(n, _)| *n == f.name)
+                .map_or("", |(_, v)| v.as_str());
+            line.push(csv_cell(&v.replace('\n', "; ")));
+        }
+        out.push_str(&line.join(","));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// What a form's admin page or export lists.
+struct Listed {
+    /// The submissions shown, each with who sent it in words.
+    rows: Vec<(Submission, String)>,
+    /// Each status with how many submissions are in it.
+    counts: Vec<(String, usize)>,
+    /// Submissions kept, whatever their status.
+    total: usize,
+}
+
+/// Form `decl`'s submissions with `status` (all when empty), each with who
+/// sent it in words, and the count of each status.
+fn listed(acc: &Accounts, decl: &FormDecl, status: &str) -> Result<Listed, web_net::Error> {
+    let all = acc.auth.submissions(&decl.name, decl.keep).map_err(store)?;
+    let counts = STATUSES
+        .iter()
+        .map(|s| {
+            (
+                (*s).to_owned(),
+                all.iter().filter(|x| x.status == *s).count(),
+            )
+        })
+        .collect();
+    let total = all.len();
+    let mut rows = Vec::new();
+    // One look-up for each account, however many it sent.
+    let mut names: std::collections::HashMap<u128, String> = std::collections::HashMap::new();
+    for sub in all {
+        if !status.is_empty() && sub.status != status {
+            continue;
+        }
+        let account = match sub.account {
+            Some(a) => match names.get(&a) {
+                Some(n) => n.clone(),
+                None => {
+                    let n = crate::site_admin::who(acc, a)?;
+                    names.insert(a, n.clone());
+                    n
+                }
+            },
+            None => String::new(),
+        };
+        rows.push((sub, account));
+    }
+    Ok(Listed {
+        rows,
+        counts,
+        total,
+    })
+}
+
+/// The admin routes, when the site declares forms.
+pub(crate) fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
+    if acc.forms.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let s = acc.clone();
+    out.push(
+        get("/admin/forms", move |cx: &mut NexCx<'_>| {
+            let user = me(cx)?;
+            guard(cx);
+            let mut list = Vec::new();
+            for d in s.forms.all() {
+                let all = s.auth.submissions(&d.name, d.keep).map_err(store)?;
+                list.push(Arc::new(FormSummary {
+                    name: d.name.clone(),
+                    title: d.title.clone(),
+                    path: cx.url(&d.path)?,
+                    admin: cx.url(&format!("/admin/forms/{}", d.name))?,
+                    total: i64::try_from(all.len()).unwrap_or(i64::MAX),
+                    new: i64::try_from(all.iter().filter(|x| x.status == STATUSES[0]).count())
+                        .unwrap_or(i64::MAX),
+                }));
+            }
+            let view = crate::theme::Security {
+                form_list: Arc::new(list),
+                ..s.view(cx, user)?
+            };
+            cx.render_named("admin/forms", &s.pages.security_page("Forms", view))
+        })
+        .allow(ADMINING)
+        .template("admin/forms")
+        .name("admin-forms"),
+    );
+    for decl in acc.forms.all() {
+        let base = format!("/admin/forms/{}", decl.name);
+
+        let (s, d) = (acc.clone(), decl.clone());
+        out.push(
+            get(base.clone(), move |cx: &mut NexCx<'_>| {
+                let user = me(cx)?;
+                guard(cx);
+                let status = status_asked(cx)?;
+                let Listed {
+                    rows,
+                    counts,
+                    total,
+                } = listed(&s, &d, &status)?;
+                let base = format!("/admin/forms/{}", d.name);
+                let rows = rows
+                    .into_iter()
+                    .map(|(sub, account)| SubmissionView {
+                        id: format!("{:032x}", sub.id),
+                        when: when(SystemTime::UNIX_EPOCH + Duration::from_millis(sub.at_ms)),
+                        account,
+                        statuses: STATUSES
+                            .iter()
+                            .map(|x| Choice {
+                                value: (*x).to_owned(),
+                                selected: *x == sub.status,
+                            })
+                            .collect(),
+                        cells: d
+                            .fields
+                            .iter()
+                            .map(|f| Cell {
+                                value: sub
+                                    .values
+                                    .iter()
+                                    .find(|(n, _)| *n == f.name)
+                                    .map_or_else(String::new, |(_, v)| v.clone()),
+                            })
+                            .collect(),
+                        status: sub.status,
+                    })
+                    .collect();
+                let export = if status.is_empty() {
+                    cx.url(&format!("{base}/export.csv"))?
+                } else {
+                    cx.url(&format!("{base}/export.csv?status={status}"))?
+                };
+                let admin = FormAdmin {
+                    name: d.name.clone(),
+                    title: d.title.clone(),
+                    filters: counts
+                        .into_iter()
+                        .map(|(value, count)| StatusCount {
+                            selected: value == status,
+                            value,
+                            count: i64::try_from(count).unwrap_or(i64::MAX),
+                        })
+                        .collect(),
+                    columns: d
+                        .fields
+                        .iter()
+                        .map(|f| Cell {
+                            value: f.label.clone(),
+                        })
+                        .collect(),
+                    rows,
+                    total: i64::try_from(total).unwrap_or(i64::MAX),
+                    set_status: cx.url(&format!("{base}/status"))?,
+                    delete: cx.url(&format!("{base}/delete"))?,
+                    export,
+                    here: cx.url(&base)?,
+                    status,
+                };
+                let view = crate::theme::Security {
+                    form_admin: Some(Arc::new(admin)),
+                    ..s.view(cx, user)?
+                };
+                cx.render_named(
+                    "admin/form-submissions",
+                    &s.pages.security_page(&d.title, view),
+                )
+            })
+            .allow(ADMINING)
+            .template("admin/form-submissions")
+            .name(interned(format!("admin-form-{}", decl.name))),
+        );
+
+        let (s, d) = (acc.clone(), decl.clone());
+        out.push(
+            get(format!("{base}/export.csv"), move |cx: &mut NexCx<'_>| {
+                let user = me(cx)?;
+                let status = status_asked(cx)?;
+                let rows = listed(&s, &d, &status)?.rows;
+                crate::events::audit(
+                    s.auth.realm(),
+                    &format!("{:032x}", user.0),
+                    "form_exported",
+                    &format!("{} {}", d.name, rows.len()),
+                );
+                cx.set_header("cache-control", "no-store");
+                cx.set_header(
+                    "content-disposition",
+                    format!("attachment; filename=\"{}.csv\"", d.name),
+                );
+                let body = csv(&d, &rows);
+                cx.bytes(200, "text/csv; charset=utf-8", body.as_bytes())
+            })
+            .allow(ADMINING)
+            .name(interned(format!("admin-form-{}-export", decl.name))),
+        );
+
+        let (s, d) = (acc.clone(), decl.clone());
+        out.push(
+            post(format!("{base}/status"), move |cx: &mut NexCx<'_>| {
+                let user = me(cx)?;
+                let form: SubmissionForm = cx.form()?;
+                let id = submission_id(&form.submission)?;
+                let status = form.status.trim();
+                if !STATUSES.contains(&status) {
+                    return Err(web_net::Error::unprocessable("admin.form.status"));
+                }
+                if s.auth
+                    .set_submission_status(&d.name, id, status)
+                    .map_err(store)?
+                {
+                    crate::events::audit(
+                        s.auth.realm(),
+                        &format!("{:032x}", user.0),
+                        "form_status",
+                        &format!("{} {id:032x} {status}", d.name),
+                    );
+                }
+                cx.redirect(303, &format!("/admin/forms/{}", d.name))
+            })
+            .allow(ADMINING)
+            .template("admin/form-submissions")
+            .name(interned(format!("admin-form-{}-status", decl.name))),
+        );
+
+        let (s, d) = (acc.clone(), decl.clone());
+        out.push(
+            post(format!("{base}/delete"), move |cx: &mut NexCx<'_>| {
+                let user = me(cx)?;
+                let form: SubmissionForm = cx.form()?;
+                let id = submission_id(&form.submission)?;
+                if s.auth.remove_submission(&d.name, id).map_err(store)? {
+                    crate::events::audit(
+                        s.auth.realm(),
+                        &format!("{:032x}", user.0),
+                        "form_deleted",
+                        &format!("{} {id:032x}", d.name),
+                    );
+                }
+                cx.redirect(303, &format!("/admin/forms/{}", d.name))
+            })
+            .allow(ADMINING)
+            .template("admin/form-submissions")
+            .name(interned(format!("admin-form-{}-delete", decl.name))),
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_cells_are_quoted_and_never_run_as_formulas() {
+        assert_eq!(csv_cell("Fast Boats"), "Fast Boats");
+        assert_eq!(csv_cell("a, b"), "\"a, b\"");
+        assert_eq!(csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_cell("=HYPERLINK(1)"), "'=HYPERLINK(1)");
+        assert_eq!(csv_cell("-1+2"), "'-1+2");
+        assert_eq!(csv_cell("@x"), "'@x");
+        assert_eq!(csv_cell("two\nlines"), "\"two\nlines\"");
+    }
 }

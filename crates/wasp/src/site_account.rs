@@ -552,6 +552,7 @@ impl Accounts {
             admin: perms.contains(ADMIN),
             chat: self.chat.is_some(),
             contact: self.contact,
+            forms: !self.forms.is_empty(),
             sessions: Arc::new(
                 a.sessions_of(
                     user,

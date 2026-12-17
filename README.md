@@ -538,6 +538,8 @@ The page shows the form with the theme's `form` template, or the one `template` 
 
 A submission is checked field by field. A field that's wrong says why next to it, and everything typed stays. A good one is kept and the visitor lands on `<path>?sent=1`, where the thanks stand in for the form. It has the contact form's protections: the per-address and per-form limits above, the same bot check (a bot is thanked and nothing is kept), the `keep` cap, and an `audit` line for each submission kept (`form_received`) and each refusal past the typos.
 
+Administrators read submissions at `/admin/forms` (linked from the admin pages): each form with how many it keeps and how many are new, then a form's own page, the newest first, which can show all of them or one status. Each submission has a status, `new` when it comes in, then `contacted`, `onboarded` or `closed`, set from the list, and a delete button. **Download CSV** gives the list as shown, one column for each field, with a `multi`'s options joined by `; `. A cell a spreadsheet would read as a formula starts with `'`. Every status change, delete and download leaves an `audit` line (`form_status`, `form_deleted`, `form_exported`).
+
 ### Sign-in settings
 
 Every key here is read again on a reload. A value under its floor stops the boot, or refuses the reload (the running settings stay).

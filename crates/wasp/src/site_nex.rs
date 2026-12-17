@@ -335,6 +335,7 @@ fn editor(cx: &mut NexCx<'_>, pages: &Pages) -> Result<Editor, web_net::Error> {
         },
         chat: pages.chat,
         contact: pages.contact,
+        forms: pages.forms,
         picture_kb: if pages.picture_bytes > 0 {
             (pages.picture_bytes / 1024).to_string()
         } else {
@@ -1192,6 +1193,7 @@ pub fn build(
         .into_iter()
         .chain(crate::site_admin::routes(&accounts))
         .chain(crate::site_contact::admin_routes(&accounts))
+        .chain(crate::site_forms::admin_routes(&accounts))
     {
         builder = builder.route(route);
     }
