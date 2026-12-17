@@ -941,8 +941,8 @@ checksum = "c1ce6aeaf581c70ed93b6fbecf728d84a75be3442a41a9be6e002cef15423a61"
 
 [[package]]
 name = "nex-db"
-version = "0.9.46"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.46#5d47a707bf9b0b14d73b0e32c37abfa052bd9efb"
+version = "0.9.48"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.48#975374e5174a29ade3f5517d4f2a2a47b4ef11ff"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -958,7 +958,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1626,9 +1626,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wal-db"
-version = "1.8.2"
+version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c74f356a95a2a27d13db093e7b26ad42925d30d760f32d8184edc505f425f229"
+checksum = "b5c3dcc245c84dd0ed327ff94d9d6d2148c957c6a2284b7aea382ca957e4bfb8"
 dependencies = [
  "error-forge",
  "loom",
