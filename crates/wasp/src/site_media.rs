@@ -1586,7 +1586,6 @@ mod tests {
         p: Pictures,
         content: Arc<Content>,
         ahead: Arc<std::sync::atomic::AtomicU64>,
-        start: SystemTime,
         dir: std::path::PathBuf,
     }
 
@@ -1601,18 +1600,29 @@ mod tests {
         }
     }
 
+    /// A sweep whose clock runs `ahead` seconds past the real one. Not past
+    /// a moment taken here: the store's times are real ones, so a slow
+    /// machine between this and a put would leave the picture younger than
+    /// the test means it to be, and a picture "past its grace" inside it.
+    fn ahead_of_now(
+        store: &Arc<dyn BlobStore>,
+        ahead: &Arc<std::sync::atomic::AtomicU64>,
+    ) -> PictureSweep {
+        let a = ahead.clone();
+        PictureSweep::with_clock(
+            store.clone(),
+            Duration::from_secs(GRACE),
+            Arc::new(move || SystemTime::now() + Duration::from_secs(a.load(Ordering::SeqCst))),
+        )
+    }
+
     #[test]
     fn the_sweep_keeps_what_profile_pictures_name() {
         let store: Arc<dyn BlobStore> = Arc::new(crate::blob::PlainBlobs::new(Arc::new(
             crate::blob::MemoryObjects::default(),
         )));
         let ahead = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (start, a) = (SystemTime::now(), ahead.clone());
-        let sweep = PictureSweep::with_clock(
-            store.clone(),
-            Duration::from_secs(GRACE),
-            Arc::new(move || start + Duration::from_secs(a.load(Ordering::SeqCst))),
-        );
+        let sweep = ahead_of_now(&store, &ahead);
         let named = store.put(&mut &b"named"[..], 100).expect("put").id;
         let old = store.put(&mut &b"old"[..], 100).expect("put").id;
         let shows: Arc<dyn Shows> = Arc::new(Named(Mutex::new(HashSet::from([named]))));
@@ -1684,12 +1694,7 @@ mod tests {
         let store: Arc<dyn BlobStore> =
             Arc::new(crate::blob::PlainBlobs::open(&dir).expect("store"));
         let ahead = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (start, a) = (SystemTime::now(), ahead.clone());
-        let sweep = PictureSweep::with_clock(
-            store.clone(),
-            Duration::from_secs(GRACE),
-            Arc::new(move || start + Duration::from_secs(a.load(Ordering::SeqCst))),
-        );
+        let sweep = ahead_of_now(&store, &ahead);
         let p = Pictures::new(store, 1 << 16, quota).sharing(&sweep);
         let content = Arc::new(Content::new(crate::content::Manifest::new()));
         sweep.watch(&content);
@@ -1697,7 +1702,6 @@ mod tests {
             p,
             content,
             ahead,
-            start,
             dir,
         }
     }
@@ -1715,7 +1719,7 @@ mod tests {
         /// What a sweep would see, for a failure to say: the pictures the
         /// entries show, and each picture in the store with its age.
         fn listing(&self) -> String {
-            let now = self.start + Duration::from_secs(self.ahead.load(Ordering::SeqCst));
+            let now = SystemTime::now() + Duration::from_secs(self.ahead.load(Ordering::SeqCst));
             let mut shown = HashSet::new();
             for entry in self.content.snapshot().all_any() {
                 shown_in(&entry, &mut shown);
@@ -1793,8 +1797,8 @@ mod tests {
             (1, 1, 0),
             "before the sweep: {before}"
         );
-        // Just inside its grace: still there.
-        site.at(GRACE - 1);
+        // Well inside its grace: still there.
+        site.at(GRACE - 30);
         assert_eq!(site.sweep().removed, 0);
         assert!(site.there(&unsaved));
         // Past it: gone, and the shown one stays.
