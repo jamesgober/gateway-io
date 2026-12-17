@@ -96,6 +96,14 @@ On the restored site:
 
 This restores the database into a new temporary folder, opens it with the key that comes from the master secret, reads every realm's accounts and every content space, and removes the folder, whether the check passed or not. The secret is read where it is: nothing is written next to the copy, and a secret file that isn't there is never made. It prints what it read, in counts, and exits non-zero when the backup doesn't restore, doesn't open with that secret, or a realm or space can't be read. It runs fine next to a running site. It checks the database only, not the files sent in chat.
 
+## Rehearsing a restore beside the running site
+
+```bash
+./wasp restore /home/you/wasp-backups /home/you/rehearsal/data --secret-in-place /path/to/gate.key
+```
+
+This makes a data folder from the backup like a normal restore, but the master secret stays where it is: no copy is written into the new folder. The restored database is opened once with the key that comes from the secret, to show it is the right one, and the restore is refused (and the restored database removed) when it doesn't open. A copy of the site started on that folder needs `[auth] secret` set to the same file, its own `nex.path`, `backup.path` and socket, and its mail sent somewhere that delivers nothing (`mail.sendmail` pointing at a program that only writes the message to a file), so a rehearsal never mails anyone. Use it for a scheduled rehearsal on the same server, where one more copy of the secret would be one more place it could leak from.
+
 ## After a crash
 
 When wasp closes the database it writes `CLOSED` in the database folder, with the machine's boot id, and every open removes it first. So a wasp that was killed, crashed, or lost its machine, whether while the database was open, opening or closing, leaves the folder without it. The next start that finds it missing, or finds one from before the machine last started, copies the database folder before opening it. Opening is what repairs the files, and a repair can succeed and still remove what a later fix would need. The copy goes to `nex.crash-copies/<time>/` beside the database: owner-only, written to disk before the open, and the newest five are kept. The start says why in the log, with `the folder was copied to`. The first start of a version with this check copies the folder once too, since nothing says how the last one stopped. If the copy can't be made (a full disk, permissions), the start refuses to open the database and says why: free the space and start again.
