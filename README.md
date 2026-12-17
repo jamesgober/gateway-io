@@ -512,6 +512,9 @@ template = "form-dealer"       # default: form
 per_address = 5                # submissions an hour from one address
 per_hour = 30                  # submissions an hour for the whole form
 keep = 2000                    # the most submissions kept (up to 10,000)
+notify = ["sales@example.com"] # mailed about each submission (up to 5)
+confirm = "email"              # the email field that gets a receipt
+opt_in = false                 # true: held until the sender confirms
 
 [form.dealer.fields.business]
 type = "text"
@@ -519,17 +522,22 @@ label = "Business name"
 required = true
 order = 1
 
+[form.dealer.fields.email]
+type = "email"
+required = true
+order = 2
+
 [form.dealer.fields.brands]
 type = "multi"
 label = "Brands you carry"
 options = ["MTI", "Cigarette", "Outerlimits", "Other"]
-order = 2
+order = 3
 
 [form.dealer.fields.consent]
 type = "bool"
 label = "You may contact me about the program"
 required = true
-order = 3
+order = 4
 ```
 
 Fields take the types of `[content.fields.*]` (text, textarea, url, number, bool, date, select) and three more: `email`, `tel`, and `multi`, any number of its options. A required `bool` must be checked. Up to 16 forms a site and 32 fields a form.
@@ -538,7 +546,11 @@ The page shows the form with the theme's `form` template, or the one `template` 
 
 A submission is checked field by field. A field that's wrong says why next to it, and everything typed stays. A good one is kept and the visitor lands on `<path>?sent=1`, where the thanks stand in for the form. It has the contact form's protections: the per-address and per-form limits above, the same bot check (a bot is thanked and nothing is kept), the `keep` cap, and an `audit` line for each submission kept (`form_received`) and each refusal past the typos.
 
-Administrators read submissions at `/admin/forms` (linked from the admin pages): each form with how many it keeps and how many are new, then a form's own page, the newest first, which can show all of them or one status. Each submission has a status, `new` when it comes in, then `contacted`, `onboarded` or `closed`, set from the list, and a delete button. **Download CSV** gives the list as shown, one column for each field, with a `multi`'s options joined by `; `. A cell a spreadsheet would read as a formula starts with `'`. Every status change, delete and download leaves an `audit` line (`form_status`, `form_deleted`, `form_exported`).
+With `[mail]` set up, `notify` mails each submission kept to the addresses it lists, every field in the order the form shows them, with a link to the form's admin page. `confirm` names one of the form's `email` fields, and that address gets a receipt: the form's title as the subject and its `thanks` as the text. The receipt never holds what the visitor typed, so nobody can use the form to send their own words to someone else. Both are refused at the start without `mail.from`.
+
+`opt_in = true` (with `confirm`) asks the sender to confirm their address. The submission is kept as `unconfirmed`, and the receipt carries a link that works for seven days. The link opens a page with a **Confirm my address** button, so a mail scanner that opens links confirms nothing. The button moves the submission to `new`, sends the `notify` mail, and shows `confirmed` (default "Thank you: your address is confirmed."). Until then the team isn't mailed. A theme's form template shows the button when `page.declared.confirm` is set (post it as `t`, with `csrf_token`, to `<action>/confirm`) and the `confirmed` text when `page.declared.confirmed` is.
+
+Administrators read submissions at `/admin/forms` (linked from the admin pages): each form with how many it keeps and how many are new, then a form's own page, the newest first, which can show all of them or one status. Each submission has a status, `new` when it comes in (`unconfirmed` first on an `opt_in` form), then `contacted`, `onboarded` or `closed`, set from the list, and a delete button. **Download CSV** gives the list as shown, one column for each field, with a `multi`'s options joined by `; `. A cell a spreadsheet would read as a formula starts with `'`. Every status change, delete and download leaves an `audit` line (`form_status`, `form_deleted`, `form_exported`), and so does each confirmation (`form_confirmed`).
 
 ### Sign-in settings
 

@@ -28,7 +28,7 @@ use web_net::form_net;
 use web_net::{get, post};
 
 use crate::forms::{FormDecl, check};
-use crate::nex::{PRE_COOKIE, STATUSES, Submission};
+use crate::nex::{PRE_COOKIE, STATUSES, Submission, UNCONFIRMED};
 use crate::site_account::{ADMINING, Accounts, guard, me, now_secs, open, seal, store, when};
 use crate::site_nex::{Attempts, NexCx, NexRoute, Pace};
 use crate::site_register::address_key;
@@ -135,6 +135,8 @@ impl form_net::FromForm for Posted {
 struct FormState {
     decl: Arc<FormDecl>,
     aad: Vec<u8>,
+    /// What a mailed confirm link's token is sealed to.
+    opt_aad: Vec<u8>,
     per_address: Attempts,
     pace: Pace,
     kept: Mutex<Option<usize>>,
@@ -145,12 +147,38 @@ impl FormState {
         seal(acc.keys.ticket_key(), &self.aad, &now_secs().to_be_bytes())
     }
 
+    /// The token of submission `id`'s confirm link.
+    fn link_token(&self, acc: &Accounts, id: u128) -> Option<String> {
+        let mut plain = id.to_be_bytes().to_vec();
+        plain.extend_from_slice(&now_secs().to_be_bytes());
+        seal(acc.keys.ticket_key(), &self.opt_aad, &plain)
+    }
+
+    /// The submission a confirm link's token names, while the link works.
+    fn link_submission(&self, acc: &Accounts, text: &str) -> Result<u128, &'static str> {
+        let bad =
+            "This link doesn't work. Copy the whole link from the mail, or send the form again.";
+        let plain = open(acc.keys.ticket_key(), &self.opt_aad, text.trim()).ok_or(bad)?;
+        if plain.len() != 24 {
+            return Err(bad);
+        }
+        let id = u128::from_be_bytes(<[u8; 16]>::try_from(&plain[..16]).map_err(|_| bad)?);
+        let at = u64::from_be_bytes(<[u8; 8]>::try_from(&plain[16..]).map_err(|_| bad)?);
+        if now_secs().saturating_sub(at) > LINK_SECS {
+            return Err("This link is more than seven days old. Please send the form again.");
+        }
+        Ok(id)
+    }
+
     fn ticket_age(&self, acc: &Accounts, text: &str) -> Option<u64> {
         let plain = open(acc.keys.ticket_key(), &self.aad, text.trim())?;
         let shown = u64::from_be_bytes(<[u8; 8]>::try_from(&plain[..]).ok()?);
         Some(now_secs().saturating_sub(shown))
     }
 }
+
+/// How long a mailed confirm link works: seven days.
+const LINK_SECS: u64 = 7 * 24 * 3600;
 
 /// The page, with what was typed and what was wrong.
 fn page(
@@ -161,9 +189,23 @@ fn page(
     errors: &[(String, String)],
     error: &str,
 ) -> web_net::Result {
+    page_with(acc, form, cx, typed, errors, error, "")
+}
+
+/// [`page`], or with `confirm` the page a mailed confirm link opens.
+fn page_with(
+    acc: &Accounts,
+    form: &FormState,
+    cx: &mut NexCx<'_>,
+    typed: &[(String, String)],
+    errors: &[(String, String)],
+    error: &str,
+    confirm: &str,
+) -> web_net::Result {
     let d = &form.decl;
     cx.set_header("cache-control", "no-store");
-    let sent = cx.query("sent")?.is_some();
+    let confirmed = cx.query("confirmed")?.is_some();
+    let sent = cx.query("sent")?.is_some() || confirmed;
     if !sent && web_net::Identity::csrf_binding(cx.identity()).is_none() {
         if cx.query("cookies")?.is_some() {
             cx.status(400);
@@ -183,7 +225,12 @@ fn page(
             "set-cookie",
             format!("{PRE_COOKIE}={pre}; Path=/; Secure; HttpOnly; SameSite=Lax"),
         );
-        return cx.redirect(303, &format!("{}?cookies=1", d.path));
+        let back = if confirm.is_empty() {
+            format!("{}?cookies=1", d.path)
+        } else {
+            format!("{}/confirm?t={confirm}&cookies=1", d.path)
+        };
+        return cx.redirect(303, &back);
     }
     let fields = d
         .fields
@@ -236,6 +283,12 @@ fn page(
         error: error.to_owned(),
         sent,
         thanks: d.thanks.clone(),
+        confirm: confirm.to_owned(),
+        confirmed: if confirmed {
+            d.confirmed.clone()
+        } else {
+            String::new()
+        },
         fields: Arc::new(fields),
     };
     cx.render(&acc.pages.declared_page(view))
@@ -247,6 +300,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     for decl in acc.forms.all() {
         let state = Arc::new(FormState {
             aad: format!("wasp form ticket v1 {}", decl.name).into_bytes(),
+            opt_aad: format!("wasp form opt-in v1 {}", decl.name).into_bytes(),
             decl: decl.clone(),
             per_address: Attempts::default(),
             pace: Pace::default(),
@@ -264,7 +318,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             .name(interned(format!("form-{}", decl.name))),
         );
 
-        let (s, f) = (acc.clone(), state);
+        let (s, f) = (acc.clone(), state.clone());
         out.push(
             post(decl.path.clone(), move |cx: &mut NexCx<'_>| {
                 submit(&s, &f, cx)
@@ -272,6 +326,65 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             .public()
             .template(template)
             .name(interned(format!("form-{}-post", decl.name))),
+        );
+        if !decl.opt_in {
+            continue;
+        }
+
+        let (s, f) = (acc.clone(), state.clone());
+        out.push(
+            get(
+                format!("{}/confirm", decl.path),
+                move |cx: &mut NexCx<'_>| {
+                    let t = cx.query("t")?.unwrap_or_default().into_owned();
+                    if let Err(why) = f.link_submission(&s, &t) {
+                        cx.status(422);
+                        return page_with(&s, &f, cx, &[], &[], why, "");
+                    }
+                    page_with(&s, &f, cx, &[], &[], "", &t)
+                },
+            )
+            .public()
+            .template(template)
+            .name(interned(format!("form-{}-confirm", decl.name))),
+        );
+
+        let (s, f) = (acc.clone(), state);
+        out.push(
+            post(
+                format!("{}/confirm", decl.path),
+                move |cx: &mut NexCx<'_>| {
+                    let posted: ConfirmForm = cx.form()?;
+                    let id = match f.link_submission(&s, &posted.t) {
+                        Ok(id) => id,
+                        Err(why) => {
+                            cx.status(422);
+                            return page_with(&s, &f, cx, &[], &[], why, "");
+                        }
+                    };
+                    let d = &f.decl;
+                    if let Some(sub) = s.auth.confirm_submission(&d.name, id).map_err(store)? {
+                        let from = cx
+                            .request()
+                            .client()
+                            .addr()
+                            .map_or_else(|| "-".to_owned(), |a| a.to_string());
+                        crate::events::audit(
+                            s.auth.realm(),
+                            &from,
+                            "form_confirmed",
+                            &format!("{} {id:032x}", d.name),
+                        );
+                        if let Some(mail) = &s.mail {
+                            send(mail, notice(d, &sub, crate::site_email::origin(cx)));
+                        }
+                    }
+                    cx.redirect(303, &format!("{}?confirmed=1", d.path))
+                },
+            )
+            .public()
+            .template(template)
+            .name(interned(format!("form-{}-confirm-post", decl.name))),
         );
     }
     out
@@ -388,14 +501,139 @@ fn submit(s: &Accounts, f: &FormState, cx: &mut NexCx<'_>) -> web_net::Result {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
         account: me(cx).ok().map(|u| u.0),
-        status: crate::nex::STATUSES[0].to_owned(),
+        status: if d.opt_in {
+            UNCONFIRMED.to_owned()
+        } else {
+            STATUSES[0].to_owned()
+        },
         values,
     };
     s.auth.add_submission(&d.name, &submission).map_err(store)?;
     *kept = Some(count + 1);
     drop(kept);
     audit("form_received", &format!("{:032x}", submission.id));
+    if let Some(mail) = &s.mail {
+        let origin = crate::site_email::origin(cx);
+        if d.opt_in {
+            // The team hears of it once the sender confirms.
+            let link = f
+                .link_token(s, submission.id)
+                .zip(origin.as_ref())
+                .map(|(t, (base, _))| format!("{base}{}/confirm?t={t}", d.path));
+            if let Some(link) = link {
+                send(
+                    mail,
+                    receipt(d, &submission, origin.as_ref(), Some(&link))
+                        .into_iter()
+                        .collect(),
+                );
+            }
+        } else {
+            let mut out = notice(d, &submission, origin.clone());
+            out.extend(receipt(d, &submission, origin.as_ref(), None));
+            send(mail, out);
+        }
+    }
     cx.redirect(303, &format!("{}?sent=1", d.path))
+}
+
+/// One mail a submission sends.
+#[derive(Debug, PartialEq, Eq)]
+struct Out {
+    to: String,
+    subject: String,
+    body: String,
+}
+
+/// The notice to each `notify` address.
+fn notice(d: &FormDecl, sub: &Submission, origin: Option<(String, String)>) -> Vec<Out> {
+    if d.notify.is_empty() {
+        return Vec::new();
+    }
+    let (base, site) = origin.unwrap_or_default();
+    let mut body = format!("A new submission came through {}", d.title);
+    if !site.is_empty() {
+        body.push_str(" on ");
+        body.push_str(&site);
+    }
+    body.push_str(".\n\n");
+    for f in &d.fields {
+        let v = sub
+            .values
+            .iter()
+            .find(|(n, _)| *n == f.name)
+            .map_or("", |(_, v)| v.as_str());
+        body.push_str(&f.label);
+        body.push_str(": ");
+        body.push_str(&v.replace('\n', "; "));
+        body.push('\n');
+    }
+    if !base.is_empty() {
+        body.push_str(&format!("\nAll of them: {base}/admin/forms/{}\n", d.name));
+    }
+    let subject = format!("New submission: {}", d.title);
+    d.notify
+        .iter()
+        .map(|to| Out {
+            to: to.clone(),
+            subject: subject.clone(),
+            body: body.clone(),
+        })
+        .collect()
+}
+
+/// The receipt to the `confirm` field's address, with the link to confirm
+/// it on a form with `opt_in`. It holds only the form's own words and the
+/// link, nothing the visitor typed, so the form can't be used to mail
+/// someone else's text to a stranger.
+fn receipt(
+    d: &FormDecl,
+    sub: &Submission,
+    origin: Option<&(String, String)>,
+    link: Option<&str>,
+) -> Option<Out> {
+    let c = d.confirm.as_ref()?;
+    let to = sub
+        .values
+        .iter()
+        .find(|(n, _)| n == c)
+        .map(|(_, v)| v.clone())
+        .filter(|v| crate::content::email_like(v) && !v.chars().any(char::is_control))?;
+    let site = origin.map_or("", |(_, s)| s.as_str());
+    let mut body = d.thanks.clone();
+    if let Some(link) = link {
+        body.push_str("\n\nTo confirm this address, open this link within seven days:\n");
+        body.push_str(link);
+    }
+    if !site.is_empty() {
+        body.push_str("\n\n");
+        body.push_str(site);
+    }
+    body.push_str(
+        "\n\nYou get this because this address was given on the form. If that wasn't you, there's nothing to do.",
+    );
+    Some(Out {
+        to,
+        subject: d.title.clone(),
+        body,
+    })
+}
+
+/// Sends `out`, after the answer.
+fn send(mail: &crate::site::Mail, out: Vec<Out>) {
+    for m in out {
+        if let Some(text) = crate::site_email::mail_text(mail, &m.to, &m.subject, &m.body) {
+            crate::site_email::send_later(mail, text, &m.to);
+        }
+    }
+}
+
+form_net::form! {
+    /// The button on the page a mailed confirm link opens.
+    struct ConfirmForm {
+        t: String,
+    }
+    ignore = ["csrf_token"];
 }
 
 form_net::form! {
@@ -730,6 +968,92 @@ pub(crate) fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_submission_mails_the_team_and_a_receipt_without_the_visitors_words() {
+        let config = wasp_core::suite::config::Config::from_text(
+            "[auth]\nstore = \"nex\"\n[mail]\nfrom = \"Site <no-reply@example.com>\"\n\
+             [form.dealer]\ntitle = \"Dealer access\"\nthanks = \"We have it.\"\nnotify = [\"sales@example.com\", \"ops@example.com\"]\nconfirm = \"email\"\n\
+             [form.dealer.fields.business]\ntype = \"text\"\nlabel = \"Business\"\norder = 1\n\
+             [form.dealer.fields.email]\ntype = \"email\"\norder = 2\n\
+             [form.dealer.fields.brands]\ntype = \"multi\"\noptions = [\"MTI\", \"Other\"]\norder = 3\n",
+        )
+        .expect("toml");
+        let forms = crate::forms::Forms::from_config(&config, "form").expect("forms");
+        let d = forms.get("dealer").expect("dealer");
+        let sub = Submission {
+            id: 7,
+            at_ms: 0,
+            account: None,
+            status: "new".to_owned(),
+            values: vec![
+                ("brands".to_owned(), "MTI\nOther".to_owned()),
+                (
+                    "business".to_owned(),
+                    "Buy pills at spam.example".to_owned(),
+                ),
+                ("email".to_owned(), "victim@example.org".to_owned()),
+            ],
+        };
+        let origin = (
+            "https://boats.example".to_owned(),
+            "boats.example".to_owned(),
+        );
+        let mut out = notice(d, &sub, Some(origin.clone()));
+        out.extend(receipt(d, &sub, Some(&origin), None));
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(
+            (out[0].to.as_str(), out[1].to.as_str()),
+            ("sales@example.com", "ops@example.com")
+        );
+        assert_eq!(out[0].subject, "New submission: Dealer access");
+        assert!(
+            out[0]
+                .body
+                .contains("Business: Buy pills at spam.example\n")
+                && out[0].body.contains("brands: MTI; Other\n")
+                && out[0]
+                    .body
+                    .contains("https://boats.example/admin/forms/dealer"),
+            "{}",
+            out[0].body
+        );
+        let got = &out[2];
+        assert_eq!(
+            (got.to.as_str(), got.subject.as_str()),
+            ("victim@example.org", "Dealer access")
+        );
+        assert!(
+            got.body.starts_with("We have it.") && !got.body.contains("spam"),
+            "{}",
+            got.body
+        );
+        // No receipt without an address; no notice without `notify`.
+        let quiet = crate::forms::Forms::from_config(
+            &wasp_core::suite::config::Config::from_text(
+                "[auth]\nstore = \"nex\"\n[form.w.fields.email]\ntype = \"email\"\n",
+            )
+            .expect("toml"),
+            "form",
+        )
+        .expect("forms");
+        let w = quiet.get("w").expect("w");
+        assert!(notice(w, &sub, None).is_empty() && receipt(w, &sub, None, None).is_none());
+        let linked = receipt(
+            d,
+            &sub,
+            Some(&origin),
+            Some("https://boats.example/form/dealer/confirm?t=ab"),
+        )
+        .expect("receipt");
+        assert!(
+            linked.body.contains(
+                "open this link within seven days:\nhttps://boats.example/form/dealer/confirm?t=ab"
+            ),
+            "{}",
+            linked.body
+        );
+    }
 
     #[test]
     fn csv_cells_are_quoted_and_never_run_as_formulas() {
