@@ -123,6 +123,9 @@ impl ProfileFields {
                 ));
             }
             let decl = field_decl(config, &key, name, &["show", "visible"])?;
+            if decl.kind == crate::content::FieldType::Multi {
+                return Err(format!("{key}.type: `multi` is for forms ([form.<name>])"));
+            }
             let visible = match config
                 .get_or(&format!("{key}.visible"), "members".to_owned())
                 .map_err(e)?

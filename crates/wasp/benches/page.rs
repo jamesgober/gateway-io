@@ -68,6 +68,7 @@ fn main() {
             chat_files: String::new(),
             chat_csrf: String::new(),
             search: None,
+            declared: None,
             paging: None,
         });
     });
@@ -86,6 +87,7 @@ fn main() {
         chat_files: String::new(),
         chat_csrf: String::new(),
         search: None,
+        declared: None,
         paging: None,
     };
     let post_cost = measure(|| {

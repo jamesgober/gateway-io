@@ -1099,6 +1099,7 @@ pub fn build(
         api: settings.api.enabled,
         register: settings.register,
         contact: settings.contact,
+        forms: settings.forms.clone(),
         contacts: Arc::new(Attempts::default()),
         contact_pace: Arc::default(),
         signup: settings.signup,

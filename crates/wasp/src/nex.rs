@@ -40,6 +40,7 @@ mod contact;
 pub mod devices;
 mod keys;
 mod pictures;
+mod submissions;
 mod unclean;
 
 /// Why this process last refused to open its database in a way that needs a
@@ -118,6 +119,7 @@ pub use keys::{
     DEFAULT_EXPIRY, EXPIRIES, KeyRow, MAX_KEYS, MAX_LABEL, NewKey, SCOPES, SESSION, Scope, Scopes,
 };
 pub use pictures::{PICTURE_MAX, PictureRefused, PictureType, ShownByAccounts};
+pub use submissions::{STATUSES, Submission};
 pub use unclean::copies_of as crash_copies_of;
 
 /// The site in nex-db's routes.
