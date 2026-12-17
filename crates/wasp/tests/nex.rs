@@ -852,6 +852,55 @@ fn a_new_database_owes_nothing_and_keeps_the_record_older_builds_go_by() {
 }
 
 #[test]
+fn a_restore_can_leave_the_secret_where_it_is() {
+    let data = temp_dir("in-place");
+    let backups = data.0.join("backups");
+    let conf = config_with_backups(&data.0, &backups);
+    drop(wire_again(&conf).expect("the first start"));
+    {
+        let db = reopen(&data.0.join("nex"));
+        wasp::backup::make(&db, &backups).expect("backup");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let secret = data.0.join("gate.key");
+
+    // A secret that isn't this database's is refused, and nothing is left.
+    let other = data.0.join("other.key");
+    drop(wasp::secret::read_or_create(&other).expect("another secret"));
+    let wrong = data.0.join("wrong");
+    let said = wasp::backup::restore_secret_in_place(&backups, &wrong, &other)
+        .expect_err("another secret");
+    assert!(said.contains("did not open"), "{said}");
+    assert!(!wrong.join("nex").exists());
+    assert!(!wrong.join("gate.key").exists());
+
+    // The right one: the database is there, no copy of the secret is, and
+    // it opens with the key from the secret where it is.
+    let into = data.0.join("restored");
+    let done = wasp::backup::restore_secret_in_place(&backups, &into, &secret).expect("restore");
+    assert!(done.contains("no copy written"), "{done}");
+    assert!(!into.join("gate.key").exists(), "a copy of the secret");
+    let master = wasp::secret::read(&secret).expect("secret");
+    let key = wasp::secret::derive(&master, wasp::secret::DATABASE_KEY).expect("key");
+    NexDb::open_keyed(&into.join("nex"), Duration::ZERO, Some(&*key))
+        .expect("opens")
+        .close(Duration::from_secs(5))
+        .expect("closed");
+
+    // Never over a database, and never beside a secret already there.
+    let again = wasp::backup::restore_secret_in_place(&backups, &into, &secret)
+        .expect_err("over the restored one");
+    assert!(again.contains("not empty"), "{again}");
+    let beside = data.0.join("beside");
+    std::fs::create_dir_all(&beside).expect("folder");
+    std::fs::copy(&secret, beside.join("gate.key")).expect("key");
+    let refused = wasp::backup::restore_secret_in_place(&backups, &beside, &secret)
+        .expect_err("a secret already there");
+    assert!(refused.contains("is there already"), "{refused}");
+    assert!(!beside.join("nex").exists());
+}
+
+#[test]
 fn files_kept_in_the_clear_are_sealed_once_and_their_backup_copies_put_aside() {
     use wasp::blob::{BlobKeys, BlobStore, LocalFiles, Objects, PlainBlobs, SealedBlobs};
     use wasp::format::FILE_SEALING;

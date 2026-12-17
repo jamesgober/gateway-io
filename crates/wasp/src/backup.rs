@@ -374,6 +374,37 @@ fn set_aside_backups(to: &Path) -> Vec<(u64, PathBuf)> {
 /// the one given, the database opens only with a master secret and none
 /// was given, or the backup fails nex-db's checks.
 pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<String, String> {
+    restore_into(backup, data, secret, false)
+}
+
+/// Makes a data folder from a backup like [`restore`], with the master
+/// secret read where it is and no copy of it written: the restored database
+/// is opened with the key that comes from `secret`, to show it is the right
+/// one, and closed again. The new folder then opens only with `[auth]
+/// secret` naming that same file. Made for rehearsing a restore on a copy
+/// beside a running site, where a second copy of the secret would be one
+/// more place it could leak from.
+///
+/// # Errors
+///
+/// When `secret` is not a file, `<data>/nex` is not empty, `<data>` already
+/// holds a `gate.key`, the backup fails nex-db's checks, or the restored
+/// database does not open with the key from `secret` (the restored
+/// database is removed again then).
+pub fn restore_secret_in_place(
+    backup: &Path,
+    data: &Path,
+    secret: &Path,
+) -> Result<String, String> {
+    restore_into(backup, data, Some(secret), true)
+}
+
+fn restore_into(
+    backup: &Path,
+    data: &Path,
+    secret: Option<&Path>,
+    in_place: bool,
+) -> Result<String, String> {
     let (from, is_aside) = database_in(backup)?;
     let into = data.join("nex");
     if into.read_dir().is_ok_and(|mut d| d.next().is_some()) {
@@ -388,6 +419,12 @@ pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<Stri
         None => Some(backup.join("gate.key")).filter(|k| k.exists()),
     };
     let key_to = data.join("gate.key");
+    if in_place && key_to.exists() {
+        return Err(format!(
+            "{} is there already: a restore that leaves the secret in place goes into a folder without one",
+            key_to.display()
+        ));
+    }
     if let Some(key) = &key
         && key_to.exists()
     {
@@ -413,6 +450,13 @@ pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<Stri
         );
     }
     let said = match &key {
+        Some(key) if in_place => {
+            if let Err(reason) = opens_with(&into, key) {
+                let _ = std::fs::remove_dir_all(&into);
+                return Err(reason);
+            }
+            "opened with the master secret where it is (no copy written: set [auth] secret to it)"
+        }
         Some(key) => {
             crate::secret::copy(key, &key_to)?;
             "and its master secret"
@@ -438,6 +482,22 @@ pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<Stri
         backup.display(),
         into.display()
     ))
+}
+
+/// Opens the database in `db` with the key that comes from the master
+/// secret in `secret`, read where it is, and closes it again.
+fn opens_with(db: &Path, secret: &Path) -> Result<(), String> {
+    let master = crate::secret::read(secret)?;
+    let key = crate::secret::derive(&master, crate::secret::DATABASE_KEY)?;
+    let opened = crate::nex::NexDb::open_keyed(db, Duration::ZERO, Some(&*key)).map_err(|e| {
+        format!(
+            "the restored database did not open with {}: {e}",
+            secret.display()
+        )
+    })?;
+    opened
+        .close(Duration::from_secs(30))
+        .map_err(|held| format!("the restored database did not close: {held} handle(s) held"))
 }
 
 /// The database backup in the backup folder `backup`, and whether the

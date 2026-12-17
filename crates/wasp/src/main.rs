@@ -105,12 +105,30 @@ fn main() -> ExitCode {
                 }
             };
         }
+        // `--secret-in-place`: the secret is read where it is and no copy
+        // is written; the new folder opens with `[auth] secret` naming it.
+        if let [from, into, "--secret-in-place", file] = rest.as_slice() {
+            return match wasp::backup::restore_secret_in_place(
+                std::path::Path::new(from),
+                std::path::Path::new(into),
+                std::path::Path::new(file),
+            ) {
+                Ok(done) => {
+                    wasp::outln!("{done}");
+                    ExitCode::SUCCESS
+                }
+                Err(reason) => {
+                    wasp::errln!("restore refused: {reason}");
+                    ExitCode::from(REFUSED)
+                }
+            };
+        }
         let (from, into, secret) = match rest.as_slice() {
             [from, into] => (*from, *into, None),
             [from, into, "--secret", file] => (*from, *into, Some(std::path::Path::new(*file))),
             _ => {
                 wasp::errln!(
-                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>]\n       wasp restore --verify <backup folder> [--secret <master secret>]"
+                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>]\n       wasp restore <backup folder> <new data folder> --secret-in-place <master secret>\n       wasp restore --verify <backup folder> [--secret <master secret>]"
                 );
                 return ExitCode::from(64);
             }
