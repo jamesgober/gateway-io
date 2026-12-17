@@ -417,6 +417,9 @@ pub(crate) struct Pages {
     /// The site has a contact form (a link to its messages).
     #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
     pub(crate) contact: bool,
+    /// The site declares forms (a link to their submissions).
+    #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+    pub(crate) forms: bool,
     /// The site mails people about chat messages they missed: the account
     /// page has the switch.
     #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
@@ -479,6 +482,7 @@ impl Pages {
             },
             chat: cfg!(feature = "store-nex") && settings.chat.is_some(),
             contact: cfg!(feature = "store-nex") && settings.contact,
+            forms: cfg!(feature = "store-nex") && !settings.forms.is_empty(),
             chat_mail: false,
             searches: Arc::default(),
             feeds,

@@ -544,6 +544,13 @@ fn a_declared_form_checks_and_keeps_submissions() {
         "",
     );
     let (door, addr, db) = open_db(&conf);
+    let auth = NexAuth::new(db);
+    auth.ensure_account(
+        "boss@example.com",
+        PASSWORD,
+        &[MEMBER_ROLE, EDITOR_ROLE, wasp::nex::ADMIN_ROLE],
+    )
+    .expect("admin");
     // Only on its own site.
     assert_eq!(get(addr, "main.test", "/dealers/apply", &[]).status, 404);
     let first = get(addr, "blog.test", "/dealers/apply", &[]);
@@ -619,7 +626,7 @@ fn a_declared_form_checks_and_keeps_submissions() {
         "{}",
         thanked.body
     );
-    let kept = NexAuth::new(db).submissions("dealer", 10).expect("kept");
+    let kept = auth.submissions("dealer", 10).expect("kept");
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(kept[0].status, "new");
     assert_eq!(
@@ -631,6 +638,96 @@ fn a_declared_form_checks_and_keeps_submissions() {
             ("email".to_owned(), "sales@example.com".to_owned()),
         ]
     );
+
+    // The admins read them; an editor doesn't.
+    let ed = sign_in(addr, "blog.test");
+    assert_ne!(get(addr, "blog.test", "/admin/forms", &[&ed]).status, 200);
+    assert_ne!(
+        get(addr, "blog.test", "/admin/forms/dealer/export.csv", &[&ed]).status,
+        200
+    );
+    let boss = sign_in_as(addr, "blog.test", "boss@example.com", PASSWORD).expect("boss");
+    let forms = get(addr, "blog.test", "/admin/forms", &[&boss]);
+    assert_eq!(forms.status, 200, "{forms:?}");
+    assert!(
+        forms.body.contains("Dealer early access") && forms.body.contains("/admin/forms/dealer"),
+        "{}",
+        forms.body
+    );
+    let list = get(addr, "blog.test", "/admin/forms/dealer", &[&boss]);
+    assert_eq!(list.status, 200, "{list:?}");
+    assert!(
+        list.body.contains("Fast Boats")
+            && list.body.contains("Business name")
+            && list.body.contains("new (1)"),
+        "{}",
+        list.body
+    );
+    let id = hidden(&list, "submission");
+    let moved = post(
+        addr,
+        "blog.test",
+        "/admin/forms/dealer/status",
+        &[&boss],
+        &format!(
+            "submission={id}&status=contacted&csrf_token={}",
+            encode(&list.csrf())
+        ),
+    );
+    assert_eq!(moved.status, 303, "{moved:?}");
+    let refused = post(
+        addr,
+        "blog.test",
+        "/admin/forms/dealer/status",
+        &[&boss],
+        &format!(
+            "submission={id}&status=paid&csrf_token={}",
+            encode(&list.csrf())
+        ),
+    );
+    assert_ne!(refused.status, 303, "{refused:?}");
+    let news = get(
+        addr,
+        "blog.test",
+        "/admin/forms/dealer?status=new",
+        &[&boss],
+    );
+    assert!(news.body.contains("No submissions."), "{}", news.body);
+    let csv = get(
+        addr,
+        "blog.test",
+        "/admin/forms/dealer/export.csv",
+        &[&boss],
+    );
+    assert_eq!(csv.status, 200, "{csv:?}");
+    assert!(
+        csv.fields
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("content-disposition") && v.contains("dealer.csv")),
+        "{csv:?}"
+    );
+    let lines: Vec<&str> = csv.body.split("\r\n").collect();
+    assert_eq!(
+        lines[0],
+        "when,status,account,Business name,email,brands,You may contact me"
+    );
+    assert!(
+        lines[1].ends_with(",contacted,,Fast Boats,sales@example.com,MTI; Other,true"),
+        "{}",
+        csv.body
+    );
+    let gone = post(
+        addr,
+        "blog.test",
+        "/admin/forms/dealer/delete",
+        &[&boss],
+        &format!(
+            "submission={id}&status=&csrf_token={}",
+            encode(&list.csrf())
+        ),
+    );
+    assert_eq!(gone.status, 303, "{gone:?}");
+    assert!(auth.submissions("dealer", 10).expect("list").is_empty());
     let _ = door.close(Duration::from_secs(2));
 }
 

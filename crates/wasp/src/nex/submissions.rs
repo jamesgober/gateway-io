@@ -4,7 +4,7 @@
 //! own). Each field's value is kept as `f_<name>`; a submission starts
 //! `new`, and an administrator moves it on.
 
-use nex_db::Entity;
+use nex_db::{Entity, Patch};
 
 use super::{NexAuth, StoreError, nex};
 use crate::content::FIELD_PREFIX;
@@ -103,6 +103,55 @@ impl NexAuth {
         out.truncate(limit);
         Ok(out)
     }
+
+    /// The entity of submission `id` of form `form`, when it is there.
+    fn submission_entity(
+        &self,
+        form: &str,
+        id: u128,
+    ) -> Result<Option<nex_db::EntityId>, StoreError> {
+        let content = self.db.db().content();
+        let Some(route) = content
+            .resolve(&self.form_site(form), &format!("/{id:032x}"))
+            .map_err(nex)?
+        else {
+            return Ok(None);
+        };
+        // A route can outlive its entity: deleted is deleted.
+        if content.get(route.entity()).map_err(nex)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(route.entity()))
+    }
+
+    /// Moves submission `id` of form `form` to `status` (one of
+    /// [`STATUSES`]): `false` when it is not there.
+    pub fn set_submission_status(
+        &self,
+        form: &str,
+        id: u128,
+        status: &str,
+    ) -> Result<bool, StoreError> {
+        debug_assert!(STATUSES.contains(&status));
+        let Some(rid) = self.submission_entity(form, id)? else {
+            return Ok(false);
+        };
+        let content = self.db.db().content();
+        content
+            .save_draft(rid, Patch::new().set("status", status))
+            .map_err(nex)?;
+        content.publish(rid).map_err(nex)?;
+        Ok(true)
+    }
+
+    /// Deletes submission `id` of form `form`: `false` when it is not there.
+    pub fn remove_submission(&self, form: &str, id: u128) -> Result<bool, StoreError> {
+        let Some(rid) = self.submission_entity(form, id)? else {
+            return Ok(false);
+        };
+        self.db.db().content().delete(rid).map_err(nex)?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -146,5 +195,20 @@ mod tests {
         );
         assert_eq!(auth.submissions("dealer", 1).expect("list"), vec![two]);
         assert_eq!(auth.submissions("seller", 10).expect("list").len(), 1);
+        assert!(
+            auth.set_submission_status("dealer", 1, "contacted")
+                .expect("moved")
+        );
+        assert!(
+            !auth
+                .set_submission_status("dealer", 99, "contacted")
+                .expect("none")
+        );
+        let now = auth.submissions("dealer", 10).expect("list");
+        assert_eq!((now[1].id, now[1].status.as_str()), (1, "contacted"));
+        assert_eq!(now[1].values.len(), 2, "the values stay");
+        assert!(auth.remove_submission("dealer", 2).expect("removed"));
+        assert!(!auth.remove_submission("dealer", 2).expect("gone"));
+        assert_eq!(auth.submissions("dealer", 10).expect("list").len(), 1);
     }
 }
