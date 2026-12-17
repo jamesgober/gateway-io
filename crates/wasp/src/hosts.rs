@@ -64,6 +64,8 @@ pub struct HostProfile {
     /// A contact form at `/contact`, whose messages wait at
     /// `/admin/contact`.
     pub contact: bool,
+    /// The forms it declares (`[host.<name>.form.<form>]`).
+    pub forms: std::sync::Arc<crate::forms::Forms>,
     /// Only signed-in people see this site (`private`); unset, the site
     /// follows `site.private`.
     pub private: Option<bool>,
@@ -98,6 +100,7 @@ const PROFILE_KEYS: &[&str] = &[
     "contact",
     "content",
     "errors",
+    "form",
     "hosts",
     "log_rule",
     "name",
@@ -227,6 +230,12 @@ impl HostProfiles {
             }
             return Ok(None);
         }
+        if !config.keys("form").is_empty() {
+            return Err(
+                "[form.<name>] is for a site without host profiles: declare each form in its profile, as [host.<name>.form.<form>]"
+                    .to_owned(),
+            );
+        }
         let mut profiles = Vec::new();
         let mut seen: Vec<(String, String)> = Vec::new();
         for name in names {
@@ -324,6 +333,10 @@ impl HostProfiles {
             }
             let signup = signup_rules(config, &at, register)?;
             let contact: bool = config.get_or(&format!("{at}.contact"), false).map_err(e)?;
+            let forms = std::sync::Arc::new(crate::forms::Forms::from_config(
+                config,
+                &format!("{at}.form"),
+            )?);
             let lobby: Option<String> = config.get(&format!("{at}.chat.lobby")).map_err(e)?;
             if let Some(l) = &lobby
                 && (l.trim().is_empty()
@@ -361,6 +374,7 @@ impl HostProfiles {
                 admin,
                 register,
                 contact,
+                forms,
                 private: config.get(&format!("{at}.private")).map_err(e)?,
                 signup,
                 lobby,
@@ -517,6 +531,23 @@ mod tests {
 
     fn profiles(text: &str) -> Result<Option<HostProfiles>, String> {
         HostProfiles::from_config(&Config::from_text(text).expect("toml"))
+    }
+
+    #[test]
+    fn forms_are_declared_per_profile() {
+        let p = profiles(
+            "[auth]\nstore = \"nex\"\n[host.main]\nhosts = [\"example.com\"]\n\
+             [host.main.form.waitlist.fields.email]\ntype = \"email\"\n",
+        )
+        .expect("ok")
+        .expect("profiles");
+        assert_eq!(p.profiles[0].forms.all()[0].path, "/form/waitlist");
+        let e = profiles(
+            "[auth]\nstore = \"nex\"\n[host.main]\nhosts = [\"example.com\"]\n\
+             [form.waitlist.fields.email]\ntype = \"email\"\n",
+        )
+        .expect_err("a top-level form beside profiles");
+        assert!(e.contains("[host.<name>.form.<form>]"), "{e}");
     }
 
     #[test]

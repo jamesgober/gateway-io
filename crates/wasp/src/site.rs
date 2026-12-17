@@ -110,6 +110,9 @@ pub struct SiteSettings {
     pub register: bool,
     /// A contact form at `/contact` (`[host.<name>] contact`).
     pub contact: bool,
+    /// The forms the site declares (`[form.<name>]`, or a host profile's
+    /// `[host.<name>.form.<name>]`).
+    pub forms: Arc<crate::forms::Forms>,
     /// How sign-up is held back (`[host.<name>] register_*`).
     pub signup: SignupRules,
     /// The public room the site keeps (`[host.<name>.chat] lobby`).
@@ -256,6 +259,7 @@ impl Default for SiteSettings {
             chat: None,
             register: false,
             contact: false,
+            forms: Arc::default(),
             signup: SignupRules::default(),
             lobby: None,
             mail: None,
@@ -389,6 +393,7 @@ impl SiteSettings {
             chat: None,
             register: false,
             contact: false,
+            forms: Arc::new(crate::forms::Forms::from_config(config, "form")?),
             signup: SignupRules::default(),
             lobby: None,
             mail: mail(config)?,
@@ -695,6 +700,7 @@ impl Pages {
             chat_files: String::new(),
             chat_csrf: String::new(),
             search: None,
+            declared: None,
         }
     }
 
@@ -758,6 +764,17 @@ impl Pages {
     #[cfg_attr(not(feature = "mfa"), allow(dead_code))]
     pub(crate) fn site_name(&self) -> &str {
         &self.site.name
+    }
+
+    /// A declared form's page view: indexed like any page unless the site
+    /// is private, never cached.
+    #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+    pub(crate) fn declared_page(&self, form: crate::theme::DeclaredForm) -> Page {
+        let page = self.page(&form.title, None, "", None);
+        Page {
+            declared: Some(Arc::new(form)),
+            ..page
+        }
     }
 
     /// An editor's page view.

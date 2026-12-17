@@ -497,6 +497,47 @@ A profile with `contact = true` has `/contact`: a name, an optional email for an
 
 A theme without `pages/contact.html` gets the admin theme's form; `themes/default` has its own.
 
+### Forms
+
+A site can declare its own forms, a waitlist or an application, each with the fields it needs. On a site without host profiles they go in `[form.<name>]`; with profiles, in the profile as `[host.<name>.form.<name>]`. Submissions are kept in the nex-db database, so a form needs `[auth] store = "nex"`.
+
+```toml
+[form.dealer]
+path = "/dealers/apply"        # default: /form/<name>
+title = "Dealer early access"  # default: the form's name
+intro = "Tell us about your dealership."
+submit = "Request access"      # the button; default: Send
+thanks = "Thank you. We'll be in touch within two business days."
+template = "form-dealer"       # default: form
+per_address = 5                # submissions an hour from one address
+per_hour = 30                  # submissions an hour for the whole form
+keep = 2000                    # the most submissions kept (up to 10,000)
+
+[form.dealer.fields.business]
+type = "text"
+label = "Business name"
+required = true
+order = 1
+
+[form.dealer.fields.brands]
+type = "multi"
+label = "Brands you carry"
+options = ["MTI", "Cigarette", "Outerlimits", "Other"]
+order = 2
+
+[form.dealer.fields.consent]
+type = "bool"
+label = "You may contact me about the program"
+required = true
+order = 3
+```
+
+Fields take the types of `[content.fields.*]` (text, textarea, url, number, bool, date, select) and three more: `email`, `tel`, and `multi`, any number of its options. A required `bool` must be checked. Up to 16 forms a site and 32 fields a form.
+
+The page shows the form with the theme's `form` template, or the one `template` names (`form-<name>`). A theme without it falls back to its own `form`, then to the built-in page. The template reads `page.declared`: `title`, `intro`, `action`, `csrf`, `ticket`, `submit`, `error`, `sent`, `thanks`, and `fields`, each with `name`, `label`, `kind`, `value`, `required`, `help`, `error` and `options`. Fields post as `f_<name>`, and a `multi` posts one `f_<name>` for each option picked.
+
+A submission is checked field by field. A field that's wrong says why next to it, and everything typed stays. A good one is kept and the visitor lands on `<path>?sent=1`, where the thanks stand in for the form. It has the contact form's protections: the per-address and per-form limits above, the same bot check (a bot is thanked and nothing is kept), the `keep` cap, and an `audit` line for each submission kept (`form_received`) and each refusal past the typos.
+
 ### Sign-in settings
 
 Every key here is read again on a reload. A value under its floor stops the boot, or refuses the reload (the running settings stay).

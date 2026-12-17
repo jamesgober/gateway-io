@@ -23,6 +23,7 @@ pub mod cpanel;
 pub mod events;
 #[cfg(feature = "store-nex")]
 pub mod format;
+pub mod forms;
 pub mod hosts;
 pub mod import;
 #[cfg(feature = "store-nex")]
@@ -48,6 +49,8 @@ mod site_device;
 mod site_email;
 #[cfg(feature = "store-nex")]
 mod site_forgot;
+#[cfg(feature = "store-nex")]
+mod site_forms;
 #[cfg(feature = "store-nex")]
 mod site_open;
 #[cfg(feature = "store-nex")]
@@ -1860,6 +1863,8 @@ fn check_keys(config: &Config) -> Result<(), String> {
                 || k == "account"
                 // `[host.<name>]` (hosts::HostProfiles checks it).
                 || k == "host"
+                // `[form.<name>]` (forms::Forms checks it).
+                || k == "form"
                 // `[log_rule.<name>]` too (gateway_io::rules).
                 || k == "log_rule"
                 || SUITE_SECTIONS.contains(&k)
@@ -2300,6 +2305,7 @@ fn wire_with(
                 s.chat = chat_paths.get(i).cloned().flatten();
                 s.register = x.register;
                 s.contact = x.contact;
+                s.forms.clone_from(&x.forms);
                 s.signup = x.signup;
                 s.lobby.clone_from(&x.lobby);
                 if let Some(private) = x.private {

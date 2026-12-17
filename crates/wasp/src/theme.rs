@@ -69,6 +69,7 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("reset", include_str!("../admin/pages/reset.html")),
     ("forgot", include_str!("../admin/pages/forgot.html")),
     ("contact", include_str!("../admin/pages/contact.html")),
+    ("form", include_str!("../admin/pages/form.html")),
     ("inbox", include_str!("../admin/pages/inbox.html")),
     ("search", include_str!("../admin/pages/search.html")),
     (
@@ -81,7 +82,14 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
 /// the set-password and forgot-password pages, there whenever the site has
 /// mail, the contact form, the page an email alerts off link opens, and the
 /// search page.
-const ADMIN_FALLBACK: &[&str] = &["reset", "forgot", "contact", "email-alerts", "search"];
+const ADMIN_FALLBACK: &[&str] = &[
+    "reset",
+    "forgot",
+    "contact",
+    "email-alerts",
+    "search",
+    "form",
+];
 
 /// The built-in admin theme's error page (`errors/error.html`).
 const ADMIN_ERRORS: &[(&str, &str)] = &[("error", include_str!("../admin/errors/error.html"))];
@@ -985,6 +993,8 @@ pub struct Page {
     pub chat_csrf: String,
     /// The search page's question and results; `None` elsewhere.
     pub search: Option<Arc<SearchView>>,
+    /// A form the site declares (`[form.<name>]`), on its page.
+    pub declared: Option<Arc<DeclaredForm>>,
 }
 
 luminess::view!(Page as "page" {
@@ -1003,6 +1013,84 @@ luminess::view!(Page as "page" {
     chat_files: text,
     chat_csrf: text,
     search: object(SearchView),
+    declared: object(DeclaredForm),
+});
+
+/// A declared form's page (`page.declared`): the form, or its thanks once
+/// a submission is kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeclaredForm {
+    /// The form's name (`[form.<name>]`).
+    pub name: String,
+    /// Its heading.
+    pub title: String,
+    /// A paragraph above the fields, or empty.
+    pub intro: String,
+    /// Where it posts.
+    pub action: String,
+    /// The CSRF token, for the hidden `csrf_token` field.
+    pub csrf: String,
+    /// When the form was shown, sealed, for the hidden `ticket` field.
+    pub ticket: String,
+    /// The button's words.
+    pub submit: String,
+    /// What was wrong with the whole submission (fields say their own), or
+    /// empty.
+    pub error: String,
+    /// The submission was kept: show `thanks`, not the fields.
+    pub sent: bool,
+    /// What the page says once a submission is kept.
+    pub thanks: String,
+    /// The fields, in order, with what was typed and what was wrong.
+    pub fields: Arc<Vec<Arc<FormField>>>,
+}
+
+/// One field of a declared form (`page.declared.fields`). It posts as
+/// `f_<name>`; a `multi` posts one `f_<name>` per option picked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormField {
+    /// Its name.
+    pub name: String,
+    /// Its label.
+    pub label: String,
+    /// The type (`text`, `textarea`, `email`, `tel`, `url`, `number`,
+    /// `bool`, `date`, `select`, `multi`).
+    pub kind: String,
+    /// What was typed (a `bool`: `true` when checked).
+    pub value: String,
+    /// A submission needs it.
+    pub required: bool,
+    /// A line of help, or empty.
+    pub help: String,
+    /// What was wrong with it, or empty.
+    pub error: String,
+    /// A `select`'s or `multi`'s options, the ones picked marked.
+    pub options: Vec<Choice>,
+}
+
+luminess::view!(FormField as "form_field" {
+    name: text,
+    label: text,
+    kind: text,
+    value: text,
+    required: bool,
+    help: text,
+    error: text,
+    options: list(object(Choice)),
+});
+
+luminess::view!(DeclaredForm as "declared_form" {
+    name: text,
+    title: text,
+    intro: text,
+    action: text,
+    csrf: text,
+    ticket: text,
+    submit: text,
+    error: text,
+    sent: bool,
+    thanks: text,
+    fields: list(object(FormField)),
 });
 
 /// What an error page template reads, as `error`.
@@ -1514,6 +1602,13 @@ impl web_net::Render for SiteRender {
                 .map(|t| web_net::TemplateId(t.0 | ADMIN_TEMPLATE)),
             None => web_net::Render::template(&self.site.pages, name)
                 .filter(|t| t.0 & ADMIN_TEMPLATE == 0)
+                // A form's own template (`form-<name>`) falls back to the
+                // theme's `form`, then the built-in one.
+                .or_else(|| {
+                    name.starts_with("form-")
+                        .then(|| web_net::Render::template(self, "form"))
+                        .flatten()
+                })
                 .or_else(|| {
                     ADMIN_FALLBACK
                         .contains(&name)

@@ -532,6 +532,109 @@ fn hidden(page: &Got, name: &str) -> String {
 }
 
 #[test]
+fn a_declared_form_checks_and_keeps_submissions() {
+    let data = temp_dir("forms");
+    let conf = config_with(
+        &data.0,
+        "[host.blog.form.dealer]\npath = \"/dealers/apply\"\ntitle = \"Dealer early access\"\nthanks = \"Thanks, we will call you.\"\n\
+         [host.blog.form.dealer.fields.business]\ntype = \"text\"\nlabel = \"Business name\"\nrequired = true\norder = 1\n\
+         [host.blog.form.dealer.fields.email]\ntype = \"email\"\nrequired = true\norder = 2\n\
+         [host.blog.form.dealer.fields.brands]\ntype = \"multi\"\noptions = [\"MTI\", \"Cigarette\", \"Other\"]\nrequired = true\norder = 3\n\
+         [host.blog.form.dealer.fields.consent]\ntype = \"bool\"\nlabel = \"You may contact me\"\nrequired = true\norder = 4\n",
+        "",
+    );
+    let (door, addr, db) = open_db(&conf);
+    // Only on its own site.
+    assert_eq!(get(addr, "main.test", "/dealers/apply", &[]).status, 404);
+    let first = get(addr, "blog.test", "/dealers/apply", &[]);
+    assert_eq!(first.status, 303, "{first:?}");
+    let pre = first.cookie("__Host-nexpre").expect("pre");
+    let form = get(addr, "blog.test", "/dealers/apply", &[&pre]);
+    assert_eq!(form.status, 200, "{form:?}");
+    assert!(
+        form.body.contains("Dealer early access")
+            && form.body.contains("name=\"f_brands\" value=\"Cigarette\"")
+            && form.body.contains("type=\"email\""),
+        "{}",
+        form.body
+    );
+    let body = |fields: &str, website: &str| {
+        format!(
+            "{fields}&website={website}&ticket={}&csrf_token={}",
+            encode(&hidden(&form, "ticket")),
+            encode(&form.csrf())
+        )
+    };
+    let good = "f_business=Fast+Boats&f_email=Sales%40Example.com&f_brands=Other&f_brands=MTI&f_consent=true";
+    // Sent back at once: a bot, thanked and not kept.
+    let bot = post(
+        addr,
+        "blog.test",
+        "/dealers/apply",
+        &[&pre],
+        &body(good, ""),
+    );
+    assert_eq!(bot.status, 303, "{bot:?}");
+    std::thread::sleep(Duration::from_millis(3100));
+    let filled = post(
+        addr,
+        "blog.test",
+        "/dealers/apply",
+        &[&pre],
+        &body(good, "x"),
+    );
+    assert_eq!(filled.status, 303, "{filled:?}");
+    // Each field says what is wrong with it, and what was typed stays.
+    let bad = post(
+        addr,
+        "blog.test",
+        "/dealers/apply",
+        &[&pre],
+        &body(
+            "f_business=Wet+%3Cb%3EOnes%3C%2Fb%3E&f_email=nope&f_brands=Yamaha",
+            "",
+        ),
+    );
+    assert_eq!(bad.status, 422, "{bad:?}");
+    assert!(
+        bad.body.contains("3 fields need a look")
+            && bad.body.contains("Wet &lt;b&gt;Ones&lt;/b&gt;")
+            && bad.body.contains("must be an email address")
+            && bad.body.contains("must be checked")
+            && bad.body.contains("aria-invalid=\"true\""),
+        "{}",
+        bad.body
+    );
+    let sent = post(
+        addr,
+        "blog.test",
+        "/dealers/apply",
+        &[&pre],
+        &body(good, ""),
+    );
+    assert_eq!(sent.status, 303, "{sent:?}");
+    let thanked = get(addr, "blog.test", "/dealers/apply?sent=1", &[&pre]);
+    assert!(
+        thanked.body.contains("Thanks, we will call you.") && !thanked.body.contains("f_business"),
+        "{}",
+        thanked.body
+    );
+    let kept = NexAuth::new(db).submissions("dealer", 10).expect("kept");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].status, "new");
+    assert_eq!(
+        kept[0].values,
+        [
+            ("brands".to_owned(), "MTI\nOther".to_owned()),
+            ("business".to_owned(), "Fast Boats".to_owned()),
+            ("consent".to_owned(), "true".to_owned()),
+            ("email".to_owned(), "sales@example.com".to_owned()),
+        ]
+    );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
 fn a_contact_form_keeps_messages_for_the_admins_until_done() {
     let data = temp_dir("contact");
     let conf = config_with(&data.0, "contact = true\n", "");

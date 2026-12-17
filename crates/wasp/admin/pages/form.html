@@ -1,0 +1,56 @@
+{% extends "base" %}
+{% block content %}
+<article>
+<h1>{{ page.declared.title }}</h1>
+{%- if page.declared.sent %}
+<p class="notice" role="status">{{ page.declared.thanks }}</p>
+{%- else %}
+{%- if page.declared.intro %}<p>{{ page.declared.intro }}</p>{% endif %}
+{%- if page.declared.error %}<p class="error" role="alert">{{ page.declared.error }}</p>{% endif %}
+<form class="stack" method="post" action="{{ page.declared.action }}" novalidate>
+<input type="hidden" name="csrf_token" value="{{ page.declared.csrf }}">
+<input type="hidden" name="ticket" value="{{ page.declared.ticket }}">
+{%- for f in page.declared.fields %}
+{%- if f.kind == "multi" %}
+<fieldset class="choices"{% if f.error %} aria-invalid="true" aria-describedby="e-{{ f.name }}"{% endif %}>
+<legend>{{ f.label }}{% if f.required %} <span aria-hidden="true">*</span>{% endif %}</legend>
+{%- for o in f.options %}
+<label class="check"><input type="checkbox" name="f_{{ f.name }}" value="{{ o.value }}"{% if o.selected %} checked{% endif %}> {{ o.value }}</label>
+{%- endfor %}
+{%- if f.help %}<p class="muted">{{ f.help }}</p>{% endif %}
+{%- if f.error %}<p class="error" id="e-{{ f.name }}">{{ f.label }} {{ f.error }}.</p>{% endif %}
+</fieldset>
+{%- elif f.kind == "bool" %}
+<label class="check"><input type="checkbox" name="f_{{ f.name }}" value="true"{% if f.value == "true" %} checked{% endif %}{% if f.required %} required aria-required="true"{% endif %}{% if f.error %} aria-invalid="true" aria-describedby="e-{{ f.name }}"{% endif %}> {{ f.label }}</label>
+{%- if f.help %}<p class="muted">{{ f.help }}</p>{% endif %}
+{%- if f.error %}<p class="error" id="e-{{ f.name }}">{{ f.label }} {{ f.error }}.</p>{% endif %}
+{%- else %}
+<label for="f-{{ f.name }}">{{ f.label }}{% if f.required %} <span aria-hidden="true">*</span>{% endif %}</label>
+{%- if f.kind == "textarea" %}
+<textarea id="f-{{ f.name }}" name="f_{{ f.name }}" rows="6"{% if f.required %} required aria-required="true"{% endif %}{% if f.error %} aria-invalid="true" aria-describedby="e-{{ f.name }}"{% endif %}>{{ f.value }}</textarea>
+{%- elif f.kind == "select" %}
+<select id="f-{{ f.name }}" name="f_{{ f.name }}"{% if f.required %} required aria-required="true"{% endif %}{% if f.error %} aria-invalid="true" aria-describedby="e-{{ f.name }}"{% endif %}>
+<option value="">Choose</option>
+{%- for o in f.options %}
+<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.value }}</option>
+{%- endfor %}
+</select>
+{%- else %}
+<input id="f-{{ f.name }}" name="f_{{ f.name }}" value="{{ f.value }}"
+{%- if f.kind == "email" %} type="email" autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false"
+{%- elif f.kind == "tel" %} type="tel" autocomplete="tel" inputmode="tel"
+{%- elif f.kind == "number" %} inputmode="decimal"
+{%- elif f.kind == "date" %} type="date"
+{%- elif f.kind == "url" %} type="url" inputmode="url"
+{%- endif %}{% if f.required %} required aria-required="true"{% endif %}{% if f.error %} aria-invalid="true" aria-describedby="e-{{ f.name }}"{% endif %}>
+{%- endif %}
+{%- if f.help %}<p class="muted">{{ f.help }}</p>{% endif %}
+{%- if f.error %}<p class="error" id="e-{{ f.name }}">{{ f.label }} {{ f.error }}.</p>{% endif %}
+{%- endif %}
+{%- endfor %}
+<div class="hp" aria-hidden="true"><label>Website <input name="website" tabindex="-1" autocomplete="off"></label></div>
+<button type="submit">{{ page.declared.submit }}</button>
+</form>
+{%- endif %}
+</article>
+{% endblock %}
