@@ -173,6 +173,8 @@ jobs:
         run: bash dev/ci/rehearse-cpanel.sh dist
       - name: The start shim's limit on requests in flight
         run: node dev/ci/shim-busy.js
+      - name: The start shim when wasp refuses to start
+        run: node dev/ci/shim-refused.js
 
   install-rehearsal:
     name: wasp install rehearsal (cPanel and systemd)

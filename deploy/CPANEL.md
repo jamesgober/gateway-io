@@ -122,6 +122,7 @@ curl -sI https://<your domain>/health
 The log is the application's log in cPanel (Passenger keeps the process output in a file). It shows warnings and errors only. Look for:
 
 - `refused to load`: wasp did not start, and the line says why (a typo in `wasp.conf`, an empty `hosts`, a missing password);
+- with `"refusal":"database-log-damaged"`, `database-sync-failed` or `database-store-damaged`: the database needs a person before wasp starts again. Every request then answers `503` with that kind in an `x-wasp-refused` header, and the shim doesn't start wasp again until you restart the application. The steps are in [BACKUP.md](BACKUP.md), under "After a crash";
 - `"level":"error"` lines.
 
 To see one line per request for a while, set `access_log = true` under `[gateway]` and `level = "info"` under `[log]` (access lines are info lines), and restart. Put both back afterwards: Passenger never rotates that file.

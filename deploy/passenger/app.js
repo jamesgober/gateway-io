@@ -34,6 +34,16 @@
 // Starting: the shim listens only once wasp accepts connections, so the
 // request that woke the app is answered by wasp, not with a 502.
 //
+// Refused: when wasp refuses to start (its database needs a person: a
+// damaged log record, a failed write, a damaged store; or settings it
+// refuses), it exits with 78 and writes the kind of refusal to
+// WASP_REFUSED_FILE (default run/wasp.refused beside the socket). The shim
+// then stays up and answers every request with 503, the kind in
+// `x-wasp-refused` and Retry-After 3600, instead of exiting and being
+// started again by the next request. It starts wasp again only when the
+// app is restarted. The reason itself is in the file and wasp's log, never
+// in the answer.
+//
 // Stopping: Passenger stops a Node app by closing its standard input and
 // emitting 'exit' on PhusionPassenger; signals work too. Each one asks wasp
 // for a clean stop (SIGTERM, and its standard input closes), waits for it to
@@ -64,6 +74,21 @@ const maxRequests = Number(process.env.WASP_SHIM_MAX_REQUESTS) || 512;
 const maxConnections = Number(process.env.WASP_SHIM_MAX_CONNECTIONS) || 2048;
 
 const underPassenger = typeof PhusionPassenger !== 'undefined';
+const refusedFile = process.env.WASP_REFUSED_FILE || path.join(path.dirname(socket), 'wasp.refused');
+// The exit code of a wasp that refused to start.
+const REFUSED = 78;
+// The kind of refusal once wasp refused to start, else null.
+let refusal = null;
+
+// The kind a refused wasp wrote, when it is a plain short name.
+function refusedKind() {
+  try {
+    const kind = fs.readFileSync(refusedFile, 'utf8').split('\n', 1)[0].trim();
+    return /^[a-z][a-z-]{0,39}$/.test(kind) ? kind : null;
+  } catch (_) {
+    return null;
+  }
+}
 // Two servers listen (Passenger's, and the WebSocket socket below), so the
 // first is named for Passenger rather than installed on its own. A Passenger
 // without configure() takes the first server that listens, which is
@@ -106,6 +131,7 @@ function forwarded(req) {
 function accepting(deadline) {
   return new Promise((resolve, reject) => {
     const attempt = () => {
+      if (refusal) return;
       const s = net.connect({ path: socket });
       s.once('connect', () => {
         s.destroy();
@@ -139,7 +165,18 @@ async function main() {
   // wasp reads WASP_SOCKET: it listens on that socket, lets only this user
   // connect, and believes the client this shim names. PORT is Passenger's,
   // for this shim, so wasp does not get it.
-  const env = { ...process.env, WASP_SOCKET: socket, WASP_CONFIG: config };
+  const env = {
+    ...process.env,
+    WASP_SOCKET: socket,
+    WASP_CONFIG: config,
+    WASP_REFUSED_FILE: refusedFile,
+  };
+  // A record from an earlier start says nothing about this one.
+  try {
+    fs.unlinkSync(refusedFile);
+  } catch (_) {
+    // Not there.
+  }
   delete env.PORT;
   // Two malloc pools, unless set already: a glibc build's memory then stays
   // flat (the musl build ignores it).
@@ -154,9 +191,23 @@ async function main() {
   });
   let server = null;
   let exited = false;
+  let stopping = false;
+  let onRefused = () => {};
+  const refused = new Promise((resolve) => {
+    onRefused = resolve;
+  });
   child.on('exit', (code, signal) => {
     exited = true;
-    process.exit(code === null ? (signal ? 1 : 0) : code);
+    const kind = code === REFUSED && !stopping && !(server && server.listening) ? refusedKind() : null;
+    if (!kind) {
+      process.exit(code === null ? (signal ? 1 : 0) : code);
+      return;
+    }
+    refusal = kind;
+    console.error(
+      `wasp shim: wasp refused to start (${kind}): answering 503 until the app is restarted`,
+    );
+    onRefused();
   });
   child.on('error', (e) => {
     console.error(`wasp shim: cannot start ${bin}: ${e.message}`);
@@ -167,11 +218,11 @@ async function main() {
     if (!exited) child.kill('SIGKILL');
   });
 
-  let stopping = false;
   let stopFront = () => {};
   const stop = () => {
     if (stopping) return;
     stopping = true;
+    if (refusal) process.exit(0);
     if (server && server.listening) server.close();
     stopFront();
     child.stdin.end();
@@ -305,13 +356,39 @@ async function main() {
       // Not there: nothing to clear.
     }
   }
-  await accepting(Date.now() + startTimeout * 1000);
+  await Promise.race([accepting(Date.now() + startTimeout * 1000), refused]);
   if (stopping) return;
+  if (refusal) {
+    server = refusedServer();
+    server.listen(underPassenger ? 'passenger' : process.env.PORT || 3000);
+    return;
+  }
   server.listen(underPassenger ? 'passenger' : process.env.PORT || 3000);
   if (front) {
     const wsSocket = path.join(wsDir, 'ws.sock');
     front.listen(wsSocket, () => fs.chmodSync(wsSocket, 0o660));
   }
+}
+
+// What answers once wasp refused to start: 503 for everything, with the
+// kind of refusal, and a WebSocket refused the same way.
+function refusedServer() {
+  const answer = http.createServer((req, res) => {
+    res.writeHead(503, {
+      'content-type': 'text/plain; charset=utf-8',
+      'x-wasp-refused': refusal,
+      'retry-after': '3600',
+      'cache-control': 'no-store',
+      connection: 'close',
+    });
+    res.end(`503 Service Unavailable: wasp refused to start (${refusal})\n`);
+  });
+  answer.on('upgrade', (req, client) => {
+    client.end(
+      `HTTP/1.1 503 Service Unavailable\r\nx-wasp-refused: ${refusal}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`,
+    );
+  });
+  return answer;
 }
 
 // The fields for an upgrade that came straight from the front end: its

@@ -851,6 +851,152 @@ fn a_new_database_owes_nothing_and_keeps_the_record_older_builds_go_by() {
     assert!(!record(&since.join("nex"), &KEYING).exists());
 }
 
+fn post(slug: &str) -> Stored {
+    Stored {
+        kind: "post".into(),
+        slug: slug.into(),
+        title: format!("Title {slug}"),
+        summary: String::new(),
+        body: format!("Body of {slug}, long enough to make a record of some size."),
+        date: "2026-12-17".into(),
+        meta: wasp::content::Meta::default(),
+        fields: Vec::new(),
+        publish: wasp::content::Publish::default(),
+    }
+}
+
+#[test]
+fn a_damaged_log_is_refused_by_kind_and_its_cut_checked_against_the_backup() {
+    let data = temp_dir("log-cut");
+    let backups = data.0.join("backups");
+    let dir = data.0.join("nex");
+    let secret = data.0.join("gate.key");
+    let _ = wasp::secret::read_or_create(&secret).expect("secret");
+    let conf = config_with_backups(&data.0, &backups);
+    {
+        let db = open_db(&dir).expect("open");
+        let store = NexStore::new(db.clone());
+        for i in 0..20 {
+            store.put(&post(&format!("before-{i}"))).expect("put");
+        }
+        wasp::backup::make(&db, &backups).expect("backup");
+        for i in 0..20 {
+            store.put(&post(&format!("after-{i}"))).expect("put");
+        }
+        drop(store);
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let said = wasp::backup::verify(&backups, Some(&secret)).expect("verify");
+    assert!(said.contains("restores and opens"), "{said}");
+    let held = wasp::backup::newest_position(&backups, Some(&secret)).expect("position");
+    assert!(held > 0);
+
+    // A record three quarters into the log damaged, whole records after it.
+    let log = dir.join("core").join("log");
+    let mut segments: Vec<_> = std::fs::read_dir(&log)
+        .expect("log")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && std::fs::metadata(p).map_or(0, |m| m.len()) > 4096)
+        .collect();
+    segments.sort();
+    let segment = segments.last().expect("a log segment").clone();
+    let mut bytes = std::fs::read(&segment).expect("segment");
+    let at = bytes.len() * 3 / 4;
+    bytes[at] ^= 0xff;
+    std::fs::write(&segment, &bytes).expect("damage");
+
+    let refused = open_db(&dir).expect_err("a damaged log");
+    assert!(refused.message().contains("damaged record"), "{refused}");
+    assert_eq!(wasp::nex::refusal(), Some("database-log-damaged"));
+
+    // The preview: the cut keeps everything the backup holds, and nothing is
+    // cut without the flag.
+    let scratch = data.0.join("log-cut");
+    let said = wasp::preview_log_cut(&conf, &data.0, &scratch).expect("preview");
+    assert!(said.contains("damaged record at byte"), "{said}");
+    assert!(said.contains("keeps all of them"), "{said}");
+    assert!(said.contains("nothing is cut yet"), "{said}");
+    assert!(scratch.is_dir());
+    assert_eq!(
+        std::fs::read(&segment).expect("segment"),
+        bytes,
+        "the preview changed the log"
+    );
+    // A second preview into the same folder is refused.
+    assert!(wasp::preview_log_cut(&conf, &data.0, &scratch).is_err());
+    let point: u64 = said
+        .split("--cut-at ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect("the preview names the cut point");
+
+    // A cut point other than the preview's cuts nothing.
+    let wrong = data.0.join("log-cut-wrong");
+    let refused = wasp::cut_log(&conf, &data.0, &wrong, point + 1).expect_err("a wrong cut point");
+    assert!(refused.contains("nothing was cut"), "{refused}");
+    assert!(!wrong.exists(), "the refused cut left its copy");
+    assert_eq!(
+        std::fs::read(&segment).expect("segment"),
+        bytes,
+        "a refused cut changed the log"
+    );
+    let parent = dir.parent().expect("parent");
+    let asides = |p: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(p)
+            .expect("parent")
+            .map(|e| e.expect("entry").path())
+            .filter(|p| p.to_string_lossy().contains(".log-before-cut-"))
+            .collect()
+    };
+    assert!(asides(parent).is_empty());
+
+    // The cut at the preview's point: the log from before it kept whole,
+    // the removed tail with it. Here the damage is in commits the stores
+    // already hold (a clean close wrote them), so the start after the cut
+    // refuses: that log goes back, and the newest backup is restored
+    // instead, with everything it held.
+    let cut_scratch = data.0.join("log-cut-2");
+    let said = wasp::cut_log(&conf, &data.0, &cut_scratch, point).expect("the cut");
+    assert!(
+        said.contains(&format!("keeps commits up to {point}")),
+        "{said}"
+    );
+    let kept = asides(parent);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let aside = kept[0].clone();
+    let name = segment.file_name().expect("name");
+    assert_eq!(
+        std::fs::read(aside.join(name)).expect("kept segment"),
+        bytes,
+        "the tail was not kept"
+    );
+    assert!(!cut_scratch.exists());
+    let after = open_db(&dir).expect_err("the stores hold more than the cut log");
+    assert!(after.message().contains("NEX-1007"), "{after}");
+    std::fs::remove_dir_all(&log).expect("the cut copy");
+    std::fs::rename(&aside, &log).expect("put back");
+    let restored = data.0.join("restored");
+    wasp::backup::restore_secret_in_place(&backups, &restored, &secret).expect("restore");
+    let master = wasp::secret::read(&secret).expect("secret");
+    let key = wasp::secret::derive(&master, wasp::secret::DATABASE_KEY).expect("key");
+    let db = NexDb::open_keyed(&restored.join("nex"), Duration::ZERO, Some(&*key)).expect("opens");
+    assert_eq!(db.position(), held);
+    let store = NexStore::new(db.clone());
+    let slugs: Vec<String> = store
+        .load()
+        .expect("load")
+        .into_iter()
+        .map(|s| s.slug)
+        .collect();
+    for i in 0..20 {
+        assert!(slugs.contains(&format!("before-{i}")), "{slugs:?}");
+    }
+    drop(store);
+    db.close(Duration::from_secs(5)).expect("closed");
+}
+
 #[test]
 fn a_restore_can_leave_the_secret_where_it_is() {
     let data = temp_dir("in-place");

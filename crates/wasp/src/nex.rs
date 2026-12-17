@@ -42,12 +42,69 @@ mod keys;
 mod pictures;
 mod unclean;
 
+/// Why this process last refused to open its database in a way that needs a
+/// person (`database-log-damaged`, `database-sync-failed`,
+/// `database-store-damaged`), for the record a refused start leaves for its
+/// front end ([`refusal`]).
+static REFUSAL: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+fn refused(class: &'static str) {
+    if let Ok(mut r) = REFUSAL.lock() {
+        *r = Some(class);
+    }
+}
+
+/// The kind of the last refusal to open the database that needs a person,
+/// as a short name a front end or a check can act on: `database-log-damaged`
+/// (a damaged record in the commit log, with good records after it),
+/// `database-sync-failed` (a write to disk failed earlier) or
+/// `database-store-damaged`. `None` when there was none.
+#[must_use]
+pub fn refusal() -> Option<&'static str> {
+    REFUSAL.lock().ok().and_then(|r| *r)
+}
+
 /// The refusal of a database with a damaged store, copy first.
 fn damaged(dir: &std::path::Path, says: &str) -> StoreError {
+    refused("database-store-damaged");
     StoreError::unavailable(format!(
         "the database {} has a damaged store, so it is not opened, and nothing in it was removed: copy the whole folder first, and recover on the copy only, keeping the original (see BACKUP.md). The store says: {says}",
         dir.display()
     ))
+}
+
+/// What cutting a database's commit log at its first damaged record would
+/// drop ([`preview_log_cut`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogCutPreview {
+    /// Where the first damaged record is, in bytes; `None` when the log has
+    /// none (only an unfinished last record would go).
+    pub damaged_at: Option<u64>,
+    /// Records the cut log keeps.
+    pub kept_records: u64,
+    /// The last commit the cut log keeps, as a position number; `None` when
+    /// it keeps none.
+    pub last_kept: Option<u64>,
+    /// Bytes the cut removes, from the damage to the end.
+    pub cut_bytes: u64,
+}
+
+/// Copies the commit log of the database in `dir` to `scratch` (a folder
+/// that must not exist yet) and cuts the copy at its first damaged record,
+/// to show what a cut would drop. The database's own files are only read.
+///
+/// # Errors
+///
+/// When `scratch` exists, `dir` has no commit log, or a file can't be read
+/// or copied.
+pub fn preview_log_cut(dir: &Path, scratch: &Path) -> Result<LogCutPreview, String> {
+    let cut = nex_db::preview_log_cut(dir, scratch).map_err(|e| e.to_string())?;
+    Ok(LogCutPreview {
+        damaged_at: cut.damaged_at(),
+        kept_records: cut.kept_records(),
+        last_kept: cut.last_kept().map(nex_db::Position::get),
+        cut_bytes: cut.cut_bytes(),
+    })
 }
 
 /// What nex-db leaves in `<database>/core` when a sync to disk failed: every
@@ -760,6 +817,7 @@ impl NexDb {
                 }
                 // Never retried: a person copies the folder first.
                 Err(nex_db::Error::SyncFailed) => {
+                    refused("database-sync-failed");
                     return Err(StoreError::unavailable(format!(
                         "the database {} stopped because writing it to disk failed, and it is not opened again until someone looks: copy the whole folder somewhere safe first, check the disk, then remove {} and start again",
                         dir.display(),
@@ -767,8 +825,9 @@ impl NexDb {
                     )));
                 }
                 Err(nex_db::Error::LogDamaged { at }) => {
+                    refused("database-log-damaged");
                     return Err(StoreError::unavailable(format!(
-                        "the database {} has a damaged record in its log at byte {at}, with good records after it, so it is not opened and nothing in it was changed: copy the whole folder, and follow the log recovery steps on the copy only (see BACKUP.md)",
+                        "the database {} has a damaged record in its log at byte {at}, with good records after it, so it is not opened and nothing in it was changed: copy the whole folder, then see `wasp db log-cut` and the steps in BACKUP.md",
                         dir.display()
                     )));
                 }
@@ -896,6 +955,13 @@ impl NexDb {
     }
 
     /// The database, for this adapter only: nothing outside it names nex-db.
+    /// The last commit the database holds, as a number: comparable with a
+    /// cut's [`LogCutPreview::last_kept`].
+    #[must_use]
+    pub fn position(&self) -> u64 {
+        self.db().position().get()
+    }
+
     fn db(&self) -> &nex_db::Database {
         &self.db
     }

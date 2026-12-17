@@ -543,34 +543,7 @@ fn database_in(backup: &Path) -> Result<(PathBuf, bool), String> {
 /// the secret given (or without one, when none was), or a realm or space
 /// can't be read.
 pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
-    /// The temporary folder, removed however the check ends.
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    let (from, _) = database_in(backup)?;
-    let key = match secret {
-        Some(s) => {
-            let master = crate::secret::read(s)?;
-            Some(crate::secret::derive(&master, crate::secret::DATABASE_KEY)?)
-        }
-        None => None,
-    };
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let scratch = Scratch(
-        std::env::temp_dir().join(format!("wasp-verify-{}-{nanos:08x}", std::process::id())),
-    );
-    std::fs::create_dir(&scratch.0).map_err(|e| format!("{}: {e}", scratch.0.display()))?;
-    private(&scratch.0);
-    let into = scratch.0.join("nex");
-    crate::nex::restore(&from, &into).map_err(|e| e.to_string())?;
-    let db = crate::nex::NexDb::open_keyed(&into, Duration::ZERO, key.as_deref())
-        .map_err(|e| format!("the restored database did not open: {e}"))?;
+    let (scratch, db) = open_restored(backup, secret)?;
     let (realms, spaces) = db.collections();
     let mut found = Vec::new();
     for realm in &realms {
@@ -601,6 +574,58 @@ pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
         found.join(", "),
         spaces.len()
     ))
+}
+
+/// A temporary folder, removed however its use ends.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The database in the backup folder `backup` restored into a new
+/// temporary folder and opened with the key derived from the master secret
+/// read where it is (`secret`, never copied). Drop the database before the
+/// folder.
+fn open_restored(backup: &Path, secret: Option<&Path>) -> Result<(Scratch, NexDb), String> {
+    let (from, _) = database_in(backup)?;
+    let key = match secret {
+        Some(s) => {
+            let master = crate::secret::read(s)?;
+            Some(crate::secret::derive(&master, crate::secret::DATABASE_KEY)?)
+        }
+        None => None,
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let scratch = Scratch(
+        std::env::temp_dir().join(format!("wasp-verify-{}-{nanos:08x}", std::process::id())),
+    );
+    std::fs::create_dir(&scratch.0).map_err(|e| format!("{}: {e}", scratch.0.display()))?;
+    private(&scratch.0);
+    let into = scratch.0.join("nex");
+    crate::nex::restore(&from, &into).map_err(|e| e.to_string())?;
+    let db = crate::nex::NexDb::open_keyed(&into, Duration::ZERO, key.as_deref())
+        .map_err(|e| format!("the restored database did not open: {e}"))?;
+    Ok((scratch, db))
+}
+
+/// The last commit the newest backup in `backup` holds, as a position
+/// number: the backup is restored into a temporary folder, opened with the
+/// key from the master secret read where it is, and removed again.
+///
+/// # Errors
+///
+/// As [`verify`].
+pub fn newest_position(backup: &Path, secret: Option<&Path>) -> Result<u64, String> {
+    let (scratch, db) = open_restored(backup, secret)?;
+    let at = db.position();
+    drop(db);
+    drop(scratch);
+    Ok(at)
 }
 
 /// Each realm's files (its blob store's objects, sealed) with its realm's
