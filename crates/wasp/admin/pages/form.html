@@ -2,8 +2,18 @@
 {% block content %}
 <article>
 <h1>{{ page.declared.title }}</h1>
-{%- if page.declared.sent %}
+{%- if page.declared.confirmed %}
+<p class="notice" role="status">{{ page.declared.confirmed }}</p>
+{%- elif page.declared.sent %}
 <p class="notice" role="status">{{ page.declared.thanks }}</p>
+{%- elif page.declared.confirm %}
+{%- if page.declared.error %}<p class="error" role="alert">{{ page.declared.error }}</p>{% endif %}
+<p>One more step: confirm that this address is yours.</p>
+<form class="stack" method="post" action="{{ page.declared.action }}/confirm">
+<input type="hidden" name="csrf_token" value="{{ page.declared.csrf }}">
+<input type="hidden" name="t" value="{{ page.declared.confirm }}">
+<button type="submit">Confirm my address</button>
+</form>
 {%- else %}
 {%- if page.declared.intro %}<p>{{ page.declared.intro }}</p>{% endif %}
 {%- if page.declared.error %}<p class="error" role="alert">{{ page.declared.error }}</p>{% endif %}

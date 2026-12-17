@@ -119,7 +119,7 @@ pub use keys::{
     DEFAULT_EXPIRY, EXPIRIES, KeyRow, MAX_KEYS, MAX_LABEL, NewKey, SCOPES, SESSION, Scope, Scopes,
 };
 pub use pictures::{PICTURE_MAX, PictureRefused, PictureType, ShownByAccounts};
-pub use submissions::{STATUSES, Submission};
+pub use submissions::{STATUSES, Submission, UNCONFIRMED};
 pub use unclean::copies_of as crash_copies_of;
 
 /// The site in nex-db's routes.

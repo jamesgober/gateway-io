@@ -2,7 +2,8 @@
 //! a content site of its own beside the account directory
 //! (`wasp-form-<form>`, or `wasp-form-<form>-<realm>` for a realm of its
 //! own). Each field's value is kept as `f_<name>`; a submission starts
-//! `new`, and an administrator moves it on.
+//! `new` (or [`UNCONFIRMED`] on a form that asks the sender to confirm
+//! their address), and an administrator moves it on.
 
 use nex_db::{Entity, Patch};
 
@@ -14,7 +15,12 @@ const SUBMISSION_KIND: &str = "submission";
 
 /// What an administrator says about a submission: where it starts, then
 /// the steps it moves through.
-pub const STATUSES: &[&str] = &["new", "contacted", "onboarded", "closed"];
+/// [`UNCONFIRMED`] is last: a submission waiting for its sender.
+pub const STATUSES: &[&str] = &["new", "contacted", "onboarded", "closed", UNCONFIRMED];
+
+/// Where a submission waits until its sender opens the link mailed to
+/// them, on a form with `opt_in`.
+pub const UNCONFIRMED: &str = "unconfirmed";
 
 /// One kept submission.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -144,6 +150,52 @@ impl NexAuth {
         Ok(true)
     }
 
+    /// Moves submission `id` of form `form` from [`UNCONFIRMED`] to `new`:
+    /// the submission when it did, `None` when it isn't there or isn't
+    /// waiting (confirmed already, or moved on by an administrator).
+    pub fn confirm_submission(
+        &self,
+        form: &str,
+        id: u128,
+    ) -> Result<Option<Submission>, StoreError> {
+        let Some(rid) = self.submission_entity(form, id)? else {
+            return Ok(None);
+        };
+        let content = self.db.db().content();
+        let Some(entry) = content.get(rid).map_err(nex)? else {
+            return Ok(None);
+        };
+        let text = |k: &str| {
+            entry
+                .field(k)
+                .and_then(nex_db::Value::as_text)
+                .unwrap_or("")
+                .to_owned()
+        };
+        if text("status") != UNCONFIRMED {
+            return Ok(None);
+        }
+        let mut values: Vec<(String, String)> = entry
+            .fields()
+            .filter_map(|(k, v)| {
+                let name = k.strip_prefix(FIELD_PREFIX)?;
+                Some((name.to_owned(), v.as_text().unwrap_or("").to_owned()))
+            })
+            .collect();
+        values.sort();
+        content
+            .save_draft(rid, Patch::new().set("status", STATUSES[0]))
+            .map_err(nex)?;
+        content.publish(rid).map_err(nex)?;
+        Ok(Some(Submission {
+            id,
+            at_ms: text("at").parse().unwrap_or(0),
+            account: u128::from_str_radix(&text("account"), 16).ok(),
+            status: STATUSES[0].to_owned(),
+            values,
+        }))
+    }
+
     /// Deletes submission `id` of form `form`: `false` when it is not there.
     pub fn remove_submission(&self, form: &str, id: u128) -> Result<bool, StoreError> {
         let Some(rid) = self.submission_entity(form, id)? else {
@@ -207,6 +259,28 @@ mod tests {
         let now = auth.submissions("dealer", 10).expect("list");
         assert_eq!((now[1].id, now[1].status.as_str()), (1, "contacted"));
         assert_eq!(now[1].values.len(), 2, "the values stay");
+        assert!(
+            auth.confirm_submission("dealer", 1)
+                .expect("not waiting")
+                .is_none()
+        );
+        assert!(
+            auth.set_submission_status("dealer", 1, UNCONFIRMED)
+                .expect("moved")
+        );
+        let confirmed = auth
+            .confirm_submission("dealer", 1)
+            .expect("confirmed")
+            .expect("it");
+        assert_eq!(
+            (confirmed.status.as_str(), confirmed.values.len()),
+            ("new", 2)
+        );
+        assert!(
+            auth.confirm_submission("dealer", 1)
+                .expect("once")
+                .is_none()
+        );
         assert!(auth.remove_submission("dealer", 2).expect("removed"));
         assert!(!auth.remove_submission("dealer", 2).expect("gone"));
         assert_eq!(auth.submissions("dealer", 10).expect("list").len(), 1);

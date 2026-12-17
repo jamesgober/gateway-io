@@ -1173,6 +1173,13 @@ pub struct DeclaredForm {
     pub sent: bool,
     /// What the page says once a submission is kept.
     pub thanks: String,
+    /// The link's token on the page a mailed confirm link opens: the page
+    /// shows a button that posts it to `<action>/confirm`. Empty
+    /// otherwise.
+    pub confirm: String,
+    /// What the page says once the sender confirmed (after
+    /// `?confirmed=1`), or empty.
+    pub confirmed: String,
     /// The fields, in order, with what was typed and what was wrong.
     pub fields: Arc<Vec<Arc<FormField>>>,
 }
@@ -1222,6 +1229,8 @@ luminess::view!(DeclaredForm as "declared_form" {
     error: text,
     sent: bool,
     thanks: text,
+    confirm: text,
+    confirmed: text,
     fields: list(object(FormField)),
 });
 

@@ -42,10 +42,17 @@ pub const KEEP_MAX: usize = 10_000;
 /// The longest form name.
 const NAME_MAX: usize = 32;
 
+/// The most addresses a form's `notify` names.
+pub const NOTIFY_MAX: usize = 5;
+
 const FORM_KEYS: &[&str] = &[
+    "confirm",
+    "confirmed",
     "fields",
     "intro",
     "keep",
+    "notify",
+    "opt_in",
     "path",
     "per_address",
     "per_hour",
@@ -78,6 +85,16 @@ pub struct FormDecl {
     pub per_hour: u32,
     /// The most submissions kept at once.
     pub keep: usize,
+    /// Who is mailed about each submission kept (`notify`, at most
+    /// [`NOTIFY_MAX`]).
+    pub notify: Vec<String>,
+    /// The `email` field whose address is mailed a receipt (`confirm`).
+    pub confirm: Option<String>,
+    /// Whether a submission waits, unconfirmed, until its sender opens the
+    /// link in the receipt (`opt_in`, needs `confirm`).
+    pub opt_in: bool,
+    /// What the page says once the sender confirmed (`confirmed`).
+    pub confirmed: String,
     /// The fields, in the page's order.
     pub fields: Vec<FieldDecl>,
 }
@@ -207,6 +224,53 @@ impl Forms {
                 fields.push(decl);
             }
             fields.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
+            let notify: Vec<String> = config
+                .get_or(&format!("{key}.notify"), Vec::<String>::new())
+                .map_err(e)?
+                .into_iter()
+                .map(|a| a.trim().to_ascii_lowercase())
+                .collect();
+            if notify.len() > NOTIFY_MAX
+                || notify
+                    .iter()
+                    .any(|a| !crate::content::email_like(a) || a.chars().any(char::is_control))
+            {
+                return Err(format!("{key}.notify: up to {NOTIFY_MAX} email addresses"));
+            }
+            let confirm: Option<String> = config.get(&format!("{key}.confirm")).map_err(e)?;
+            if let Some(c) = &confirm
+                && !fields
+                    .iter()
+                    .any(|f| f.name == *c && f.kind == FieldType::Email)
+            {
+                return Err(format!(
+                    "{key}.confirm is `{c}`: it names one of the form's `email` fields, whose address gets the receipt"
+                ));
+            }
+            let opt_in: bool = config.get_or(&format!("{key}.opt_in"), false).map_err(e)?;
+            if opt_in && confirm.is_none() {
+                return Err(format!(
+                    "{key}.opt_in mails a link to confirm to the `confirm` field's address: set confirm too"
+                ));
+            }
+            let confirmed = line(
+                "confirmed",
+                "Thank you: your address is confirmed.".to_owned(),
+                2000,
+            )?;
+            if confirmed.is_empty() {
+                return Err(format!("{key}.confirmed can't be empty"));
+            }
+            let mail = config
+                .get::<String>("mail.from")
+                .ok()
+                .flatten()
+                .is_some_and(|f| !f.trim().is_empty());
+            if (!notify.is_empty() || confirm.is_some()) && !mail {
+                return Err(format!(
+                    "[{key}]: notify and confirm send mail, so they need [mail] from"
+                ));
+            }
             forms.push(Arc::new(FormDecl {
                 name: name.to_owned(),
                 path,
@@ -218,6 +282,10 @@ impl Forms {
                 per_address,
                 per_hour,
                 keep,
+                notify,
+                confirm,
+                opt_in,
+                confirmed,
                 fields,
             }));
         }
@@ -351,6 +419,14 @@ mod tests {
         assert_eq!((d.per_address, d.per_hour, d.keep), (5, 30, 2000));
         let names: Vec<&str> = d.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["business", "email", "phone", "brands", "consent"]);
+        assert!(d.notify.is_empty() && d.confirm.is_none());
+        let mailed = forms(
+            "[mail]\nfrom = \"Site <no-reply@example.com>\"\n[form.w]\nnotify = [\"Sales@Example.com\"]\nconfirm = \"email\"\n[form.w.fields.email]\ntype = \"email\"\n",
+        )
+        .expect("mailed");
+        let w = mailed.get("w").expect("w");
+        assert_eq!(w.notify, ["sales@example.com"]);
+        assert_eq!(w.confirm.as_deref(), Some("email"));
         let plain = forms("[form.waitlist.fields.email]\ntype = \"email\"\n").expect("plain");
         assert_eq!(
             plain.get("waitlist").expect("waitlist").path,
@@ -364,8 +440,24 @@ mod tests {
             ("[form.Dealer.fields.a]\ntype = \"text\"\n", "form name"),
             ("[form.d]\ntitle = \"x\"\n", "1 to 32 fields"),
             (
-                "[form.d]\nnotify = \"a@b.c\"\n[form.d.fields.a]\ntype = \"text\"\n",
-                "unknown key `form.d.notify`",
+                "[form.d]\ncolor = \"red\"\n[form.d.fields.a]\ntype = \"text\"\n",
+                "unknown key `form.d.color`",
+            ),
+            (
+                "[form.d]\nnotify = [\"sales@example.com\"]\n[form.d.fields.a]\ntype = \"text\"\n",
+                "need [mail] from",
+            ),
+            (
+                "[mail]\nfrom = \"x@example.com\"\n[form.d]\nnotify = [\"not an address\"]\n[form.d.fields.a]\ntype = \"text\"\n",
+                "up to 5 email addresses",
+            ),
+            (
+                "[mail]\nfrom = \"x@example.com\"\n[form.d]\nconfirm = \"a\"\n[form.d.fields.a]\ntype = \"text\"\n",
+                "one of the form's `email` fields",
+            ),
+            (
+                "[mail]\nfrom = \"x@example.com\"\n[form.d]\nopt_in = true\n[form.d.fields.a]\ntype = \"email\"\n",
+                "set confirm too",
             ),
             (
                 "[form.d]\npath = \"/admin/x\"\n[form.d.fields.a]\ntype = \"text\"\n",
