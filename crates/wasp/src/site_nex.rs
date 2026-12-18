@@ -804,8 +804,10 @@ impl Pace {
 
 /// Passwords hashed at once, for the whole process: every realm's site
 /// shares one. Argon2id takes CPU and memory both, so the limit is the
-/// smaller of the CPU pool's threads (saves have a pool of their own) and
-/// `auth.hash_memory` over [`hash_cost`]; at least one. A
+/// smaller of the CPU pool's threads less a quarter kept for the rest of
+/// the process (pages and saves need CPU too, above all when the machine
+/// is short of it), and `auth.hash_memory` over [`hash_cost`]; at least
+/// one. A
 /// sign-in past it answers 503 at once, and a note says how many did, once a
 /// minute while it lasts.
 #[derive(Debug)]
@@ -823,7 +825,7 @@ impl Hashing {
     #[must_use]
     pub fn new(cpu_threads: u16, memory: u64) -> Hashing {
         let n = usize::from(cpu_threads);
-        let cpu = if n == 0 { 2 } else { n };
+        let cpu = if n == 0 { 2 } else { n - n / 4 };
         let by_memory = usize::try_from(memory / hash_cost()).unwrap_or(usize::MAX);
         Hashing {
             busy: std::sync::atomic::AtomicUsize::new(0),
@@ -1289,9 +1291,9 @@ mod tests {
         let mib = 1024 * 1024;
         // Argon2id's memory cost, as crypt-io hashes today, and 1 MiB.
         assert_eq!(hash_cost(), 20 * mib);
-        // The whole pool: saves have a pool of their own.
-        assert_eq!(Hashing::new(8, HASH_MEMORY).limit(), 8);
-        assert_eq!(Hashing::new(4, HASH_MEMORY).limit(), 4);
+        // A quarter of the pool is kept for pages and saves.
+        assert_eq!(Hashing::new(8, HASH_MEMORY).limit(), 6);
+        assert_eq!(Hashing::new(4, HASH_MEMORY).limit(), 3);
         assert_eq!(Hashing::new(2, HASH_MEMORY).limit(), 2);
         assert_eq!(Hashing::new(1, HASH_MEMORY).limit(), 1);
         // No pool: the workers hash, two at once.
