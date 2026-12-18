@@ -277,11 +277,8 @@ impl Door {
                 .with_ws(Some(ws.clone()))
                 .with_pools(
                     slow_pool(settings, settings.cpu_threads, "gateway-cpu")?,
-                    slow_pool(
-                        settings,
-                        save_threads(settings.cpu_threads, machine_cpus()),
-                        "gateway-io",
-                    )?,
+                    slow_pool(settings, settings.cpu_threads, "gateway-io")?,
+                    save_gate(settings),
                 ),
             )
             .map_err(|e| OpenError(e.to_string()))?;
@@ -473,11 +470,26 @@ fn machine_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
-/// Saves answered at once: a save encodes, indexes and rebuilds the feed
-/// as well as waiting on the database, so it takes CPU from page views.
-/// A quarter of the machine's CPUs (the quarter password checks leave
-/// free), at least one, and never more than `gateway.cpu_threads`; `0`
-/// keeps saves on the worker as before.
+/// How many saves run at once: up to `gateway.cpu_threads` while page
+/// views leave CPUs idle, and [`save_threads`] while the workers keep every
+/// CPU busy. None when saves are answered on the worker.
+fn save_gate(settings: &Settings) -> Option<Arc<crate::offload::SaveGate>> {
+    if settings.driver != Driver::Reactor || settings.cpu_threads == 0 {
+        return None;
+    }
+    let cpus = machine_cpus();
+    Some(Arc::new(crate::offload::SaveGate::new(
+        cpus,
+        usize::from(save_threads(settings.cpu_threads, cpus)),
+        usize::from(settings.cpu_threads),
+    )))
+}
+
+/// Saves answered at once while pages wait for CPU: a save encodes,
+/// indexes and rebuilds the feed as well as waiting on the database, so it
+/// takes CPU from page views. A quarter of the machine's CPUs (the quarter
+/// password checks leave free), at least one, and never more than
+/// `gateway.cpu_threads`; `0` keeps saves on the worker as before.
 fn save_threads(cpu_threads: u16, cpus: usize) -> u16 {
     if cpu_threads == 0 {
         return 0;

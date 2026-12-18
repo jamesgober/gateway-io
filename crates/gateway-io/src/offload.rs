@@ -129,6 +129,105 @@ impl CpuPool {
     }
 }
 
+/// How many saves run at once, by how busy the workers are: up to `high`
+/// while page views have the CPUs to themselves, `low` (at least one) while
+/// the workers are answering as many requests as there are CPUs, so pages
+/// would wait for CPU behind saves. Checked as each save starts, with one
+/// atomic load; a save already running always finishes, so nothing it
+/// writes is cut short, and a save held back waits on its pool thread.
+#[derive(Debug)]
+pub(crate) struct SaveGate {
+    /// Requests being answered on the workers now.
+    on_workers: AtomicUsize,
+    /// Saves running now.
+    running: AtomicUsize,
+    /// The CPUs this process may use: that many requests on the workers
+    /// and pages wait for CPU.
+    cpus: usize,
+    low: usize,
+    high: usize,
+}
+
+/// A request counted on the workers until dropped.
+pub(crate) struct OnWorker<'a>(&'a SaveGate);
+
+impl Drop for OnWorker<'_> {
+    fn drop(&mut self) {
+        self.0.on_workers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A save counted as running until dropped.
+pub(crate) struct Running<'a>(&'a SaveGate);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl SaveGate {
+    /// Up to `high` saves at once, `low` (at least one) while the workers
+    /// keep `cpus` requests busy.
+    pub(crate) fn new(cpus: usize, low: usize, high: usize) -> SaveGate {
+        let low = low.max(1);
+        SaveGate {
+            on_workers: AtomicUsize::new(0),
+            running: AtomicUsize::new(0),
+            cpus: cpus.max(1),
+            low,
+            high: high.max(low),
+        }
+    }
+
+    /// Counts a request answered on a worker until the guard drops.
+    pub(crate) fn on_worker(&self) -> OnWorker<'_> {
+        self.on_workers.fetch_add(1, Ordering::AcqRel);
+        OnWorker(self)
+    }
+
+    /// How many saves may run now.
+    fn limit(&self) -> usize {
+        if self.on_workers.load(Ordering::Acquire) >= self.cpus {
+            self.low
+        } else {
+            self.high
+        }
+    }
+
+    /// A place to run one save, if there is one now.
+    pub(crate) fn try_start(&self) -> Option<Running<'_>> {
+        let limit = self.limit();
+        let mut n = self.running.load(Ordering::Acquire);
+        loop {
+            if n >= limit {
+                return None;
+            }
+            match self
+                .running
+                .compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(Running(self)),
+                Err(now) => n = now,
+            }
+        }
+    }
+
+    /// Waits for a place to run one save, rechecking each millisecond;
+    /// `None` when `give_up` says nobody waits for it any more.
+    pub(crate) fn start(&self, give_up: &dyn Fn() -> bool) -> Option<Running<'_>> {
+        loop {
+            if let Some(r) = self.try_start() {
+                return Some(r);
+            }
+            if give_up() {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
 /// A pool thread: one job at a time until the queue closes. A job that
 /// panics is caught, so the thread and its place in the count survive.
 fn work(rx: &Mutex<Receiver<Job>>, pending: &AtomicUsize) {
@@ -142,6 +241,37 @@ fn work(rx: &Mutex<Receiver<Job>>, pending: &AtomicUsize) {
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
         pending.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::SaveGate;
+
+    #[test]
+    fn saves_use_idle_cpus_and_give_way_to_pages() {
+        // 2 CPUs, 1 save at once when pages are busy, 8 when they aren't.
+        let g = SaveGate::new(2, 1, 8);
+        let idle: Vec<_> = (0..8).map(|_| g.try_start().expect("idle")).collect();
+        assert!(g.try_start().is_none(), "never past the high mark");
+        drop(idle);
+        // Two requests on the workers: as many as CPUs, so pages are waiting.
+        let a = g.on_worker();
+        let b = g.on_worker();
+        let first = g.try_start().expect("always at least one");
+        assert!(g.try_start().is_none(), "one at a time while pages wait");
+        // A save already running is never stopped; the next waits.
+        drop(a);
+        let second = g.try_start().expect("pages no longer wait");
+        drop((b, first, second));
+        assert!(g.start(&|| true).is_some(), "a place free: started at once");
+    }
+
+    #[test]
+    fn a_held_save_gives_up_when_nobody_waits() {
+        let g = SaveGate::new(1, 1, 1);
+        let _busy = g.try_start().expect("first");
+        assert!(g.start(&|| true).is_none());
     }
 }
 
