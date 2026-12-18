@@ -66,7 +66,10 @@ SAVE_PROBE_BAR_TMPFS = {}
 # are judged on limits from their own A/A on those runners, never on this
 # machine's, and the other way round.
 PROBE_BAR_CI_TMPFS = {}
-SAVE_PROBE_BAR_CI_TMPFS = {}
+# 1000: the A/A on the runners, fa5f1b2 against itself, pairs 10-32
+# (2026-12-18): 23 valid, 11 with the save probe usable, ratios 0.35 to
+# 1.23, the second largest 1.22.
+SAVE_PROBE_BAR_CI_TMPFS = {"1000": 1.22}
 CI = os.environ.get("PERF_HOST") == "ci"
 SAVE_PROBE_MIN = 2500
 def rows_of(path):

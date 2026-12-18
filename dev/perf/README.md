@@ -27,6 +27,8 @@ When WSL can't run, the same pairs run as CI jobs (`.github/workflows/capacity-p
 - `ci-half.sh` is one half: the commit's CI bundle, this harness over its source, `wsl-capacity.sh` with the site on CPUs 0-1 and the driver on 2-3 (the runner has 4).
 - The host sampler's place is taken by the VM's CPU steal from `/proc/stat`, every 5 s, in each half's own `host-cpu.csv` with the same columns, so a pair is valid under the same 25% and 5-point rule. What other tenants do to caches and memory bandwidth isn't seen; the runners' own A/A measures what that adds.
 - Runner pairs are judged only on limits from a 7-pair A/A on the runners, with the store on tmpfs (`PROBE_BAR_CI_TMPFS`, `SAVE_PROBE_BAR_CI_TMPFS`, with `PERF_HOST=ci`), and never on this machine's limits, or the other way round. The fallback to 500 applies to them the same way.
+- Runners differ: GitHub hands out Intel Xeon 6975P and AMD EPYC (7763, 9V74) VMs of 4 CPUs, and at 1000 visitors the EPYC ones saturate (probes at 4 to 14 a second against 20 and 30, p99 in seconds), so their probes fall under the minimum counts and don't count for the probes; the pair's reads still do, both halves being on one VM. More pairs are run until 7 have each probe usable.
+- Limits set so far on the runners, store on tmpfs: save probe at 1000, 1.22, from the A/A of fa5f1b2 against itself (pairs 10-32, 2026-12-18: 23 valid, 11 with the save probe usable, ratios 0.35 to 1.23). The password probe at 1000 had 5 usable pairs (1.08, 0.94, 0.77, 0.77, 0.99), so more pairs run before its limit is set.
 - The counting halves and the crash test (the runner's own ext4 disk) run as jobs of their own when `SYNC=1` and `CRASH=1`. The judge's output is in the run's summary and the `judge-<prefix>` artifact.
 
 ## The check
