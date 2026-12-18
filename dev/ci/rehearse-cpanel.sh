@@ -115,11 +115,11 @@ sudo rm -f /etc/nginx/sites-enabled/default
 sudo tee /etc/nginx/conf.d/rehearsal.conf >/dev/null <<EOF
 map \$http_upgrade \$connection_upgrade { default upgrade; '' close; }
 server {
-    listen 80 default_server;
+    listen 127.0.0.1:80 default_server;
     return 301 https://\$host\$request_uri;
 }
 server {
-    listen 443 ssl default_server;
+    listen 127.0.0.1:443 ssl default_server;
     ssl_certificate $ACCOUNT/tls.crt;
     ssl_certificate_key $ACCOUNT/tls.key;
     location / {
@@ -134,13 +134,17 @@ server {
 }
 EOF
 sudo nginx -t
-# A port another program holds would fail nginx's start in a way that looks
-# like ours: say what holds it instead.
+# nginx listens on 127.0.0.1 only, where every request here goes: a shared
+# runner's own services on other addresses (an outbound proxy on
+# 127.0.0.2:443) don't get in its way. One holding 127.0.0.1 or every address
+# on the port would fail nginx's start in a way that looks like ours: say
+# what holds it instead.
 sudo systemctl stop nginx 2>/dev/null || true
 for port in 80 443; do
-    if ss -ltnH "sport = :$port" | grep -q .; then
-        sudo ss -ltnp "sport = :$port" >&2
-        fail "port $port is taken on this machine before nginx starts (see above): the runner isn't clean"
+    held="$(ss -ltnH "sport = :$port" || true)"
+    [ -n "$held" ] && { echo "listening on port $port before nginx starts:"; sudo ss -ltnp "sport = :$port"; }
+    if echo "$held" | awk '{print $4}' | grep -qE '^(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]|\[::ffff:127\.0\.0\.1\]):'"$port"'$'; then
+        fail "127.0.0.1:$port is taken on this machine before nginx starts (see above): the runner isn't clean"
     fi
 done
 sudo systemctl restart nginx || sudo nginx
