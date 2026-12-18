@@ -15,7 +15,7 @@ N="${1:?pair number}" STEP="${2:?step}" PREFIX="${3:?prefix}" ARM="${4:?arm}"
 M="${5:?main sha}" P="${6:?arm sha}" D="${7:?results dir}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 export CAP_STEPS="$STEP"
-mkdir -p "$D"
+mkdir -p "$D" && D="$(cd "$D" && pwd)"
 if [ $((N % 2)) -eq 0 ]; then order=(main "$ARM"); else order=("$ARM" main); fi
 for side in "${order[@]}"; do
     if [ "$side" = main ]; then sha=$M; else sha=$P; fi

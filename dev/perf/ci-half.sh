@@ -23,6 +23,8 @@ set -u
 SHA="${1:?full commit sha}"
 TAG="${2:?tag}"
 D="${3:?results dir}"
+# Absolute: wsl-capacity.sh runs from its own source folder.
+mkdir -p "$D" && D="$(cd "$D" && pwd)"
 STEPS="${CAP_STEPS:?CAP_STEPS: the visitors at the step}"
 SECS="${CAP_STEP_SECONDS:-300}"
 HARNESS="$(cd "$(dirname "$0")/../.." && pwd)"
