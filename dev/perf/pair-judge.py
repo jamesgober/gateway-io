@@ -67,6 +67,7 @@ SAVE_PROBE_BAR_TMPFS = {}
 # machine's, and the other way round.
 # 1000: the same A/A, pairs 10-48: 39 valid, 8 with the password probe
 # usable (0.77 to 1.08, the second largest 1.04), so the floor, 1.10.
+# Provisional until about 20 usable pairs back it: a verdict on it says so.
 PROBE_BAR_CI_TMPFS = {"1000": 1.10}
 # 1000: the A/A on the runners, fa5f1b2 against itself, pairs 10-32
 # (2026-12-18): 23 valid, 11 with the save probe usable, ratios 0.35 to
@@ -205,6 +206,19 @@ def first_minute(d, start):
         return None
 
 
+def cpu_of(d):
+    """The CPU model the half ran on (cpu.txt, else setup.txt's first field)."""
+    for name, cut in (("cpu.txt", None), ("setup.txt", ",")):
+        try:
+            t = open(os.path.join(d, name), errors="replace").read().strip()
+            t = t.split(cut, 1)[0] if cut else t
+            if t:
+                return t
+        except OSError:
+            pass
+    return "cpu n/a"
+
+
 def gate(d):
     """The disk gate's line before this half (pair-run.sh), or None."""
     tag = os.path.basename(d)[len("wsl-cap-"):]
@@ -259,7 +273,7 @@ for d in sorted(glob.glob(os.path.join(root, f"wsl-cap-{PREFIX}-*-main"))):
     sr = sb[0] / sa[0] if saved and sa[0] else float("nan")
     fmt = lambda o: "n/a" if o is None else f"{o:.1f}%"
     print(
-        f"pair {key}: {'valid' if ok else 'discarded'}; outside main {fmt(oa)}, {ARM} {fmt(ob)}; "
+        f"pair {key}: {'valid' if ok else 'discarded'}; {cpu_of(d)}; outside main {fmt(oa)}, {ARM} {fmt(ob)}; "
         f"p99 ms main {ra[0]}/{ra[1]}/{ra[2]}, {ARM} {rb[0]}/{rb[1]}/{rb[2]}; "
         f"ratio reads {r[0]:.2f}, saves {r[1]:.2f}, sign-in combined {r[2]:.2f}"
         + (f", password {pr:.2f}" if has else ", password n/a")

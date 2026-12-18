@@ -76,6 +76,8 @@ CAP_SERVER_CPUS=0-1 CAP_DRIVER_CPUS=2-3 timeout --kill-after=60 "$budget" \
     bash "$HARNESS/dev/perf/wsl-capacity.sh" "$W/bundle-$C" live "$STEPS" "$SECS" mixed 8 8 "$W/src-$TAG.tar" "$D/wsl-cap-$TAG" || code=$?
 kill "$SAMPLER" 2>/dev/null
 cp "$CSV" "$D/wsl-cap-$TAG/host-cpu.csv" 2>/dev/null
+# The runner's CPU model: runners differ, and which one a half ran on matters.
+grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //' >"$D/wsl-cap-$TAG/cpu.txt" 2>/dev/null
 rm -f "$W/src-$TAG.tar"
 if [ "$code" = 124 ] || [ "$code" = 137 ]; then
     log "STOP: the run passed its cap of $budget s"

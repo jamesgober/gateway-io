@@ -10,6 +10,8 @@ name: Capacity pairs
 on:
   push:
     branches: [perf/ci-pairs]
+    # Only a change of what to run starts one; a harness change alone doesn't.
+    paths: [dev/perf/ci-pairs.env]
   workflow_dispatch:
 
 permissions:
