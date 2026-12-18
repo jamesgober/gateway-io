@@ -412,6 +412,8 @@ On a running site, through the admin socket:
 
 The admin socket's `status` also says how full the disks are, in whole percent: `disk_data_pct` (the database), `disk_files_pct` (`blobs.path`) and `disk_backup_pct` (`backup.path`).
 
+`db_compaction_failures` counts the database's background compactions that failed since it opened. Each one is also logged as a warning naming its store. Nothing is lost, and the store tries again at its next flush, but a count that keeps rising means a store can't compact (a full disk, a damaged file) and its reads slow down: look at any count above 0.
+
 ### Search
 
 Every page of the default theme has a search box, and `/search?q=` lists the posts and pages whose title, summary or text hold every word you typed, in any case. A word of two letters or more also finds the words it starts, so `pass` finds `passport`. A title match comes first, then a summary match, then one in the text; among equals the newest post comes first. A result shows its summary, or the words around the match when it has none. It shows at most 50 results and says when there are more.
