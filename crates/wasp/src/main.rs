@@ -234,7 +234,14 @@ fn main() -> ExitCode {
             commands.extend(["password", "account", "restore", "db", "secret"]);
         }
         if cfg!(all(unix, feature = "store-nex")) {
-            commands.extend(["install", "upgrade", "rollback", "uninstall", "pictures"]);
+            commands.extend([
+                "install",
+                "upgrade",
+                "rollback",
+                "uninstall",
+                "pictures",
+                "originals",
+            ]);
         }
         if cfg!(all(unix, feature = "apps")) {
             commands.push("app");
@@ -492,6 +499,15 @@ fn main() -> ExitCode {
         }
         wasp::errln!("not swept: no running site answered on its admin socket");
         return ExitCode::from(REFUSED);
+    }
+
+    // `wasp originals add <file> [realm]`, `list [realm]`, `delete <key>
+    // [realm]`, `restore <key> [realm]`, `sweep [realm]` and `check
+    // [--sample n] [--since ms] [realm]`: on a running site, through its
+    // admin socket.
+    #[cfg(all(unix, feature = "store-nex"))]
+    if args.first().map(String::as_str) == Some("originals") {
+        return originals_command(&boot.foundation().config(), &args[1..]);
     }
 
     // `wasp account device bind <email> <key hex> [realm]`, `wasp account
@@ -886,6 +902,87 @@ fn refusal_record(kind: Option<&str>, reason: &str) {
                 use std::io::Write;
                 let _ = writeln!(f, "{kind}\n{reason}");
             }
+        }
+    }
+}
+
+/// `wasp originals ...` (see [`main`]).
+#[cfg(all(unix, feature = "store-nex"))]
+fn originals_command(config: &wasp_core::suite::config::Config, args: &[String]) -> ExitCode {
+    let usage = "usage: wasp originals add <file> [realm], list [realm], delete <key> [realm], restore <key> [realm], sweep [realm], or check [--sample n] [--since ms] [realm]";
+    let what = args.first().map_or("", String::as_str);
+    let mut fields: Vec<(&str, String)> = Vec::new();
+    let mut rest: Vec<&String> = args.iter().skip(1).collect();
+    match what {
+        "add" => {
+            let Some(file) = rest.first() else {
+                wasp::errln!("{usage}");
+                return ExitCode::from(64);
+            };
+            // The site reads it from where it runs: give it the whole path.
+            let path = match std::fs::canonicalize(file.as_str()) {
+                Ok(p) => p.display().to_string(),
+                Err(e) => {
+                    wasp::errln!("not kept: {file}: {e}");
+                    return ExitCode::from(REFUSED);
+                }
+            };
+            fields.push(("path", path));
+            rest.remove(0);
+        }
+        "delete" | "restore" => {
+            let Some(key) = rest.first() else {
+                wasp::errln!("{usage}");
+                return ExitCode::from(64);
+            };
+            fields.push(("key", (*key).clone()));
+            rest.remove(0);
+        }
+        "check" => {
+            while let Some(flag) = rest.first().map(|s| s.as_str()) {
+                let name = match flag {
+                    "--sample" => "sample",
+                    "--since" => "since_ms",
+                    _ => break,
+                };
+                let Some(value) = rest.get(1).filter(|v| v.parse::<u64>().is_ok()) else {
+                    wasp::errln!("{usage}");
+                    return ExitCode::from(64);
+                };
+                fields.push((name, (*value).clone()));
+                rest.drain(..2);
+            }
+        }
+        "list" | "sweep" => {}
+        _ => {
+            wasp::errln!("{usage}");
+            return ExitCode::from(64);
+        }
+    }
+    if rest.len() > 1 {
+        wasp::errln!("{usage}");
+        return ExitCode::from(64);
+    }
+    let borrowed: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let request =
+        wasp::admin_socket::originals_request(what, &borrowed, rest.first().map(|r| r.as_str()));
+    let Some(path) = wasp::admin_socket::path(config).ok().flatten() else {
+        wasp::errln!("not done: this site has no admin socket");
+        return ExitCode::from(REFUSED);
+    };
+    // Keeping a large file, or checking many, takes a while.
+    match wasp::admin_socket::ask_within(&path, &request, std::time::Duration::from_secs(30 * 60)) {
+        Some((true, message)) => {
+            wasp::outln!("{message}");
+            ExitCode::SUCCESS
+        }
+        Some((false, message)) => {
+            wasp::errln!("not done: {message}");
+            ExitCode::from(REFUSED)
+        }
+        None => {
+            wasp::errln!("not done: no running site answered on its admin socket");
+            ExitCode::from(REFUSED)
         }
     }
 }

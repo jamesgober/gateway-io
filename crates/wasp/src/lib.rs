@@ -67,6 +67,8 @@ pub mod secret;
 // The parts both sites share are unused in a build with neither.
 #[cfg(feature = "store-nex")]
 pub mod blob;
+#[cfg(feature = "store-nex")]
+pub mod originals;
 #[cfg_attr(
     not(any(feature = "gatekeeper", feature = "store-nex")),
     allow(dead_code)
@@ -2218,6 +2220,10 @@ fn wire_with(
     // sweeps, for the admin socket.
     #[cfg(feature = "store-nex")]
     let picture_sweeps = site_media::PictureSweeps::default();
+    // Each realm's originals, filled as the sites are made: for the admin
+    // socket, the backups and the hourly sweep.
+    #[cfg(feature = "store-nex")]
+    let original_stores = originals::OriginalStores::default();
     // The admin socket changes accounts in every realm the site has.
     #[cfg(all(unix, feature = "store-nex"))]
     let admin_socket = match (&gates, admin_socket::path(config)?) {
@@ -2228,7 +2234,8 @@ fn wire_with(
                     .chain(nex_realms.iter().cloned())
                     .collect(),
             )
-            .with_pictures(picture_sweeps.clone());
+            .with_pictures(picture_sweeps.clone())
+            .with_originals(original_stores.clone());
             // The sites' keys, when they are kept in a file: a run without
             // one makes fresh keys for each site, and a token made with
             // another set would not open.
@@ -2592,6 +2599,36 @@ fn wire_with(
                     }
                     _ => None,
                 };
+                // Its originals (photos and videos byte for byte):
+                // `<blobs>/<realm>.originals`, one store per realm, records in
+                // the realm's database.
+                let known = originals::find(&original_stores, &realm_name).is_some();
+                if let (Some(root), false) = (&blob_root, known) {
+                    if !realm_name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    {
+                        return Err(format!(
+                            "realm `{realm_name}` can't name a folder for its originals"
+                        ));
+                    }
+                    let dir = format!("{realm_name}.originals");
+                    let files = open_blob_files(&root.join(&dir), blob_keys.as_ref())
+                        .map_err(|e| format!("the originals of realm `{realm_name}`: {e}"))?;
+                    let store = originals::Originals::new(
+                        files.clone(),
+                        blob_keys.clone(),
+                        Arc::new(realm_auth.clone()),
+                        &realm_name,
+                    )
+                    .map_err(|e| format!("the originals of realm `{realm_name}`: {e}"))?
+                    .with_disk(originals::DiskGuard::new(&root.join(&dir)));
+                    blob_stores.push((dir, files));
+                    original_stores
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((realm_name.clone(), store));
+                }
                 let boot = if own { own_admin } else { boot.clone() };
                 let app: Box<dyn gateway_io::WebService> = Box::new(site_nex::build(
                     realm.unwrap_or(a),
@@ -2649,6 +2686,22 @@ fn wire_with(
         notices.push(why);
     }
     #[cfg(feature = "store-nex")]
+    originals::start_sweeps(&original_stores);
+    // How full the disks are, in the status: the database's, the files',
+    // the backups'.
+    #[cfg(feature = "store-nex")]
+    {
+        if let Some(db) = &shared.nex {
+            status::watch_disk("data", db.path());
+        }
+        if let Some(root) = &blob_root {
+            status::watch_disk("files", root);
+        }
+        if let Some(b) = backup::BackupSettings::from_config(config)? {
+            status::watch_disk("backup", &b.path);
+        }
+    }
+    #[cfg(feature = "store-nex")]
     let backups = match (backup::BackupSettings::from_config(config)?, &shared.nex) {
         (None, None) => None,
         (Some(settings), Some(db)) => Some({
@@ -2656,6 +2709,7 @@ fn wire_with(
             backup::Backups::new(settings, db.clone())
                 .with_audit(secret_dir.map(|d| audit::folder(config, d)))
                 .with_blobs(blob_stores)
+                .with_originals(original_stores.clone())
         }),
         (None, Some(db)) => {
             format::know_paths(db.path(), None);

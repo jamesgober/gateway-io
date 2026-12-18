@@ -34,9 +34,12 @@ wasp-backups/
 ├─ keyed-at          when store keys were keyed
 ├─ before-file-sealing/  the backup's copies of the files from before they were sealed (never pruned)
 ├─ files-sealed-at   when the files sent in chat and the pictures were sealed
-├─ blobs/            the files sent in chat and the pictures, by realm, sealed as they are kept
+├─ blobs/            the files sent in chat, the pictures and the originals, by realm, sealed as they are kept
+├─ originals-verified/  per realm, the originals whose copy here was read back and matched its SHA-256
 └─ audit/            the audit files, owner-only
 ```
+
+Each new original (a photo or video kept byte for byte) is read back from `blobs/` after it is copied and checked against the SHA-256 its record holds. A missing or damaged copy fails that backup, with `backup failed` in the log naming the original.
 
 When the upgrade seals the content stored in plaintext, every backup made before it still holds that plaintext: `nex` and each `nex.<time>.old`. All of them are moved into `before-sealing/`, which is the way back (`wasp restore <backup.path>/before-sealing`), and the next backup begins a new base. Keying the store keys (the paths, unique values and type names kept in the clear before) does the same with `before-keying/` and `keyed-at`. The `RESTORE` file in each folder names the backup in it that undoes the last upgrade, and `wasp restore` on the folder restores that one. `wasp check` and every backup warn while either folder is there, and name any backup put aside before the time in `sealed-at` or `keyed-at` that sits outside them. Destroy them once you no longer need to roll back.
 

@@ -6,8 +6,16 @@
 //!  <backup.path>/
 //!  ├─ nex/        nex-db's backup: a base, then the log since, appended
 //!  ├─ audit/      the audit files: each set aside once, audit.log each time
-//!  └─ blobs/      each realm's files, by realm: only new ones are copied
+//!  ├─ blobs/      each realm's files, by realm: only new ones are copied
+//!  └─ originals-verified/  per realm, the originals whose copy here was
+//!                 checked against its SHA-256
 //! ```
+//!
+//! Originals (photos and videos kept byte for byte, `crate::originals`)
+//! are copied with the realm's other files, and each new one is then read
+//! back from the backup and checked against the SHA-256 its record holds.
+//! One missing or not right fails the backup (`backup failed` in the log),
+//! so it is never found out at a restore.
 //!
 //! Files sent in chat and pictures are copied as they are kept: sealed,
 //! so the backup holds none in the clear and opens them only with the
@@ -632,6 +640,66 @@ pub fn newest_position(backup: &Path, secret: Option<&Path>) -> Result<u64, Stri
 /// name, for backups.
 pub type Blobs = Vec<(String, Arc<dyn crate::blob::Objects>)>;
 
+/// Checks the copy in backup `to` of each of `records` not checked there
+/// before, against its SHA-256, and notes the ones that hold: how many
+/// were checked now.
+///
+/// # Errors
+///
+/// The first one missing or not right (the others are still checked and
+/// noted).
+fn verify_originals(
+    to: &Path,
+    originals: &crate::originals::Originals,
+    records: &[crate::originals::Original],
+) -> Result<usize, String> {
+    use std::io::Write as _;
+    let dir = format!("{}.originals", originals.realm());
+    let files: Arc<dyn crate::blob::Objects> = Arc::new(
+        crate::blob::LocalFiles::open(&to.join("blobs").join(&dir)).map_err(|e| e.to_string())?,
+    );
+    let noted_dir = to.join("originals-verified");
+    let noted_path = noted_dir.join(&dir);
+    let noted: std::collections::HashSet<String> = std::fs::read_to_string(&noted_path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let mut first_bad = None;
+    let mut newly = Vec::new();
+    for o in records {
+        let key = o.key.to_string();
+        // Checked before, and still there: originals never change.
+        if noted.contains(&key) && originals.copy_exists(files.clone(), o).unwrap_or(false) {
+            continue;
+        }
+        match originals.verify_copy(files.clone(), o) {
+            Ok(()) => newly.push(key),
+            Err(why) => {
+                first_bad.get_or_insert(why);
+            }
+        }
+    }
+    if !newly.is_empty() {
+        std::fs::create_dir_all(&noted_dir).map_err(|e| format!("{}: {e}", noted_dir.display()))?;
+        private(&noted_dir);
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&noted_path)
+            .map_err(|e| format!("{}: {e}", noted_path.display()))?;
+        for key in &newly {
+            writeln!(f, "{key}").map_err(|e| format!("{}: {e}", noted_path.display()))?;
+        }
+        f.sync_all()
+            .map_err(|e| format!("{}: {e}", noted_path.display()))?;
+    }
+    match first_bad {
+        Some(why) => Err(why),
+        None => Ok(newly.len()),
+    }
+}
+
 /// Puts each realm's files from `<backup>/blobs/<realm>` into
 /// `<data>/blobs/<realm>` (the default place), as they are kept; how many.
 fn restore_blobs(backup: &Path, data: &Path) -> Result<usize, String> {
@@ -669,6 +737,7 @@ pub struct Backups {
     db: NexDb,
     audit: Option<PathBuf>,
     blobs: Blobs,
+    originals: crate::originals::OriginalStores,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     link: Option<Link>,
@@ -691,6 +760,7 @@ impl Backups {
             db,
             audit: None,
             blobs: Vec::new(),
+            originals: crate::originals::OriginalStores::default(),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             link: None,
@@ -711,18 +781,38 @@ impl Backups {
         self
     }
 
+    /// The same, with each realm's originals checked in the copy (their
+    /// files are among the blobs).
+    #[must_use]
+    pub fn with_originals(mut self, originals: crate::originals::OriginalStores) -> Backups {
+        self.originals = originals;
+        self
+    }
+
     fn once(
         db: &NexDb,
         to: &Path,
         audit: Option<&Path>,
         blobs: &Blobs,
+        originals: &crate::originals::OriginalStores,
         link: Option<&Link>,
         when: &str,
     ) {
-        let result = make(db, to);
+        let mut result = make(db, to);
         // The audit files even when the database's backup failed: they are
         // the record of what was done.
         let audit = audit.map(|data| crate::audit::back_up(data, to));
+        // The originals' records before their files are copied: each one's
+        // file was whole before its record was written, so it is copied.
+        let originals: Vec<(
+            crate::originals::Originals,
+            Result<Vec<crate::originals::Original>, String>,
+        )> = originals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(_, o)| (o.clone(), o.records()))
+            .collect();
         // Blobs after the database: every blob its backup names is there
         // still (the sweep waits an hour), so it is copied too.
         let blobs: Vec<(String, String)> = blobs
@@ -735,6 +825,12 @@ impl Backups {
                     .map(|e| (realm.clone(), e.to_string()))
             })
             .collect();
+        for (o, records) in originals {
+            let checked = records.and_then(|records| verify_originals(to, &o, &records));
+            if let (Err(why), Ok(_)) = (checked, &result) {
+                result = Err(format!("originals of realm `{}`: {why}", o.realm()));
+            }
+        }
         let Some(link) = link else {
             return;
         };
@@ -824,6 +920,7 @@ impl Subsystem for Backups {
 
     fn start(&mut self, link: &Link) -> Result<(), Failure> {
         self.link = Some(link.clone());
+        let originals = self.originals.clone();
         let (db, to, audit, blobs, every, stop, link) = (
             self.db.clone(),
             self.settings.path.clone(),
@@ -834,7 +931,15 @@ impl Subsystem for Backups {
             link.clone(),
         );
         // The first at once: a site never runs long without one.
-        Self::once(&db, &to, audit.as_deref(), &blobs, Some(&link), "start");
+        Self::once(
+            &db,
+            &to,
+            audit.as_deref(),
+            &blobs,
+            &originals,
+            Some(&link),
+            "start",
+        );
         let thread = std::thread::Builder::new()
             .name("wasp-backup".into())
             .spawn(move || {
@@ -843,7 +948,15 @@ impl Subsystem for Backups {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    Self::once(&db, &to, audit.as_deref(), &blobs, Some(&link), "every");
+                    Self::once(
+                        &db,
+                        &to,
+                        audit.as_deref(),
+                        &blobs,
+                        &originals,
+                        Some(&link),
+                        "every",
+                    );
                 }
             })?;
         self.thread = Some(thread);
@@ -862,6 +975,7 @@ impl Subsystem for Backups {
             &self.settings.path,
             self.audit.as_deref(),
             &self.blobs,
+            &self.originals,
             self.link.as_ref(),
             "stop",
         );
@@ -895,6 +1009,100 @@ mod tests {
         assert_eq!(
             restore_blobs(&root.join("nothing"), &root.join("data")),
             Ok(0)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_backup_checks_each_new_original_once_and_fails_on_a_bad_copy() {
+        use crate::blob::{BlobKeys, LocalFiles, Objects};
+        use crate::originals::{OriginalRecords, Originals, tests::MemoryRecords, tests::jpeg};
+        let root =
+            std::env::temp_dir().join(format!("wasp-backup-originals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let keys = Arc::new(BlobKeys::from_master(&[5; 32]).expect("keys"));
+        let live =
+            Arc::new(LocalFiles::open(&root.join("data/blobs/users.originals")).expect("live"));
+        live.set_sealed(true).expect("mark");
+        let records = Arc::new(MemoryRecords::default());
+        let o = Originals::new(live.clone(), Some(keys.clone()), records.clone(), "users")
+            .expect("store");
+        let a = o
+            .put(&mut jpeg(70_000).as_slice(), None)
+            .expect("a")
+            .original;
+        let b = o
+            .put(&mut jpeg(80_000).as_slice(), None)
+            .expect("b")
+            .original;
+        let to = root.join("backup");
+        let copy_dir = to.join("blobs/users.originals");
+        let copy = LocalFiles::open(&copy_dir).expect("copy");
+        assert_eq!(
+            crate::blob::mirror_files(live.as_ref(), &copy).expect("mirror"),
+            2
+        );
+        // Damage b's copy before it was ever checked.
+        let mut objects = Vec::new();
+        let mut dirs = vec![copy_dir.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).expect("dir").flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if p.file_name().is_some_and(|n| n != "tmp") {
+                        dirs.push(p);
+                    }
+                } else if p.file_name().is_some_and(|n| n != "SEALED") {
+                    objects.push(p);
+                }
+            }
+        }
+        assert_eq!(objects.len(), 2);
+        let sealed_b = o.verify_copy(Arc::new(LocalFiles::open(&copy_dir).expect("copy")), &b);
+        assert!(sealed_b.is_ok());
+        let all = records.originals().expect("all");
+        // Find b's object: the one whose removal makes b's check fail.
+        let mut damaged = None;
+        for path in &objects {
+            let bytes = std::fs::read(path).expect("read");
+            let mut bad = bytes.clone();
+            let at = bad.len() / 2;
+            bad[at] ^= 0x55;
+            std::fs::write(path, &bad).expect("write");
+            if o.verify_copy(Arc::new(LocalFiles::open(&copy_dir).expect("copy")), &b)
+                .is_err()
+            {
+                damaged = Some(path.clone());
+                break;
+            }
+            std::fs::write(path, &bytes).expect("put back");
+        }
+        assert!(damaged.is_some(), "b's copy damaged");
+        let why = verify_originals(&to, &o, &all).expect_err("b is not right");
+        assert!(why.contains(&b.key.to_string()), "{why}");
+        let noted =
+            std::fs::read_to_string(to.join("originals-verified/users.originals")).expect("noted");
+        assert_eq!(noted, format!("{}\n", a.key), "only a held");
+        // a is not read again; b still fails until its copy is right.
+        assert!(verify_originals(&to, &o, &all).is_err());
+        let _ = std::fs::remove_file(damaged.expect("path"));
+        let copy = LocalFiles::open(&copy_dir).expect("copy");
+        assert_eq!(
+            crate::blob::mirror_files(live.as_ref(), &copy).expect("mirror"),
+            1
+        );
+        assert_eq!(verify_originals(&to, &o, &all), Ok(1));
+        assert_eq!(verify_originals(&to, &o, &all), Ok(0), "each checked once");
+        // A record whose file never reached the backup.
+        let c = o
+            .put(&mut jpeg(90_000).as_slice(), None)
+            .expect("c")
+            .original;
+        let why = verify_originals(&to, &o, &records.originals().expect("all"))
+            .expect_err("c is not there");
+        assert!(
+            why.contains("not in the copy") && why.contains(&c.key.to_string()),
+            "{why}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
