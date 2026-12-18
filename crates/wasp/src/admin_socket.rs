@@ -776,6 +776,7 @@ fn status_line(realms: &[NexAuth]) -> String {
         for (k, v) in auth.memory().fields() {
             o = o.num(&format!("db_{k}"), v);
         }
+        o = o.num("db_compaction_failures", auth.compaction_failures());
     }
     for (k, v) in crate::save_stats::fields() {
         o = o.num(k, v);

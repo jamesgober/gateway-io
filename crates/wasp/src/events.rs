@@ -649,6 +649,24 @@ impl nex_db::Observer for StoreEvents {
         };
         push(Line::Security(what));
     }
+
+    /// A background compaction that failed: logged as a warning with the
+    /// store and the count so far. Nothing is lost, and it is retried; a
+    /// count that keeps rising means the store can't compact (a full disk,
+    /// a damaged run) and its reads grow.
+    fn on_storage_event(&self, event: &nex_db::StorageEvent) {
+        if let nex_db::StorageEvent::CompactionFailed {
+            store,
+            failures,
+            error,
+        } = event
+        {
+            warn_always(format!(
+                "a compaction failed in the store {}: {failures} since the database opened ({error}); nothing is lost, but its reads grow until it compacts",
+                store.display()
+            ));
+        }
+    }
 }
 
 #[cfg(all(test, feature = "store-nex"))]

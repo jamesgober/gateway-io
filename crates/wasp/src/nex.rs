@@ -1000,6 +1000,15 @@ impl NexDb {
         DbMemory::of(&self.db)
     }
 
+    /// Background compactions that failed since the database opened, each
+    /// not yet reported logged first (see [`crate::events::StoreEvents`]).
+    /// Nothing is lost by one, but a count that keeps rising means a store
+    /// can't compact and its reads grow.
+    #[must_use]
+    pub fn compaction_failures(&self) -> u64 {
+        self.db.compaction_failures()
+    }
+
     /// Backs the database up into `to` while it runs: a base into an empty
     /// folder (writes wait while it is written; reads go on), then only
     /// what was committed since. `true` when it appended.
@@ -1415,6 +1424,12 @@ impl NexAuth {
     #[must_use]
     pub fn memory(&self) -> DbMemory {
         self.db.memory()
+    }
+
+    /// Background compactions that failed since the database opened.
+    #[must_use]
+    pub fn compaction_failures(&self) -> u64 {
+        self.db.compaction_failures()
     }
 
     /// The realm's auth engine.
