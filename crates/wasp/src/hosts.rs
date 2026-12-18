@@ -116,6 +116,7 @@ const PROFILE_KEYS: &[&str] = &[
     "register_per_hour",
     "register_verify",
     "same_as",
+    "search_path",
     "seeds",
     "theme",
 ];
@@ -386,7 +387,7 @@ impl HostProfiles {
                 lobby,
                 profile,
                 seeds: config.get(&format!("{at}.seeds")).map_err(e)?,
-                schema: if ["logo", "same_as", "faq_pages"]
+                schema: if ["logo", "same_as", "faq_pages", "search_path"]
                     .iter()
                     .any(|k| config.contains(&format!("{at}.{k}")))
                 {
@@ -558,8 +559,9 @@ mod tests {
     fn structured_data_settings_per_profile() {
         let p = profiles(
             "[site]\nlogo = \"/static/site-logo.png\"\nsame_as = [\"https://a.example/x\"]\n\
-             [host.boats]\nhosts = [\"boats.example\"]\nfaq_pages = [\"dealers\"]\n\
-             [host.plain]\nhosts = [\"plain.example\"]\n",
+             [host.boats]\nhosts = [\"boats.example\"]\nfaq_pages = [\"dealers\"]\nsearch_path = \"/boats/\"\n\
+             [host.plain]\nhosts = [\"plain.example\"]\n\
+             [host.search]\nhosts = [\"search.example\"]\nsearch_path = \"/find\"\n",
         )
         .expect("ok")
         .expect("profiles");
@@ -569,6 +571,12 @@ mod tests {
         assert_eq!(schema.faq_pages, vec!["dealers".to_owned()]);
         assert_eq!(schema.logo, "/static/site-logo.png");
         assert_eq!(schema.same_as, vec!["https://a.example/x".to_owned()]);
+        assert_eq!(schema.search_path, "/boats/");
+        let search = p.profiles.iter().find(|x| x.name == "search").unwrap();
+        assert_eq!(
+            search.schema.as_ref().expect("its own").search_path,
+            "/find"
+        );
         let plain = p.profiles.iter().find(|x| x.name == "plain").unwrap();
         assert!(plain.schema.is_none(), "follows [site]");
         let e = profiles("[host.boats]\nhosts = [\"boats.example\"]\nlogo = \"ftp://x\"\n")

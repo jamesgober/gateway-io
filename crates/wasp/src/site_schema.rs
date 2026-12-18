@@ -33,11 +33,14 @@ pub struct SchemaSettings {
     pub same_as: Vec<String>,
     /// The slugs of the pages whose questions are listed (`faq_pages`).
     pub faq_pages: Vec<String>,
+    /// Where the site searches, from the host's root, asked with `?q=`
+    /// (`search_path`); empty: the site's own `/search`.
+    pub search_path: String,
 }
 
 impl SchemaSettings {
-    /// Reads `{at}.logo`, `{at}.same_as` and `{at}.faq_pages`, each unset
-    /// one from `or`.
+    /// Reads `{at}.logo`, `{at}.same_as`, `{at}.faq_pages` and
+    /// `{at}.search_path`, each unset one from `or`.
     ///
     /// # Errors
     ///
@@ -82,12 +85,31 @@ impl SchemaSettings {
                 "{at}.faq_pages names pages by slug (lower case letters, digits and `-`), not `{bad}`"
             ));
         }
+        let search_path: String = config
+            .get_or(&format!("{at}.search_path"), or.search_path.clone())
+            .map_err(e)?;
+        if !search_path.is_empty() && !search_path_ok(&search_path) {
+            return Err(format!(
+                "{at}.search_path is a path from the host's root such as `/boats/`, with no `?`, `#` or spaces, not `{search_path}`"
+            ));
+        }
         Ok(SchemaSettings {
             logo,
             same_as,
             faq_pages,
+            search_path,
         })
     }
+}
+
+/// A path from the host's root: `/`, then up to 200 printable characters
+/// that end neither the address nor its query.
+fn search_path_ok(p: &str) -> bool {
+    p.starts_with('/')
+        && !p.starts_with("//")
+        && p.len() <= 200
+        && p.bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'"' | b'<' | b'>' | b'\\'))
 }
 
 fn https(u: &str) -> bool {
@@ -174,10 +196,17 @@ impl About<'_> {
             );
             push_str(
                 &mut site,
-                &format!(
-                    "{}{}/search?q={{search_term_string}}",
-                    self.origin, self.base
-                ),
+                &if self.schema.search_path.is_empty() {
+                    format!(
+                        "{}{}/search?q={{search_term_string}}",
+                        self.origin, self.base
+                    )
+                } else {
+                    format!(
+                        "{}{}?q={{search_term_string}}",
+                        self.origin, self.schema.search_path
+                    )
+                },
             );
             site.push_str("},\"query-input\":\"required name=search_term_string\"}}");
             items.push(site);
@@ -316,6 +345,7 @@ mod tests {
             logo: "/static/logo.png".into(),
             same_as: vec!["https://social.example/fastboats".into()],
             faq_pages: Vec::new(),
+            search_path: String::new(),
         };
         let block = about(&schema).block(None, true, "https://boats.example/");
         let v = graph(&block);
@@ -352,6 +382,27 @@ mod tests {
         assert_eq!(
             target,
             Some("https://boats.example/search?q={search_term_string}")
+        );
+        // A site that searches somewhere else says where.
+        let elsewhere = SchemaSettings {
+            search_path: "/boats/".into(),
+            ..schema.clone()
+        };
+        let a = About {
+            base: "/blog",
+            ..about(&elsewhere)
+        };
+        let v = graph(&a.block(None, true, ""));
+        let items = v.get("@graph").and_then(|g| g.as_arr()).unwrap();
+        let target = items[1]
+            .get("potentialAction")
+            .and_then(|a| a.get("target"))
+            .and_then(|t| t.get("urlTemplate"))
+            .and_then(|t| t.as_str());
+        assert_eq!(
+            target,
+            Some("https://boats.example/boats/?q={search_term_string}"),
+            "from the host's root, not under the base"
         );
     }
 
@@ -475,6 +526,33 @@ mod tests {
         };
         let ok = read("[site]\nlogo = \"/static/logo.png\"\nsame_as = [\"https://a.example/x\"]\nfaq_pages = [\"dealers\", \"home\"]\n").unwrap();
         assert_eq!(ok.faq_pages, vec!["dealers".to_owned(), "home".to_owned()]);
+        assert_eq!(ok.search_path, "");
+        assert_eq!(
+            read("[site]\nsearch_path = \"/boats/\"\n")
+                .unwrap()
+                .search_path,
+            "/boats/"
+        );
+        for bad in [
+            "boats/",
+            "//evil.example/",
+            "/a?b",
+            "/a#b",
+            "/a b",
+            "/a\\\"b",
+            "/<x>",
+        ] {
+            let text = format!("[site]\nsearch_path = {bad:?}\n");
+            let Ok(config) = wasp_core::suite::config::Config::from_text(&text) else {
+                continue;
+            };
+            assert!(
+                SchemaSettings::from_config(&config, "site", &SchemaSettings::default())
+                    .unwrap_err()
+                    .contains("site.search_path"),
+                "{bad}"
+            );
+        }
         assert!(
             read("[site]\nlogo = \"javascript:alert(1)\"\n")
                 .unwrap_err()

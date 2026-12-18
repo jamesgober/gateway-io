@@ -257,7 +257,7 @@ fields = ["path", "referrer"]
 | `register` | false | anyone may make an account at `/register`, for a realm of its own only. See [Sign-up](#sign-up) |
 | `contact` | false | a contact form at `/contact`, whose messages wait at `/admin/contact`. See [Contact form](#contact-form) |
 | `private` | `site.private` | only people signed in see this site, as `site.private` describes |
-| `logo`, `same_as`, `faq_pages` | `[site]`'s | what this site's structured data says, as `site.logo`, `site.same_as` and `site.faq_pages` describe. See [Structured data](#structured-data) |
+| `logo`, `same_as`, `faq_pages`, `search_path` | `[site]`'s | what this site's structured data says, as `site.logo`, `site.same_as`, `site.faq_pages` and `site.search_path` describe. See [Structured data](#structured-data) |
 | `register_verify` | `email` with `[mail]`, else `none` | how a new account waits before it may post: `email` (it follows a link mailed to it), `admin` (an administrator approves it) or `none`. See [Sign-up](#sign-up) |
 | `register_per_address` | 5 | sign-ups an hour from one client address; an IPv6 address counts by its /64 |
 | `register_per_hour` | 60 | sign-ups an hour for the whole site, a burst of that many, then evenly |
@@ -437,6 +437,7 @@ A public site's home page carries a JSON-LD block that tells search engines who 
 logo = "/static/logo.png"                        # a site path or an https:// address
 same_as = ["https://www.instagram.com/example"]  # the organization's other profiles
 faq_pages = ["dealers"]                          # pages whose questions are listed
+search_path = "/boats/"                          # where search lives, if not the site's /search
 ```
 
 A page named in `faq_pages` also lists its questions (`FAQPage`). A question is a paragraph whose first line ends with `?`; the lines under it are its answer:
@@ -447,6 +448,8 @@ Nothing during early access.
 ```
 
 The page shows the questions as written, so what search engines read is what visitors see. A paragraph without lines under its question isn't one.
+
+The `WebSite` entry says the site searches at its own `/search`. A site whose search lives somewhere else names it with `search_path`, a path from the host's root; the words go in `?q=`.
 
 A private site and a development site (no hosts, so no full addresses) carry none. Every value is escaped, so nothing a page says can end the block early.
 
@@ -1052,6 +1055,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `site.logo` | none | the organization's logo in the home page's structured data: a site path (`/static/logo.png`) or an `https://` address |
 | `site.same_as` | none | the organization's other profiles in the structured data, up to 20 `https://` addresses |
 | `site.faq_pages` | none | the slugs of up to 100 pages whose questions are listed in their structured data. See [Structured data](#structured-data) |
+| `site.search_path` | the site's `/search` | where the structured data says the site searches, as a path from the host's root (`/boats/`); the search words go in `?q=` |
 | `site.private` | `false` | only people signed in see the site: every page, search and picture sends a guest to sign in, nothing is kept in the guest cache, there is no feed or sitemap, `robots.txt` closes the whole site, and every page says `noindex, nofollow` in its head and in `X-Robots-Tag`. The sign-in, sign-up and password reset pages stay open. The API must be off |
 | `site.theme_poll` | `1s` | how often the theme folder is checked for changes (`0s` turns live reload off) |
 | `admin.theme` | `builtin` | the admin pages' theme: `builtin`, or a folder (`pages/`, `static/`) when `admin.custom_theme` allows it |

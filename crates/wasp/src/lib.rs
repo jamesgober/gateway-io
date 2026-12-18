@@ -1796,6 +1796,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "picture_quota_mb",
             "private",
             "same_as",
+            "search_path",
             "service",
             "theme",
             "theme_poll",
