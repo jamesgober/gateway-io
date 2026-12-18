@@ -257,6 +257,7 @@ fields = ["path", "referrer"]
 | `register` | false | anyone may make an account at `/register`, for a realm of its own only. See [Sign-up](#sign-up) |
 | `contact` | false | a contact form at `/contact`, whose messages wait at `/admin/contact`. See [Contact form](#contact-form) |
 | `private` | `site.private` | only people signed in see this site, as `site.private` describes |
+| `logo`, `same_as`, `faq_pages` | `[site]`'s | what this site's structured data says, as `site.logo`, `site.same_as` and `site.faq_pages` describe. See [Structured data](#structured-data) |
 | `register_verify` | `email` with `[mail]`, else `none` | how a new account waits before it may post: `email` (it follows a link mailed to it), `admin` (an administrator approves it) or `none`. See [Sign-up](#sign-up) |
 | `register_per_address` | 5 | sign-ups an hour from one client address; an IPv6 address counts by its /64 |
 | `register_per_hour` | 60 | sign-ups an hour for the whole site, a burst of that many, then evenly |
@@ -397,6 +398,34 @@ Every address in them is a full `https://` address made from the first of `site.
 `/robots.txt` asks crawlers to stay out of search results, the editor, the account and sign-in pages, chat and the API, and names the sitemap. The rules end each path with `$`, `/` or `?`, so a page called `admin-tips` is still crawled. A site installed in a folder serves these under its folder, where crawlers only find the feed and sitemap through the links to them; the robots file that counts is the one at the host's root.
 
 All three are made when the site starts and again whenever a post or page is saved, edited or deleted, never per request. Each has an `ETag`, and a client that sends it back gets `304 Not Modified`. Every page of the default theme links to the feed in its `<head>` (`page.site.feed`, empty when there is none).
+
+### Structured data
+
+A public site's home page carries a JSON-LD block that tells search engines who runs the site (`Organization`: its name, its address, and the logo and other profiles below when set) and what it is (`WebSite`, with its search). wasp puts it just before the page's `</head>`, so a theme needs nothing for it.
+
+```toml
+[site]
+logo = "/static/logo.png"                        # a site path or an https:// address
+same_as = ["https://www.instagram.com/example"]  # the organization's other profiles
+faq_pages = ["dealers"]                          # pages whose questions are listed
+```
+
+A page named in `faq_pages` also lists its questions (`FAQPage`). A question is a paragraph whose first line ends with `?`; the lines under it are its answer:
+
+```
+What does it cost?
+Nothing during early access.
+```
+
+The page shows the questions as written, so what search engines read is what visitors see. A paragraph without lines under its question isn't one.
+
+A private site and a development site (no hosts, so no full addresses) carry none. Every value is escaped, so nothing a page says can end the block early.
+
+### How long browsers keep files
+
+A page is kept a minute at most (`public, max-age=60` for guests; never for people signed in). The theme's `site.css` and `favicon.svg` are linked at `/_v/<hash>/site.css` and `/_v/<hash>/favicon.svg`, where `<hash>` names the file's bytes, and are sent with `Cache-Control: public, max-age=31536000, immutable`. A browser keeps them for a year without asking again; a change to a file gives it a new address, which pages link within one `site.theme_poll`. An older address still gets the file, but with `no-cache`. A file over 1 MB keeps its plain address.
+
+Everything else, under `/theme/` and `/static/`, is sent with `no-cache` and its `ETag`: the browser keeps it and checks it each time, and an unchanged file answers `304 Not Modified`. A theme that wants other files kept longer gives them names that change with their content.
 
 ## Accounts
 
@@ -646,7 +675,7 @@ Each file is validated and escaped like any save (the body is plain text, blank 
 ```text
 themes/default/pages/    base, home, post, page, sign-in, account   (view: page)
 themes/default/errors/   error, error/404         (view: error)
-themes/default/static/   site.css, favicon.svg    (served under /theme/)
+themes/default/static/   site.css, favicon.svg    (served under /theme/; these two also under /_v/<hash>/)
 ```
 
 Every page view has `page.head`, with the search and sharing fields already filled in from their fallbacks: `title`, `description`, `canonical`, `robots`, `og_type` (`article` for a post), `og_title`, `og_description`, `og_image` and `twitter_card`. A theme writes each one into its `<head>` as it is, and leaves out the empty ones. The default theme's `base.html` shows how.
@@ -991,6 +1020,9 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `site.per_page` | `10` | posts on each page of the home listing, 1 to 100 |
 | `site.picture_max_kb` | `4096` | the largest picture the post editor adds, 0 to 16,384; `0` turns pictures off. Needs a database on disk |
 | `site.picture_quota_mb` | `1024` | all of a site's pictures together, 1 to 1,048,576 |
+| `site.logo` | none | the organization's logo in the home page's structured data: a site path (`/static/logo.png`) or an `https://` address |
+| `site.same_as` | none | the organization's other profiles in the structured data, up to 20 `https://` addresses |
+| `site.faq_pages` | none | the slugs of up to 100 pages whose questions are listed in their structured data. See [Structured data](#structured-data) |
 | `site.private` | `false` | only people signed in see the site: every page, search and picture sends a guest to sign in, nothing is kept in the guest cache, there is no feed or sitemap, `robots.txt` closes the whole site, and every page says `noindex, nofollow` in its head and in `X-Robots-Tag`. The sign-in, sign-up and password reset pages stay open. The API must be off |
 | `site.theme_poll` | `1s` | how often the theme folder is checked for changes (`0s` turns live reload off) |
 | `admin.theme` | `builtin` | the admin pages' theme: `builtin`, or a folder (`pages/`, `static/`) when `admin.custom_theme` allows it |

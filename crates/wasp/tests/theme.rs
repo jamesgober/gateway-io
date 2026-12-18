@@ -149,9 +149,12 @@ fn themed_pages_from_the_manifest() {
         "{}",
         home.body
     );
+    // The stylesheet at the address that names its bytes (kept a year).
     assert!(
+        home.body.contains(r#"<link rel="stylesheet" href="/_v/"#)
+            && home.body.contains(r#"/site.css">"#),
+        "{}",
         home.body
-            .contains(r#"<link rel="stylesheet" href="/theme/site.css">"#)
     );
     // Newest first, as the manifest listed them at save time.
     let order: Vec<usize> = [

@@ -81,6 +81,9 @@ pub struct HostProfile {
     /// Content an app bundle brings (`seeds`, a folder of `pages/` and
     /// `posts/`), put in the profile's content site once per file.
     pub seeds: Option<PathBuf>,
+    /// The structured data's `logo`, `same_as` and `faq_pages`, when the
+    /// profile sets any (each unset one from `[site]`).
+    pub schema: Option<crate::site_schema::SchemaSettings>,
 }
 
 /// Every profile, and the default one.
@@ -100,9 +103,11 @@ const PROFILE_KEYS: &[&str] = &[
     "contact",
     "content",
     "errors",
+    "faq_pages",
     "form",
     "hosts",
     "log_rule",
+    "logo",
     "name",
     "private",
     "realm",
@@ -110,6 +115,7 @@ const PROFILE_KEYS: &[&str] = &[
     "register_per_address",
     "register_per_hour",
     "register_verify",
+    "same_as",
     "seeds",
     "theme",
 ];
@@ -380,6 +386,21 @@ impl HostProfiles {
                 lobby,
                 profile,
                 seeds: config.get(&format!("{at}.seeds")).map_err(e)?,
+                schema: if ["logo", "same_as", "faq_pages"]
+                    .iter()
+                    .any(|k| config.contains(&format!("{at}.{k}")))
+                {
+                    let site = crate::site_schema::SchemaSettings::from_config(
+                        config,
+                        "site",
+                        &crate::site_schema::SchemaSettings::default(),
+                    )?;
+                    Some(crate::site_schema::SchemaSettings::from_config(
+                        config, &at, &site,
+                    )?)
+                } else {
+                    None
+                },
             });
         }
         let default = match config.get::<String>("host.default").map_err(e)? {
@@ -531,6 +552,28 @@ mod tests {
 
     fn profiles(text: &str) -> Result<Option<HostProfiles>, String> {
         HostProfiles::from_config(&Config::from_text(text).expect("toml"))
+    }
+
+    #[test]
+    fn structured_data_settings_per_profile() {
+        let p = profiles(
+            "[site]\nlogo = \"/static/site-logo.png\"\nsame_as = [\"https://a.example/x\"]\n\
+             [host.boats]\nhosts = [\"boats.example\"]\nfaq_pages = [\"dealers\"]\n\
+             [host.plain]\nhosts = [\"plain.example\"]\n",
+        )
+        .expect("ok")
+        .expect("profiles");
+        let boats = p.profiles.iter().find(|x| x.name == "boats").unwrap();
+        let schema = boats.schema.as_ref().expect("its own");
+        // Its own pages, and [site]'s logo and links for the keys it leaves out.
+        assert_eq!(schema.faq_pages, vec!["dealers".to_owned()]);
+        assert_eq!(schema.logo, "/static/site-logo.png");
+        assert_eq!(schema.same_as, vec!["https://a.example/x".to_owned()]);
+        let plain = p.profiles.iter().find(|x| x.name == "plain").unwrap();
+        assert!(plain.schema.is_none(), "follows [site]");
+        let e = profiles("[host.boats]\nhosts = [\"boats.example\"]\nlogo = \"ftp://x\"\n")
+            .expect_err("a bad logo");
+        assert!(e.contains("host.boats.logo"), "{e}");
     }
 
     #[test]

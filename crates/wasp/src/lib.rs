@@ -76,6 +76,7 @@ pub mod site;
 pub mod site_account;
 #[cfg(feature = "store-nex")]
 mod site_admin;
+mod site_assets;
 #[cfg_attr(
     not(any(feature = "gatekeeper", feature = "store-nex")),
     allow(dead_code)
@@ -91,6 +92,7 @@ pub mod site_nex;
 mod site_profile;
 #[cfg(feature = "store-nex")]
 mod site_push;
+pub mod site_schema;
 #[cfg_attr(
     not(any(feature = "gatekeeper", feature = "store-nex")),
     allow(dead_code)
@@ -1783,12 +1785,15 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "assets",
             "base",
             "development",
+            "faq_pages",
             "hosts",
+            "logo",
             "name",
             "per_page",
             "picture_max_kb",
             "picture_quota_mb",
             "private",
+            "same_as",
             "service",
             "theme",
             "theme_poll",
@@ -2310,6 +2315,9 @@ fn wire_with(
                 s.lobby.clone_from(&x.lobby);
                 if let Some(private) = x.private {
                     s.private = private;
+                }
+                if let Some(schema) = &x.schema {
+                    s.schema.clone_from(schema);
                 }
                 (
                     s,
