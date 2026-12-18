@@ -53,6 +53,11 @@ jobs:
         run: cargo doc --locked --workspace --no-deps --all-features
         env:
           RUSTDOCFLAGS: "-D warnings"
+      # A link to an item behind a feature breaks only when that feature is off.
+      - name: Doc (default features)
+        run: cargo doc --locked --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
 
   audit:
     name: Audit
