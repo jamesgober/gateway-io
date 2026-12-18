@@ -401,7 +401,7 @@ All three are made when the site starts and again whenever a post or page is sav
 
 ### Structured data
 
-A public site's home page carries a JSON-LD block that tells search engines who runs the site (`Organization`: its name, its address, and the logo and other profiles below when set) and what it is (`WebSite`, with its search). A theme prints it with `{{ page.head.json_ld }}` in its `<head>`; the default themes do.
+A public site's home page carries a JSON-LD block that tells search engines who runs the site (`Organization`: its name, its address, and the logo and other profiles below when set) and what it is (`WebSite`, with its search). wasp puts it just before the page's `</head>`, so a theme needs nothing for it.
 
 ```toml
 [site]
@@ -678,7 +678,7 @@ themes/default/errors/   error, error/404         (view: error)
 themes/default/static/   site.css, favicon.svg    (served under /theme/; these two also under /_v/<hash>/)
 ```
 
-Every page view has `page.head`, with the search and sharing fields already filled in from their fallbacks: `title`, `description`, `canonical`, `robots`, `og_type` (`article` for a post), `og_title`, `og_description`, `og_image`, `twitter_card` and `json_ld` (the structured data, a whole `<script>` element, printed as it is). A theme writes each one into its `<head>` as it is, and leaves out the empty ones. The default theme's `base.html` shows how.
+Every page view has `page.head`, with the search and sharing fields already filled in from their fallbacks: `title`, `description`, `canonical`, `robots`, `og_type` (`article` for a post), `og_title`, `og_description`, `og_image` and `twitter_card`. A theme writes each one into its `<head>` as it is, and leaves out the empty ones. The default theme's `base.html` shows how.
 
 The admin pages (`/admin` and below) have their own theme, built into the binary, so they work whatever the site theme is, and a site theme can neither restyle them nor put anything into them. They are sent with a stricter content security policy than the site's (nothing inline, nothing from another origin, never framed). An install that wants its own admin theme sets `[admin] custom_theme = true` and names a folder in `[admin] theme`, shaped like the built-in one (`crates/wasp/admin/`: `pages/` with `base`, `list`, `edit`, and `static/`, served under `/admin/static/`). The sign-in form and the account page stay with the site theme: every visitor sees them. The security pages (password, two-step sign-in, the second sign-in step) use the admin theme.
 

@@ -1077,8 +1077,10 @@ pub struct Head {
     /// `summary` without.
     pub twitter_card: String,
     /// The structured data for search engines: a whole
-    /// `<script type="application/ld+json">` element, made safe to print as
-    /// it is; empty: none (`site_schema`).
+    /// `<script type="application/ld+json">` element; empty: none
+    /// (`site_schema`). Not in the view: wasp puts it before the page's
+    /// `</head>` itself, so a theme needs nothing for it, and a theme never
+    /// names a field an older build lacks.
     pub json_ld: String,
 }
 
@@ -1092,7 +1094,6 @@ luminess::view!(Head as "head" {
     og_description: text,
     og_image: text,
     twitter_card: text,
-    json_ld: html,
 });
 
 /// What a page template reads, as `page`. Content is shared, not copied:
@@ -1780,6 +1781,9 @@ impl web_net::Render for SiteRender {
             let id = web_net::TemplateId(template.0 & !ADMIN_TEMPLATE);
             web_net::Render::render(&self.admin.pages, id, view, out)?;
         }
+        if template.0 & ADMIN_TEMPLATE == 0 && !view.head.json_ld.is_empty() {
+            before_head_end(out.buffer(), start, &view.head.json_ld);
+        }
         if self.device_script {
             add_device_script(out.buffer(), start, &view.site.home);
         }
@@ -1851,6 +1855,16 @@ impl web_net::Render for SiteRender {
 /// written from `start` on, loaded from the site's home `home`. A page
 /// without a head is left as it is.
 fn add_device_script(buf: &mut Vec<u8>, start: usize, home: &str) {
+    let tag = format!(
+        "<script src=\"{}_device.js\" defer></script>",
+        web_net::escape_html(home)
+    );
+    before_head_end(buf, start, &tag);
+}
+
+/// Puts `html` just before the first `</head>` of the page that starts at
+/// `start`; a page without one is left as it is.
+fn before_head_end(buf: &mut Vec<u8>, start: usize, html: &str) {
     let page = buf.get(start..).unwrap_or_default();
     let Some(at) = page
         .windows(7)
@@ -1858,12 +1872,8 @@ fn add_device_script(buf: &mut Vec<u8>, start: usize, home: &str) {
     else {
         return;
     };
-    let tag = format!(
-        "<script src=\"{}_device.js\" defer></script>",
-        web_net::escape_html(home)
-    );
     let at = start + at;
-    buf.splice(at..at, tag.bytes());
+    buf.splice(at..at, html.bytes());
 }
 
 /// The engine web-net renders the site with.

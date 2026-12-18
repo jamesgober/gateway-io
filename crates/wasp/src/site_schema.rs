@@ -1,5 +1,5 @@
-//! Structured data for search engines: one JSON-LD block in the head of a
-//! public site's pages (`page.head.json_ld`).
+//! Structured data for search engines: one JSON-LD block, put just before
+//! the `</head>` of a public site's pages (`Head::json_ld`; no theme names it).
 //!
 //! - The home page says who runs the site (`Organization`: its name, address,
 //!   and `site.logo` and `site.same_as` when set) and what the site is
