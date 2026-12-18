@@ -1473,6 +1473,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sys-lib"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "019478afa49d41ce632c240985d3fb8036fb4d4439fa09e69967a178f8f20cc8"
+
+[[package]]
 name = "system-suite"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1483,7 +1489,7 @@ dependencies = [
  "log-io",
  "path-lib",
  "signal-mod",
- "sys-lib",
+ "sys-lib 0.5.1",
 ]
 
 [[package]]
@@ -1657,6 +1663,7 @@ dependencies = [
  "net-io",
  "nex-db",
  "serve-net",
+ "sys-lib 0.9.0",
  "tls-net",
  "wasp-core",
  "web-net",

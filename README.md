@@ -383,6 +383,35 @@ A picture no post or page shows (live, scheduled or a draft) is removed once a d
 
 It goes through the admin socket, removes what has waited its day, says how many pictures it removed, how many are shown and how many are waiting, and writes a `pictures_swept` audit line when it removed any. A removed picture's address stops working, including where it was linked from outside the site.
 
+### Originals
+
+Photos and videos can be kept as they came, byte for byte, next to whatever smaller copies a page shows. Those copies can always be made again from the original; the original is the one copy that can't, so wasp treats it that way:
+
+- An original is named by the SHA-256 of its bytes and never changed. Its bytes are written to a temporary file, synced to disk and only then renamed into place, so a half-written file never shows up under a real name. Its record, with the SHA-256, size and type, is written to the database after that. A crash in between leaves a file with no record, which is removed a day later; there is never a record without its file.
+- Reading one checks the bytes against the SHA-256.
+- Deleting one hides it at once. For 30 days it can be brought back; after that the hourly sweep removes the file and the record, and writes each removal to the audit file (`original_removed`).
+- A new original is refused while the disk it would go on is 95% full or more, with a warning in the log from 80%, so a full disk doesn't take the database and the backups down with it.
+- JPEG, PNG, WebP, GIF, TIFF, HEIC and AVIF pictures and MP4, QuickTime and WebM videos are kept, judged by their first bytes. Anything else is refused. Up to 2 GB each.
+
+They are kept in `<realm>.originals` under `blobs.path`, sealed like chat files on a site with a master secret, so the folder and its backups hold no file in the clear. Originals keep everything the camera wrote, location included, so they are never served to visitors; pages show copies made from them.
+
+Every backup copies new originals with the realm's other files, then reads each one back from the backup and checks it against its SHA-256. A copy that is missing or not right fails the backup (`backup failed` in the log), so a bad copy is found when it is made, not at a restore. Each original is checked once; `originals-verified/` in the backup folder lists the ones that passed.
+
+On a running site, through the admin socket:
+
+```bash
+./wasp originals add <file> [realm]       # keep a file (read by the site's own account)
+./wasp originals list [realm]             # key, type, bytes, when added, when deleted
+./wasp originals delete <key> [realm]     # hide now, remove after 30 days
+./wasp originals restore <key> [realm]    # bring back within the 30 days
+./wasp originals sweep [realm]            # remove what has waited its 30 days now
+./wasp originals check [--sample n] [--since ms] [realm]
+```
+
+`check` makes sure every original's file is there and reads byte for byte the ones added since `--since` (Unix milliseconds) plus `--sample` more picked at random. It prints counts only, and fails when a file is missing or not right. Adding, deleting and bringing back each write an audit line.
+
+The admin socket's `status` also says how full the disks are, in whole percent: `disk_data_pct` (the database), `disk_files_pct` (`blobs.path`) and `disk_backup_pct` (`backup.path`).
+
 ### Search
 
 Every page of the default theme has a search box, and `/search?q=` lists the posts and pages whose title, summary or text hold every word you typed, in any case. A word of two letters or more also finds the words it starts, so `pass` finds `passport`. A title match comes first, then a summary match, then one in the text; among equals the newest post comes first. A result shows its summary, or the words around the match when it has none. It shows at most 50 results and says when there are more.
@@ -1028,7 +1057,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `admin.theme` | `builtin` | the admin pages' theme: `builtin`, or a folder (`pages/`, `static/`) when `admin.custom_theme` allows it |
 | `admin.custom_theme` | false | whether `admin.theme` may name a folder; without it a folder refuses the boot |
 | `apps.keys` | none | (feature `apps`) the public keys, in hex, whose app bundles this site installs |
-| `admin.socket` | `run/admin.sock` | (Unix, nex-db) the socket `wasp password`, `wasp account` and `wasp pictures sweep` use on a running site; its folder must be mode 700. `""` turns it off |
+| `admin.socket` | `run/admin.sock` | (Unix, nex-db) the socket `wasp password`, `wasp account`, `wasp pictures sweep` and `wasp originals` use on a running site; its folder must be mode 700. `""` turns it off |
 | `content.store` | `memory` | where content is kept: `memory` (lost at exit), `bison` (a bison-db file), or `nex` (a nex-db database, feature `store-nex`: one entity per entry, published at its route); the durable stores allow one process at a time (a second instance refuses to boot); an empty store is given the sample content |
 | `content.recovery` | `strict` | a bison-db file damaged before its end refuses to boot and is left as it was; after backing it up, start once with `salvage` to keep every record that still verifies (bison-db keeps a copy as `<path>.damaged`) |
 | `content.path` | `<data folder>/content.bison` | the bison-db file |
@@ -1083,7 +1112,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `site.ws_echo` | none | the echo WebSocket route's path (a build with the `ws-echo` feature; for tests and trials) |
 | `backup.path` | none | where the running site backs itself up (nex-db's online backup and the master secret): at start, every `backup.every`, and at a clean stop. `wasp restore <backup> <new data folder>` makes a data folder from it; see `deploy/BACKUP.md` |
 | `backup.every` | `1h` | how often a running site backs up (1m to 7d) |
-| `blobs.path` | `blobs` beside the database | where files sent in chat are kept, one folder per realm, and the pictures in posts, in `<realm>.pictures`, sealed under the master secret. A database kept only in memory keeps them in itself |
+| `blobs.path` | `blobs` beside the database | where files sent in chat are kept, one folder per realm, the pictures in posts, in `<realm>.pictures`, and originals, in `<realm>.originals`, sealed under the master secret. A database kept only in memory keeps them in itself |
 | `jobs.threads` | 2 | threads of the in-process job runner |
 | `jobs.queue` | 1024 | jobs that may wait; a full queue refuses new jobs |
 | `hello.slow_route` | false | `GET /slow?ms=N` waits, for drain tests (with `site.service = "hello"`; refused unless `gateway.listen` is a loopback address) |
