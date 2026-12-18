@@ -141,7 +141,8 @@ pub fn audit_warns(action: &str) -> bool {
 /// Writes every event to `foundation`'s log from now on: server failures
 /// and panics at warn, a missing page at debug, other refusals and denials
 /// at info. Security events and audit actions go at warn or info, as
-/// [`security_warns`] and [`audit_warns`] say. The first call wins.
+/// `security_warns` and `audit_warns` say (both with `store-nex`). The
+/// first call wins.
 pub fn connect(foundation: &Foundation) {
     let (tx, rx) = mpsc::sync_channel::<Line>(QUEUE);
     if QUEUE_TX.set(tx).is_err() {
