@@ -65,7 +65,9 @@ SAVE_PROBE_BAR_TMPFS = {}
 # Pairs run on GitHub's Linux runners (dev/perf/ci-pairs.sh, PERF_HOST=ci)
 # are judged on limits from their own A/A on those runners, never on this
 # machine's, and the other way round.
-PROBE_BAR_CI_TMPFS = {}
+# 1000: the same A/A, pairs 10-48: 39 valid, 8 with the password probe
+# usable (0.77 to 1.08, the second largest 1.04), so the floor, 1.10.
+PROBE_BAR_CI_TMPFS = {"1000": 1.10}
 # 1000: the A/A on the runners, fa5f1b2 against itself, pairs 10-32
 # (2026-12-18): 23 valid, 11 with the save probe usable, ratios 0.35 to
 # 1.23, the second largest 1.22.
