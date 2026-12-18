@@ -216,12 +216,14 @@ fn the_pool_answers_as_the_worker_would() {
 }
 
 #[test]
-fn a_save_is_answered_on_its_own_pool_while_every_cpu_thread_is_held() {
+fn a_save_is_answered_on_its_own_pool_while_a_sign_in_is_held() {
     let gate = Arc::new(Gate::default());
-    let (door, addr) = open(1, &gate);
+    // Two threads: both kinds share a budget of two running at once.
+    let (door, addr) = open(2, &gate);
     let slow = std::thread::spawn(move || send(addr, SIGN_IN));
     gate.wait_started(1);
-    // The one CPU thread is held by the sign-in; the save has its own.
+    // A sign-in is held; the save has its own queue and a place in the
+    // budget, so it doesn't wait for the sign-in.
     let (status, body) = send(addr, SAVE);
     assert_eq!(status, 200, "{body}");
     assert!(body.starts_with("saved on gateway-io-"), "{body}");

@@ -103,8 +103,8 @@ pub struct Pipeline {
     cpu: Option<Arc<crate::offload::CpuPool>>,
     /// The pool that answers `WorkClass::Io` routes off the worker.
     io: Option<Arc<crate::offload::CpuPool>>,
-    /// How many of those run at once, by how busy the workers are.
-    saves: Option<Arc<crate::offload::SaveGate>>,
+    /// How many jobs of both pools run at once.
+    budget: Option<Arc<crate::offload::Budget>>,
     /// The open WebSockets; `None` turns upgrades off.
     ws: Option<Arc<crate::ws::WsHub>>,
     /// HSTS and the HTTPS redirect, when the gateway terminates TLS.
@@ -230,7 +230,7 @@ impl Pipeline {
             bodies: None,
             cpu: None,
             io: None,
-            saves: None,
+            budget: None,
             ws: None,
             tls: None,
         }
@@ -304,18 +304,18 @@ impl Pipeline {
     }
 
     /// Answers the routes marked `WorkClass::Cpu` on `cpu` and those marked
-    /// `WorkClass::Io` on `io` instead of the worker, as many of those at
-    /// once as `saves` lets; `None` answers that kind on the worker.
+    /// `WorkClass::Io` on `io` instead of the worker, as many of both at
+    /// once as `budget` lets; `None` answers that kind on the worker.
     #[must_use]
     pub(crate) fn with_pools(
         mut self,
         cpu: Option<Arc<crate::offload::CpuPool>>,
         io: Option<Arc<crate::offload::CpuPool>>,
-        saves: Option<Arc<crate::offload::SaveGate>>,
+        budget: Option<Arc<crate::offload::Budget>>,
     ) -> Pipeline {
         self.cpu = cpu;
         self.io = io;
-        self.saves = saves;
+        self.budget = budget;
         self
     }
 
@@ -338,9 +338,9 @@ impl Pipeline {
             return None;
         }
         let web = self.web.get(ServiceTag(env.tag()))?;
-        let (pool, gate) = match web.classify(req.head()) {
-            serve_net::WorkClass::Cpu => (self.cpu.as_ref()?, None),
-            serve_net::WorkClass::Io => (self.io.as_ref()?, self.saves.clone()),
+        let (pool, kind) = match web.classify(req.head()) {
+            serve_net::WorkClass::Cpu => (self.cpu.as_ref()?, crate::offload::Kind::Cpu),
+            serve_net::WorkClass::Io => (self.io.as_ref()?, crate::offload::Kind::Io),
             _ => return None,
         };
         let Some(place) = pool.reserve() else {
@@ -353,16 +353,18 @@ impl Pipeline {
         let mut token = reply.defer();
         let env = env.clone();
         let me = self.clone();
+        let budget = self.budget.clone();
         let job: crate::offload::Job = Box::new(move || {
             // Nobody waits any more (the client left, the deadline passed,
             // the server stops): dropping the token ends it.
             if token.is_cancelled() {
                 return;
             }
-            // A save starts only when the gate has room for it; held back,
-            // it waits here, and gives up once nobody waits for the reply.
-            let _running = match &gate {
-                Some(g) => match g.start(&|| token.is_cancelled()) {
+            // A job starts only when the shared budget has room for it;
+            // held back, it waits here, and gives up once nobody waits for
+            // the reply.
+            let _running = match &budget {
+                Some(b) => match b.start(kind, &|| token.is_cancelled()) {
                     Some(r) => Some(r),
                     None => return,
                 },
@@ -878,8 +880,6 @@ impl HttpService for Pipeline {
         if let Some(outcome) = self.offload(req, env, reply) {
             return outcome;
         }
-        // Counted while it holds the worker, so saves can give way.
-        let _on_worker = self.saves.as_ref().map(|g| g.on_worker());
         self.call_here(req, env, reply)
     }
 
