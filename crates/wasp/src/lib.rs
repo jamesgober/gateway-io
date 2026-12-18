@@ -23,6 +23,7 @@ pub mod cpanel;
 pub mod events;
 #[cfg(feature = "store-nex")]
 pub mod format;
+pub mod forms;
 pub mod hosts;
 pub mod import;
 #[cfg(feature = "store-nex")]
@@ -49,6 +50,8 @@ mod site_email;
 #[cfg(feature = "store-nex")]
 mod site_forgot;
 #[cfg(feature = "store-nex")]
+mod site_forms;
+#[cfg(feature = "store-nex")]
 mod site_open;
 #[cfg(feature = "store-nex")]
 mod site_register;
@@ -64,6 +67,8 @@ pub mod secret;
 // The parts both sites share are unused in a build with neither.
 #[cfg(feature = "store-nex")]
 pub mod blob;
+#[cfg(feature = "store-nex")]
+pub mod originals;
 #[cfg_attr(
     not(any(feature = "gatekeeper", feature = "store-nex")),
     allow(dead_code)
@@ -73,6 +78,7 @@ pub mod site;
 pub mod site_account;
 #[cfg(feature = "store-nex")]
 mod site_admin;
+mod site_assets;
 #[cfg_attr(
     not(any(feature = "gatekeeper", feature = "store-nex")),
     allow(dead_code)
@@ -88,6 +94,7 @@ pub mod site_nex;
 mod site_profile;
 #[cfg(feature = "store-nex")]
 mod site_push;
+pub mod site_schema;
 #[cfg_attr(
     not(any(feature = "gatekeeper", feature = "store-nex")),
     allow(dead_code)
@@ -1158,6 +1165,199 @@ pub fn upgrade_database(
     Ok(said.join("; "))
 }
 
+/// `wasp db log-cut <scratch>`: for a database that refuses to open with a
+/// damaged record in its commit log (NEX-1016), shows what cutting the log
+/// at the damage would drop, and whether that is safe against the newest
+/// backup. The log is copied to `scratch` (a new folder) and only the copy
+/// is cut; the database is only read, and wasp must be stopped. Nothing is
+/// cut: that takes [`cut_log`], with the cut point this names.
+///
+/// # Errors
+///
+/// When there is no database, a wasp still holds it, `scratch` exists, or
+/// the log can't be read or copied.
+#[cfg(feature = "store-nex")]
+pub fn preview_log_cut(
+    config: &Config,
+    data_dir: &std::path::Path,
+    scratch: &std::path::Path,
+) -> Result<String, String> {
+    let cut = log_cut(config, data_dir, scratch)?;
+    let mut said = cut.said;
+    said.push(format!(
+        "nothing is cut yet. To cut, with a new scratch folder on the same disk as the database: wasp db log-cut <scratch> --cut-at {}",
+        cut.kept
+    ));
+    Ok(said.join("\n"))
+}
+
+/// `wasp db log-cut <scratch> --cut-at <commit>`: the cut itself. The
+/// preview is made again (into `scratch`, a new folder on the same disk as
+/// the database) and shown; the cut goes ahead only when the last commit it
+/// keeps is `cut_at`, the one the preview named, and no backup holds
+/// commits past it. The log from before the cut is kept whole beside the
+/// database folder (`<database>.log-before-cut-<seconds>`), the removed
+/// tail with it, and the cut copy takes its place.
+///
+/// # Errors
+///
+/// What the preview refuses, a cut point other than the preview's, a backup
+/// that holds more than the cut keeps, or a failed move (the log is then
+/// where it was).
+#[cfg(feature = "store-nex")]
+pub fn cut_log(
+    config: &Config,
+    data_dir: &std::path::Path,
+    scratch: &std::path::Path,
+    cut_at: u64,
+) -> Result<String, String> {
+    let cut = log_cut(config, data_dir, scratch)?;
+    let shown = cut.said.join("\n");
+    let refuse = |why: String| {
+        let _ = std::fs::remove_dir_all(scratch);
+        Err(format!("{shown}\nnothing was cut: {why}"))
+    };
+    if cut.kept != cut_at {
+        return refuse(format!(
+            "the cut keeps commits up to {}, not {cut_at}",
+            cut.kept
+        ));
+    }
+    if cut.backup_holds_more {
+        return refuse(
+            "the newest backup holds commits past the cut: restore it instead".to_owned(),
+        );
+    }
+    if let Some(pid) = nex::holder_pid(&cut.dir) {
+        return refuse(format!("wasp (pid {pid}) holds the database"));
+    }
+    let log = cut.dir.join("core").join("log");
+    let incoming = cut.dir.join("core").join("log.cut");
+    let name = cut
+        .dir
+        .file_name()
+        .map_or_else(|| "nex".into(), |n| n.to_string_lossy().into_owned());
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let aside = cut
+        .dir
+        .with_file_name(format!("{name}.log-before-cut-{secs}"));
+    if aside.exists() || incoming.exists() {
+        return refuse(format!(
+            "{} or {} is in the way",
+            aside.display(),
+            incoming.display()
+        ));
+    }
+    // First the cut copy beside the log: a scratch folder on another disk
+    // fails here, with nothing changed.
+    if let Err(e) = std::fs::rename(scratch, &incoming) {
+        return refuse(format!(
+            "moving the cut copy next to the log: {e} (the scratch folder must be on the same disk)"
+        ));
+    }
+    if let Err(e) = std::fs::rename(&log, &aside) {
+        let _ = std::fs::remove_dir_all(&incoming);
+        return Err(format!(
+            "{shown}\nnothing was cut: moving the log aside: {e}"
+        ));
+    }
+    if let Err(e) = std::fs::rename(&incoming, &log) {
+        let back = std::fs::rename(&aside, &log);
+        return Err(format!(
+            "{shown}\nthe cut failed putting the copy in place ({e}); the log {}",
+            match back {
+                Ok(()) => "is back where it was".to_owned(),
+                Err(b) => format!("is in {} and could not be put back: {b}", aside.display()),
+            }
+        ));
+    }
+    Ok(format!(
+        "{shown}\ncut: the log now keeps commits up to {cut_at}. The log from before the cut, with the removed tail, is in {}: keep it until the site is checked. Start wasp; if it refuses with NEX-1007, the stores hold commits the cut dropped: put that log back as {} and restore the newest backup",
+        aside.display(),
+        log.display()
+    ))
+}
+
+#[cfg(feature = "store-nex")]
+struct LogCut {
+    dir: std::path::PathBuf,
+    said: Vec<String>,
+    kept: u64,
+    backup_holds_more: bool,
+}
+
+/// The preview both [`preview_log_cut`] and [`cut_log`] show.
+#[cfg(feature = "store-nex")]
+fn log_cut(
+    config: &Config,
+    data_dir: &std::path::Path,
+    scratch: &std::path::Path,
+) -> Result<LogCut, String> {
+    let path: Option<std::path::PathBuf> = config.get("nex.path").map_err(|e| e.to_string())?;
+    let dir = path.unwrap_or_else(|| data_dir.join("nex"));
+    if !dir.join("core").is_dir() {
+        return Err(format!("no nex-db database in {}", dir.display()));
+    }
+    if let Some(pid) = nex::holder_pid(&dir) {
+        return Err(format!(
+            "wasp (pid {pid}) still holds {}: stop it first",
+            dir.display()
+        ));
+    }
+    let cut = nex::preview_log_cut(&dir, scratch)?;
+    let mut said = vec![match cut.damaged_at {
+        Some(at) => format!(
+            "the log of {} has a damaged record at byte {at}; the cut removes {} byte(s) and keeps {} record(s)",
+            dir.display(),
+            cut.cut_bytes,
+            cut.kept_records
+        ),
+        None => format!(
+            "the log of {} has no damaged record; the cut removes {} byte(s) of an unfinished last record and keeps {} record(s)",
+            dir.display(),
+            cut.cut_bytes,
+            cut.kept_records
+        ),
+    }];
+    let kept = cut.last_kept.unwrap_or(0);
+    said.push(format!("the last commit the cut keeps: {kept}"));
+    let backups: Option<std::path::PathBuf> =
+        config.get("backup.path").map_err(|e| e.to_string())?;
+    let secret = settled_secret_path(config, Some(data_dir))?.filter(|p| p.exists());
+    let mut backup_holds_more = false;
+    match backups.filter(|b| b.join("nex").join("BACKUP").exists()) {
+        None => said.push(
+            "no backup to compare with: treat the cut as dropping saved commits, and restore instead".to_owned(),
+        ),
+        Some(b) => match backup::newest_position(&b, secret.as_deref()) {
+            Ok(held) if kept >= held => said.push(format!(
+                "the newest backup holds commits up to {held}: the cut keeps all of them. Commits saved after that backup are lost only if the damage is to the files rather than a power cut"
+            )),
+            Ok(held) => {
+                backup_holds_more = true;
+                said.push(format!(
+                    "the newest backup holds commits up to {held}, past what the cut keeps: do not cut, restore the newest backup instead"
+                ));
+            }
+            Err(why) => said.push(format!(
+                "the newest backup could not be read ({why}): treat the cut as dropping saved commits"
+            )),
+        },
+    }
+    said.push(format!(
+        "the cut copy is in {}; if a start after the cut refuses with NEX-1007, the stores hold commits the cut dropped: put the log back and restore the newest backup",
+        scratch.display()
+    ));
+    Ok(LogCut {
+        dir,
+        said,
+        kept,
+        backup_holds_more,
+    })
+}
+
 /// `wasp password <account> [realm]`: sets an account's password in the
 /// nex-db database, for someone who has lost it. A running site does it
 /// through its admin socket (`admin_socket`, on Unix); this is the way for a
@@ -1587,12 +1787,16 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "assets",
             "base",
             "development",
+            "faq_pages",
             "hosts",
+            "logo",
             "name",
             "per_page",
             "picture_max_kb",
             "picture_quota_mb",
             "private",
+            "same_as",
+            "search_path",
             "service",
             "theme",
             "theme_poll",
@@ -1667,6 +1871,8 @@ fn check_keys(config: &Config) -> Result<(), String> {
                 || k == "account"
                 // `[host.<name>]` (hosts::HostProfiles checks it).
                 || k == "host"
+                // `[form.<name>]` (forms::Forms checks it).
+                || k == "form"
                 // `[log_rule.<name>]` too (gateway_io::rules).
                 || k == "log_rule"
                 || SUITE_SECTIONS.contains(&k)
@@ -2015,6 +2221,10 @@ fn wire_with(
     // sweeps, for the admin socket.
     #[cfg(feature = "store-nex")]
     let picture_sweeps = site_media::PictureSweeps::default();
+    // Each realm's originals, filled as the sites are made: for the admin
+    // socket, the backups and the hourly sweep.
+    #[cfg(feature = "store-nex")]
+    let original_stores = originals::OriginalStores::default();
     // The admin socket changes accounts in every realm the site has.
     #[cfg(all(unix, feature = "store-nex"))]
     let admin_socket = match (&gates, admin_socket::path(config)?) {
@@ -2025,7 +2235,8 @@ fn wire_with(
                     .chain(nex_realms.iter().cloned())
                     .collect(),
             )
-            .with_pictures(picture_sweeps.clone());
+            .with_pictures(picture_sweeps.clone())
+            .with_originals(original_stores.clone());
             // The sites' keys, when they are kept in a file: a run without
             // one makes fresh keys for each site, and a token made with
             // another set would not open.
@@ -2107,10 +2318,14 @@ fn wire_with(
                 s.chat = chat_paths.get(i).cloned().flatten();
                 s.register = x.register;
                 s.contact = x.contact;
+                s.forms.clone_from(&x.forms);
                 s.signup = x.signup;
                 s.lobby.clone_from(&x.lobby);
                 if let Some(private) = x.private {
                     s.private = private;
+                }
+                if let Some(schema) = &x.schema {
+                    s.schema.clone_from(schema);
                 }
                 (
                     s,
@@ -2385,6 +2600,36 @@ fn wire_with(
                     }
                     _ => None,
                 };
+                // Its originals (photos and videos byte for byte):
+                // `<blobs>/<realm>.originals`, one store per realm, records in
+                // the realm's database.
+                let known = originals::find(&original_stores, &realm_name).is_some();
+                if let (Some(root), false) = (&blob_root, known) {
+                    if !realm_name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    {
+                        return Err(format!(
+                            "realm `{realm_name}` can't name a folder for its originals"
+                        ));
+                    }
+                    let dir = format!("{realm_name}.originals");
+                    let files = open_blob_files(&root.join(&dir), blob_keys.as_ref())
+                        .map_err(|e| format!("the originals of realm `{realm_name}`: {e}"))?;
+                    let store = originals::Originals::new(
+                        files.clone(),
+                        blob_keys.clone(),
+                        Arc::new(realm_auth.clone()),
+                        &realm_name,
+                    )
+                    .map_err(|e| format!("the originals of realm `{realm_name}`: {e}"))?
+                    .with_disk(originals::DiskGuard::new(&root.join(&dir)));
+                    blob_stores.push((dir, files));
+                    original_stores
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((realm_name.clone(), store));
+                }
                 let boot = if own { own_admin } else { boot.clone() };
                 let app: Box<dyn gateway_io::WebService> = Box::new(site_nex::build(
                     realm.unwrap_or(a),
@@ -2442,6 +2687,22 @@ fn wire_with(
         notices.push(why);
     }
     #[cfg(feature = "store-nex")]
+    originals::start_sweeps(&original_stores);
+    // How full the disks are, in the status: the database's, the files',
+    // the backups'.
+    #[cfg(feature = "store-nex")]
+    {
+        if let Some(db) = &shared.nex {
+            status::watch_disk("data", db.path());
+        }
+        if let Some(root) = &blob_root {
+            status::watch_disk("files", root);
+        }
+        if let Some(b) = backup::BackupSettings::from_config(config)? {
+            status::watch_disk("backup", &b.path);
+        }
+    }
+    #[cfg(feature = "store-nex")]
     let backups = match (backup::BackupSettings::from_config(config)?, &shared.nex) {
         (None, None) => None,
         (Some(settings), Some(db)) => Some({
@@ -2449,6 +2710,7 @@ fn wire_with(
             backup::Backups::new(settings, db.clone())
                 .with_audit(secret_dir.map(|d| audit::folder(config, d)))
                 .with_blobs(blob_stores)
+                .with_originals(original_stores.clone())
         }),
         (None, Some(db)) => {
             format::know_paths(db.path(), None);

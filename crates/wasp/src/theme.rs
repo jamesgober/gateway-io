@@ -69,7 +69,13 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("reset", include_str!("../admin/pages/reset.html")),
     ("forgot", include_str!("../admin/pages/forgot.html")),
     ("contact", include_str!("../admin/pages/contact.html")),
+    ("form", include_str!("../admin/pages/form.html")),
     ("inbox", include_str!("../admin/pages/inbox.html")),
+    ("forms", include_str!("../admin/pages/forms.html")),
+    (
+        "form-submissions",
+        include_str!("../admin/pages/form-submissions.html"),
+    ),
     ("search", include_str!("../admin/pages/search.html")),
     (
         "email-alerts",
@@ -81,7 +87,14 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
 /// the set-password and forgot-password pages, there whenever the site has
 /// mail, the contact form, the page an email alerts off link opens, and the
 /// search page.
-const ADMIN_FALLBACK: &[&str] = &["reset", "forgot", "contact", "email-alerts", "search"];
+const ADMIN_FALLBACK: &[&str] = &[
+    "reset",
+    "forgot",
+    "contact",
+    "email-alerts",
+    "search",
+    "form",
+];
 
 /// The built-in admin theme's error page (`errors/error.html`).
 const ADMIN_ERRORS: &[(&str, &str)] = &[("error", include_str!("../admin/errors/error.html"))];
@@ -263,6 +276,8 @@ pub struct Editor {
     pub chat: bool,
     /// Whether the site has a contact form (a link to its messages).
     pub contact: bool,
+    /// Whether the site declares forms (a link to their submissions).
+    pub forms: bool,
     /// Where the home page's text is edited (or started).
     pub home: String,
     /// The largest picture an editor may add, in KB, or empty when the site
@@ -341,6 +356,7 @@ luminess::view!(Editor as "editor" {
     admin: bool,
     chat: bool,
     contact: bool,
+    forms: bool,
     home: text,
     picture_kb: text,
 });
@@ -509,6 +525,12 @@ pub struct Security {
     pub chat: bool,
     /// Whether the site has a contact form (its admin page: the messages).
     pub contact: bool,
+    /// Whether the site declares forms (its admin page: the submissions).
+    pub forms: bool,
+    /// Each declared form, on the forms page (administrator only).
+    pub form_list: Arc<Vec<Arc<FormSummary>>>,
+    /// One form's submissions, on its page (administrator only).
+    pub form_admin: Option<Arc<FormAdmin>>,
     /// What came through the contact form, the newest first
     /// (administrator only).
     pub contacts: Arc<Vec<Arc<ContactView>>>,
@@ -661,6 +683,121 @@ luminess::view!(RecentView as "recent" {
     text: text,
     edited: bool,
     earlier: list(object(EarlierView)),
+});
+
+/// One declared form on the forms page (`page.security.form_list`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormSummary {
+    /// Its name.
+    pub name: String,
+    /// Its heading.
+    pub title: String,
+    /// Its page on the site.
+    pub path: String,
+    /// Its submissions page.
+    pub admin: String,
+    /// Submissions kept.
+    pub total: i64,
+    /// Submissions still `new`.
+    pub new: i64,
+}
+
+luminess::view!(FormSummary as "form_summary" {
+    name: text,
+    title: text,
+    path: text,
+    admin: text,
+    total: int,
+    new: int,
+});
+
+/// One cell of a submission row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cell {
+    /// What it holds (a `multi`'s options one a line).
+    pub value: String,
+}
+
+luminess::view!(Cell as "cell" { value: text });
+
+/// One kept submission on a form's page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubmissionView {
+    /// Its id, for the buttons.
+    pub id: String,
+    /// When it came, in words (UTC).
+    pub when: String,
+    /// The account that sent it, in words, or empty for a guest.
+    pub account: String,
+    /// Its status.
+    pub status: String,
+    /// The statuses it can move to, its own selected.
+    pub statuses: Vec<Choice>,
+    /// Each field's value, in the form's order.
+    pub cells: Vec<Cell>,
+}
+
+luminess::view!(SubmissionView as "submission" {
+    id: text,
+    when: text,
+    account: text,
+    status: text,
+    statuses: list(object(Choice)),
+    cells: list(object(Cell)),
+});
+
+/// One form's submissions page (`page.security.form_admin`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormAdmin {
+    /// The form's name.
+    pub name: String,
+    /// Its heading.
+    pub title: String,
+    /// The status shown, or empty for all.
+    pub status: String,
+    /// Each status with how many are in it, the shown one selected.
+    pub filters: Vec<StatusCount>,
+    /// The fields' labels, the table's columns.
+    pub columns: Vec<Cell>,
+    /// The submissions shown, the newest first.
+    pub rows: Vec<SubmissionView>,
+    /// Submissions kept, whatever their status.
+    pub total: i64,
+    /// Where the status buttons post.
+    pub set_status: String,
+    /// Where the delete buttons post.
+    pub delete: String,
+    /// The CSV of what is shown.
+    pub export: String,
+    /// This page, for the status filter.
+    pub here: String,
+}
+
+/// One status and how many submissions are in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatusCount {
+    /// The status.
+    pub value: String,
+    /// How many.
+    pub count: i64,
+    /// It is the one shown.
+    pub selected: bool,
+}
+
+luminess::view!(StatusCount as "status_count" { value: text, count: int, selected: bool });
+
+luminess::view!(FormAdmin as "form_admin" {
+    name: text,
+    title: text,
+    status: text,
+    filters: list(object(StatusCount)),
+    columns: list(object(Cell)),
+    rows: list(object(SubmissionView)),
+    total: int,
+    set_status: text,
+    delete: text,
+    export: text,
+    here: text,
 });
 
 /// One message from the contact form (`page.security.contacts`).
@@ -822,6 +959,9 @@ luminess::view!(Security as "security" {
     max_keys: int,
     chat: bool,
     contact: bool,
+    forms: bool,
+    form_list: list(object(FormSummary)),
+    form_admin: object(FormAdmin),
     contacts: list(object(ContactView)),
     reports: list(object(ReportView)),
     dismiss: text,
@@ -936,6 +1076,12 @@ pub struct Head {
     /// The card: the entry's, else `summary_large_image` with an image and
     /// `summary` without.
     pub twitter_card: String,
+    /// The structured data for search engines: a whole
+    /// `<script type="application/ld+json">` element; empty: none
+    /// (`site_schema`). Not in the view: wasp puts it before the page's
+    /// `</head>` itself, so a theme needs nothing for it, and a theme never
+    /// names a field an older build lacks.
+    pub json_ld: String,
 }
 
 luminess::view!(Head as "head" {
@@ -985,6 +1131,8 @@ pub struct Page {
     pub chat_csrf: String,
     /// The search page's question and results; `None` elsewhere.
     pub search: Option<Arc<SearchView>>,
+    /// A form the site declares (`[form.<name>]`), on its page.
+    pub declared: Option<Arc<DeclaredForm>>,
 }
 
 luminess::view!(Page as "page" {
@@ -1003,6 +1151,93 @@ luminess::view!(Page as "page" {
     chat_files: text,
     chat_csrf: text,
     search: object(SearchView),
+    declared: object(DeclaredForm),
+});
+
+/// A declared form's page (`page.declared`): the form, or its thanks once
+/// a submission is kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeclaredForm {
+    /// The form's name (`[form.<name>]`).
+    pub name: String,
+    /// Its heading.
+    pub title: String,
+    /// A paragraph above the fields, or empty.
+    pub intro: String,
+    /// Where it posts.
+    pub action: String,
+    /// The CSRF token, for the hidden `csrf_token` field.
+    pub csrf: String,
+    /// When the form was shown, sealed, for the hidden `ticket` field.
+    pub ticket: String,
+    /// The button's words.
+    pub submit: String,
+    /// What was wrong with the whole submission (fields say their own), or
+    /// empty.
+    pub error: String,
+    /// The submission was kept: show `thanks`, not the fields.
+    pub sent: bool,
+    /// What the page says once a submission is kept.
+    pub thanks: String,
+    /// The link's token on the page a mailed confirm link opens: the page
+    /// shows a button that posts it to `<action>/confirm`. Empty
+    /// otherwise.
+    pub confirm: String,
+    /// What the page says once the sender confirmed (after
+    /// `?confirmed=1`), or empty.
+    pub confirmed: String,
+    /// The fields, in order, with what was typed and what was wrong.
+    pub fields: Arc<Vec<Arc<FormField>>>,
+}
+
+/// One field of a declared form (`page.declared.fields`). It posts as
+/// `f_<name>`; a `multi` posts one `f_<name>` per option picked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormField {
+    /// Its name.
+    pub name: String,
+    /// Its label.
+    pub label: String,
+    /// The type (`text`, `textarea`, `email`, `tel`, `url`, `number`,
+    /// `bool`, `date`, `select`, `multi`).
+    pub kind: String,
+    /// What was typed (a `bool`: `true` when checked).
+    pub value: String,
+    /// A submission needs it.
+    pub required: bool,
+    /// A line of help, or empty.
+    pub help: String,
+    /// What was wrong with it, or empty.
+    pub error: String,
+    /// A `select`'s or `multi`'s options, the ones picked marked.
+    pub options: Vec<Choice>,
+}
+
+luminess::view!(FormField as "form_field" {
+    name: text,
+    label: text,
+    kind: text,
+    value: text,
+    required: bool,
+    help: text,
+    error: text,
+    options: list(object(Choice)),
+});
+
+luminess::view!(DeclaredForm as "declared_form" {
+    name: text,
+    title: text,
+    intro: text,
+    action: text,
+    csrf: text,
+    ticket: text,
+    submit: text,
+    error: text,
+    sent: bool,
+    thanks: text,
+    confirm: text,
+    confirmed: text,
+    fields: list(object(FormField)),
 });
 
 /// What an error page template reads, as `error`.
@@ -1514,6 +1749,13 @@ impl web_net::Render for SiteRender {
                 .map(|t| web_net::TemplateId(t.0 | ADMIN_TEMPLATE)),
             None => web_net::Render::template(&self.site.pages, name)
                 .filter(|t| t.0 & ADMIN_TEMPLATE == 0)
+                // A form's own template (`form-<name>`) falls back to the
+                // theme's `form`, then the built-in one.
+                .or_else(|| {
+                    name.starts_with("form-")
+                        .then(|| web_net::Render::template(self, "form"))
+                        .flatten()
+                })
                 .or_else(|| {
                     ADMIN_FALLBACK
                         .contains(&name)
@@ -1538,6 +1780,9 @@ impl web_net::Render for SiteRender {
         } else {
             let id = web_net::TemplateId(template.0 & !ADMIN_TEMPLATE);
             web_net::Render::render(&self.admin.pages, id, view, out)?;
+        }
+        if template.0 & ADMIN_TEMPLATE == 0 && !view.head.json_ld.is_empty() {
+            before_head_end(out.buffer(), start, &view.head.json_ld);
         }
         if self.device_script {
             add_device_script(out.buffer(), start, &view.site.home);
@@ -1610,6 +1855,16 @@ impl web_net::Render for SiteRender {
 /// written from `start` on, loaded from the site's home `home`. A page
 /// without a head is left as it is.
 fn add_device_script(buf: &mut Vec<u8>, start: usize, home: &str) {
+    let tag = format!(
+        "<script src=\"{}_device.js\" defer></script>",
+        web_net::escape_html(home)
+    );
+    before_head_end(buf, start, &tag);
+}
+
+/// Puts `html` just before the first `</head>` of the page that starts at
+/// `start`; a page without one is left as it is.
+fn before_head_end(buf: &mut Vec<u8>, start: usize, html: &str) {
     let page = buf.get(start..).unwrap_or_default();
     let Some(at) = page
         .windows(7)
@@ -1617,12 +1872,8 @@ fn add_device_script(buf: &mut Vec<u8>, start: usize, home: &str) {
     else {
         return;
     };
-    let tag = format!(
-        "<script src=\"{}_device.js\" defer></script>",
-        web_net::escape_html(home)
-    );
     let at = start + at;
-    buf.splice(at..at, tag.bytes());
+    buf.splice(at..at, html.bytes());
 }
 
 /// The engine web-net renders the site with.

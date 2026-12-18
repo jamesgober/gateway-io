@@ -131,7 +131,12 @@ fn no_configuration_file_is_a_warning_and_a_refusal_logs_its_code() {
     let dir = folder("none");
     // Behind an application server with no file: no site.hosts, so the
     // boot is refused with 78, before anything listens (so any port does).
-    let out = wasp(&dir.0).env("PORT", "8080").output().expect("run");
+    let record = dir.0.join("refused");
+    let out = wasp(&dir.0)
+        .env("PORT", "8080")
+        .env("WASP_REFUSED_FILE", &record)
+        .output()
+        .expect("run");
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     if let Ok(files) = std::fs::read_dir(dir.0.join("dirs").join("LOGS")) {
@@ -144,6 +149,80 @@ fn no_configuration_file_is_a_warning_and_a_refusal_logs_its_code() {
     assert!(text.contains("\"level\":\"warn\""), "{text}");
     assert!(text.contains("refused to load"), "{text}");
     assert!(text.contains("\"exit_code\":78"), "{text}");
+    // The record for the front end: the kind first, then the reason.
+    let kept = std::fs::read_to_string(&record).expect("the refusal record");
+    assert_eq!(kept.lines().next(), Some("refused-to-load"), "{kept}");
+    assert!(kept.contains("hosts"), "{kept}");
+}
+
+/// A database that needs a person (here: a write to disk failed before)
+/// refuses the boot with its own kind in the record, and a boot that loads
+/// removes the record again.
+#[cfg(feature = "store-nex")]
+#[test]
+fn a_database_that_needs_a_person_is_named_in_the_refusal_record() {
+    let dir = folder("needs-person");
+    let db = dir.0.join("nex");
+    drop(wasp::nex::NexDb::open(&db).expect("a database"));
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let conf = dir.0.join("site.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "[log]\nfile = false\n\n[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[gateway]\nlisten = \"127.0.0.1:0\"\nworkers = 1\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\nlock_wait = \"0s\"\n",
+            slash(&theme),
+            slash(&db)
+        ),
+    )
+    .expect("config");
+    private(&conf);
+    // What nex-db leaves when a sync to disk failed: every open refuses.
+    std::fs::write(db.join("core").join("SYNC_FAILED"), b"").expect("mark");
+    let record = dir.0.join("refused");
+    std::fs::write(&record, "an old record\n").expect("old record");
+    let out = wasp(&dir.0)
+        .env("WASP_CONFIG", &conf)
+        .env("WASP_REFUSED_FILE", &record)
+        .output()
+        .expect("run");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(78), "{text}");
+    assert!(
+        text.contains("\"refusal\":\"database-sync-failed\""),
+        "{text}"
+    );
+    let kept = std::fs::read_to_string(&record).expect("the refusal record");
+    assert_eq!(kept.lines().next(), Some("database-sync-failed"), "{kept}");
+    assert_eq!(kept.lines().count(), 2, "{kept}");
+
+    // Fixed: the next boot loads, and the record goes.
+    std::fs::remove_file(db.join("core").join("SYNC_FAILED")).expect("unmark");
+    let err = dir.0.join("stderr.log");
+    let mut child = wasp(&dir.0)
+        .env("WASP_CONFIG", &conf)
+        .env("WASP_REFUSED_FILE", &record)
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&err).expect("stderr file"))
+        .spawn()
+        .expect("spawn");
+    let t = Instant::now();
+    while record.exists() && t.elapsed() < Duration::from_secs(30) {
+        if child.try_wait().expect("wait").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let said = std::fs::read_to_string(&err).unwrap_or_default();
+    assert!(
+        !record.exists(),
+        "a boot that loads removes the record\n{said}"
+    );
 }
 
 /// A log folder others can read (mode 0755, as an older build made it)

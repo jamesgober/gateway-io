@@ -11,7 +11,7 @@
 //! | `op` | fields | does |
 //! |---|---|---|
 //! | `ping` | | answers that the site runs |
-//! | `status` | | the running process's numbers: a JSON object in the message (`version`, `uptime_s`, `memory`, `peak`, `per_minute`, `total`, `p50_ms`, `p99_ms`, `last_start`; a number the system doesn't give is left out), and what the database holds in memory (`db_routes_cached`, `db_entries_cached`, `db_search_documents`, `db_search_words`, `db_snapshot_keys`, `db_snapshot_bytes`, `db_sessions`, `db_stores`, `db_store_held_bytes`, `db_store_write_buffer_bytes`, `db_store_cache_bytes`, `db_store_index_bytes`, `db_store_compaction_bytes`, `db_store_runs`, `db_store_retired_runs`, `db_ship_buffer_bytes`, `db_feed_commits`, `db_feed_bytes`, `db_budget_bytes`, `db_budget_held_bytes`, `db_entry_cache_bytes`, `db_route_cache_bytes`) |
+//! | `status` | | the running process's numbers: a JSON object in the message (`version`, `uptime_s`, `memory`, `peak`, `per_minute`, `total`, `p50_ms`, `p99_ms`, `last_start`; a number the system doesn't give is left out), and what the database holds in memory (`db_routes_cached`, `db_entries_cached`, `db_search_documents`, `db_search_words`, `db_snapshot_keys`, `db_snapshot_bytes`, `db_sessions`, `db_stores`, `db_store_held_bytes`, `db_store_write_buffer_bytes`, `db_store_cache_bytes`, `db_store_index_bytes`, `db_store_compaction_bytes`, `db_store_runs`, `db_store_retired_runs`, `db_ship_buffer_bytes`, `db_feed_commits`, `db_feed_bytes`, `db_budget_bytes`, `db_budget_held_bytes`, `db_entry_cache_bytes`, `db_route_cache_bytes`), and how full the disks are in whole percent (`disk_data_pct`, `disk_files_pct`, `disk_backup_pct`) |
 //! | `password` | `account`, `password`, `realm`? | as `wasp password` |
 //! | `email` | `account`, `new`, `realm`? | gives the account a new email |
 //! | `account_add` | `account`, `password`, `name`?, `level`?, `realm`? | makes an account (`member` when no level is given) |
@@ -20,6 +20,12 @@
 //! | `account_held` | `realm`? | the accounts waiting to be confirmed before they may post, one a line |
 //! | `account_approve` | `account`, `realm`? | lets a waiting account post, as **Approve** on the admin page does |
 //! | `pictures_sweep` | `realm`? | removes the realm's pictures no entry shows that have gone unshown for a day (`wasp pictures sweep`), and says what it did |
+//! | `originals_add` | `path`, `realm`? | keeps the file at `path` (read by the site's own account) as an original, byte for byte (`wasp originals add`) |
+//! | `originals_list` | `realm`? | every original, the newest first: key, type, bytes, when added, and when deleted |
+//! | `originals_delete` | `key`, `realm`? | deletes an original: hidden at once, removed 30 days later |
+//! | `originals_restore` | `key`, `realm`? | brings back a deleted original within its 30 days |
+//! | `originals_sweep` | `realm`? | removes the originals deleted more than 30 days ago and files no record names |
+//! | `originals_check` | `sample`?, `since_ms`?, `realm`? | checks every original's file is there and reads byte for byte those added since `since_ms` and `sample` more (counts only); refused when one is missing or damaged |
 //! | `open_admin` | `realm`? | a one-time token that signs the browser posting it to `/admin/open` in as the realm's boot account, for a minute (the cPanel page's **Open admin**) |
 //!
 //! The socket is net-io's: it reads who connected from the kernel at
@@ -47,8 +53,18 @@ use wasp_core::suite::log;
 use crate::api::Obj;
 use crate::json::{self, Value};
 use crate::nex::{Added, DEFAULT_REALM, LEVELS, MEMBER_ROLE, NexAuth};
+use crate::originals::{OriginalKey, OriginalStores};
 use crate::site_account::CookieKeys;
 use crate::site_media::PictureSweeps;
+
+/// The realms' stores the socket works on besides their accounts.
+#[derive(Clone, Default)]
+pub struct Kept {
+    /// The picture stores, for `pictures_sweep`.
+    pub pictures: PictureSweeps,
+    /// The originals, for the `originals_` ops.
+    pub originals: OriginalStores,
+}
 
 /// Where the socket is when `admin.socket` is not set.
 pub const DEFAULT_PATH: &str = "run/admin.sock";
@@ -80,8 +96,8 @@ pub struct AdminSocket {
     realms: Arc<Vec<NexAuth>>,
     /// The sites' sealed cookie keys, for `open_admin`.
     keys: Option<CookieKeys>,
-    /// The realms' picture stores, for `pictures_sweep`.
-    pictures: PictureSweeps,
+    /// The realms' picture stores and originals.
+    kept: Kept,
     stop: Arc<AtomicBool>,
     /// The thread that holds the listener: its socket file goes when the
     /// listener does, and only while it is still this one, not a newer
@@ -105,7 +121,7 @@ impl AdminSocket {
             path,
             realms: Arc::new(realms),
             keys: None,
-            pictures: PictureSweeps::default(),
+            kept: Kept::default(),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
         }
@@ -123,7 +139,15 @@ impl AdminSocket {
     /// `pictures_sweep` can sweep them.
     #[must_use]
     pub fn with_pictures(mut self, pictures: PictureSweeps) -> AdminSocket {
-        self.pictures = pictures;
+        self.kept.pictures = pictures;
+        self
+    }
+
+    /// With the realms' originals (filled as the sites are made), for the
+    /// `originals_` ops.
+    #[must_use]
+    pub fn with_originals(mut self, originals: OriginalStores) -> AdminSocket {
+        self.kept.originals = originals;
         self
     }
 
@@ -132,7 +156,7 @@ impl AdminSocket {
     #[must_use]
     pub fn answer_here(&self, request: &str) -> (bool, String) {
         match json::parse(request.trim_end()) {
-            Ok(v) => answer_any(&self.realms, self.keys.as_ref(), &self.pictures, &v),
+            Ok(v) => answer_any(&self.realms, self.keys.as_ref(), &self.kept, &v),
             Err(_) => (false, "the request is not JSON".to_owned()),
         }
     }
@@ -208,7 +232,7 @@ impl Subsystem for AdminSocket {
         };
         log::info!(log, "admin socket open", path = shown.as_str());
         let (realms, keys, stop) = (self.realms.clone(), self.keys.clone(), self.stop.clone());
-        let pictures = self.pictures.clone();
+        let kept = self.kept.clone();
         let thread = std::thread::Builder::new()
             .name("wasp-admin-socket".into())
             .spawn(move || {
@@ -217,7 +241,7 @@ impl Subsystem for AdminSocket {
                         Ok(Some((mut conn, info))) => {
                             let may = may_ask(info.peer_credentials, owner);
                             conn.set_limits(io_limits());
-                            serve(&realms, keys.as_ref(), &pictures, may, &mut conn);
+                            serve(&realms, keys.as_ref(), &kept, may, &mut conn);
                         }
                         Ok(None) => {}
                         Err(_) => std::thread::sleep(POLL),
@@ -264,7 +288,7 @@ fn io_limits() -> Limits {
 fn serve<S: Read + Write>(
     realms: &[NexAuth],
     keys: Option<&CookieKeys>,
-    pictures: &PictureSweeps,
+    kept: &Kept,
     may: bool,
     stream: &mut S,
 ) {
@@ -273,7 +297,7 @@ fn serve<S: Read + Write>(
     let (ok, message) = match read {
         Ok(_) if line.ends_with('\n') => match json::parse(line.trim_end()) {
             Ok(_) if !may => (false, "this account may not use this socket".to_owned()),
-            Ok(request) => answer_any(realms, keys, pictures, &request),
+            Ok(request) => answer_any(realms, keys, kept, &request),
             Err(_) => (false, "the request is not JSON".to_owned()),
         },
         Ok(_) => (false, "the request is too long or has no end".to_owned()),
@@ -288,16 +312,25 @@ fn serve<S: Read + Write>(
     let _ = stream.flush();
 }
 
-/// [`answer`], with the realms' picture stores for `pictures_sweep`.
+/// [`answer`], with the realms' picture stores for `pictures_sweep` and
+/// their originals for the `originals_` ops.
 fn answer_any(
     realms: &[NexAuth],
     keys: Option<&CookieKeys>,
-    pictures: &PictureSweeps,
+    kept: &Kept,
     request: &Value,
 ) -> (bool, String) {
-    if request.get("op").and_then(Value::as_str) != Some("pictures_sweep") {
+    let op = request
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if let Some(what) = op.strip_prefix("originals_") {
+        return answer_originals(&kept.originals, what, request);
+    }
+    if op != "pictures_sweep" {
         return answer(realms, keys, request);
     }
+    let pictures = &kept.pictures;
     let realm = request
         .get("realm")
         .and_then(Value::as_str)
@@ -743,9 +776,13 @@ fn status_line(realms: &[NexAuth]) -> String {
         for (k, v) in auth.memory().fields() {
             o = o.num(&format!("db_{k}"), v);
         }
+        o = o.num("db_compaction_failures", auth.compaction_failures());
     }
     for (k, v) in crate::save_stats::fields() {
         o = o.num(k, v);
+    }
+    for (k, v) in crate::status::disk_fields() {
+        o = o.num(&k, v);
     }
     if let Some((limit, busy)) = crate::status::hashing_now() {
         o = o
@@ -828,6 +865,143 @@ pub fn device_request(op: &str, account: &str, arg: Option<&str>, realm: Option<
     }
 }
 
+/// What an `originals_` op asks for, done.
+fn answer_originals(stores: &OriginalStores, what: &str, request: &Value) -> (bool, String) {
+    let text = |k: &str| request.get(k).and_then(Value::as_str);
+    let realm = text("realm").unwrap_or(DEFAULT_REALM);
+    let Some(originals) = crate::originals::find(stores, realm) else {
+        return (false, format!("realm `{realm}` keeps no originals"));
+    };
+    let key = || -> Result<OriginalKey, String> {
+        text("key")
+            .ok_or_else(|| "which original? give its key".to_owned())?
+            .parse()
+    };
+    let number = |k: &str| {
+        request
+            .get(k)
+            .and_then(Value::as_str)
+            .and_then(|t| t.parse::<u64>().ok())
+    };
+    match what {
+        "add" => {
+            let Some(path) = text("path") else {
+                return (false, "which file? give its path".to_owned());
+            };
+            let mut file = match std::fs::File::open(path) {
+                Ok(f) => f,
+                Err(e) => return (false, format!("{path}: {e}")),
+            };
+            match originals.put(&mut file, None) {
+                Ok(added) => {
+                    let o = &added.original;
+                    if added.new {
+                        crate::events::audit_with(
+                            realm,
+                            BY,
+                            "original_added",
+                            "",
+                            &format!("{} {} bytes", o.key, o.bytes),
+                        );
+                    }
+                    (
+                        true,
+                        format!(
+                            "{} {} ({}, {} bytes)",
+                            if added.new { "kept" } else { "kept already:" },
+                            o.key,
+                            o.kind.name(),
+                            o.bytes
+                        ),
+                    )
+                }
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "list" => match originals.list() {
+            Ok(all) => (
+                true,
+                all.iter()
+                    .map(|o| {
+                        let mut line =
+                            format!("{} {} {} {}", o.key, o.kind.name(), o.bytes, o.at_ms);
+                        if let Some(d) = o.deleted_ms {
+                            line.push_str(&format!(" deleted {d}"));
+                        }
+                        line
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            Err(e) => (false, e.to_string()),
+        },
+        "delete" | "restore" => {
+            let key = match key() {
+                Ok(k) => k,
+                Err(why) => return (false, why),
+            };
+            let done = if what == "delete" {
+                originals.delete(&key)
+            } else {
+                originals.restore(&key)
+            };
+            match done {
+                Ok(true) => {
+                    let action = if what == "delete" {
+                        "original_deleted"
+                    } else {
+                        "original_restored"
+                    };
+                    crate::events::audit_with(realm, BY, action, "", &key.to_string());
+                    (true, format!("{key} {what}d"))
+                }
+                Ok(false) if what == "delete" => {
+                    (false, format!("no original {key}, or deleted already"))
+                }
+                Ok(false) => (
+                    false,
+                    format!(
+                        "no deleted original {key} (not deleted, or removed after its 30 days)"
+                    ),
+                ),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "sweep" => match originals.sweep() {
+            Ok(s) => (
+                true,
+                format!(
+                    "{} removed ({} bytes), {} files no record named removed",
+                    s.removed, s.bytes, s.orphans
+                ),
+            ),
+            Err(why) => (false, why),
+        },
+        "check" => {
+            let sample = number("sample").map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
+            match originals.check(sample, number("since_ms")) {
+                Ok(c) => (c.clean(), c.line()),
+                Err(why) => (false, why),
+            }
+        }
+        _ => (false, format!("no op `originals_{what}`")),
+    }
+}
+
+/// The request for an `originals_` op (`add`, `list`, `delete`,
+/// `restore`, `sweep`, `check`), with its fields.
+#[must_use]
+pub fn originals_request(what: &str, fields: &[(&str, &str)], realm: Option<&str>) -> String {
+    let mut o = Obj::new().str("op", &format!("originals_{what}"));
+    for (k, v) in fields {
+        o = o.str(k, v);
+    }
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
 /// The request that sweeps the realm's pictures no entry shows.
 #[must_use]
 pub fn pictures_sweep_request(realm: Option<&str>) -> String {
@@ -866,9 +1040,10 @@ mod tests {
 
     #[test]
     fn pictures_sweep_answers_for_a_realm_that_keeps_pictures() {
-        let pictures = PictureSweeps::default();
+        let kept = Kept::default();
+        let pictures = kept.pictures.clone();
         let request = json::parse(&pictures_sweep_request(None)).expect("json");
-        let (ok, why) = answer_any(&[], None, &pictures, &request);
+        let (ok, why) = answer_any(&[], None, &kept, &request);
         assert!(!ok && why.contains("keeps no pictures"), "{why}");
         let dir = std::env::temp_dir().join(format!("wasp-admin-pictures-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -880,14 +1055,72 @@ mod tests {
             .lock()
             .expect("lock")
             .push((DEFAULT_REALM.to_owned(), sweep));
-        let (ok, said) = answer_any(&[], None, &pictures, &request);
+        let (ok, said) = answer_any(&[], None, &kept, &request);
         assert!(ok && said.starts_with("0 removed"), "{said}");
         let other = json::parse(&pictures_sweep_request(Some("blog"))).expect("json");
-        assert!(!answer_any(&[], None, &pictures, &other).0);
+        assert!(!answer_any(&[], None, &kept, &other).0);
         // Every other op is answered as before.
         let status = json::parse(&status_request()).expect("json");
-        assert!(answer_any(&[], None, &pictures, &status).0);
+        assert!(answer_any(&[], None, &kept, &status).0);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn originals_ops_keep_list_delete_restore_and_check() {
+        let kept = Kept::default();
+        let ask = |what: &str, fields: &[(&str, &str)]| {
+            let request = json::parse(&originals_request(what, fields, None)).expect("json");
+            answer_any(&[], None, &kept, &request)
+        };
+        let (ok, why) = ask("list", &[]);
+        assert!(!ok && why.contains("keeps no originals"), "{why}");
+        let store = crate::originals::Originals::new(
+            Arc::new(crate::blob::MemoryObjects::default()),
+            None,
+            Arc::new(crate::originals::tests::MemoryRecords::default()),
+            DEFAULT_REALM,
+        )
+        .expect("store");
+        kept.originals
+            .lock()
+            .expect("lock")
+            .push((DEFAULT_REALM.to_owned(), store));
+        let file =
+            std::env::temp_dir().join(format!("wasp-admin-original-{}.jpg", std::process::id()));
+        let bytes = crate::originals::tests::jpeg(4000);
+        std::fs::write(&file, &bytes).expect("write");
+        let path = file.display().to_string();
+        let (ok, said) = ask("add", &[("path", &path)]);
+        let key = crate::originals::OriginalKey::of(&bytes).to_string();
+        assert!(
+            ok && said == format!("kept {key} (jpeg, 4004 bytes)"),
+            "{said}"
+        );
+        let (ok, said) = ask("add", &[("path", &path)]);
+        assert!(ok && said.starts_with("kept already:"), "{said}");
+        let (ok, said) = ask("list", &[]);
+        assert!(
+            ok && said.starts_with(&format!("{key} jpeg 4004 ")),
+            "{said}"
+        );
+        let (ok, said) = ask("check", &[("sample", "5")]);
+        assert!(
+            ok && said.contains("records 1 (deleted 0), files 1, bytes"),
+            "{said}"
+        );
+        assert!(said.contains("checked 1, missing 0, damaged 0"), "{said}");
+        assert!(ask("delete", &[("key", &key)]).0);
+        let (ok, said) = ask("delete", &[("key", &key)]);
+        assert!(!ok && said.contains("deleted already"), "{said}");
+        assert!(ask("list", &[]).1.contains(" deleted "));
+        assert!(ask("restore", &[("key", &key)]).0);
+        assert!(!ask("restore", &[("key", &key)]).0);
+        assert!(!ask("delete", &[("key", "nope")]).0);
+        let (ok, said) = ask("sweep", &[]);
+        assert!(ok && said.starts_with("0 removed"), "{said}");
+        assert!(!ask("add", &[("path", "/no/such/file")]).0);
+        assert!(!ask("frobnicate", &[]).0);
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]
@@ -924,7 +1157,7 @@ mod tests {
         assert!(!may_ask(None, 1000));
         // A refused caller gets an answer and nothing is done.
         let mut talk = std::io::Cursor::new(b"{\"op\":\"ping\"}\n".to_vec());
-        serve(&[], None, &PictureSweeps::default(), false, &mut talk);
+        serve(&[], None, &Kept::default(), false, &mut talk);
         let said = String::from_utf8(talk.into_inner()).expect("utf-8");
         assert!(
             said.contains("\"refused\"") && said.contains("may not use"),
@@ -1123,7 +1356,7 @@ mod tests {
                     // the owner's.
                     let may = may_ask(info.peer_credentials, owner);
                     assert!(may);
-                    serve(&realms, None, &PictureSweeps::default(), may, &mut conn);
+                    serve(&realms, None, &Kept::default(), may, &mut conn);
                     served += 1;
                 }
             }

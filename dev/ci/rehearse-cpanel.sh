@@ -115,11 +115,11 @@ sudo rm -f /etc/nginx/sites-enabled/default
 sudo tee /etc/nginx/conf.d/rehearsal.conf >/dev/null <<EOF
 map \$http_upgrade \$connection_upgrade { default upgrade; '' close; }
 server {
-    listen 80 default_server;
+    listen 127.0.0.1:80 default_server;
     return 301 https://\$host\$request_uri;
 }
 server {
-    listen 443 ssl default_server;
+    listen 127.0.0.1:443 ssl default_server;
     ssl_certificate $ACCOUNT/tls.crt;
     ssl_certificate_key $ACCOUNT/tls.key;
     location / {
@@ -134,13 +134,17 @@ server {
 }
 EOF
 sudo nginx -t
-# A port another program holds would fail nginx's start in a way that looks
-# like ours: say what holds it instead.
+# nginx listens on 127.0.0.1 only, where every request here goes: a shared
+# runner's own services on other addresses (an outbound proxy on
+# 127.0.0.2:443) don't get in its way. One holding 127.0.0.1 or every address
+# on the port would fail nginx's start in a way that looks like ours: say
+# what holds it instead.
 sudo systemctl stop nginx 2>/dev/null || true
 for port in 80 443; do
-    if ss -ltnH "sport = :$port" | grep -q .; then
-        sudo ss -ltnp "sport = :$port" >&2
-        fail "port $port is taken on this machine before nginx starts (see above): the runner isn't clean"
+    held="$(ss -ltnH "sport = :$port" || true)"
+    [ -n "$held" ] && { echo "listening on port $port before nginx starts:"; sudo ss -ltnp "sport = :$port"; }
+    if echo "$held" | awk '{print $4}' | grep -qE '^(127\.0\.0\.1|0\.0\.0\.0|\*|\[::\]|\[::ffff:127\.0\.0\.1\]):'"$port"'$'; then
+        fail "127.0.0.1:$port is taken on this machine before nginx starts (see above): the runner isn't clean"
     fi
 done
 sudo systemctl restart nginx || sudo nginx
@@ -243,6 +247,58 @@ code=0
 wait "$PID" || code=$?
 [ "$code" = 0 ] || fail "the end of standard input stopped it with $code"
 echo "ok: the end of standard input stopped it cleanly"
+
+step "5c. Passenger's watchdog kills the shim's process group: wasp closes its database by itself"
+# The shim leads its own group here, as Passenger's core does; the watchdog
+# ends a shutdown by killing that whole group.
+# No copies folder yet is none (find fails there, and pipefail would stop the script).
+copies() { { find "$APP/data/nex.crash-copies" -mindepth 1 -maxdepth 1 2>/dev/null || true; } | wc -l; }
+start_grouped() {
+    # A killed shim leaves Passenger's socket file behind; Passenger makes a
+    # new one for each start.
+    rm -f "$STUB"
+    mkfifo "$ACCOUNT/stdin-g"
+    exec 8<>"$ACCOUNT/stdin-g"
+    (exec 8>&- && cd "$APP" && STUB_SOCKET="$STUB" exec setsid node "$here/passenger-stub.js" "$APP/app.js") \
+        <"$ACCOUNT/stdin-g" >>"$LOG" 2>&1 &
+    PID=$!
+    wait_ready "unix:$STUB@$HOST" --header "$PCLIENT"
+    WASP_PID="$(pgrep -P "$PID" -x wasp)" || fail "no wasp under the shim"
+}
+end_grouped() { exec 8>&-; rm -f "$ACCOUNT/stdin-g"; }
+gone_within() {
+    local i
+    for i in $(seq 1 "$((2 * $2))"); do
+        kill -0 "$1" 2>/dev/null || return 0
+        sleep 0.5
+    done
+    return 1
+}
+before="$(copies)"
+start_grouped
+[ "$(ps -o pgid= -p "$WASP_PID" | tr -d ' ')" != "$(ps -o pgid= -p "$PID" | tr -d ' ')" ] \
+    || fail "wasp is in the shim's process group"
+echo "ok: wasp has a process group of its own"
+kill -KILL -- "-$PID"
+end_grouped
+gone_within "$WASP_PID" 20 || fail "wasp still runs 20 s after the shim's group was killed"
+[ -f "$APP/data/nex/CLOSED" ] || fail "wasp did not close its database after the shim's group was killed"
+echo "ok: the shim's group killed, wasp closed its database and ended"
+
+step "5d. The shim alone dies: wasp ends, and the next start comes up"
+start_grouped
+[ "$(copies)" = "$before" ] || fail "the start after the group kill copied the database: its stop was not clean"
+echo "ok: no copy after that stop"
+kill -KILL "$PID"
+end_grouped
+gone_within "$WASP_PID" 20 || fail "wasp still runs 20 s after the shim died"
+echo "ok: wasp ended after the shim died"
+start_grouped
+echo "ok: the next start comes up (nothing holds the socket or the database)"
+end_grouped
+gone_within "$WASP_PID" 20 || fail "wasp did not stop when the shim's standard input closed"
+wait "$PID" 2>/dev/null || true
+echo "ok: stopped by standard input"
 
 step "8b. Restore from the backup"
 if "$APP/wasp" restore "$ACCOUNT/wasp-backups" "$ACCOUNT/wasp-data-bare" 2>/dev/null; then fail "a restore without the master secret went through"; fi

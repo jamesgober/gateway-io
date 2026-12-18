@@ -53,6 +53,11 @@ jobs:
         run: cargo doc --locked --workspace --no-deps --all-features
         env:
           RUSTDOCFLAGS: "-D warnings"
+      # A link to an item behind a feature breaks only when that feature is off.
+      - name: Doc (default features)
+        run: cargo doc --locked --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
 
   audit:
     name: Audit
@@ -173,6 +178,8 @@ jobs:
         run: bash dev/ci/rehearse-cpanel.sh dist
       - name: The start shim's limit on requests in flight
         run: node dev/ci/shim-busy.js
+      - name: The start shim when wasp refuses to start
+        run: node dev/ci/shim-refused.js
 
   install-rehearsal:
     name: wasp install rehearsal (cPanel and systemd)
@@ -199,6 +206,19 @@ jobs:
           path: dist
       - name: Every account read as itself, nothing of root's on the page
         run: sudo bash dev/ci/rehearse-whm.sh dist
+
+  roll-rehearsal:
+    name: Roll rehearsal (one install at a time)
+    needs: musl
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasp-bundle-x86_64-linux-musl
+          path: dist
+      - name: Roll, clean, lock, quiet hours and roll back on two made-up servers
+        run: sudo bash dev/ci/rehearse-roll.sh dist
 
   app-rehearsal:
     name: wasp app rehearsal (wchat as a bundle)

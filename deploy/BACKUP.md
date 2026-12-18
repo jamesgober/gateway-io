@@ -34,9 +34,12 @@ wasp-backups/
 ├─ keyed-at          when store keys were keyed
 ├─ before-file-sealing/  the backup's copies of the files from before they were sealed (never pruned)
 ├─ files-sealed-at   when the files sent in chat and the pictures were sealed
-├─ blobs/            the files sent in chat and the pictures, by realm, sealed as they are kept
+├─ blobs/            the files sent in chat, the pictures and the originals, by realm, sealed as they are kept
+├─ originals-verified/  per realm, the originals whose copy here was read back and matched its SHA-256
 └─ audit/            the audit files, owner-only
 ```
+
+Each new original (a photo or video kept byte for byte) is read back from `blobs/` after it is copied and checked against the SHA-256 its record holds. A missing or damaged copy fails that backup, with `backup failed` in the log naming the original.
 
 When the upgrade seals the content stored in plaintext, every backup made before it still holds that plaintext: `nex` and each `nex.<time>.old`. All of them are moved into `before-sealing/`, which is the way back (`wasp restore <backup.path>/before-sealing`), and the next backup begins a new base. Keying the store keys (the paths, unique values and type names kept in the clear before) does the same with `before-keying/` and `keyed-at`. The `RESTORE` file in each folder names the backup in it that undoes the last upgrade, and `wasp restore` on the folder restores that one. `wasp check` and every backup warn while either folder is there, and name any backup put aside before the time in `sealed-at` or `keyed-at` that sits outside them. Destroy them once you no longer need to roll back.
 
@@ -55,8 +58,11 @@ Backups made by older versions of wasp hold the master secret as `gate.key`, and
 A backup on the same disk as the site doesn't survive the disk. Copy the folder somewhere else on a schedule, for example with cron on the server:
 
 ```bash
-rsync -a --delete /home/you/wasp-backups/ backup-host:wasp-backups/
+rsync -a --delete --exclude=synced /home/you/wasp-backups/ backup-host:wasp-backups/ \
+  && rsync -a --delete /home/you/wasp-backups/ backup-host:wasp-backups/
 ```
+
+The first pass copies everything but the log folders' `synced` marks, and the second adds them, so a mark never arrives before the files it speaks for. Copy the folder the same way with any other tool: `synced` files last.
 
 A copy can catch a backup being appended. The next copy fixes that, and a restore checks the backup first and refuses a damaged one.
 
@@ -69,7 +75,7 @@ A copy can catch a backup being appended. The next copy fixes that, and a restor
    ./wasp restore /home/you/wasp-backups /home/you/wasp-data-restored --secret /path/to/site-secret.key
    ```
 
-   `--secret` is the file `wasp secret export` wrote. This writes `nex/`, `gate.key` and the audit files into the new folder and prints what it did. Without `--secret`, a restore refuses a backup whose database opens only with the master secret, and leaves nothing behind. Delete the copy of the secret you brought to the server once the site runs, if `auth.secret` keeps it elsewhere.
+   `--secret` is the file `wasp secret export` wrote. This writes `nex/`, `gate.key` and the audit files into the new folder and prints what it did. To restore with the secret already on the server, where `auth.secret` names it, use `--secret-in-place /path/to/that/file` instead. That writes no copy of the secret, checks that the database opens with it, and leaves a folder that opens with `auth.secret` as it is. Without `--secret`, a restore refuses a backup whose database opens only with the master secret, and leaves nothing behind. Delete the copy of the secret you brought to the server once the site runs, if `auth.secret` keeps it elsewhere.
 3. Point the site at the new folder (`nex.path = "/home/you/wasp-data-restored/nex"`) and start it. With `auth.secret` set, the secret moves from the new folder to that place at the first start.
 
 If a revocation happened after the last backup (a sign-out everywhere, a ban, a password change, a revoked key), it's applied again when the restored database first opens. A restore never brings back access that was taken away.
@@ -84,6 +90,53 @@ On the restored site:
 - an API key made before the backup still works;
 - the pages and posts are there;
 - in `/chat`, conversations, groups and their messages are there, and so are rooms with their settings. Rooms are empty, since nobody is in them yet.
+
+## Checking a backup without restoring it
+
+```bash
+./wasp restore --verify /home/you/wasp-backups --secret /path/to/gate.key
+```
+
+This restores the database into a new temporary folder, opens it with the key that comes from the master secret, reads every realm's accounts and every content space, and removes the folder, whether the check passed or not. The secret is read where it is: nothing is written next to the copy, and a secret file that isn't there is never made. It prints what it read, in counts, and exits non-zero when the backup doesn't restore, doesn't open with that secret, or a realm or space can't be read. It runs fine next to a running site. It checks the database only, not the files sent in chat.
+
+## Rehearsing a restore beside the running site
+
+```bash
+./wasp restore /home/you/wasp-backups /home/you/rehearsal/data --secret-in-place /path/to/gate.key
+```
+
+This makes a data folder from the backup like a normal restore, but the master secret stays where it is: no copy is written into the new folder. The restored database is opened once with the key that comes from the secret, to show it is the right one, and the restore is refused (and the restored database removed) when it doesn't open. A copy of the site started on that folder needs `[auth] secret` set to the same file, its own `nex.path`, `backup.path` and socket, and its mail sent somewhere that delivers nothing (`mail.sendmail` pointing at a program that only writes the message to a file), so a rehearsal never mails anyone. Use it for a scheduled rehearsal on the same server, where one more copy of the secret would be one more place it could leak from.
+
+## After a crash
+
+When wasp closes the database it writes `CLOSED` in the database folder, with the machine's boot id, and every open removes it first. So a wasp that was killed, crashed, or lost its machine, whether while the database was open, opening or closing, leaves the folder without it. The next start that finds it missing, or finds one from before the machine last started, copies the database folder before opening it. Opening is what repairs the files, and a repair can succeed and still remove what a later fix would need. The copy goes to `nex.crash-copies/<time>/` beside the database: owner-only, written to disk before the open, and the newest five are kept. The start says why in the log, with `the folder was copied to`. The first start of a version with this check copies the folder once too, since nothing says how the last one stopped. If the copy can't be made (a full disk, permissions), the start refuses to open the database and says why: free the space and start again.
+
+Stop wasp with a signal it can act on (`SIGTERM`, or the application server's own restart) and never with `kill -9`: it closes the database before it exits.
+
+Some refusals need a person, never a retry. wasp logs each one with its kind (`"refusal":"database-log-damaged"`, `database-sync-failed` or `database-store-damaged`) and exits with 78. Behind the Passenger start shim (`deploy/passenger/app.js`), the shim then stays up and answers every request with `503`, the kind in an `x-wasp-refused` header and `Retry-After: 3600`, instead of starting wasp again and again. The reason is in wasp's log and in `run/wasp.refused`, never in the answer. A keep-warm or health check sees that header. Once it's fixed, restart the application (in cPanel, **Restart** on its page).
+
+- **Writing to disk failed.** The database stops, leaves `core/SYNC_FAILED` in its folder, and every start refuses until that file is gone. Copy the whole database folder somewhere safe first, check the disk (space, errors in the system log), then remove `core/SYNC_FAILED` and start again.
+- **A damaged store.** The start refuses, removes nothing, and names the damaged files. Copy the whole database folder and keep the original as it is. On the copy, move the damaged files out and rebuild the store's list of files, as the message says, then open the copy and compare it with the newest backup before anything replaces the live folder.
+- **A damaged record in the log, with good records after it** (`database-log-damaged`, nex-db's NEX-1016). The start refuses and changes nothing. After a power cut this is most often a group of commits torn while it was written, none of them acknowledged, so a cut at the damage loses nothing anyone was told was saved. Damage to the files can look the same, though, and then a cut can drop saved commits. So decide with the newest backup, not by guessing. On a live site the cut is the site owner's call alone: nobody cuts or replaces a live site's log or stores without the owner's word, whatever the preview says.
+  1. Keep wasp stopped. Copy the whole database folder somewhere safe and leave that copy alone until you're done.
+  2. Preview the cut:
+
+     ```bash
+     ./wasp db log-cut /home/you/log-cut
+     ```
+
+     This copies the commit log to `/home/you/log-cut` (a folder that must not exist yet), cuts the copy at the damage, and changes nothing in the database. It prints where the damage is, how much the cut removes, the last commit it keeps, and how that compares with the newest backup. It restores the backup into a temporary folder for that, with the master secret read where it is. Without `--cut-at` it never cuts.
+  3. If it says the cut keeps everything the newest backup holds, and the owner agrees, cut at the commit the preview named:
+
+     ```bash
+     ./wasp db log-cut /home/you/log-cut-2 --cut-at <the last commit the cut keeps>
+     ```
+
+     The scratch folder is again a new one, on the same disk as the database. The command shows the preview again and cuts only when the last commit it keeps is the one you named and no backup holds commits past it. The log from before the cut is kept whole, the removed tail with it, beside the database folder as `<nex.path>.log-before-cut-<seconds>`: keep it until the site is checked. Then restart the application.
+  4. If it says the newest backup holds more than the cut keeps, or it can't read a backup, don't cut. Restore the newest backup instead (above, or with `--secret-in-place` to leave the secret where `auth.secret` keeps it), and keep the damaged folder for a look later.
+  5. If the start after a cut refuses with a corrupt store (`Corrupt`, NEX-1007), the cut dropped commits the stores already hold: put the original log back (from `<nex.path>.log-before-cut-<seconds>`) and restore as in step 4.
+
+  nex-db's own `docs/RECOVERY.md` gives the full reasoning.
 
 ## What a restore can't bring back
 

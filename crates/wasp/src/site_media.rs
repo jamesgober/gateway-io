@@ -1600,18 +1600,29 @@ mod tests {
         }
     }
 
+    /// A sweep whose clock runs `ahead` seconds past the real one. Not past
+    /// a moment taken here: the store's times are real ones, so a slow
+    /// machine between this and a put would leave the picture younger than
+    /// the test means it to be, and a picture "past its grace" inside it.
+    fn ahead_of_now(
+        store: &Arc<dyn BlobStore>,
+        ahead: &Arc<std::sync::atomic::AtomicU64>,
+    ) -> PictureSweep {
+        let a = ahead.clone();
+        PictureSweep::with_clock(
+            store.clone(),
+            Duration::from_secs(GRACE),
+            Arc::new(move || SystemTime::now() + Duration::from_secs(a.load(Ordering::SeqCst))),
+        )
+    }
+
     #[test]
     fn the_sweep_keeps_what_profile_pictures_name() {
         let store: Arc<dyn BlobStore> = Arc::new(crate::blob::PlainBlobs::new(Arc::new(
             crate::blob::MemoryObjects::default(),
         )));
         let ahead = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (start, a) = (SystemTime::now(), ahead.clone());
-        let sweep = PictureSweep::with_clock(
-            store.clone(),
-            Duration::from_secs(GRACE),
-            Arc::new(move || start + Duration::from_secs(a.load(Ordering::SeqCst))),
-        );
+        let sweep = ahead_of_now(&store, &ahead);
         let named = store.put(&mut &b"named"[..], 100).expect("put").id;
         let old = store.put(&mut &b"old"[..], 100).expect("put").id;
         let shows: Arc<dyn Shows> = Arc::new(Named(Mutex::new(HashSet::from([named]))));
@@ -1665,17 +1676,25 @@ mod tests {
     }
 
     fn swept_site(name: &str, quota: u64) -> Site {
-        let dir = std::env::temp_dir().join(format!("wasp-sweep-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        // A folder of its own each time: the pictures here are the same
+        // bytes on every run, so a folder left by an earlier process with
+        // the same id would hold the same pictures with old times.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "wasp-sweep-{name}-{}-{nanos}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("a fresh folder");
+        }
         let store: Arc<dyn BlobStore> =
             Arc::new(crate::blob::PlainBlobs::open(&dir).expect("store"));
         let ahead = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (start, a) = (SystemTime::now(), ahead.clone());
-        let sweep = PictureSweep::with_clock(
-            store.clone(),
-            Duration::from_secs(GRACE),
-            Arc::new(move || start + Duration::from_secs(a.load(Ordering::SeqCst))),
-        );
+        let sweep = ahead_of_now(&store, &ahead);
         let p = Pictures::new(store, 1 << 16, quota).sharing(&sweep);
         let content = Arc::new(Content::new(crate::content::Manifest::new()));
         sweep.watch(&content);
@@ -1696,6 +1715,31 @@ mod tests {
         }
         fn post(&self, slug: &str, files: &[&str]) {
             post_in(&self.content, slug, files);
+        }
+        /// What a sweep would see, for a failure to say: the pictures the
+        /// entries show, and each picture in the store with its age.
+        fn listing(&self) -> String {
+            let now = SystemTime::now() + Duration::from_secs(self.ahead.load(Ordering::SeqCst));
+            let mut shown = HashSet::new();
+            for entry in self.content.snapshot().all_any() {
+                shown_in(&entry, &mut shown);
+            }
+            let mut out = format!("{} shown by entries:", shown.len());
+            for id in &shown {
+                out.push_str(&format!(" {id}"));
+            }
+            out.push_str("; in the store:");
+            for id in self.p.store.list().unwrap_or_default() {
+                let age = match self.p.store.touched(&id) {
+                    Ok(Some(at)) => match now.duration_since(at) {
+                        Ok(d) => format!("{} s old", d.as_secs()),
+                        Err(e) => format!("{} s ahead", e.duration().as_secs()),
+                    },
+                    other => format!("{other:?}"),
+                };
+                out.push_str(&format!(" {id} ({age})"));
+            }
+            out
         }
         fn there(&self, file: &str) -> bool {
             let id: BlobId = file.split('.').next().expect("id").parse().expect("hash");
@@ -1746,10 +1790,15 @@ mod tests {
         let shown = site.p.keep(1, &png_of("shown")).expect("kept");
         let unsaved = site.p.keep(1, &png_of("unsaved")).expect("kept");
         site.post("one", &[&shown]);
+        let before = site.listing();
         let first = site.sweep();
-        assert_eq!((first.shown, first.waiting, first.removed), (1, 1, 0));
-        // Just inside its grace: still there.
-        site.at(GRACE - 1);
+        assert_eq!(
+            (first.shown, first.waiting, first.removed),
+            (1, 1, 0),
+            "before the sweep: {before}"
+        );
+        // Well inside its grace: still there.
+        site.at(GRACE - 30);
         assert_eq!(site.sweep().removed, 0);
         assert!(site.there(&unsaved));
         // Past it: gone, and the shown one stays.

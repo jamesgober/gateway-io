@@ -496,6 +496,8 @@ pub(crate) struct Accounts {
     pub(crate) register: bool,
     /// A contact form at `/contact`.
     pub(crate) contact: bool,
+    /// The forms the site declares.
+    pub(crate) forms: Arc<crate::forms::Forms>,
     /// Contact messages per client address.
     pub(crate) contacts: Arc<Attempts>,
     /// The whole site's contact messages.
@@ -550,6 +552,7 @@ impl Accounts {
             admin: perms.contains(ADMIN),
             chat: self.chat.is_some(),
             contact: self.contact,
+            forms: !self.forms.is_empty(),
             sessions: Arc::new(
                 a.sessions_of(
                     user,
@@ -2007,6 +2010,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     let mut all = sign_in_routes(acc);
     all.extend(crate::site_register::routes(acc));
     all.extend(crate::site_contact::routes(acc));
+    all.extend(crate::site_forms::routes(acc));
     all.extend(crate::site_forgot::routes(acc));
     all.extend(crate::site_email::routes(acc));
     all.extend(crate::site_chat_mail::routes(acc));

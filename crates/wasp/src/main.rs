@@ -84,12 +84,51 @@ fn main() -> ExitCode {
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("restore") {
         let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        // `--verify`: restores into a temporary folder, opens and reads it,
+        // and removes it; nothing is kept and no key is written.
+        let check = match rest.as_slice() {
+            ["--verify", from] => Some((*from, None)),
+            ["--verify", from, "--secret", file] => {
+                Some((*from, Some(std::path::Path::new(*file))))
+            }
+            _ => None,
+        };
+        if let Some((from, secret)) = check {
+            return match wasp::backup::verify(std::path::Path::new(from), secret) {
+                Ok(done) => {
+                    wasp::outln!("{done}");
+                    ExitCode::SUCCESS
+                }
+                Err(reason) => {
+                    wasp::errln!("backup check failed: {reason}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        // `--secret-in-place`: the secret is read where it is and no copy
+        // is written; the new folder opens with `[auth] secret` naming it.
+        if let [from, into, "--secret-in-place", file] = rest.as_slice() {
+            return match wasp::backup::restore_secret_in_place(
+                std::path::Path::new(from),
+                std::path::Path::new(into),
+                std::path::Path::new(file),
+            ) {
+                Ok(done) => {
+                    wasp::outln!("{done}");
+                    ExitCode::SUCCESS
+                }
+                Err(reason) => {
+                    wasp::errln!("restore refused: {reason}");
+                    ExitCode::from(REFUSED)
+                }
+            };
+        }
         let (from, into, secret) = match rest.as_slice() {
             [from, into] => (*from, *into, None),
             [from, into, "--secret", file] => (*from, *into, Some(std::path::Path::new(*file))),
             _ => {
                 wasp::errln!(
-                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>]"
+                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>]\n       wasp restore <backup folder> <new data folder> --secret-in-place <master secret>\n       wasp restore --verify <backup folder> [--secret <master secret>]"
                 );
                 return ExitCode::from(64);
             }
@@ -195,7 +234,14 @@ fn main() -> ExitCode {
             commands.extend(["password", "account", "restore", "db", "secret"]);
         }
         if cfg!(all(unix, feature = "store-nex")) {
-            commands.extend(["install", "upgrade", "rollback", "uninstall", "pictures"]);
+            commands.extend([
+                "install",
+                "upgrade",
+                "rollback",
+                "uninstall",
+                "pictures",
+                "originals",
+            ]);
         }
         if cfg!(all(unix, feature = "apps")) {
             commands.push("app");
@@ -230,13 +276,56 @@ fn main() -> ExitCode {
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("db") {
         let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        // `wasp db log-cut <scratch>`: what cutting a damaged commit log
+        // would drop, on a copy of the log (see `wasp::preview_log_cut`);
+        // nothing is cut. `... --cut-at <commit>`: the cut, only at the
+        // point the preview names (see `wasp::cut_log`).
+        let cut = match rest.as_slice() {
+            ["log-cut", scratch] => Some((*scratch, None)),
+            ["log-cut", scratch, "--cut-at", at] => match at.parse::<u64>() {
+                Ok(at) => Some((*scratch, Some(at))),
+                Err(_) => {
+                    wasp::errln!("--cut-at takes the commit number the preview names, not {at:?}");
+                    return ExitCode::from(64);
+                }
+            },
+            _ => None,
+        };
+        if let Some((scratch, at)) = cut {
+            let data = boot.foundation().paths().data().to_path_buf();
+            let config = boot.foundation().config();
+            let scratch = std::path::Path::new(scratch);
+            let done = match at {
+                None => wasp::preview_log_cut(&config, &data, scratch),
+                Some(at) => wasp::cut_log(&config, &data, scratch, at),
+            };
+            return match done {
+                Ok(said) => {
+                    wasp::outln!("{said}");
+                    ExitCode::SUCCESS
+                }
+                Err(why) => {
+                    wasp::errln!(
+                        "{}: {why}",
+                        if at.is_some() {
+                            "no log cut"
+                        } else {
+                            "no log cut previewed"
+                        }
+                    );
+                    ExitCode::from(REFUSED)
+                }
+            };
+        }
         let (devices, stop) = match rest.as_slice() {
             ["upgrade"] => (false, false),
             ["upgrade", "--stop"] => (false, true),
             ["devices"] => (true, false),
             ["devices", "--stop"] => (true, true),
             _ => {
-                wasp::errln!("usage: wasp db upgrade [--stop], or wasp db devices [--stop]");
+                wasp::errln!(
+                    "usage: wasp db upgrade [--stop], wasp db devices [--stop], or wasp db log-cut <new scratch folder> [--cut-at <commit>]"
+                );
                 return ExitCode::from(64);
             }
         };
@@ -412,6 +501,15 @@ fn main() -> ExitCode {
         return ExitCode::from(REFUSED);
     }
 
+    // `wasp originals add <file> [realm]`, `list [realm]`, `delete <key>
+    // [realm]`, `restore <key> [realm]`, `sweep [realm]` and `check
+    // [--sample n] [--since ms] [realm]`: on a running site, through its
+    // admin socket.
+    #[cfg(all(unix, feature = "store-nex"))]
+    if args.first().map(String::as_str) == Some("originals") {
+        return originals_command(&boot.foundation().config(), &args[1..]);
+    }
+
     // `wasp account device bind <email> <key hex> [realm]`, `wasp account
     // device list <email> [realm]` and `wasp account device remove <email>
     // <device id> [realm]`: on a running site, through its admin socket. A
@@ -565,14 +663,23 @@ fn main() -> ExitCode {
     let data = boot.foundation().paths().data().to_path_buf();
     #[cfg_attr(not(feature = "store-nex"), allow(unused_mut))]
     let mut wiring = match wasp::wire_in(&boot.foundation().config(), &data) {
-        Ok(wiring) => wiring,
+        Ok(wiring) => {
+            refusal_record(None, "");
+            wiring
+        }
         Err(reason) => {
+            #[cfg(feature = "store-nex")]
+            let kind = wasp::nex::refusal().unwrap_or("refused-to-load");
+            #[cfg(not(feature = "store-nex"))]
+            let kind = "refused-to-load";
             log::error!(
                 boot.foundation().log(),
                 "refused to load",
                 reason = reason.as_str(),
+                refusal = kind,
                 exit_code = u64::from(REFUSED)
             );
+            refusal_record(Some(kind), &reason);
             return ExitCode::from(REFUSED);
         }
     };
@@ -683,23 +790,34 @@ fn main() -> ExitCode {
     // Parked until a stop signal; then the shutdown order runs in reverse of
     // the start order: gateway, core, members, kernel.
     let code = system.run();
-    wasp::status::stopped();
+    // The stop is clean only once the database has closed: a process killed
+    // while closing it says so at the next start.
     #[cfg(feature = "store-nex")]
-    if let Some(nex) = nex {
-        close_database(nex);
+    let closed = nex.is_none_or(close_database);
+    #[cfg(not(feature = "store-nex"))]
+    let closed = true;
+    if closed {
+        wasp::status::stopped();
     }
     code
 }
 
 /// Closes the database after the stop: its checkpoint means the next start
 /// replays nothing. Said on standard error, since the log has stopped.
+/// `false` when it did not close.
 #[cfg(feature = "store-nex")]
-fn close_database(nex: wasp::nex::NexDb) {
+fn close_database(nex: wasp::nex::NexDb) -> bool {
     match nex.close(std::time::Duration::from_secs(5)) {
-        Ok(()) => wasp::errln!("wasp: the database closed cleanly"),
-        Err(held) => wasp::errln!(
-            "wasp: the database did not close: {held} handle(s) still held after the stop; the next start replays its log"
-        ),
+        Ok(()) => {
+            wasp::errln!("wasp: the database closed cleanly");
+            true
+        }
+        Err(held) => {
+            wasp::errln!(
+                "wasp: the database did not close: {held} handle(s) still held after the stop; the next start copies its folder and replays its log"
+            );
+            false
+        }
     }
 }
 
@@ -754,6 +872,120 @@ fn owner_of_this_install() -> String {
 /// The exit code when the configuration names something that cannot be
 /// loaded (`EX_CONFIG`).
 const REFUSED: u8 = 78;
+
+/// The record a refused start leaves for its front end, at the path in
+/// `WASP_REFUSED_FILE` (the Passenger start shim sets it): the kind of
+/// refusal on the first line (`database-log-damaged`, `database-sync-failed`,
+/// `database-store-damaged`, or `refused-to-load`), the reason on the second.
+/// The shim then answers 503 with the kind in `x-wasp-refused` instead of
+/// starting wasp again and again. A start that loads removes it.
+fn refusal_record(kind: Option<&str>, reason: &str) {
+    let Some(path) = std::env::var_os("WASP_REFUSED_FILE") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(path);
+    match kind {
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+        Some(kind) => {
+            let reason: String = reason
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(1000)
+                .collect();
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            if let Ok(mut f) = options.open(&path) {
+                use std::io::Write;
+                let _ = writeln!(f, "{kind}\n{reason}");
+            }
+        }
+    }
+}
+
+/// `wasp originals ...` (see [`main`]).
+#[cfg(all(unix, feature = "store-nex"))]
+fn originals_command(config: &wasp_core::suite::config::Config, args: &[String]) -> ExitCode {
+    let usage = "usage: wasp originals add <file> [realm], list [realm], delete <key> [realm], restore <key> [realm], sweep [realm], or check [--sample n] [--since ms] [realm]";
+    let what = args.first().map_or("", String::as_str);
+    let mut fields: Vec<(&str, String)> = Vec::new();
+    let mut rest: Vec<&String> = args.iter().skip(1).collect();
+    match what {
+        "add" => {
+            let Some(file) = rest.first() else {
+                wasp::errln!("{usage}");
+                return ExitCode::from(64);
+            };
+            // The site reads it from where it runs: give it the whole path.
+            let path = match std::fs::canonicalize(file.as_str()) {
+                Ok(p) => p.display().to_string(),
+                Err(e) => {
+                    wasp::errln!("not kept: {file}: {e}");
+                    return ExitCode::from(REFUSED);
+                }
+            };
+            fields.push(("path", path));
+            rest.remove(0);
+        }
+        "delete" | "restore" => {
+            let Some(key) = rest.first() else {
+                wasp::errln!("{usage}");
+                return ExitCode::from(64);
+            };
+            fields.push(("key", (*key).clone()));
+            rest.remove(0);
+        }
+        "check" => {
+            while let Some(flag) = rest.first().map(|s| s.as_str()) {
+                let name = match flag {
+                    "--sample" => "sample",
+                    "--since" => "since_ms",
+                    _ => break,
+                };
+                let Some(value) = rest.get(1).filter(|v| v.parse::<u64>().is_ok()) else {
+                    wasp::errln!("{usage}");
+                    return ExitCode::from(64);
+                };
+                fields.push((name, (*value).clone()));
+                rest.drain(..2);
+            }
+        }
+        "list" | "sweep" => {}
+        _ => {
+            wasp::errln!("{usage}");
+            return ExitCode::from(64);
+        }
+    }
+    if rest.len() > 1 {
+        wasp::errln!("{usage}");
+        return ExitCode::from(64);
+    }
+    let borrowed: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let request =
+        wasp::admin_socket::originals_request(what, &borrowed, rest.first().map(|r| r.as_str()));
+    let Some(path) = wasp::admin_socket::path(config).ok().flatten() else {
+        wasp::errln!("not done: this site has no admin socket");
+        return ExitCode::from(REFUSED);
+    };
+    // Keeping a large file, or checking many, takes a while.
+    match wasp::admin_socket::ask_within(&path, &request, std::time::Duration::from_secs(30 * 60)) {
+        Some((true, message)) => {
+            wasp::outln!("{message}");
+            ExitCode::SUCCESS
+        }
+        Some((false, message)) => {
+            wasp::errln!("not done: {message}");
+            ExitCode::from(REFUSED)
+        }
+        None => {
+            wasp::errln!("not done: no running site answered on its admin socket");
+            ExitCode::from(REFUSED)
+        }
+    }
+}
 
 /// Sends `request` to the running site's admin socket and says what it
 /// answered: `None` when no site answers there (it is stopped), so the

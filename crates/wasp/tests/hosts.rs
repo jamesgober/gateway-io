@@ -532,6 +532,533 @@ fn hidden(page: &Got, name: &str) -> String {
 }
 
 #[test]
+fn a_declared_form_checks_and_keeps_submissions() {
+    let data = temp_dir("forms");
+    let conf = config_with(
+        &data.0,
+        "[host.blog.form.dealer]\npath = \"/dealers/apply\"\ntitle = \"Dealer early access\"\nthanks = \"Thanks, we will call you.\"\n\
+         [host.blog.form.dealer.fields.business]\ntype = \"text\"\nlabel = \"Business name\"\nrequired = true\norder = 1\n\
+         [host.blog.form.dealer.fields.email]\ntype = \"email\"\nrequired = true\norder = 2\n\
+         [host.blog.form.dealer.fields.brands]\ntype = \"multi\"\noptions = [\"MTI\", \"Cigarette\", \"Other\"]\nrequired = true\norder = 3\n\
+         [host.blog.form.dealer.fields.consent]\ntype = \"bool\"\nlabel = \"You may contact me\"\nrequired = true\norder = 4\n",
+        "",
+    );
+    let (door, addr, db) = open_db(&conf);
+    let auth = NexAuth::new(db);
+    auth.ensure_account(
+        "boss@example.com",
+        PASSWORD,
+        &[MEMBER_ROLE, EDITOR_ROLE, wasp::nex::ADMIN_ROLE],
+    )
+    .expect("admin");
+    // Only on its own site.
+    assert_eq!(get(addr, "main.test", "/dealers/apply", &[]).status, 404);
+    let first = get(addr, "blog.test", "/dealers/apply", &[]);
+    assert_eq!(first.status, 303, "{first:?}");
+    let pre = first.cookie("__Host-nexpre").expect("pre");
+    let form = get(addr, "blog.test", "/dealers/apply", &[&pre]);
+    assert_eq!(form.status, 200, "{form:?}");
+    assert!(
+        form.body.contains("Dealer early access")
+            && form.body.contains("name=\"f_brands\" value=\"Cigarette\"")
+            && form.body.contains("type=\"email\""),
+        "{}",
+        form.body
+    );
+    let body = |fields: &str, website: &str| {
+        format!(
+            "{fields}&website={website}&ticket={}&csrf_token={}",
+            encode(&hidden(&form, "ticket")),
+            encode(&form.csrf())
+        )
+    };
+    let good = "f_business=Fast+Boats&f_email=Sales%40Example.com&f_brands=Other&f_brands=MTI&f_consent=true";
+    // Sent back at once: a bot, thanked and not kept.
+    let bot = post(
+        addr,
+        "blog.test",
+        "/dealers/apply",
+        &[&pre],
+        &body(good, ""),
+    );
+    assert_eq!(bot.status, 303, "{bot:?}");
+    std::thread::sleep(Duration::from_millis(3100));
+    let filled = post(
+        addr,
+        "blog.test",
+        "/dealers/apply",
+        &[&pre],
+        &body(good, "x"),
+    );
+    assert_eq!(filled.status, 303, "{filled:?}");
+    // Each field says what is wrong with it, and what was typed stays.
+    let bad = post(
+        addr,
+        "blog.test",
+        "/dealers/apply",
+        &[&pre],
+        &body(
+            "f_business=Wet+%3Cb%3EOnes%3C%2Fb%3E&f_email=nope&f_brands=Yamaha",
+            "",
+        ),
+    );
+    assert_eq!(bad.status, 422, "{bad:?}");
+    assert!(
+        bad.body.contains("3 fields need a look")
+            && bad.body.contains("Wet &lt;b&gt;Ones&lt;/b&gt;")
+            && bad.body.contains("must be an email address")
+            && bad.body.contains("must be checked")
+            && bad.body.contains("aria-invalid=\"true\""),
+        "{}",
+        bad.body
+    );
+    let sent = post(
+        addr,
+        "blog.test",
+        "/dealers/apply",
+        &[&pre],
+        &body(good, ""),
+    );
+    assert_eq!(sent.status, 303, "{sent:?}");
+    let thanked = get(addr, "blog.test", "/dealers/apply?sent=1", &[&pre]);
+    assert!(
+        thanked.body.contains("Thanks, we will call you.") && !thanked.body.contains("f_business"),
+        "{}",
+        thanked.body
+    );
+    let kept = auth.submissions("dealer", 10).expect("kept");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].status, "new");
+    assert_eq!(
+        kept[0].values,
+        [
+            ("brands".to_owned(), "MTI\nOther".to_owned()),
+            ("business".to_owned(), "Fast Boats".to_owned()),
+            ("consent".to_owned(), "true".to_owned()),
+            ("email".to_owned(), "sales@example.com".to_owned()),
+        ]
+    );
+
+    // The admins read them; an editor doesn't.
+    let ed = sign_in(addr, "blog.test");
+    assert_ne!(get(addr, "blog.test", "/admin/forms", &[&ed]).status, 200);
+    assert_ne!(
+        get(addr, "blog.test", "/admin/forms/dealer/export.csv", &[&ed]).status,
+        200
+    );
+    let boss = sign_in_as(addr, "blog.test", "boss@example.com", PASSWORD).expect("boss");
+    let forms = get(addr, "blog.test", "/admin/forms", &[&boss]);
+    assert_eq!(forms.status, 200, "{forms:?}");
+    assert!(
+        forms.body.contains("Dealer early access") && forms.body.contains("/admin/forms/dealer"),
+        "{}",
+        forms.body
+    );
+    let list = get(addr, "blog.test", "/admin/forms/dealer", &[&boss]);
+    assert_eq!(list.status, 200, "{list:?}");
+    assert!(
+        list.body.contains("Fast Boats")
+            && list.body.contains("Business name")
+            && list.body.contains("new (1)"),
+        "{}",
+        list.body
+    );
+    let id = hidden(&list, "submission");
+    let moved = post(
+        addr,
+        "blog.test",
+        "/admin/forms/dealer/status",
+        &[&boss],
+        &format!(
+            "submission={id}&status=contacted&csrf_token={}",
+            encode(&list.csrf())
+        ),
+    );
+    assert_eq!(moved.status, 303, "{moved:?}");
+    let refused = post(
+        addr,
+        "blog.test",
+        "/admin/forms/dealer/status",
+        &[&boss],
+        &format!(
+            "submission={id}&status=paid&csrf_token={}",
+            encode(&list.csrf())
+        ),
+    );
+    assert_ne!(refused.status, 303, "{refused:?}");
+    let news = get(
+        addr,
+        "blog.test",
+        "/admin/forms/dealer?status=new",
+        &[&boss],
+    );
+    assert!(news.body.contains("No submissions."), "{}", news.body);
+    let csv = get(
+        addr,
+        "blog.test",
+        "/admin/forms/dealer/export.csv",
+        &[&boss],
+    );
+    assert_eq!(csv.status, 200, "{csv:?}");
+    assert!(
+        csv.fields
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("content-disposition") && v.contains("dealer.csv")),
+        "{csv:?}"
+    );
+    let lines: Vec<&str> = csv.body.split("\r\n").collect();
+    assert_eq!(
+        lines[0],
+        "when,status,account,Business name,email,brands,You may contact me"
+    );
+    assert!(
+        lines[1].ends_with(",contacted,,Fast Boats,sales@example.com,MTI; Other,true"),
+        "{}",
+        csv.body
+    );
+    let gone = post(
+        addr,
+        "blog.test",
+        "/admin/forms/dealer/delete",
+        &[&boss],
+        &format!(
+            "submission={id}&status=&csrf_token={}",
+            encode(&list.csrf())
+        ),
+    );
+    assert_eq!(gone.status, 303, "{gone:?}");
+    assert!(auth.submissions("dealer", 10).expect("list").is_empty());
+    let _ = door.close(Duration::from_secs(2));
+}
+
+/// The mails in `outbox`, waiting up to five seconds for `count`, then
+/// emptied.
+#[cfg(unix)]
+fn take_mails(outbox: &Path, count: usize) -> Vec<String> {
+    let t = Instant::now();
+    loop {
+        let got: Vec<PathBuf> = std::fs::read_dir(outbox)
+            .expect("outbox")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("m-"))
+            })
+            .collect();
+        if got.len() >= count || t.elapsed() > Duration::from_secs(5) {
+            let text = got
+                .iter()
+                .map(|p| std::fs::read_to_string(p).expect("mail"))
+                .collect();
+            for p in got {
+                let _ = std::fs::remove_file(p);
+            }
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// (Unix: the stand-in `sendmail` is a shell script.)
+#[cfg(unix)]
+#[test]
+fn a_declared_form_mails_the_team_and_a_receipt() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let data = temp_dir("form-mail");
+    let outbox = data.0.join("outbox");
+    std::fs::create_dir_all(&outbox).expect("outbox");
+    let script = data.0.join("sendmail");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncat > \"{0}/.m-$$\" && mv \"{0}/.m-$$\" \"{0}/m-$$\"\n",
+            outbox.display()
+        ),
+    )
+    .expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let conf = config_with(
+        &data.0,
+        "[host.blog.form.waitlist]\nthanks = \"You are on the list.\"\nnotify = [\"sales@example.com\"]\nconfirm = \"email\"\n\
+         [host.blog.form.waitlist.fields.email]\ntype = \"email\"\nrequired = true\n\
+         [host.blog.form.early]\nthanks = \"Check your mail.\"\nnotify = [\"sales@example.com\"]\nconfirm = \"email\"\nopt_in = true\n\
+         [host.blog.form.early.fields.email]\ntype = \"email\"\nrequired = true\n",
+        &format!(
+            "[mail]\nfrom = \"Test <no-reply@example.com>\"\nsendmail = \"{}\"\nbounces = \"\"\n",
+            script.display()
+        ),
+    );
+    let (door, addr, db) = open_db(&conf);
+    let auth = NexAuth::new(db);
+    let first = get(addr, "blog.test", "/form/waitlist", &[]);
+    let pre = first.cookie("__Host-nexpre").expect("pre");
+    let send = |path: &str, email: &str| {
+        let form = get(addr, "blog.test", path, &[&pre]);
+        assert_eq!(form.status, 200, "{form:?}");
+        std::thread::sleep(Duration::from_millis(3100));
+        post(
+            addr,
+            "blog.test",
+            path,
+            &[&pre],
+            &format!(
+                "f_email={}&website=&ticket={}&csrf_token={}",
+                encode(email),
+                encode(&hidden(&form, "ticket")),
+                encode(&form.csrf())
+            ),
+        )
+    };
+    let sent = send("/form/waitlist", "ann@example.com");
+    assert_eq!(sent.status, 303, "{sent:?}");
+    let mails = take_mails(&outbox, 2);
+    assert_eq!(mails.len(), 2, "{mails:?}");
+    let notice = mails
+        .iter()
+        .find(|m| m.contains("To: sales@example.com"))
+        .expect("notice");
+    assert!(
+        notice.contains("Subject: New submission: waitlist")
+            && notice.contains("email: ann@example.com"),
+        "{notice}"
+    );
+    let receipt = mails
+        .iter()
+        .find(|m| m.contains("To: ann@example.com"))
+        .expect("receipt");
+    assert!(receipt.contains("You are on the list."), "{receipt}");
+
+    // With opt_in, only the sender hears of it until they confirm.
+    let sent = send("/form/early", "bo@example.com");
+    assert_eq!(sent.status, 303, "{sent:?}");
+    assert_eq!(
+        auth.submissions("early", 10).expect("kept")[0].status,
+        "unconfirmed"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let mails = take_mails(&outbox, 1);
+    assert_eq!(mails.len(), 1, "the receipt alone: {mails:?}");
+    let link_mail = &mails[0];
+    assert!(
+        link_mail.contains("To: bo@example.com") && link_mail.contains("Check your mail."),
+        "{link_mail}"
+    );
+    let link = link_mail
+        .lines()
+        .find(|l| l.contains("/form/early/confirm?t="))
+        .expect("link")
+        .trim();
+    let target = &link[link.find("/form/early").expect("path")..];
+    // Opening the link changes nothing: a mail scanner may open it.
+    let opened = get(addr, "blog.test", target, &[&pre]);
+    assert_eq!(opened.status, 200, "{opened:?}");
+    assert!(
+        opened.body.contains("Confirm my address"),
+        "{}",
+        opened.body
+    );
+    assert_eq!(
+        auth.submissions("early", 10).expect("kept")[0].status,
+        "unconfirmed"
+    );
+    let t = hidden(&opened, "t");
+    let confirm = || {
+        post(
+            addr,
+            "blog.test",
+            "/form/early/confirm",
+            &[&pre],
+            &format!("t={t}&csrf_token={}", encode(&opened.csrf())),
+        )
+    };
+    let done = confirm();
+    assert_eq!(done.status, 303, "{done:?}");
+    assert_eq!(
+        auth.submissions("early", 10).expect("kept")[0].status,
+        "new"
+    );
+    let notice = take_mails(&outbox, 1);
+    assert_eq!(notice.len(), 1, "{notice:?}");
+    assert!(
+        notice[0].contains("To: sales@example.com") && notice[0].contains("email: bo@example.com"),
+        "{}",
+        notice[0]
+    );
+    let confirmed = get(addr, "blog.test", "/form/early?confirmed=1", &[&pre]);
+    assert!(
+        confirmed.body.contains("your address is confirmed"),
+        "{}",
+        confirmed.body
+    );
+    // A second click confirms nothing more and mails nobody.
+    let again = confirm();
+    assert_eq!(again.status, 303, "{again:?}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(take_mails(&outbox, 0).is_empty());
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn an_opt_in_form_holds_submissions_until_confirmed() {
+    let data = temp_dir("form-opt-in");
+    let conf = config_with(
+        &data.0,
+        "[host.blog.form.early]\nconfirm = \"email\"\nopt_in = true\n\
+         [host.blog.form.early.fields.email]\ntype = \"email\"\nrequired = true\n",
+        &format!(
+            "[mail]\nfrom = \"Test <no-reply@example.com>\"\nsendmail = \"{}\"\nbounces = \"\"\n",
+            slash(&data.0.join("no-sendmail"))
+        ),
+    );
+    let (door, addr, db) = open_db(&conf);
+    let first = get(addr, "blog.test", "/form/early", &[]);
+    let pre = first.cookie("__Host-nexpre").expect("pre");
+    let form = get(addr, "blog.test", "/form/early", &[&pre]);
+    std::thread::sleep(Duration::from_millis(3100));
+    let sent = post(
+        addr,
+        "blog.test",
+        "/form/early",
+        &[&pre],
+        &format!(
+            "f_email=bo%40example.com&website=&ticket={}&csrf_token={}",
+            encode(&hidden(&form, "ticket")),
+            encode(&form.csrf())
+        ),
+    );
+    assert_eq!(sent.status, 303, "{sent:?}");
+    let auth = NexAuth::new(db);
+    assert_eq!(
+        auth.submissions("early", 10).expect("kept")[0].status,
+        "unconfirmed"
+    );
+    // A made-up or altered link is refused, and confirms nothing.
+    let bad = get(addr, "blog.test", "/form/early/confirm?t=00ff", &[&pre]);
+    assert_eq!(bad.status, 422, "{bad:?}");
+    assert!(bad.body.contains("This link doesn"), "{}", bad.body);
+    let forged = post(
+        addr,
+        "blog.test",
+        "/form/early/confirm",
+        &[&pre],
+        &format!("t={}&csrf_token={}", "ab".repeat(40), encode(&form.csrf())),
+    );
+    assert_eq!(forged.status, 422, "{forged:?}");
+    assert_eq!(
+        auth.submissions("early", 10).expect("kept")[0].status,
+        "unconfirmed"
+    );
+    // A form without opt_in has no confirm page.
+    assert_eq!(
+        get(addr, "blog.test", "/form/waitlist/confirm", &[&pre]).status,
+        404
+    );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+/// Where a database's commit log starts: 0 until a checkpoint drops its
+/// first records (wal-db's `head` marker, an 8-byte offset).
+fn log_start(nex: &Path) -> u64 {
+    std::fs::read(nex.join("core").join("log").join("head"))
+        .ok()
+        .and_then(|b| b.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()))
+        .map_or(0, u64::from_le_bytes)
+}
+
+/// Stops a site the way `wasp` stops on SIGTERM: the door closes, then the
+/// database, which checkpoints.
+fn stop(door: Door, db: wasp::nex::NexDb) {
+    let _ = door.close(Duration::from_secs(2));
+    if let Err(held) = db.close(Duration::from_secs(10)) {
+        panic!("the database did not close: {held} handle(s) held");
+    }
+}
+
+#[test]
+fn a_form_declared_on_a_database_whose_log_was_trimmed_survives_restarts() {
+    let data = temp_dir("form-trimmed");
+    let nex = data.0.join("nex");
+    // A database that has run a while: its log no longer starts at 1.
+    let plain = config_with(&data.0, "", "");
+    let (door, _, db) = open_db(&plain);
+    let auth = NexAuth::new(db.clone());
+    for i in 0..20 {
+        auth.ensure_account(&format!("user{i}@example.com"), PASSWORD, &[MEMBER_ROLE])
+            .expect("account");
+    }
+    drop(auth);
+    stop(door, db);
+    let trimmed = log_start(&nex);
+    assert!(trimmed > 0, "the clean close dropped the log's start");
+
+    // The form added: open, one submission, stop.
+    let with_form = config_with(
+        &data.0,
+        "[host.blog.form.waitlist.fields.email]\ntype = \"email\"\nrequired = true\n",
+        "",
+    );
+    let submit = |addr: SocketAddr, email: &str| {
+        let first = get(addr, "blog.test", "/form/waitlist", &[]);
+        let pre = first.cookie("__Host-nexpre").expect("pre");
+        let form = get(addr, "blog.test", "/form/waitlist", &[&pre]);
+        assert_eq!(form.status, 200, "{form:?}");
+        std::thread::sleep(Duration::from_millis(3100));
+        let sent = post(
+            addr,
+            "blog.test",
+            "/form/waitlist",
+            &[&pre],
+            &format!(
+                "f_email={}&website=&ticket={}&csrf_token={}",
+                encode(email),
+                encode(&hidden(&form, "ticket")),
+                encode(&form.csrf())
+            ),
+        );
+        assert_eq!(sent.status, 303, "{sent:?}");
+    };
+    let (door, addr, db) = open_db(&with_form);
+    submit(addr, "ann@example.com");
+    stop(door, db);
+
+    // It opens again with the submission, takes another, and opens again.
+    let (door, addr, db) = open_db(&with_form);
+    let kept = NexAuth::new(db.clone())
+        .submissions("waitlist", 10)
+        .expect("kept");
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(
+        kept[0].values,
+        [("email".to_owned(), "ann@example.com".to_owned())]
+    );
+    submit(addr, "bo@example.com");
+    stop(door, db);
+    assert!(log_start(&nex) >= trimmed, "the log only moves forward");
+    let (door, _, db) = open_db(&with_form);
+    let auth = NexAuth::new(db.clone());
+    assert_eq!(auth.submissions("waitlist", 10).expect("kept").len(), 2);
+    assert!(
+        auth.known("user19@example.com").expect("find").is_some(),
+        "the accounts from before the form are all there"
+    );
+    drop(auth);
+    stop(door, db);
+
+    // And the form taken out again: the site still opens, the submissions
+    // kept where they were.
+    let (door, _, db) = open_db(&plain);
+    assert_eq!(
+        NexAuth::new(db.clone())
+            .submissions("waitlist", 10)
+            .expect("kept")
+            .len(),
+        2
+    );
+    stop(door, db);
+}
+
+#[test]
 fn a_contact_form_keeps_messages_for_the_admins_until_done() {
     let data = temp_dir("contact");
     let conf = config_with(&data.0, "contact = true\n", "");

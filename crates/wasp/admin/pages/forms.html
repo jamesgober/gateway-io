@@ -1,0 +1,15 @@
+{% extends "base" %}
+{% block content %}
+<article>
+<h1>{{ page.title }}</h1>
+<p class="muted">The forms this site declares, and what people sent through each.</p>
+<table class="entries">
+<thead><tr><th>Form</th><th>Page</th><th>New</th><th>Kept</th></tr></thead>
+<tbody>
+{%- for f in page.security.form_list %}
+<tr><td><a href="{{ f.admin }}">{{ f.title }}</a></td><td><a href="{{ f.path }}">{{ f.path }}</a></td><td>{{ f.new }}</td><td>{{ f.total }}</td></tr>
+{%- endfor %}
+</tbody>
+</table>
+</article>
+{% endblock %}

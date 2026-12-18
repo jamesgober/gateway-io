@@ -64,6 +64,8 @@ pub struct HostProfile {
     /// A contact form at `/contact`, whose messages wait at
     /// `/admin/contact`.
     pub contact: bool,
+    /// The forms it declares (`[host.<name>.form.<form>]`).
+    pub forms: std::sync::Arc<crate::forms::Forms>,
     /// Only signed-in people see this site (`private`); unset, the site
     /// follows `site.private`.
     pub private: Option<bool>,
@@ -79,6 +81,9 @@ pub struct HostProfile {
     /// Content an app bundle brings (`seeds`, a folder of `pages/` and
     /// `posts/`), put in the profile's content site once per file.
     pub seeds: Option<PathBuf>,
+    /// The structured data's `logo`, `same_as` and `faq_pages`, when the
+    /// profile sets any (each unset one from `[site]`).
+    pub schema: Option<crate::site_schema::SchemaSettings>,
 }
 
 /// Every profile, and the default one.
@@ -98,8 +103,11 @@ const PROFILE_KEYS: &[&str] = &[
     "contact",
     "content",
     "errors",
+    "faq_pages",
+    "form",
     "hosts",
     "log_rule",
+    "logo",
     "name",
     "private",
     "realm",
@@ -107,6 +115,8 @@ const PROFILE_KEYS: &[&str] = &[
     "register_per_address",
     "register_per_hour",
     "register_verify",
+    "same_as",
+    "search_path",
     "seeds",
     "theme",
 ];
@@ -227,6 +237,12 @@ impl HostProfiles {
             }
             return Ok(None);
         }
+        if !config.keys("form").is_empty() {
+            return Err(
+                "[form.<name>] is for a site without host profiles: declare each form in its profile, as [host.<name>.form.<form>]"
+                    .to_owned(),
+            );
+        }
         let mut profiles = Vec::new();
         let mut seen: Vec<(String, String)> = Vec::new();
         for name in names {
@@ -324,6 +340,10 @@ impl HostProfiles {
             }
             let signup = signup_rules(config, &at, register)?;
             let contact: bool = config.get_or(&format!("{at}.contact"), false).map_err(e)?;
+            let forms = std::sync::Arc::new(crate::forms::Forms::from_config(
+                config,
+                &format!("{at}.form"),
+            )?);
             let lobby: Option<String> = config.get(&format!("{at}.chat.lobby")).map_err(e)?;
             if let Some(l) = &lobby
                 && (l.trim().is_empty()
@@ -361,11 +381,27 @@ impl HostProfiles {
                 admin,
                 register,
                 contact,
+                forms,
                 private: config.get(&format!("{at}.private")).map_err(e)?,
                 signup,
                 lobby,
                 profile,
                 seeds: config.get(&format!("{at}.seeds")).map_err(e)?,
+                schema: if ["logo", "same_as", "faq_pages", "search_path"]
+                    .iter()
+                    .any(|k| config.contains(&format!("{at}.{k}")))
+                {
+                    let site = crate::site_schema::SchemaSettings::from_config(
+                        config,
+                        "site",
+                        &crate::site_schema::SchemaSettings::default(),
+                    )?;
+                    Some(crate::site_schema::SchemaSettings::from_config(
+                        config, &at, &site,
+                    )?)
+                } else {
+                    None
+                },
             });
         }
         let default = match config.get::<String>("host.default").map_err(e)? {
@@ -517,6 +553,52 @@ mod tests {
 
     fn profiles(text: &str) -> Result<Option<HostProfiles>, String> {
         HostProfiles::from_config(&Config::from_text(text).expect("toml"))
+    }
+
+    #[test]
+    fn structured_data_settings_per_profile() {
+        let p = profiles(
+            "[site]\nlogo = \"/static/site-logo.png\"\nsame_as = [\"https://a.example/x\"]\n\
+             [host.boats]\nhosts = [\"boats.example\"]\nfaq_pages = [\"dealers\"]\nsearch_path = \"/boats/\"\n\
+             [host.plain]\nhosts = [\"plain.example\"]\n\
+             [host.search]\nhosts = [\"search.example\"]\nsearch_path = \"/find\"\n",
+        )
+        .expect("ok")
+        .expect("profiles");
+        let boats = p.profiles.iter().find(|x| x.name == "boats").unwrap();
+        let schema = boats.schema.as_ref().expect("its own");
+        // Its own pages, and [site]'s logo and links for the keys it leaves out.
+        assert_eq!(schema.faq_pages, vec!["dealers".to_owned()]);
+        assert_eq!(schema.logo, "/static/site-logo.png");
+        assert_eq!(schema.same_as, vec!["https://a.example/x".to_owned()]);
+        assert_eq!(schema.search_path, "/boats/");
+        let search = p.profiles.iter().find(|x| x.name == "search").unwrap();
+        assert_eq!(
+            search.schema.as_ref().expect("its own").search_path,
+            "/find"
+        );
+        let plain = p.profiles.iter().find(|x| x.name == "plain").unwrap();
+        assert!(plain.schema.is_none(), "follows [site]");
+        let e = profiles("[host.boats]\nhosts = [\"boats.example\"]\nlogo = \"ftp://x\"\n")
+            .expect_err("a bad logo");
+        assert!(e.contains("host.boats.logo"), "{e}");
+    }
+
+    #[test]
+    fn forms_are_declared_per_profile() {
+        let p = profiles(
+            "[auth]\nstore = \"nex\"\n[host.main]\nhosts = [\"example.com\"]\n\
+             [host.main.form.waitlist.fields.email]\ntype = \"email\"\n",
+        )
+        .expect("ok")
+        .expect("profiles");
+        assert_eq!(p.profiles[0].forms.all()[0].path, "/form/waitlist");
+        let e = profiles(
+            "[auth]\nstore = \"nex\"\n[host.main]\nhosts = [\"example.com\"]\n\
+             [form.waitlist.fields.email]\ntype = \"email\"\n",
+        )
+        .expect_err("a top-level form beside profiles");
+        assert!(e.contains("[host.<name>.form.<form>]"), "{e}");
     }
 
     #[test]

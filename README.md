@@ -153,6 +153,8 @@ To put a new build in, with the bundle and its `.sha256` beside it:
 
 It checks the checksum, has the new binary read `wasp.conf` first (`wasp check`), checks that the new binary is built from the commit the bundle is named for (or the one `--commit` gives) and refuses it, changing nothing, when it isn't, keeps the running files in `previous/`, puts the new ones in, restarts the application (Passenger, or the systemd unit for an install made with `wasp install`, or `--service <unit>`) and waits for every site's `/ready`. A site that does not answer puts the previous files back by itself. `./wasp rollback` does that by hand; run it again to go forward. Before it puts anything back, the wasp in `previous/` reads `wasp.conf` (`wasp check`), and a configuration it refuses stops the rollback with nothing changed. The configuration is strict, so a typo is refused, and so is a setting an older build doesn't know. Add a setting the new build brought only once you no longer expect to roll back, or check first that `./previous/wasp check` still reads it. A one-way step that has to be turned on comes as a command of its own (`wasp db devices`), never as a setting. After the upgrade that sealed the database's content or keyed its store keys, both go back on the backup from before it (see The master secret). `wasp check` alone reads the configuration as a start would and opens nothing. `wasp --version` prints the version and the commit the binary was built from: a release build sets `GIT_COMMIT` (`deploy/bundle.sh` refuses to pack a binary under a commit name that isn't its own), and a build without it says `no commit named`. On Unix, wasp doesn't start the site, or any command that opens its data, as root: it names the account that owns its folder and stops, unless you pass `--allow-root`. `install`, `upgrade`, `rollback` and `uninstall` start as root and run wasp as that account. A word wasp has no command for is refused, never taken as a start: an older binary asked to `rollback` says so instead of booting where it was run.
 
+On a server with several installs, a live site and a test site say, `deploy/roll.sh` rolls a build to one install at a time, with a lock and a record for each. An install can take only builds that ran clean on another first. See [deploy/ROLL.md](deploy/ROLL.md).
+
 ### Upgrading an install
 
 A start can now refuse a folder that other users of the machine can read, such as a log folder an older build made at mode 0755. The message names the folder and the fix, for example `run: chmod 700 /home/you/.local/share/wasp/logs`. Run it (or delete the folder so it is made again, private) and start again.
@@ -255,6 +257,7 @@ fields = ["path", "referrer"]
 | `register` | false | anyone may make an account at `/register`, for a realm of its own only. See [Sign-up](#sign-up) |
 | `contact` | false | a contact form at `/contact`, whose messages wait at `/admin/contact`. See [Contact form](#contact-form) |
 | `private` | `site.private` | only people signed in see this site, as `site.private` describes |
+| `logo`, `same_as`, `faq_pages`, `search_path` | `[site]`'s | what this site's structured data says, as `site.logo`, `site.same_as`, `site.faq_pages` and `site.search_path` describe. See [Structured data](#structured-data) |
 | `register_verify` | `email` with `[mail]`, else `none` | how a new account waits before it may post: `email` (it follows a link mailed to it), `admin` (an administrator approves it) or `none`. See [Sign-up](#sign-up) |
 | `register_per_address` | 5 | sign-ups an hour from one client address; an IPv6 address counts by its /64 |
 | `register_per_hour` | 60 | sign-ups an hour for the whole site, a burst of that many, then evenly |
@@ -380,6 +383,37 @@ A picture no post or page shows (live, scheduled or a draft) is removed once a d
 
 It goes through the admin socket, removes what has waited its day, says how many pictures it removed, how many are shown and how many are waiting, and writes a `pictures_swept` audit line when it removed any. A removed picture's address stops working, including where it was linked from outside the site.
 
+### Originals
+
+Photos and videos can be kept as they came, byte for byte, next to whatever smaller copies a page shows. Those copies can always be made again from the original; the original is the one copy that can't, so wasp treats it that way:
+
+- An original is named by the SHA-256 of its bytes and never changed. Its bytes are written to a temporary file, synced to disk and only then renamed into place, so a half-written file never shows up under a real name. Its record, with the SHA-256, size and type, is written to the database after that. A crash in between leaves a file with no record, which is removed a day later; there is never a record without its file.
+- Reading one checks the bytes against the SHA-256.
+- Deleting one hides it at once. For 30 days it can be brought back; after that the hourly sweep removes the file and the record, and writes each removal to the audit file (`original_removed`).
+- A new original is refused while the disk it would go on is 95% full or more, with a warning in the log from 80%, so a full disk doesn't take the database and the backups down with it.
+- JPEG, PNG, WebP, GIF, TIFF, HEIC and AVIF pictures and MP4, QuickTime and WebM videos are kept, judged by their first bytes. Anything else is refused. Up to 2 GB each.
+
+They are kept in `<realm>.originals` under `blobs.path`, sealed like chat files on a site with a master secret, so the folder and its backups hold no file in the clear. Originals keep everything the camera wrote, location included, so they are never served to visitors; pages show copies made from them.
+
+Every backup copies new originals with the realm's other files, then reads each one back from the backup and checks it against its SHA-256. A copy that is missing or not right fails the backup (`backup failed` in the log), so a bad copy is found when it is made, not at a restore. Each original is checked once; `originals-verified/` in the backup folder lists the ones that passed.
+
+On a running site, through the admin socket:
+
+```bash
+./wasp originals add <file> [realm]       # keep a file (read by the site's own account)
+./wasp originals list [realm]             # key, type, bytes, when added, when deleted
+./wasp originals delete <key> [realm]     # hide now, remove after 30 days
+./wasp originals restore <key> [realm]    # bring back within the 30 days
+./wasp originals sweep [realm]            # remove what has waited its 30 days now
+./wasp originals check [--sample n] [--since ms] [realm]
+```
+
+`check` makes sure every original's file is there and reads byte for byte the ones added since `--since` (Unix milliseconds) plus `--sample` more picked at random. It prints counts only, and fails when a file is missing or not right. Adding, deleting and bringing back each write an audit line.
+
+The admin socket's `status` also says how full the disks are, in whole percent: `disk_data_pct` (the database), `disk_files_pct` (`blobs.path`) and `disk_backup_pct` (`backup.path`).
+
+`db_compaction_failures` counts the database's background compactions that failed since it opened. Each one is also logged as a warning naming its store. Nothing is lost, and the store tries again at its next flush, but a count that keeps rising means a store can't compact (a full disk, a damaged file) and its reads slow down: look at any count above 0.
+
 ### Search
 
 Every page of the default theme has a search box, and `/search?q=` lists the posts and pages whose title, summary or text hold every word you typed, in any case. A word of two letters or more also finds the words it starts, so `pass` finds `passport`. A title match comes first, then a summary match, then one in the text; among equals the newest post comes first. A result shows its summary, or the words around the match when it has none. It shows at most 50 results and says when there are more.
@@ -395,6 +429,37 @@ Every address in them is a full `https://` address made from the first of `site.
 `/robots.txt` asks crawlers to stay out of search results, the editor, the account and sign-in pages, chat and the API, and names the sitemap. The rules end each path with `$`, `/` or `?`, so a page called `admin-tips` is still crawled. A site installed in a folder serves these under its folder, where crawlers only find the feed and sitemap through the links to them; the robots file that counts is the one at the host's root.
 
 All three are made when the site starts and again whenever a post or page is saved, edited or deleted, never per request. Each has an `ETag`, and a client that sends it back gets `304 Not Modified`. Every page of the default theme links to the feed in its `<head>` (`page.site.feed`, empty when there is none).
+
+### Structured data
+
+A public site's home page carries a JSON-LD block that tells search engines who runs the site (`Organization`: its name, its address, and the logo and other profiles below when set) and what it is (`WebSite`, with its search). wasp puts it just before the page's `</head>`, so a theme needs nothing for it.
+
+```toml
+[site]
+logo = "/static/logo.png"                        # a site path or an https:// address
+same_as = ["https://www.instagram.com/example"]  # the organization's other profiles
+faq_pages = ["dealers"]                          # pages whose questions are listed
+search_path = "/boats/"                          # where search lives, if not the site's /search
+```
+
+A page named in `faq_pages` also lists its questions (`FAQPage`). A question is a paragraph whose first line ends with `?`; the lines under it are its answer:
+
+```
+What does it cost?
+Nothing during early access.
+```
+
+The page shows the questions as written, so what search engines read is what visitors see. A paragraph without lines under its question isn't one.
+
+The `WebSite` entry says the site searches at its own `/search`. A site whose search lives somewhere else names it with `search_path`, a path from the host's root; the words go in `?q=`.
+
+A private site and a development site (no hosts, so no full addresses) carry none. Every value is escaped, so nothing a page says can end the block early.
+
+### How long browsers keep files
+
+A page is kept a minute at most (`public, max-age=60` for guests; never for people signed in). The theme's `site.css` and `favicon.svg` are linked at `/_v/<hash>/site.css` and `/_v/<hash>/favicon.svg`, where `<hash>` names the file's bytes, and are sent with `Cache-Control: public, max-age=31536000, immutable`. A browser keeps them for a year without asking again; a change to a file gives it a new address, which pages link within one `site.theme_poll`. An older address still gets the file, but with `no-cache`. A file over 1 MB keeps its plain address.
+
+Everything else, under `/theme/` and `/static/`, is sent with `no-cache` and its `ETag`: the browser keeps it and checks it each time, and an unchanged file answers `304 Not Modified`. A theme that wants other files kept longer gives them names that change with their content.
 
 ## Accounts
 
@@ -495,6 +560,61 @@ A profile with `contact = true` has `/contact`: a name, an optional email for an
 
 A theme without `pages/contact.html` gets the admin theme's form; `themes/default` has its own.
 
+### Forms
+
+A site can declare its own forms, a waitlist or an application, each with the fields it needs. On a site without host profiles they go in `[form.<name>]`; with profiles, in the profile as `[host.<name>.form.<name>]`. Submissions are kept in the nex-db database, so a form needs `[auth] store = "nex"`.
+
+```toml
+[form.dealer]
+path = "/dealers/apply"        # default: /form/<name>
+title = "Dealer early access"  # default: the form's name
+intro = "Tell us about your dealership."
+submit = "Request access"      # the button; default: Send
+thanks = "Thank you. We'll be in touch within two business days."
+template = "form-dealer"       # default: form
+per_address = 5                # submissions an hour from one address
+per_hour = 30                  # submissions an hour for the whole form
+keep = 2000                    # the most submissions kept (up to 10,000)
+notify = ["sales@example.com"] # mailed about each submission (up to 5)
+confirm = "email"              # the email field that gets a receipt
+opt_in = false                 # true: held until the sender confirms
+
+[form.dealer.fields.business]
+type = "text"
+label = "Business name"
+required = true
+order = 1
+
+[form.dealer.fields.email]
+type = "email"
+required = true
+order = 2
+
+[form.dealer.fields.brands]
+type = "multi"
+label = "Brands you carry"
+options = ["MTI", "Cigarette", "Outerlimits", "Other"]
+order = 3
+
+[form.dealer.fields.consent]
+type = "bool"
+label = "You may contact me about the program"
+required = true
+order = 4
+```
+
+Fields take the types of `[content.fields.*]` (text, textarea, url, number, bool, date, select) and three more: `email`, `tel`, and `multi`, any number of its options. A required `bool` must be checked. Up to 16 forms a site and 32 fields a form.
+
+The page shows the form with the theme's `form` template, or the one `template` names (`form-<name>`). A theme without it falls back to its own `form`, then to the built-in page. The template reads `page.declared`: `title`, `intro`, `action`, `csrf`, `ticket`, `submit`, `error`, `sent`, `thanks`, and `fields`, each with `name`, `label`, `kind`, `value`, `required`, `help`, `error` and `options`. Fields post as `f_<name>`, and a `multi` posts one `f_<name>` for each option picked.
+
+A submission is checked field by field. A field that's wrong says why next to it, and everything typed stays. A good one is kept and the visitor lands on `<path>?sent=1`, where the thanks stand in for the form. It has the contact form's protections: the per-address and per-form limits above, the same bot check (a bot is thanked and nothing is kept), the `keep` cap, and an `audit` line for each submission kept (`form_received`) and each refusal past the typos.
+
+With `[mail]` set up, `notify` mails each submission kept to the addresses it lists, every field in the order the form shows them, with a link to the form's admin page. `confirm` names one of the form's `email` fields, and that address gets a receipt: the form's title as the subject and its `thanks` as the text. The receipt never holds what the visitor typed, so nobody can use the form to send their own words to someone else. Both are refused at the start without `mail.from`.
+
+`opt_in = true` (with `confirm`) asks the sender to confirm their address. The submission is kept as `unconfirmed`, and the receipt carries a link that works for seven days. The link opens a page with a **Confirm my address** button, so a mail scanner that opens links confirms nothing. The button moves the submission to `new`, sends the `notify` mail, and shows `confirmed` (default "Thank you: your address is confirmed."). Until then the team isn't mailed. A theme's form template shows the button when `page.declared.confirm` is set (post it as `t`, with `csrf_token`, to `<action>/confirm`) and the `confirmed` text when `page.declared.confirmed` is.
+
+Administrators read submissions at `/admin/forms` (linked from the admin pages): each form with how many it keeps and how many are new, then a form's own page, the newest first, which can show all of them or one status. Each submission has a status, `new` when it comes in (`unconfirmed` first on an `opt_in` form), then `contacted`, `onboarded` or `closed`, set from the list, and a delete button. **Download CSV** gives the list as shown, one column for each field, with a `multi`'s options joined by `; `. A cell a spreadsheet would read as a formula starts with `'`. Every status change, delete and download leaves an `audit` line (`form_status`, `form_deleted`, `form_exported`), and so does each confirmation (`form_confirmed`).
+
 ### Sign-in settings
 
 Every key here is read again on a reload. A value under its floor stops the boot, or refuses the reload (the running settings stay).
@@ -589,7 +709,7 @@ Each file is validated and escaped like any save (the body is plain text, blank 
 ```text
 themes/default/pages/    base, home, post, page, sign-in, account   (view: page)
 themes/default/errors/   error, error/404         (view: error)
-themes/default/static/   site.css, favicon.svg    (served under /theme/)
+themes/default/static/   site.css, favicon.svg    (served under /theme/; these two also under /_v/<hash>/)
 ```
 
 Every page view has `page.head`, with the search and sharing fields already filled in from their fallbacks: `title`, `description`, `canonical`, `robots`, `og_type` (`article` for a post), `og_title`, `og_description`, `og_image` and `twitter_card`. A theme writes each one into its `<head>` as it is, and leaves out the empty ones. The default theme's `base.html` shows how.
@@ -934,12 +1054,16 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `site.per_page` | `10` | posts on each page of the home listing, 1 to 100 |
 | `site.picture_max_kb` | `4096` | the largest picture the post editor adds, 0 to 16,384; `0` turns pictures off. Needs a database on disk |
 | `site.picture_quota_mb` | `1024` | all of a site's pictures together, 1 to 1,048,576 |
+| `site.logo` | none | the organization's logo in the home page's structured data: a site path (`/static/logo.png`) or an `https://` address |
+| `site.same_as` | none | the organization's other profiles in the structured data, up to 20 `https://` addresses |
+| `site.faq_pages` | none | the slugs of up to 100 pages whose questions are listed in their structured data. See [Structured data](#structured-data) |
+| `site.search_path` | the site's `/search` | where the structured data says the site searches, as a path from the host's root (`/boats/`); the search words go in `?q=` |
 | `site.private` | `false` | only people signed in see the site: every page, search and picture sends a guest to sign in, nothing is kept in the guest cache, there is no feed or sitemap, `robots.txt` closes the whole site, and every page says `noindex, nofollow` in its head and in `X-Robots-Tag`. The sign-in, sign-up and password reset pages stay open. The API must be off |
 | `site.theme_poll` | `1s` | how often the theme folder is checked for changes (`0s` turns live reload off) |
 | `admin.theme` | `builtin` | the admin pages' theme: `builtin`, or a folder (`pages/`, `static/`) when `admin.custom_theme` allows it |
 | `admin.custom_theme` | false | whether `admin.theme` may name a folder; without it a folder refuses the boot |
 | `apps.keys` | none | (feature `apps`) the public keys, in hex, whose app bundles this site installs |
-| `admin.socket` | `run/admin.sock` | (Unix, nex-db) the socket `wasp password`, `wasp account` and `wasp pictures sweep` use on a running site; its folder must be mode 700. `""` turns it off |
+| `admin.socket` | `run/admin.sock` | (Unix, nex-db) the socket `wasp password`, `wasp account`, `wasp pictures sweep` and `wasp originals` use on a running site; its folder must be mode 700. `""` turns it off |
 | `content.store` | `memory` | where content is kept: `memory` (lost at exit), `bison` (a bison-db file), or `nex` (a nex-db database, feature `store-nex`: one entity per entry, published at its route); the durable stores allow one process at a time (a second instance refuses to boot); an empty store is given the sample content |
 | `content.recovery` | `strict` | a bison-db file damaged before its end refuses to boot and is left as it was; after backing it up, start once with `salvage` to keep every record that still verifies (bison-db keeps a copy as `<path>.damaged`) |
 | `content.path` | `<data folder>/content.bison` | the bison-db file |
@@ -994,7 +1118,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `site.ws_echo` | none | the echo WebSocket route's path (a build with the `ws-echo` feature; for tests and trials) |
 | `backup.path` | none | where the running site backs itself up (nex-db's online backup and the master secret): at start, every `backup.every`, and at a clean stop. `wasp restore <backup> <new data folder>` makes a data folder from it; see `deploy/BACKUP.md` |
 | `backup.every` | `1h` | how often a running site backs up (1m to 7d) |
-| `blobs.path` | `blobs` beside the database | where files sent in chat are kept, one folder per realm, and the pictures in posts, in `<realm>.pictures`, sealed under the master secret. A database kept only in memory keeps them in itself |
+| `blobs.path` | `blobs` beside the database | where files sent in chat are kept, one folder per realm, the pictures in posts, in `<realm>.pictures`, and originals, in `<realm>.originals`, sealed under the master secret. A database kept only in memory keeps them in itself |
 | `jobs.threads` | 2 | threads of the in-process job runner |
 | `jobs.queue` | 1024 | jobs that may wait; a full queue refuses new jobs |
 | `hello.slow_route` | false | `GET /slow?ms=N` waits, for drain tests (with `site.service = "hello"`; refused unless `gateway.listen` is a loopback address) |

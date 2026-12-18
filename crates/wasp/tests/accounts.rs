@@ -2130,3 +2130,53 @@ fn an_administrator_moves_only_to_a_real_address() {
     );
     assert_eq!(mails(&outbox, 1).len(), 1);
 }
+
+// Each realm gets an originals store beside its other files, and the
+// running site keeps, lists, checks and deletes originals through its
+// admin socket.
+#[test]
+fn originals_are_kept_through_the_admin_socket() {
+    let data = temp_dir("originals");
+    let blobs = data.0.join("blobs");
+    let (_door, _addr, _auth, socket) = open_all(&config(
+        &data.0,
+        &format!("[blobs]\npath = \"{}\"\n", slash(&blobs)),
+    ));
+    assert!(blobs.join("users.originals").is_dir(), "the realm's store");
+    #[cfg(unix)]
+    {
+        use wasp::admin_socket::{originals_request, status_request};
+        let socket = socket.expect("admin socket");
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        bytes.extend((0..30_000u32).map(|i| (i % 253) as u8));
+        let file = data.0.join("photo.jpg");
+        std::fs::write(&file, &bytes).expect("write");
+        let path = file.display().to_string();
+        let (ok, said) = socket.answer_here(&originals_request("add", &[("path", &path)], None));
+        assert!(
+            ok && said.starts_with("kept ") && said.ends_with("(jpeg, 30004 bytes)"),
+            "{said}"
+        );
+        let key = said.split(' ').nth(1).expect("key").to_owned();
+        assert_eq!(key.len(), 64);
+        let (ok, said) = socket.answer_here(&originals_request("list", &[], None));
+        assert!(
+            ok && said.starts_with(&format!("{key} jpeg 30004 ")),
+            "{said}"
+        );
+        let (ok, said) = socket.answer_here(&originals_request("check", &[("sample", "10")], None));
+        assert!(
+            ok && said.contains("records 1 (deleted 0), files 1"),
+            "{said}"
+        );
+        assert!(said.contains("checked 1, missing 0, damaged 0"), "{said}");
+        let (ok, said) = socket.answer_here(&originals_request("delete", &[("key", &key)], None));
+        assert!(ok, "{said}");
+        let (ok, said) = socket.answer_here(&originals_request("list", &[], Some("elsewhere")));
+        assert!(!ok && said.contains("keeps no originals"), "{said}");
+        let (ok, status) = socket.answer_here(&status_request());
+        assert!(ok && status.contains("\"disk_files_pct\":"), "{status}");
+    }
+    #[cfg(not(unix))]
+    let () = socket;
+}

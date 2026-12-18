@@ -380,6 +380,51 @@ fn every_command_that_opens_the_database_opens_it_after_the_move() {
         None,
     );
 
+    // With the secret left in place: no copy beside the database, and it
+    // opens with the key from the secret where it is. A secret from before
+    // the rotation is refused, and leaves no database behind.
+    let stale = dir.join("stale");
+    let (code, said) = run(
+        &[
+            "restore",
+            backups.to_str().expect("utf-8"),
+            stale.to_str().expect("utf-8"),
+            "--secret-in-place",
+            away.join("one.key").to_str().expect("utf-8"),
+        ],
+        None,
+    );
+    assert_ne!(code, Some(0), "opened with the old secret: {said}");
+    assert!(said.contains("did not open"), "{said}");
+    assert!(!stale.join("nex").exists(), "{said}");
+    assert!(!stale.join("gate.key").exists(), "{said}");
+    let in_place = dir.join("in-place");
+    ok(
+        &[
+            "restore",
+            backups.to_str().expect("utf-8"),
+            in_place.to_str().expect("utf-8"),
+            "--secret-in-place",
+            secret.to_str().expect("utf-8"),
+        ],
+        None,
+    );
+    assert!(!in_place.join("gate.key").exists(), "a copy of the secret");
+    {
+        let master = wasp::secret::read(&secret).expect("secret");
+        let key = wasp::secret::derive(&master, wasp::secret::DATABASE_KEY).expect("key");
+        let db = wasp::nex::NexDb::open_keyed(&in_place.join("nex"), Duration::ZERO, Some(&*key))
+            .expect("opens with the secret where it is");
+        assert!(
+            wasp::nex::NexAuth::new(db.clone())
+                .sign_in("new@example.com", new_password)
+                .expect("sign in")
+                .is_some(),
+            "in place"
+        );
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+
     // Both open with the master secret, and the account signs in with what
     // the commands set.
     for d in [&db_dir, &restored.join("nex")] {

@@ -895,11 +895,12 @@ dependencies = [
 
 [[package]]
 name = "lsm-db"
-version = "1.12.1"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a51f78abf861e0ebaef6b540273502fdb0f58f20ae0f0d9c55a559baef8778d5"
+checksum = "e0bbaeefb5880e711a649e3766a072788edb4eb643c4774dc6be3987be3d4a31"
 dependencies = [
  "error-forge",
+ "outage",
 ]
 
 [[package]]
@@ -940,8 +941,8 @@ checksum = "c1ce6aeaf581c70ed93b6fbecf728d84a75be3442a41a9be6e002cef15423a61"
 
 [[package]]
 name = "nex-db"
-version = "0.9.38"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.38#fe8eab85beab6ab8beaed073fda095c1af882ab9"
+version = "0.9.50"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.50#be3d6923c87b8853c5a6c70c3e92577523a719bc"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -1472,6 +1473,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sys-lib"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "019478afa49d41ce632c240985d3fb8036fb4d4439fa09e69967a178f8f20cc8"
+
+[[package]]
 name = "system-suite"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1482,7 +1489,7 @@ dependencies = [
  "log-io",
  "path-lib",
  "signal-mod",
- "sys-lib",
+ "sys-lib 0.5.1",
 ]
 
 [[package]]
@@ -1625,12 +1632,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wal-db"
-version = "1.7.0"
+version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45590e99baaa90addc9540e98d04679e1f27c7dd20c2c41bd81ac86c906a3338"
+checksum = "b5c3dcc245c84dd0ed327ff94d9d6d2148c957c6a2284b7aea382ca957e4bfb8"
 dependencies = [
  "error-forge",
  "loom",
+ "outage",
 ]
 
 [[package]]
@@ -1650,10 +1658,12 @@ dependencies = [
  "gateway-io",
  "http-net",
  "key-vault",
+ "lsm-db",
  "luminess",
  "net-io",
  "nex-db",
  "serve-net",
+ "sys-lib 0.9.0",
  "tls-net",
  "wasp-core",
  "web-net",

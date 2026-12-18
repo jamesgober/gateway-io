@@ -39,7 +39,79 @@ mod contact;
 #[cfg(feature = "devices")]
 pub mod devices;
 mod keys;
+mod originals;
 mod pictures;
+mod submissions;
+mod unclean;
+
+/// Why this process last refused to open its database in a way that needs a
+/// person (`database-log-damaged`, `database-sync-failed`,
+/// `database-store-damaged`), for the record a refused start leaves for its
+/// front end ([`refusal`]).
+static REFUSAL: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+fn refused(class: &'static str) {
+    if let Ok(mut r) = REFUSAL.lock() {
+        *r = Some(class);
+    }
+}
+
+/// The kind of the last refusal to open the database that needs a person,
+/// as a short name a front end or a check can act on: `database-log-damaged`
+/// (a damaged record in the commit log, with good records after it),
+/// `database-sync-failed` (a write to disk failed earlier) or
+/// `database-store-damaged`. `None` when there was none.
+#[must_use]
+pub fn refusal() -> Option<&'static str> {
+    REFUSAL.lock().ok().and_then(|r| *r)
+}
+
+/// The refusal of a database with a damaged store, copy first.
+fn damaged(dir: &std::path::Path, says: &str) -> StoreError {
+    refused("database-store-damaged");
+    StoreError::unavailable(format!(
+        "the database {} has a damaged store, so it is not opened, and nothing in it was removed: copy the whole folder first, and recover on the copy only, keeping the original (see BACKUP.md). The store says: {says}",
+        dir.display()
+    ))
+}
+
+/// What cutting a database's commit log at its first damaged record would
+/// drop ([`preview_log_cut`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogCutPreview {
+    /// Where the first damaged record is, in bytes; `None` when the log has
+    /// none (only an unfinished last record would go).
+    pub damaged_at: Option<u64>,
+    /// Records the cut log keeps.
+    pub kept_records: u64,
+    /// The last commit the cut log keeps, as a position number; `None` when
+    /// it keeps none.
+    pub last_kept: Option<u64>,
+    /// Bytes the cut removes, from the damage to the end.
+    pub cut_bytes: u64,
+}
+
+/// Copies the commit log of the database in `dir` to `scratch` (a folder
+/// that must not exist yet) and cuts the copy at its first damaged record,
+/// to show what a cut would drop. The database's own files are only read.
+///
+/// # Errors
+///
+/// When `scratch` exists, `dir` has no commit log, or a file can't be read
+/// or copied.
+pub fn preview_log_cut(dir: &Path, scratch: &Path) -> Result<LogCutPreview, String> {
+    let cut = nex_db::preview_log_cut(dir, scratch).map_err(|e| e.to_string())?;
+    Ok(LogCutPreview {
+        damaged_at: cut.damaged_at(),
+        kept_records: cut.kept_records(),
+        last_kept: cut.last_kept().map(nex_db::Position::get),
+        cut_bytes: cut.cut_bytes(),
+    })
+}
+
+/// What nex-db leaves in `<database>/core` when a sync to disk failed: every
+/// open refuses until a person copies the folder and removes it.
+const SYNC_FAILED: &str = "SYNC_FAILED";
 pub use accounts::{
     AccountRow, Added, CodeCheck, EmailChange, LEVELS, SessionRow, SignInFrom, level_of,
 };
@@ -48,6 +120,8 @@ pub use keys::{
     DEFAULT_EXPIRY, EXPIRIES, KeyRow, MAX_KEYS, MAX_LABEL, NewKey, SCOPES, SESSION, Scope, Scopes,
 };
 pub use pictures::{PICTURE_MAX, PictureRefused, PictureType, ShownByAccounts};
+pub use submissions::{STATUSES, Submission, UNCONFIRMED};
+pub use unclean::copies_of as crash_copies_of;
 
 /// The site in nex-db's routes.
 const SITE: &str = nex_db::DEFAULT_SITE;
@@ -430,8 +504,24 @@ fn kind_of(e: &nex_db::Error) -> StoreErrorKind {
 pub struct NexDb {
     // Dropped before `temporary`: the last handle closes the database, then
     // removes its folder.
-    db: Arc<nex_db::Database>,
+    db: Arc<Held>,
     temporary: Option<Arc<TemporaryFolder>>,
+}
+
+/// The open database and the record of its clean close. Fields drop in
+/// order: the database closes first, and only then is the record written,
+/// so a process killed while closing leaves none for the next open to find.
+struct Held {
+    db: nex_db::Database,
+    _closed: unclean::CloseRecord,
+}
+
+impl std::ops::Deref for Held {
+    type Target = nex_db::Database;
+
+    fn deref(&self) -> &nex_db::Database {
+        &self.db
+    }
 }
 
 /// What the database holds in memory now, by structure (nex-db's report,
@@ -668,6 +758,22 @@ impl NexDb {
                     wait.as_secs()
                 )));
             }
+            // Not closed cleanly on this boot: the folder is copied before
+            // this open's recovery changes it.
+            match unclean::before_open(dir) {
+                Ok(None) => {}
+                Ok(Some((copy, why))) => crate::events::warn_always(format!(
+                    "{}: {why}; the folder was copied to {} before this open",
+                    dir.display(),
+                    copy.display()
+                )),
+                Err(why) => {
+                    return Err(StoreError::unavailable(format!(
+                        "the database {} was not closed cleanly, and it is not opened before its folder is copied, which failed: {why}. Free space or fix the folders' permissions and start again",
+                        dir.display()
+                    )));
+                }
+            }
             let keys = match key {
                 Some(k) => {
                     let mut copy = *k;
@@ -712,6 +818,28 @@ impl NexDb {
                         dir.display()
                     )));
                 }
+                // Never retried: a person copies the folder first.
+                Err(nex_db::Error::SyncFailed) => {
+                    refused("database-sync-failed");
+                    return Err(StoreError::unavailable(format!(
+                        "the database {} stopped because writing it to disk failed, and it is not opened again until someone looks: copy the whole folder somewhere safe first, check the disk, then remove {} and start again",
+                        dir.display(),
+                        dir.join("core").join(SYNC_FAILED).display()
+                    )));
+                }
+                Err(nex_db::Error::LogDamaged { at }) => {
+                    refused("database-log-damaged");
+                    return Err(StoreError::unavailable(format!(
+                        "the database {} has a damaged record in its log at byte {at}, with good records after it, so it is not opened and nothing in it was changed: copy the whole folder, then see `wasp db log-cut` and the steps in BACKUP.md",
+                        dir.display()
+                    )));
+                }
+                // A damaged store: never retried, a person copies the folder
+                // first. Every store that fails its check at open comes as
+                // NEX-1018, with nothing in it removed.
+                Err(nex_db::Error::StoreDamaged { store, reason }) => {
+                    return Err(damaged(dir, &format!("{}: {reason}", store.display())));
+                }
                 Err(other) => {
                     return Err(StoreError::new(
                         kind_of(&other),
@@ -722,7 +850,10 @@ impl NexDb {
         };
         match db.health() {
             Health::Ready => Ok(NexDb {
-                db: Arc::new(db),
+                db: Arc::new(Held {
+                    db,
+                    _closed: unclean::CloseRecord::new(dir),
+                }),
                 temporary: None,
             }),
             other => Err(StoreError::unavailable(format!(
@@ -827,14 +958,55 @@ impl NexDb {
     }
 
     /// The database, for this adapter only: nothing outside it names nex-db.
+    /// The last commit the database holds, as a number: comparable with a
+    /// cut's [`LogCutPreview::last_kept`].
+    #[must_use]
+    pub fn position(&self) -> u64 {
+        self.db().position().get()
+    }
+
     fn db(&self) -> &nex_db::Database {
         &self.db
+    }
+
+    /// The realms' and the content spaces' names, each sorted.
+    #[must_use]
+    pub fn collections(&self) -> (Vec<String>, Vec<String>) {
+        let (mut realms, mut spaces) = (Vec::new(), Vec::new());
+        for c in self.db.collections() {
+            match c.kind() {
+                nex_db::CollectionKind::Realm => realms.push(c.name().to_owned()),
+                nex_db::CollectionKind::Space => spaces.push(c.name().to_owned()),
+                _ => {}
+            }
+        }
+        realms.sort();
+        spaces.sort();
+        (realms, spaces)
+    }
+
+    /// Opens the content space `name`: refused when its key can't be had.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such space or it can't be read.
+    pub fn check_space(&self, name: &str) -> Result<(), StoreError> {
+        self.db.content_space(name).map(|_| ()).map_err(nex)
     }
 
     /// What the database holds in memory now.
     #[must_use]
     pub fn memory(&self) -> DbMemory {
         DbMemory::of(&self.db)
+    }
+
+    /// Background compactions that failed since the database opened, each
+    /// not yet reported logged first (see [`crate::events::StoreEvents`]).
+    /// Nothing is lost by one, but a count that keeps rising means a store
+    /// can't compact and its reads grow.
+    #[must_use]
+    pub fn compaction_failures(&self) -> u64 {
+        self.db.compaction_failures()
     }
 
     /// Backs the database up into `to` while it runs: a base into an empty
@@ -867,9 +1039,15 @@ impl NexDb {
 ///
 /// When `into` is not empty or the backup fails nex-db's checks.
 pub fn restore(backup: &std::path::Path, into: &std::path::Path) -> Result<(), StoreError> {
-    nex_db::restore(backup, into, nex_db::RestorePoint::Latest)
-        .map(|_| ())
-        .map_err(nex)
+    nex_db::restore(backup, into, nex_db::RestorePoint::Latest).map_err(nex)?;
+    // A finished restore is a whole database, not one left by a crash: once
+    // it is all on disk, its first open has nothing to copy.
+    unclean::record_restored(into).map_err(|e| {
+        StoreError::other(format!(
+            "the database was restored into {}, but it could not be written to disk: {e}",
+            into.display()
+        ))
+    })
 }
 
 impl std::fmt::Debug for NexDb {
@@ -1246,6 +1424,12 @@ impl NexAuth {
     #[must_use]
     pub fn memory(&self) -> DbMemory {
         self.db.memory()
+    }
+
+    /// Background compactions that failed since the database opened.
+    #[must_use]
+    pub fn compaction_failures(&self) -> u64 {
+        self.db.compaction_failures()
     }
 
     /// The realm's auth engine.
@@ -1967,6 +2151,44 @@ mod tests {
     use super::bearer;
     use super::{NexDb, Upgrading, upgrading};
     use std::time::Duration;
+
+    #[test]
+    fn a_damaged_store_is_refused_with_copy_first_steps() {
+        let dir = std::env::temp_dir().join(format!("wasp-nex-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("nex");
+        drop(NexDb::open(&db).expect("open"));
+        let mut runs = Vec::new();
+        let mut todo = vec![db.clone()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).expect("read").flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    todo.push(p);
+                } else if p.extension().is_some_and(|x| x == "sst") {
+                    runs.push(p);
+                }
+            }
+        }
+        assert!(!runs.is_empty(), "no sorted run to damage");
+        for run in &runs {
+            let mut bytes = std::fs::read(run).expect("run");
+            let n = bytes.len().min(16);
+            bytes[..n].fill(0);
+            std::fs::write(run, bytes).expect("damage");
+        }
+        // Runs damaged with no other run beside them: NEX-1018, copy-first.
+        let refused = NexDb::open(&db).expect_err("a damaged store opens");
+        let said = refused.to_string();
+        assert!(
+            said.contains("damaged store") && said.contains("copy the whole folder first"),
+            "{said}"
+        );
+        for run in &runs {
+            assert!(run.exists(), "a refused open removed {}", run.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_start_waits_while_the_database_is_upgraded() {

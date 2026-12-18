@@ -141,7 +141,8 @@ pub fn audit_warns(action: &str) -> bool {
 /// Writes every event to `foundation`'s log from now on: server failures
 /// and panics at warn, a missing page at debug, other refusals and denials
 /// at info. Security events and audit actions go at warn or info, as
-/// [`security_warns`] and [`audit_warns`] say. The first call wins.
+/// `security_warns` and `audit_warns` say (both with `store-nex`). The
+/// first call wins.
 pub fn connect(foundation: &Foundation) {
     let (tx, rx) = mpsc::sync_channel::<Line>(QUEUE);
     if QUEUE_TX.set(tx).is_err() {
@@ -428,6 +429,18 @@ pub fn warn(message: String) {
     push(Line::Warn(message));
 }
 
+/// [`warn`], or on standard error when no log is connected (a command such
+/// as `wasp upgrade` or `wasp password` opening the database), so the
+/// warning is never lost.
+#[cfg(feature = "store-nex")]
+pub fn warn_always(message: String) {
+    if QUEUE_TX.get().is_some() {
+        warn(message);
+    } else {
+        crate::errln!("warning: {message}");
+    }
+}
+
 /// The audit file in the data folder (see [`crate::audit`]).
 #[cfg(feature = "store-nex")]
 pub const AUDIT_FILE: &str = crate::audit::FILE;
@@ -635,6 +648,24 @@ impl nex_db::Observer for StoreEvents {
             _ => "other",
         };
         push(Line::Security(what));
+    }
+
+    /// A background compaction that failed: logged as a warning with the
+    /// store and the count so far. Nothing is lost, and it is retried; a
+    /// count that keeps rising means the store can't compact (a full disk,
+    /// a damaged run) and its reads grow.
+    fn on_storage_event(&self, event: &nex_db::StorageEvent) {
+        if let nex_db::StorageEvent::CompactionFailed {
+            store,
+            failures,
+            error,
+        } = event
+        {
+            warn_always(format!(
+                "a compaction failed in the store {}: {failures} since the database opened ({error}); nothing is lost, but its reads grow until it compacts",
+                store.display()
+            ));
+        }
     }
 }
 

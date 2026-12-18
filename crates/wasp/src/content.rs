@@ -104,6 +104,12 @@ pub enum FieldType {
     /// The address of a file (a site path or an `http(s)://` address until
     /// there is a media library).
     Media,
+    /// An email address.
+    Email,
+    /// A telephone number, as people write one.
+    Tel,
+    /// Any number of the declared options (forms only: `[form.<name>]`).
+    Multi,
 }
 
 impl FieldType {
@@ -119,6 +125,9 @@ impl FieldType {
             FieldType::Date => "date",
             FieldType::Select => "select",
             FieldType::Media => "media",
+            FieldType::Email => "email",
+            FieldType::Tel => "tel",
+            FieldType::Multi => "multi",
         }
     }
 
@@ -132,6 +141,9 @@ impl FieldType {
             "date" => FieldType::Date,
             "select" => FieldType::Select,
             "media" => FieldType::Media,
+            "email" => FieldType::Email,
+            "tel" => FieldType::Tel,
+            "multi" => FieldType::Multi,
             _ => return None,
         })
     }
@@ -219,7 +231,11 @@ impl Fields {
             }
             for name in names {
                 let at = format!("content.fields.{kind}.{name}");
-                list.push(field_decl(config, &at, name, &[])?);
+                let decl = field_decl(config, &at, name, &[])?;
+                if decl.kind == FieldType::Multi {
+                    return Err(format!("{at}.type: `multi` is for forms ([form.<name>])"));
+                }
+                list.push(decl);
             }
             list.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
         }
@@ -266,17 +282,24 @@ pub(crate) fn field_decl(
     };
     let Some(field_type) = FieldType::parse(&type_name) else {
         return Err(format!(
-            "{at}.type is `{type_name}`: text, textarea, url, number, bool, date, select, or media"
+            "{at}.type is `{type_name}`: text, textarea, url, number, bool, date, select, media, email, tel, or multi (forms only)"
         ));
     };
     let options: Vec<String> = config
         .get_or(&format!("{at}.options"), Vec::new())
         .map_err(e)?;
-    if field_type == FieldType::Select {
+    if matches!(field_type, FieldType::Select | FieldType::Multi) {
         if options.is_empty() || options.len() > MAX_OPTIONS {
             return Err(format!(
-                "{at}.options: a select needs 1 to {MAX_OPTIONS} options"
+                "{at}.options: a {type_name} needs 1 to {MAX_OPTIONS} options"
             ));
+        }
+        if let Some((_, o)) = options
+            .iter()
+            .enumerate()
+            .find(|(i, o)| options[..*i].contains(o))
+        {
+            return Err(format!("{at}.options: `{o}` is there twice"));
         }
         if let Some(o) = options.iter().find(|o| {
             o.trim().is_empty() || o.chars().count() > 100 || o.chars().any(char::is_control)
@@ -286,7 +309,9 @@ pub(crate) fn field_decl(
             ));
         }
     } else if !options.is_empty() {
-        return Err(format!("{at}.options: only a select has options"));
+        return Err(format!(
+            "{at}.options: only a select or a multi has options"
+        ));
     }
     let label: String = config
         .get_or(&format!("{at}.label"), name.to_owned())
@@ -364,10 +389,30 @@ pub(crate) fn field_value(decl: &FieldDecl, value: &str) -> Result<String, Strin
             }
             v
         }
-        FieldType::Select => {
+        FieldType::Select | FieldType::Multi => {
             let v = value.trim().to_owned();
             if !v.is_empty() && !decl.options.contains(&v) {
                 return Err(format!("must be one of: {}", decl.options.join(", ")));
+            }
+            v
+        }
+        FieldType::Email => {
+            let v = value.trim().to_lowercase();
+            if !v.is_empty() && !email_like(&v) {
+                return Err("must be an email address, like name@example.com".to_owned());
+            }
+            v
+        }
+        FieldType::Tel => {
+            let v = one_line();
+            let digits = v.bytes().filter(u8::is_ascii_digit).count();
+            let ok = v.is_empty()
+                || (v.len() <= 32
+                    && (7..=20).contains(&digits)
+                    && v.bytes()
+                        .all(|b| b.is_ascii_digit() || b" +-().".contains(&b)));
+            if !ok {
+                return Err("must be a phone number, like +1 305 555 0123".to_owned());
             }
             v
         }
@@ -376,6 +421,26 @@ pub(crate) fn field_value(decl: &FieldDecl, value: &str) -> Result<String, Strin
         return Err("has a control character".to_owned());
     }
     Ok(v)
+}
+
+/// Whether `v` (lower case, trimmed) reads as an email address: one `@`,
+/// a part before it of 1 to 64 characters, a domain of two labels or more,
+/// 254 characters at most, no spaces or control characters.
+pub(crate) fn email_like(v: &str) -> bool {
+    let Some((local, domain)) = v.split_once('@') else {
+        return false;
+    };
+    v.len() <= 254
+        && (1..=64).contains(&local.len())
+        && !domain.contains('@')
+        && domain.split('.').count() >= 2
+        && domain
+            .split('.')
+            .all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-'))
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b >= 0x80)
+        && !v.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// `YYYY-MM-DD` with a month of 1 to 12 and a day that month can have.

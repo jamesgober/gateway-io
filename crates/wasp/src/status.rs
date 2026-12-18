@@ -102,7 +102,7 @@ pub fn began(data: &Path) {
     });
 }
 
-/// Notes a clean stop: the next start says so.
+/// Notes a clean stop, once the database has closed: the next start says so.
 pub fn stopped() {
     if let Some(s) = STATE.get() {
         let _ = write(
@@ -153,9 +153,41 @@ pub fn hashing(hashing: &std::sync::Arc<crate::site_nex::Hashing>) {
     let _ = HASHING.set(hashing.clone());
 }
 
+/// The disks the status reads how full they are, by name.
 #[cfg(feature = "store-nex")]
+static DISKS: Mutex<Vec<(&'static str, PathBuf)>> = Mutex::new(Vec::new());
+
+/// Has the status say how full the disk holding `path` is, as
+/// `disk_<name>_pct` (in place of one of that name before).
+#[cfg(feature = "store-nex")]
+pub fn watch_disk(name: &'static str, path: &Path) {
+    let mut disks = DISKS.lock().unwrap_or_else(PoisonError::into_inner);
+    disks.retain(|(n, _)| *n != name);
+    disks.push((name, path.to_path_buf()));
+}
+
+/// How full each watched disk is, in whole percent: `disk_<name>_pct`; a
+/// disk the system says nothing about is left out.
+#[cfg(feature = "store-nex")]
+#[must_use]
+pub fn disk_fields() -> Vec<(String, u64)> {
+    let disks = DISKS.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    disks
+        .into_iter()
+        .filter_map(|(name, path)| {
+            let used = crate::originals::used_percent(&path)?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            Some((
+                format!("disk_{name}_pct"),
+                used.round().clamp(0.0, 100.0) as u64,
+            ))
+        })
+        .collect()
+}
+
 /// The password hashing limit and the checks answered busy, once a site
 /// has started.
+#[cfg(feature = "store-nex")]
 #[must_use]
 pub fn hashing_now() -> Option<(usize, u64)> {
     HASHING.get().map(|h| (h.limit(), h.refused()))
