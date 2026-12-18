@@ -754,3 +754,119 @@ fn guests_get_whole_site_pages_from_the_cache() {
     assert_eq!(door.pool().stats().in_use, 0, "every passport returned");
     let _ = door.close(Duration::from_secs(1));
 }
+
+#[test]
+fn structured_data_and_fingerprinted_theme_files_over_the_wire() {
+    let (door, addr) = open_site(
+        "[site]\nhosts = [\"example.com\"]\nname = \"Fast Boats\"\nlogo = \"/static/logo.png\"\nsame_as = [\"https://social.example/fastboats\"]\n",
+    );
+    let home = get_on(addr, "example.com", "/").expect("home");
+    assert_eq!(home.status, 200);
+    // One JSON-LD block in the head: who runs the site, and what it is.
+    let start = home
+        .body
+        .find("<script type=\"application/ld+json\">")
+        .expect("a JSON-LD block");
+    assert!(start < home.body.find("</head>").expect("a head"));
+    assert_eq!(home.body.matches("application/ld+json").count(), 1);
+    for want in [
+        "\"@type\":\"Organization\"",
+        "\"@type\":\"WebSite\"",
+        "\"name\":\"Fast Boats\"",
+        "\"url\":\"https://example.com/\"",
+        "\"logo\":\"https://example.com/static/logo.png\"",
+        "\"sameAs\":[\"https://social.example/fastboats\"]",
+        "\"urlTemplate\":\"https://example.com/search?q={search_term_string}\"",
+    ] {
+        assert!(home.body.contains(want), "{want}: {}", home.body);
+    }
+    // A post says nothing more.
+    let post = get_on(addr, "example.com", "/posts/the-passport").expect("post");
+    assert!(!post.body.contains("application/ld+json"), "{}", post.body);
+
+    // The stylesheet is linked at the address that names its bytes.
+    let css_at = home
+        .body
+        .split("<link rel=\"stylesheet\" href=\"")
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .expect("a stylesheet link")
+        .to_owned();
+    assert!(
+        css_at.starts_with("/_v/") && css_at.ends_with("/site.css"),
+        "{css_at}"
+    );
+    let hash = css_at
+        .trim_start_matches("/_v/")
+        .trim_end_matches("/site.css");
+    assert_eq!(hash.len(), 16, "{hash}");
+    let icon_at = home
+        .body
+        .split("<link rel=\"icon\" type=\"image/svg+xml\" href=\"")
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .expect("an icon link")
+        .to_owned();
+    assert!(
+        icon_at.starts_with("/_v/") && icon_at.ends_with("/favicon.svg"),
+        "{icon_at}"
+    );
+
+    let css = get_on(addr, "example.com", &css_at).expect("css");
+    assert_eq!(css.status, 200);
+    assert_eq!(
+        css.field("cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
+    assert_eq!(css.field("content-type"), Some("text/css; charset=utf-8"));
+    let on_disk = std::fs::read_to_string(theme_dir().join("static/site.css")).expect("site.css");
+    assert_eq!(css.body, on_disk);
+    let icon = get_on(addr, "example.com", &icon_at).expect("icon");
+    assert_eq!(icon.status, 200);
+    assert_eq!(icon.field("content-type"), Some("image/svg+xml"));
+    assert_eq!(
+        icon.field("cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
+
+    // Never immutable at an address that does not name the bytes.
+    let plain = get_on(addr, "example.com", "/theme/site.css").expect("plain");
+    assert_eq!(plain.status, 200);
+    assert_eq!(plain.field("cache-control"), Some("no-cache"));
+    let old = get_on(addr, "example.com", "/_v/0000000000000000/site.css").expect("old");
+    assert_eq!(old.status, 200);
+    assert_eq!(old.field("cache-control"), Some("no-cache"));
+    assert_eq!(old.body, on_disk);
+    // Only the two names.
+    assert_eq!(
+        get_on(addr, "example.com", &format!("/_v/{hash}/chat.js")).map(|g| g.status),
+        Some(404)
+    );
+    // The pages themselves are never kept for long.
+    assert!(
+        !home
+            .field("cache-control")
+            .unwrap_or("")
+            .contains("immutable"),
+        "{}",
+        home.head
+    );
+    let _ = door.close(Duration::from_secs(1));
+
+    // A private site says nothing to search engines.
+    let (private, private_addr) = open_site("[site]\nhosts = [\"example.com\"]\nprivate = true\n");
+    for path in ["/", "/sign-in"] {
+        let got = get_on(private_addr, "example.com", path).expect("a page");
+        assert!(
+            !got.body.contains("application/ld+json"),
+            "{path}: {}",
+            got.body
+        );
+    }
+    let _ = private.close(Duration::from_secs(1));
+    // Nor a development site, whose addresses can't be absolute.
+    let (dev, dev_addr) = open_site("");
+    let got = get_path(dev_addr, "/").expect("home");
+    assert!(!got.body.contains("application/ld+json"), "{}", got.body);
+    let _ = dev.close(Duration::from_secs(1));
+}

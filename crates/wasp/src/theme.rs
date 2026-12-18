@@ -1076,6 +1076,10 @@ pub struct Head {
     /// The card: the entry's, else `summary_large_image` with an image and
     /// `summary` without.
     pub twitter_card: String,
+    /// The structured data for search engines: a whole
+    /// `<script type="application/ld+json">` element, made safe to print as
+    /// it is; empty: none (`site_schema`).
+    pub json_ld: String,
 }
 
 luminess::view!(Head as "head" {
@@ -1088,6 +1092,7 @@ luminess::view!(Head as "head" {
     og_description: text,
     og_image: text,
     twitter_card: text,
+    json_ld: html,
 });
 
 /// What a page template reads, as `page`. Content is shared, not copied:

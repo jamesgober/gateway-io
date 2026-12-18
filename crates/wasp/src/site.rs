@@ -125,6 +125,10 @@ pub struct SiteSettings {
     /// there is no feed or sitemap, and every page tells search engines to
     /// stay out.
     pub private: bool,
+    /// What the structured data in each page's head says beyond the site's
+    /// name and address (`site.logo`, `site.same_as`, `site.faq_pages`, or a
+    /// host profile's own).
+    pub schema: crate::site_schema::SchemaSettings,
 }
 
 /// How a new account from `/register` waits before it may post
@@ -264,6 +268,7 @@ impl Default for SiteSettings {
             lobby: None,
             mail: None,
             private: false,
+            schema: crate::site_schema::SchemaSettings::default(),
         }
     }
 }
@@ -398,6 +403,11 @@ impl SiteSettings {
             lobby: None,
             mail: mail(config)?,
             private: config.get_or("site.private", false).map_err(e)?,
+            schema: crate::site_schema::SchemaSettings::from_config(
+                config,
+                "site",
+                &crate::site_schema::SchemaSettings::default(),
+            )?,
         })
     }
 }
@@ -406,6 +416,13 @@ impl SiteSettings {
 #[derive(Clone)]
 pub(crate) struct Pages {
     site: Arc<SiteInfo>,
+    /// `site` as pages show it now: the stylesheet and icon at the
+    /// addresses that name their current bytes (`site_assets`).
+    shown: Arc<std::sync::RwLock<Arc<SiteInfo>>>,
+    /// The theme's fingerprinted files.
+    assets: Arc<crate::site_assets::AssetVersions>,
+    /// What the structured data says (`site_schema`).
+    schema: Arc<crate::site_schema::SchemaSettings>,
     /// `https://<first host>`, or empty on a development site: what makes a
     /// canonical address or a sharing image absolute.
     origin: String,
@@ -457,23 +474,31 @@ impl Pages {
         let rebuild = feeds.clone();
         // Made again off the publish, from what changed (G-172).
         let content = content.on_publish(move |next, change| rebuild.changed(next, change));
+        let assets = Arc::new(crate::site_assets::AssetVersions::new(
+            &settings.theme,
+            settings.theme_poll,
+        ));
+        let site = Arc::new(SiteInfo {
+            name: settings.name.clone(),
+            home: format!("{base}/"),
+            about: format!("{base}/about"),
+            account: format!("{base}/account"),
+            admin: format!("{base}/admin"),
+            css: assets.url(base, "site.css"),
+            icon: assets.url(base, "favicon.svg"),
+            search: format!("{base}/search"),
+            feed: feeds.feed_path(),
+            forgot: if cfg!(feature = "store-nex") && settings.mail.is_some() {
+                format!("{base}/forgot")
+            } else {
+                String::new()
+            },
+        });
         Pages {
-            site: Arc::new(SiteInfo {
-                name: settings.name.clone(),
-                home: format!("{base}/"),
-                about: format!("{base}/about"),
-                account: format!("{base}/account"),
-                admin: format!("{base}/admin"),
-                css: format!("{base}/theme/site.css"),
-                icon: format!("{base}/theme/favicon.svg"),
-                search: format!("{base}/search"),
-                feed: feeds.feed_path(),
-                forgot: if cfg!(feature = "store-nex") && settings.mail.is_some() {
-                    format!("{base}/forgot")
-                } else {
-                    String::new()
-                },
-            }),
+            shown: Arc::new(std::sync::RwLock::new(site.clone())),
+            site,
+            assets,
+            schema: Arc::new(settings.schema.clone()),
             origin,
             content: {
                 let content = Arc::new(content);
@@ -539,8 +564,44 @@ impl Pages {
         let mut head = self.entry_head(title, entry);
         if self.private {
             PRIVATE_ROBOTS.clone_into(&mut head.robots);
+        } else if let Some(e) = entry {
+            head.json_ld =
+                self.about()
+                    .block(Some(e), crate::site_schema::is_home(e), &head.canonical);
         }
         head
+    }
+
+    /// The site as its structured data describes it.
+    fn about(&self) -> crate::site_schema::About<'_> {
+        crate::site_schema::About {
+            name: &self.site.name,
+            origin: &self.origin,
+            base: self.site.home.trim_end_matches('/'),
+            schema: &self.schema,
+        }
+    }
+
+    /// The site's values as a page shows them now: the stylesheet and icon
+    /// at the addresses that name their current bytes.
+    fn shown(&self) -> Arc<SiteInfo> {
+        let base = self.site.home.trim_end_matches('/');
+        let css = self.assets.url(base, "site.css");
+        let icon = self.assets.url(base, "favicon.svg");
+        if let Ok(s) = self.shown.read()
+            && s.css == css
+            && s.icon == icon
+        {
+            return s.clone();
+        }
+        let mut next = (*self.site).clone();
+        next.css = css;
+        next.icon = icon;
+        let next = Arc::new(next);
+        if let Ok(mut s) = self.shown.write() {
+            *s = next.clone();
+        }
+        next
     }
 
     fn entry_head(&self, title: &str, entry: Option<&Entry>) -> Head {
@@ -599,6 +660,8 @@ impl Pages {
             .to_owned(),
             og_image,
             twitter_card,
+            // Set by `head`, which knows whether the site is private.
+            json_ld: String::new(),
         }
     }
 
@@ -628,6 +691,9 @@ impl Pages {
         if number == 1 {
             if page.entry.is_none() {
                 head.canonical = self.absolute(&self.site.home);
+                if !self.private {
+                    head.json_ld = self.about().block(None, true, &head.canonical);
+                }
             }
         } else {
             let named = format!("{title}, page {number}");
@@ -689,7 +755,7 @@ impl Pages {
         posts: Arc<Vec<Arc<Entry>>>,
     ) -> Page {
         Page {
-            site: self.site.clone(),
+            site: self.shown(),
             head: Arc::new(self.head(title, entry.as_deref())),
             title: title.to_owned(),
             entry,
@@ -874,6 +940,37 @@ pub(crate) fn configure<G: web_net::Gate>(
             Ok(())
         });
     }
+    // The theme's stylesheet and icon at addresses that name their bytes:
+    // kept for a year. Anything else keeps `no-cache` (`site_assets`).
+    let versions = Arc::new(crate::site_assets::AssetVersions::new(
+        &settings.theme,
+        settings.theme_poll,
+    ));
+    builder = builder.route(
+        get(
+            "/_v/:hash/:name",
+            move |cx: &mut Context<'_, G::Identity, SiteEngine>| {
+                let name = cx.param("name")?.into_owned();
+                let Some(v) = versions.get(&name) else {
+                    return Err(web_net::Error::not_found("theme.version"));
+                };
+                // Only the address that names these bytes is kept; an older
+                // one (a page made before an edit) gets them, checked each time.
+                if *cx.param("hash")? == *v.hash {
+                    cx.set_header("cache-control", crate::site_assets::IMMUTABLE);
+                } else {
+                    cx.set_header("cache-control", "no-cache");
+                }
+                cx.set_header("x-content-type-options", "nosniff");
+                if cx.not_modified(&v.hash) {
+                    return Ok(());
+                }
+                cx.bytes(200, crate::site_assets::kind_of(&name), &v.bytes)
+            },
+        )
+        .public()
+        .name("theme-version"),
+    );
     builder
         .assets(Assets::new("/theme", settings.theme.join("static")))
         .sign_in("/sign-in")
