@@ -276,8 +276,12 @@ impl Door {
                 .with_bodies(settings.max_body, &settings.large_bodies)
                 .with_ws(Some(ws.clone()))
                 .with_pools(
-                    slow_pool(settings, "gateway-cpu")?,
-                    slow_pool(settings, "gateway-io")?,
+                    slow_pool(settings, settings.cpu_threads, "gateway-cpu")?,
+                    slow_pool(
+                        settings,
+                        save_threads(settings.cpu_threads, machine_cpus()),
+                        "gateway-io",
+                    )?,
                 ),
             )
             .map_err(|e| OpenError(e.to_string()))?;
@@ -448,18 +452,38 @@ fn log_tls(foundation: &wasp_core::suite::Foundation, note: &crate::tls::TlsNote
 }
 
 /// One of the pools that answer slow routes off the reactor workers, of
-/// `gateway.cpu_threads` threads named `<name>-<n>`: password checks get one
-/// and saves another, so a burst of either never takes the other's threads.
-/// None under the blocking driver, which has a thread per connection already.
+/// `threads` threads named `<name>-<n>`: password checks get one and saves
+/// another, so a burst of either never takes the other's threads. Both
+/// queue as many requests as `gateway.cpu_threads` threads would. None
+/// under the blocking driver, which has a thread per connection already.
 fn slow_pool(
     settings: &Settings,
+    threads: u16,
     name: &str,
 ) -> Result<Option<Arc<crate::offload::CpuPool>>, OpenError> {
     match settings.driver {
         Driver::Blocking => Ok(None),
-        Driver::Reactor => crate::offload::CpuPool::start(settings.cpu_threads, name)
+        Driver::Reactor => crate::offload::CpuPool::start(threads, settings.cpu_threads, name)
             .map_err(|e| OpenError(format!("gateway.cpu_threads: {e}"))),
     }
+}
+
+/// The CPUs this process may run on (its affinity and limits included).
+fn machine_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+}
+
+/// Saves answered at once: a save encodes, indexes and rebuilds the feed
+/// as well as waiting on the database, so it takes CPU from page views.
+/// A quarter of the machine's CPUs (the quarter password checks leave
+/// free), at least one, and never more than `gateway.cpu_threads`; `0`
+/// keeps saves on the worker as before.
+fn save_threads(cpu_threads: u16, cpus: usize) -> u16 {
+    if cpu_threads == 0 {
+        return 0;
+    }
+    let quarter = u16::try_from((cpus / 4).max(1)).unwrap_or(u16::MAX);
+    quarter.min(cpu_threads)
 }
 
 /// The listener that sends plain HTTP to HTTPS (`tls.redirect_from`).
@@ -1021,5 +1045,24 @@ impl Subsystem for Gateway {
             Some(_) => Health::degraded("transport reports an issue"),
             None => Health::unhealthy("door closed"),
         }
+    }
+}
+
+#[cfg(test)]
+mod save_pool_tests {
+    use super::save_threads;
+
+    #[test]
+    fn saves_at_once_follow_the_machine() {
+        // A quarter of the CPUs, at most the configured threads.
+        assert_eq!(save_threads(8, 24), 6);
+        assert_eq!(save_threads(8, 32), 8);
+        assert_eq!(save_threads(2, 24), 2);
+        // A small machine still answers saves, one at a time.
+        assert_eq!(save_threads(8, 4), 1);
+        assert_eq!(save_threads(8, 2), 1);
+        assert_eq!(save_threads(8, 1), 1);
+        // 0 keeps them on the worker.
+        assert_eq!(save_threads(0, 24), 0);
     }
 }

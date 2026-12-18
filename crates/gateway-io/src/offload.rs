@@ -1,6 +1,6 @@
 //! The gateway's pools: a few threads that answer the requests whose route
-//! is marked `WorkClass::Cpu` (password hashing), and as many again for the
-//! routes marked `WorkClass::Io` (saves that wait on the database), so the
+//! is marked `WorkClass::Cpu` (password hashing), and a pool for the routes
+//! marked `WorkClass::Io` (saves that wait on the database), so the
 //! reactor worker that holds the connection goes straight back to its other
 //! connections, and a burst of one kind never takes the other's threads.
 //!
@@ -71,8 +71,14 @@ impl Place<'_> {
 }
 
 impl CpuPool {
-    /// `threads` threads named `<name>-<n>`; `None` for none.
-    pub(crate) fn start(threads: u16, name: &str) -> std::io::Result<Option<Arc<CpuPool>>> {
+    /// `threads` threads named `<name>-<n>`, with room for
+    /// `queue` × [`QUEUE_PER_THREAD`] requests placed and not finished;
+    /// `None` for no threads.
+    pub(crate) fn start(
+        threads: u16,
+        queue: u16,
+        name: &str,
+    ) -> std::io::Result<Option<Arc<CpuPool>>> {
         if threads == 0 {
             return Ok(None);
         }
@@ -89,7 +95,7 @@ impl CpuPool {
         Ok(Some(Arc::new(CpuPool {
             tx: Mutex::new(tx),
             pending,
-            cap: usize::from(threads) * QUEUE_PER_THREAD,
+            cap: usize::from(queue.max(threads)) * QUEUE_PER_THREAD,
         })))
     }
 
@@ -146,7 +152,7 @@ mod tests {
 
     #[test]
     fn the_queue_is_bounded_and_places_come_back() {
-        let pool = CpuPool::start(1, "gateway-cpu")
+        let pool = CpuPool::start(1, 1, "gateway-cpu")
             .expect("start")
             .expect("a pool");
         let (hold, wait) = std::sync::mpsc::channel::<()>();
@@ -189,6 +195,6 @@ mod tests {
             .map_err(|_| ())
             .expect("placed");
         assert!(got.recv_timeout(Duration::from_secs(5)).is_ok());
-        assert!(CpuPool::start(0, "gateway-cpu").expect("none").is_none());
+        assert!(CpuPool::start(0, 0, "gateway-cpu").expect("none").is_none());
     }
 }
