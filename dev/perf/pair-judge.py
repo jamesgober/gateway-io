@@ -68,11 +68,16 @@ SAVE_PROBE_BAR_TMPFS = {}
 # 1000: the same A/A, pairs 10-48: 39 valid, 8 with the password probe
 # usable (0.77 to 1.08, the second largest 1.04), so the floor, 1.10.
 # Provisional until about 20 usable pairs back it: a verdict on it says so.
-PROBE_BAR_CI_TMPFS = {"1000": 1.10}
+# 500: the same A/A at 500, password probe 0.57 to 1.38, the second
+# largest 1.38.
+PROBE_BAR_CI_TMPFS = {"1000": 1.10, "500": 1.38}
 # 1000: the A/A on the runners, fa5f1b2 against itself, pairs 10-32
 # (2026-12-18): 23 valid, 11 with the save probe usable, ratios 0.35 to
 # 1.23, the second largest 1.22.
-SAVE_PROBE_BAR_CI_TMPFS = {"1000": 1.22}
+# 500: the A/A at 500 (fa5f1b2 against itself, 14 pairs, 2026-12-18): 14
+# valid, 13 with both probes usable; save probe 0.63 to 1.40, the second
+# largest 1.37.
+SAVE_PROBE_BAR_CI_TMPFS = {"1000": 1.22, "500": 1.37}
 CI = os.environ.get("PERF_HOST") == "ci"
 SAVE_PROBE_MIN = 2500
 def rows_of(path):
