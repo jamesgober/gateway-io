@@ -62,6 +62,12 @@ SAVE_PROBE_BAR = {}
 # own A/A: a step's pairs all on tmpfs are judged on these.
 PROBE_BAR_TMPFS = {}
 SAVE_PROBE_BAR_TMPFS = {}
+# Pairs run on GitHub's Linux runners (dev/perf/ci-pairs.sh, PERF_HOST=ci)
+# are judged on limits from their own A/A on those runners, never on this
+# machine's, and the other way round.
+PROBE_BAR_CI_TMPFS = {}
+SAVE_PROBE_BAR_CI_TMPFS = {}
+CI = os.environ.get("PERF_HOST") == "ci"
 SAVE_PROBE_MIN = 2500
 def rows_of(path):
     """A sampler CSV's rows; a sampler killed mid-line can leave NUL bytes."""
@@ -75,12 +81,17 @@ for r in rows_of(DISK) if os.path.exists(DISK) else []:
         disk.append((int(r["t"]), float(r["write_ms"]), float(r["write_mbps"]), float(r["idle_pct"])))
     except (ValueError, KeyError, TypeError):
         pass
-host = []
-for r in rows_of(CPU) if os.path.exists(CPU) else []:
-    try:
-        host.append((int(r["t"]), float(r["total_pct"]) - float(r["vm_pct"])))
-    except (ValueError, KeyError, TypeError):
-        pass
+def host_rows(path):
+    out = []
+    for r in rows_of(path):
+        try:
+            out.append((int(r["t"]), float(r["total_pct"]) - float(r["vm_pct"])))
+        except (ValueError, KeyError, TypeError):
+            pass
+    return out
+
+
+host = host_rows(CPU) if os.path.exists(CPU) else []
 
 
 def half(d, step):
@@ -105,7 +116,11 @@ def half(d, step):
     if st is None or len(rows) != 1 or rows[0][0] != step:
         return None
     row = rows[0][1]
-    s = [o for t, o in host if st[0] <= t <= st[1]]
+    # A half run on a CI runner carries its own sampler's CSV (the VM's CPU
+    # steal, in the host sampler's columns): pairs ran on different runners
+    # at the same time, so one CSV for all can't say which half it was.
+    own = host_rows(os.path.join(d, "host-cpu.csv")) if os.path.exists(os.path.join(d, "host-cpu.csv")) else host
+    s = [o for t, o in own if st[0] <= t <= st[1]]
     k = [x for x in disk if st[0] <= x[0] <= st[1]]
     hd = tuple(statistics.mean(x[i] for x in k) for i in (1, 2, 3)) if k else None
     return (statistics.mean(s) if s else None, row, driver(d), first_minute(d, st[0]), gate(d),
@@ -286,7 +301,11 @@ for d in sorted(glob.glob(os.path.join(root, f"wsl-cap-{PREFIX}-*-main"))):
 for step, rs in sorted(ratios.items(), key=lambda x: int(x[0])):
     med = [statistics.median(r[k] for r in rs) for k in range(3)]
     on_tmpfs = all(x[3] for x in split[step])
-    bars, save_bars = (PROBE_BAR_TMPFS, SAVE_PROBE_BAR_TMPFS) if on_tmpfs else (PROBE_BAR, SAVE_PROBE_BAR)
+    if CI:
+        # Runner pairs: their own limits, and only with the store on tmpfs.
+        bars, save_bars = (PROBE_BAR_CI_TMPFS, SAVE_PROBE_BAR_CI_TMPFS) if on_tmpfs else ({}, {})
+    else:
+        bars, save_bars = (PROBE_BAR_TMPFS, SAVE_PROBE_BAR_TMPFS) if on_tmpfs else (PROBE_BAR, SAVE_PROBE_BAR)
     if all(x[1] for x in split[step]):
         pw = statistics.median(r[3] for r in rs)
         pq = statistics.median(r[4] for r in rs)

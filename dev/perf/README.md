@@ -19,6 +19,16 @@ export PERF_DIR=C:/perf PERF_WSL_DISTRO=Ubuntu
 bash dev/perf/pair-run.sh 500 feeds pr <main sha> <main worktree> <pr sha> <pr worktree> >pairs-500.log 2>&1
 ```
 
+## On GitHub's runners
+
+When WSL can't run, the same pairs run as CI jobs (`.github/workflows/capacity-pairs.yml`, started by a push to `perf/ci-pairs` with the settings in `dev/perf/ci-pairs.env`):
+
+- `ci-pair.sh` runs one pair's two halves back to back on one runner, in `pair-run.sh`'s order. Pairs run side by side, each on a runner of its own; a ratio is only ever taken between two halves on the same VM.
+- `ci-half.sh` is one half: the commit's CI bundle, this harness over its source, `wsl-capacity.sh` with the site on CPUs 0-1 and the driver on 2-3 (the runner has 4).
+- The host sampler's place is taken by the VM's CPU steal from `/proc/stat`, every 5 s, in each half's own `host-cpu.csv` with the same columns, so a pair is valid under the same 25% and 5-point rule. What other tenants do to caches and memory bandwidth isn't seen; the runners' own A/A measures what that adds.
+- Runner pairs are judged only on limits from a 7-pair A/A on the runners, with the store on tmpfs (`PROBE_BAR_CI_TMPFS`, `SAVE_PROBE_BAR_CI_TMPFS`, with `PERF_HOST=ci`), and never on this machine's limits, or the other way round. The fallback to 500 applies to them the same way.
+- The counting halves and the crash test (the runner's own ext4 disk) run as jobs of their own when `SYNC=1` and `CRASH=1`. The judge's output is in the run's summary and the `judge-<prefix>` artifact.
+
 ## The check
 
 Set before the runs that use it, not after:

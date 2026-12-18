@@ -1,0 +1,161 @@
+name: Capacity pairs
+
+# Paired capacity runs (dev/perf/README.md, "The check") on GitHub's Linux
+# runners instead of WSL: each pair's two halves back to back on one runner
+# (dev/perf/ci-pair.sh), pairs side by side on runners of their own, then the
+# counting halves and the crash test when asked, then the judge. What runs
+# comes from dev/perf/ci-pairs.env on the pushed branch, so a push to
+# perf/ci-pairs starts a run with the settings it carries.
+
+on:
+  push:
+    branches: [perf/ci-pairs]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      pairs: ${{ steps.p.outputs.pairs }}
+      step: ${{ steps.p.outputs.step }}
+      prefix: ${{ steps.p.outputs.prefix }}
+      arm: ${{ steps.p.outputs.arm }}
+      main_sha: ${{ steps.p.outputs.main_sha }}
+      arm_sha: ${{ steps.p.outputs.arm_sha }}
+      sync: ${{ steps.p.outputs.sync }}
+      crash: ${{ steps.p.outputs.crash }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: p
+        run: |
+          set -eu
+          . dev/perf/ci-pairs.env
+          for v in STEP PREFIX ARM MAIN_SHA ARM_SHA PAIR_FROM PAIRS; do
+            [ -n "${!v:-}" ] || { echo "ci-pairs.env: $v is not set"; exit 1; }
+          done
+          echo "pairs=$(seq "$PAIR_FROM" $((PAIR_FROM + PAIRS - 1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
+          {
+            echo "step=$STEP"; echo "prefix=$PREFIX"; echo "arm=$ARM"
+            echo "main_sha=$MAIN_SHA"; echo "arm_sha=$ARM_SHA"
+            echo "sync=${SYNC:-0}"; echo "crash=${CRASH:-0}"
+          } >> "$GITHUB_OUTPUT"
+          echo "$PREFIX at $STEP: main ${MAIN_SHA:0:7}, $ARM ${ARM_SHA:0:7}, pairs $PAIR_FROM..$((PAIR_FROM + PAIRS - 1)), counting halves ${SYNC:-0}, crash test ${CRASH:-0}" >> "$GITHUB_STEP_SUMMARY"
+
+  pair:
+    needs: plan
+    name: Pair ${{ matrix.n }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        n: ${{ fromJSON(needs.plan.outputs.pairs) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Pair
+        run: bash dev/perf/ci-pair.sh "${{ matrix.n }}" "${{ needs.plan.outputs.step }}" "${{ needs.plan.outputs.prefix }}" "${{ needs.plan.outputs.arm }}" "${{ needs.plan.outputs.main_sha }}" "${{ needs.plan.outputs.arm_sha }}" results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pair-${{ needs.plan.outputs.prefix }}-${{ matrix.n }}
+          path: results/
+
+  counting:
+    needs: plan
+    if: needs.plan.outputs.sync == '1'
+    name: Counting half (${{ matrix.side }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [main, arm]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: strace
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update -q && sudo apt-get install -y -q strace
+      # Both sides at the same save rate and length, the save probe the only writer.
+      - name: Counting half
+        env:
+          CAP_STEPS: ${{ needs.plan.outputs.step }}
+          CAP_SYNC_COUNT: "1"
+          CAP_SKIP: write,account,upload,download
+          CAP_PROBE_PER_S: "0"
+          CAP_SAVE_PROBE_PER_S: "30"
+          CAP_STEP_SECONDS: "300"
+        run: |
+          if [ "${{ matrix.side }}" = main ]; then sha=${{ needs.plan.outputs.main_sha }}; side=main; else sha=${{ needs.plan.outputs.arm_sha }}; side=${{ needs.plan.outputs.arm }}; fi
+          tag="${{ needs.plan.outputs.prefix }}-${{ needs.plan.outputs.step }}-sync-$side"
+          mkdir -p results
+          bash dev/perf/ci-half.sh "$sha" "$tag" results 2>&1 | tee "results/$tag.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: counting-${{ needs.plan.outputs.prefix }}-${{ matrix.side }}
+          path: results/
+
+  crash:
+    needs: plan
+    if: needs.plan.outputs.crash == '1'
+    name: Crash test (the runner's own disk)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Crash test
+        env:
+          CAP_STEPS: ${{ needs.plan.outputs.step }}
+          CAP_TMPFS: "0"
+          CAP_CRASH_AFTER: "90"
+        run: |
+          tag="${{ needs.plan.outputs.prefix }}-${{ needs.plan.outputs.step }}-crash-${{ needs.plan.outputs.arm }}"
+          mkdir -p results
+          bash dev/perf/ci-half.sh "${{ needs.plan.outputs.arm_sha }}" "$tag" results 2>&1 | tee "results/$tag.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: crash-${{ needs.plan.outputs.prefix }}
+          path: results/
+
+  judge:
+    needs: [plan, pair, counting, crash]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+          merge-multiple: true
+      - name: Judge
+        env:
+          PERF_HOST: ci
+        run: |
+          python3 dev/perf/pair-judge.py results "${{ needs.plan.outputs.prefix }}" "${{ needs.plan.outputs.arm }}" results/no-host-csv | tee results/judge.txt
+          { echo '```'; cat results/judge.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          for f in results/*-crash-*.log; do [ -e "$f" ] && { echo "crash test:"; tail -3 "$f"; } | tee -a "$GITHUB_STEP_SUMMARY"; done; true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: judge-${{ needs.plan.outputs.prefix }}
+          path: results/judge.txt
