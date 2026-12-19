@@ -286,15 +286,15 @@ fn editor_of(cx: &NexCx<'_>) -> u128 {
 }
 
 /// The editor's view for this request: the form's addresses and the
-/// token; the entry fields empty, and no list of entries (only the list
-/// page shows it: see [`listed`]).
+/// token; the entry fields empty. The list of every entry is made only if
+/// the page reads it ([`EditorEntries`](crate::theme::EditorEntries)).
 fn editor(cx: &mut NexCx<'_>, pages: &Pages) -> Result<Editor, web_net::Error> {
     // Never kept by a browser or a cache in front of the site, and held to
     // the admin pages' own content security policy.
     cx.set_header("cache-control", "no-store");
     cx.set_header("content-security-policy", crate::theme::ADMIN_CSP);
     Ok(Editor {
-        entries: Arc::default(),
+        entries: crate::theme::EditorEntries::of(pages.content.snapshot()),
         save: cx.url("/admin/save")?,
         delete: cx.url("/admin/delete")?,
         new_post: cx.url("/admin/new/post")?,
@@ -445,41 +445,11 @@ fn preview_routes(pages: &Pages) -> [NexRoute; 2] {
     ]
 }
 
-/// `view` with every entry, posts newest first and then pages, each with
-/// what the public site shows of it: the list page's. Made only there, as
-/// it walks the whole site; the other editor pages never show it.
-fn listed(mut view: Editor, pages: &Pages) -> Editor {
-    let snapshot = pages.content.snapshot();
-    let entries = snapshot
-        .all_any()
-        .into_iter()
-        .map(|e| {
-            let state = if e.draft {
-                "draft"
-            } else if snapshot.live(&e) {
-                ""
-            } else {
-                "scheduled"
-            };
-            if state.is_empty() {
-                e
-            } else {
-                Arc::new(Entry {
-                    state: state.to_owned(),
-                    ..(*e).clone()
-                })
-            }
-        })
-        .collect();
-    view.entries = Arc::new(entries);
-    view
-}
-
 /// The content editor's routes.
 fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -> [NexRoute; 5] {
     let p = pages.clone();
     let list: NexRoute = get("/admin", move |cx: &mut NexCx<'_>| {
-        let view = listed(editor(cx, &p)?, &p);
+        let view = editor(cx, &p)?;
         cx.render(&p.editor_page("Content", view))
     })
     .allow(EDITING)
