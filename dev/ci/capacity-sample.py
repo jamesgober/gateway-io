@@ -79,6 +79,28 @@ def proc_cpu(pid):
         return None
 
 
+def thread_cpu(pid):
+    """utime + stime in seconds of wasp's slow-work threads, by pool name
+    (gateway-cpu-<n>, gateway-io-<n>), counted since each started."""
+    out = {}
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return out
+    for tid in tids:
+        try:
+            with open(f"/proc/{pid}/task/{tid}/stat") as f:
+                raw = f.read()
+            name = raw[raw.index("(") + 1:raw.rindex(")")]
+            rest = raw.rsplit(")", 1)[1].split()
+        except (OSError, ValueError, IndexError):
+            continue
+        pool = name.rsplit("-", 1)[0]
+        if pool in ("gateway-cpu", "gateway-io"):
+            out[pool] = out.get(pool, 0.0) + (int(rest[11]) + int(rest[12])) / TICK
+    return out
+
+
 def status_field(pid, key):
     try:
         with open(f"/proc/{pid}/status") as f:
@@ -223,6 +245,13 @@ def main():
                         pass
             f.write(",".join(row) + "\n")
             f.flush()
+            # The slow-work threads' CPU so far, kept whole each time so the
+            # last reading before wasp stops is there.
+            pools = thread_cpu(wasp)
+            if pools:
+                with open(out + ".threads", "w") as t:
+                    for k in sorted(pools):
+                        t.write(f"{k} {pools[k]:.2f}\n")
             last_cpu, last_proc, last_t = now_cpu, now_proc, now_t
 
 
