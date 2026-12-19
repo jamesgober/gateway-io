@@ -1544,6 +1544,11 @@ impl Manifest {
         due
     }
 
+    /// How many entries there are, live or not.
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
     /// The earliest publish time still to come, if any entry is scheduled.
     #[must_use]
     pub fn next_due(&self) -> Option<i64> {
@@ -1971,22 +1976,37 @@ impl Content {
         let began = std::time::Instant::now();
         let (next, touched, came_due, saves) = {
             let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let copying = std::time::Instant::now();
+            crate::save_stats::PUB_WRITER.add(copying - began);
             let came_due = w.manifest.advance((self.clock)());
-            (
+            let taken = (
                 w.manifest.clone(),
                 std::mem::take(&mut w.touched),
                 came_due,
                 w.saves,
-            )
+            );
+            crate::save_stats::PUB_COPY.add(copying.elapsed());
+            taken
         };
         // The index first, made before either is swapped, so a search
         // never reads an index older than the pages it links to for long.
+        let indexing = std::time::Instant::now();
         let index = Arc::new(if whole || came_due {
+            crate::save_stats::PUB_INDEX_WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::site_search::Index::build(&next.all())
         } else {
             let touched: Vec<&str> = touched.iter().map(String::as_str).collect();
             self.search_index().change(&touched, |slug| next.find(slug))
         });
+        crate::save_stats::PUB_INDEX.add(indexing.elapsed());
+        crate::save_stats::PUB_ENTRIES.store(
+            u64::try_from(next.entry_count()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        crate::save_stats::PUB_WORDS.store(
+            u64::try_from(index.word_count()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let next = Arc::new(next);
         let building = std::time::Instant::now();
         let change = Change {
@@ -1997,8 +2017,10 @@ impl Content {
             f(&next, &change);
         }
         crate::save_stats::BUILT.add(building.elapsed());
+        let swapping = std::time::Instant::now();
         *self.live.write().unwrap_or_else(PoisonError::into_inner) = next;
         *self.index.write().unwrap_or_else(PoisonError::into_inner) = index;
+        crate::save_stats::PUB_SWAP.add(swapping.elapsed());
         crate::save_stats::PUBLISHED_SAVES.fetch_add(
             saves.saturating_sub(*published),
             std::sync::atomic::Ordering::Relaxed,
@@ -2006,10 +2028,12 @@ impl Content {
         *published = saves;
         drop(published);
         crate::save_stats::PUBLISH.add(began.elapsed());
+        let after = std::time::Instant::now();
         for f in &self.changed {
             f();
         }
         self.wake();
+        crate::save_stats::PUB_AFTER.add(after.elapsed());
     }
 
     /// Saves `draft`. `replaces` is the slug the editor opened (`None` for

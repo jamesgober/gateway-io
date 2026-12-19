@@ -147,6 +147,11 @@ fn scores(e: &Entry) -> HashMap<String, u8> {
 }
 
 impl Index {
+    /// How many words the index holds.
+    pub(crate) fn word_count(&self) -> usize {
+        self.words.len()
+    }
+
     /// The index of `entries`, leaving out what search never shows.
     #[must_use]
     pub fn build(entries: &[Arc<Entry>]) -> Index {
