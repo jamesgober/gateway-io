@@ -26,7 +26,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
@@ -228,13 +228,96 @@ pub struct Form {
 
 luminess::view!(Form as "form" { action: text, csrf: text, error: text, email: text, user: text, editor: bool, name: text, ticket: text, text: text, notice: text });
 
+/// Every entry for the editor (`page.editor.entries`): posts newest first,
+/// then pages, each with what the public site shows of it (`state`). Made
+/// from the content as it was when the page was asked for, the first time
+/// a template reads it: listing a large site walks every entry, and the
+/// built-in theme reads it on the list page only, so the edit pages and
+/// saves don't pay for it. A theme that shows it anywhere still gets it.
+#[derive(Clone, Default)]
+pub struct EditorEntries {
+    from: Option<Arc<crate::content::Manifest>>,
+    made: OnceLock<Arc<Vec<Arc<Entry>>>>,
+}
+
+impl EditorEntries {
+    /// The entries of `content`, made when first read.
+    #[must_use]
+    pub fn of(content: Arc<crate::content::Manifest>) -> EditorEntries {
+        EditorEntries {
+            from: Some(content),
+            made: OnceLock::new(),
+        }
+    }
+
+    /// The entries, made now if they weren't yet.
+    pub fn list(&self) -> &Arc<Vec<Arc<Entry>>> {
+        self.made.get_or_init(|| {
+            let Some(content) = &self.from else {
+                return Arc::default();
+            };
+            let entries = content
+                .all_any()
+                .into_iter()
+                .map(|e| {
+                    let state = if e.draft {
+                        "draft"
+                    } else if content.live(&e) {
+                        ""
+                    } else {
+                        "scheduled"
+                    };
+                    if state.is_empty() {
+                        e
+                    } else {
+                        Arc::new(Entry {
+                            state: state.to_owned(),
+                            ..(*e).clone()
+                        })
+                    }
+                })
+                .collect();
+            Arc::new(entries)
+        })
+    }
+
+    /// Whether the list was made (tests).
+    #[cfg(test)]
+    pub(crate) fn made(&self) -> bool {
+        self.made.get().is_some()
+    }
+}
+
+impl std::fmt::Debug for EditorEntries {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.made.get() {
+            Some(list) => f.debug_list().entries(list.iter()).finish(),
+            None => f.write_str("EditorEntries(not made)"),
+        }
+    }
+}
+
+impl PartialEq for EditorEntries {
+    fn eq(&self, other: &EditorEntries) -> bool {
+        self.list() == other.list()
+    }
+}
+
+impl Eq for EditorEntries {}
+
+impl luminess::ToValue for EditorEntries {
+    fn to_value(&self) -> luminess::Value<'_> {
+        luminess::Value::List(&**self.list())
+    }
+}
+
 /// The content editor (`page.editor`): every entry, and the entry form with
 /// what the editor typed (kept after a refusal).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Editor {
-    /// Every entry: posts newest first, then pages. Filled on the list page
-    /// (`/admin`) only; empty on the editor's other pages.
-    pub entries: Arc<Vec<Arc<Entry>>>,
+    /// Every entry: posts newest first, then pages, made the first time a
+    /// template reads it.
+    pub entries: EditorEntries,
     /// Where the entry form posts.
     pub save: String,
     /// Where the delete button posts.
@@ -2282,5 +2365,69 @@ impl Subsystem for ThemeWatcher {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(rules);
             changed();
         }))
+    }
+}
+
+#[cfg(test)]
+mod editor_entries_tests {
+    use super::*;
+    use crate::content::{Content, Draft, Kind, Manifest, Meta, Publish};
+
+    fn save(content: &Content, slug: &str, kind: Kind, draft: bool) {
+        content
+            .save(
+                &Draft {
+                    kind,
+                    slug,
+                    title: slug,
+                    summary: "",
+                    body: "Some text.",
+                    date: "2026-12-04",
+                    meta: Meta::default(),
+                    fields: Vec::new(),
+                    publish: Publish {
+                        draft,
+                        at: String::new(),
+                    },
+                },
+                None,
+            )
+            .expect("saved");
+    }
+
+    #[test]
+    fn the_list_is_made_only_when_a_template_reads_it() {
+        let content = Content::new(Manifest::new());
+        save(&content, "first", Kind::Post, false);
+        save(&content, "second", Kind::Post, true);
+        save(&content, "about", Kind::Page, false);
+        let editor = Editor {
+            entries: EditorEntries::of(content.snapshot()),
+            save: "/admin/save".to_owned(),
+            ..Editor::default()
+        };
+        // A page that doesn't read the list never makes it.
+        let html =
+            luminess::render("<form action=\"{{ editor.save }}\">", &editor).expect("render");
+        assert_eq!(html, "<form action=\"/admin/save\">");
+        assert!(!editor.entries.made());
+        // One that does gets every entry, with what the public site shows.
+        let html = luminess::render(
+            "{% for e in editor.entries %}{{ e.slug }}:{{ e.state }} {% endfor %}",
+            &editor,
+        )
+        .expect("render");
+        assert!(editor.entries.made());
+        for want in ["first:", "second:draft", "about:"] {
+            assert!(html.contains(want), "{want} in {html}");
+        }
+        assert_eq!(editor.entries.list().len(), 3);
+    }
+
+    #[test]
+    fn an_editor_without_content_lists_nothing() {
+        let editor = Editor::default();
+        assert!(editor.entries.list().is_empty());
+        assert_eq!(editor, Editor::default());
     }
 }
