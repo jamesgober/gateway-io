@@ -20,6 +20,7 @@ pub mod cli;
 pub mod content;
 #[cfg(all(unix, feature = "store-nex"))]
 pub mod cpanel;
+mod drop_later;
 pub mod events;
 #[cfg(feature = "store-nex")]
 pub mod format;
@@ -37,6 +38,7 @@ pub mod nex;
 #[cfg(feature = "outbound")]
 pub mod outbound;
 mod save_stats;
+mod shards;
 #[cfg(feature = "store-nex")]
 mod site_chat_mail;
 #[cfg(feature = "store-nex")]
