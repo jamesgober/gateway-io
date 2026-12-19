@@ -41,6 +41,16 @@ STATUS = [
     "publish_us",
     "publish_built_us",
     "publish_saves",
+    # Each publish by part (builds that report them).
+    "publish_writer_us",
+    "publish_copy_us",
+    "publish_index_us",
+    "publish_index_whole",
+    "publish_swap_us",
+    "publish_after_us",
+    "publish_entries",
+    "publish_words",
+    "publish_us_max",
     "hash_limit",
     "hash_busy_total",
     # The store's own state: its sorted runs (and those retired, waiting to
