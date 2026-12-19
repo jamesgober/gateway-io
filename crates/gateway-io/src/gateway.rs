@@ -280,7 +280,11 @@ impl Door {
                 .with_ws(Some(ws.clone()))
                 .with_pools(
                     slow_pool(settings, settings.cpu_threads, "gateway-cpu")?,
-                    slow_pool(settings, settings.cpu_threads, "gateway-io")?,
+                    slow_pool(
+                        settings,
+                        settings.cpu_threads.saturating_mul(2),
+                        "gateway-io",
+                    )?,
                     budget(settings, slow.unwrap_or_default()),
                 ),
             )
@@ -453,8 +457,11 @@ fn log_tls(foundation: &wasp_core::suite::Foundation, note: &crate::tls::TlsNote
 
 /// One of the pools that answer slow routes off the reactor workers, of
 /// `threads` threads named `<name>-<n>`: password checks get one and saves
-/// another, so a burst of either never takes the other's threads. Both
-/// queue as many requests as `gateway.cpu_threads` threads would. None
+/// another, so a burst of either never takes the other's threads. Saves get
+/// twice as many threads as the budget, since a save waiting for another's
+/// publish steps out of the budget (`step_aside`) and its thread would
+/// otherwise sit idle. Both queue as many requests as `gateway.cpu_threads`
+/// threads would. None
 /// under the blocking driver, which has a thread per connection already.
 fn slow_pool(
     settings: &Settings,

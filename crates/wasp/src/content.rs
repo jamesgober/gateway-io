@@ -1957,6 +1957,10 @@ impl Content {
     /// G-166). What goes live is always the writer's content after a whole
     /// number of saves the store took. `None` makes it live again in full.
     fn publish_through(&self, upto: Option<u64>) {
+        // Waiting for another save's publish uses no CPU: the gateway's
+        // budget place goes to other work meanwhile, and comes back only
+        // if this save still has a publish to make.
+        let aside = gateway_io::step_aside();
         // A publish that panicked left the index unknown: build it whole.
         let (mut published, whole) = match self.published.lock() {
             Ok(g) => (g, upto.is_none()),
@@ -1968,6 +1972,7 @@ impl Content {
         if !whole && upto.is_some_and(|n| *published >= n) {
             return;
         }
+        aside.resume();
         let began = std::time::Instant::now();
         let (next, touched, came_due, saves) = {
             let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
