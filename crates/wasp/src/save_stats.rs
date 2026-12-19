@@ -54,6 +54,21 @@ pub(crate) static LIVE: Timer = Timer::new();
 pub(crate) static PUBLISH: Timer = Timer::new();
 /// The documents made again at each publish (feed, sitemap).
 pub(crate) static BUILT: Timer = Timer::new();
+/// Each publish's wait for the writer's lock.
+pub(crate) static PUB_WRITER: Timer = Timer::new();
+/// Each publish's copy of the content (and the public view moved on).
+pub(crate) static PUB_COPY: Timer = Timer::new();
+/// Each publish's search index, changed or built whole.
+pub(crate) static PUB_INDEX: Timer = Timer::new();
+/// Search indexes built whole (a scheduled entry came due, or a restart).
+pub(crate) static PUB_INDEX_WHOLE: AtomicU64 = AtomicU64::new(0);
+/// Each publish's swap of the live content and index (waits for readers).
+pub(crate) static PUB_SWAP: Timer = Timer::new();
+/// What runs after each publish (the change hooks, the waiting saves woken).
+pub(crate) static PUB_AFTER: Timer = Timer::new();
+/// Entries in the content and words in the search index, at the last publish.
+pub(crate) static PUB_ENTRIES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PUB_WORDS: AtomicU64 = AtomicU64::new(0);
 /// Saves and removals the publishes took, together (a publish takes every one made by then).
 pub(crate) static PUBLISHED_SAVES: AtomicU64 = AtomicU64::new(0);
 
@@ -61,7 +76,7 @@ pub(crate) static PUBLISHED_SAVES: AtomicU64 = AtomicU64::new(0);
 /// and the microseconds each part took, all together (a mean is a total
 /// over its count).
 #[cfg_attr(not(all(unix, feature = "store-nex")), allow(dead_code))]
-pub(crate) fn fields() -> [(&'static str, u64); 9] {
+pub(crate) fn fields() -> [(&'static str, u64); 18] {
     [
         ("saves", LOCK_WAIT.count()),
         ("save_lock_wait_us", LOCK_WAIT.total_us()),
@@ -72,6 +87,18 @@ pub(crate) fn fields() -> [(&'static str, u64); 9] {
         ("publish_us", PUBLISH.total_us()),
         ("publish_built_us", BUILT.total_us()),
         ("publish_saves", PUBLISHED_SAVES.load(Ordering::Relaxed)),
+        ("publish_writer_us", PUB_WRITER.total_us()),
+        ("publish_copy_us", PUB_COPY.total_us()),
+        ("publish_index_us", PUB_INDEX.total_us()),
+        (
+            "publish_index_whole",
+            PUB_INDEX_WHOLE.load(Ordering::Relaxed),
+        ),
+        ("publish_swap_us", PUB_SWAP.total_us()),
+        ("publish_after_us", PUB_AFTER.total_us()),
+        ("publish_entries", PUB_ENTRIES.load(Ordering::Relaxed)),
+        ("publish_words", PUB_WORDS.load(Ordering::Relaxed)),
+        ("publish_us_max", PUBLISH.max_us()),
     ]
 }
 

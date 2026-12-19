@@ -232,7 +232,8 @@ luminess::view!(Form as "form" { action: text, csrf: text, error: text, email: t
 /// what the editor typed (kept after a refusal).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Editor {
-    /// Every entry: posts newest first, then pages.
+    /// Every entry: posts newest first, then pages. Filled on the list page
+    /// (`/admin`) only; empty on the editor's other pages.
     pub entries: Arc<Vec<Arc<Entry>>>,
     /// Where the entry form posts.
     pub save: String,
