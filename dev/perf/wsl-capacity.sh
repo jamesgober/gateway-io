@@ -92,7 +92,7 @@ fi
 pkill -KILL -f "$BASE/" 2>/dev/null || true
 rm -rf "$RESULTS"
 mkdir -p "$RESULTS"
-cp "$OUT"/summary.md "$OUT"/setup.txt "$OUT"/driver.log "$OUT"/samples.csv "$BASE/run.log" "$RESULTS/" 2>/dev/null || true
+cp "$OUT"/summary.md "$OUT"/setup.txt "$OUT"/driver.log "$OUT"/samples.csv "$OUT"/samples.csv.threads "$BASE/run.log" "$RESULTS/" 2>/dev/null || true
 cp "$OUT"/syncs.txt "$OUT"/syncs.txt.calls.gz "$OUT"/iogate.txt "$OUT"/guard.txt "$OUT"/durability.txt "$OUT"/acknowledged.txt "$RESULTS/" 2>/dev/null || true
 rm -rf "${BASE:?}/out" "${BASE:?}/tmp" "${SHM_TMP:?}"
 tail -3 "$BASE/run.log"
