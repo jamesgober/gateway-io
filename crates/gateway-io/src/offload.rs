@@ -162,6 +162,8 @@ struct BudgetState {
     waiting: [usize; 2],
     /// Jobs taking a place again after a wait (see [`step_aside`]).
     resuming: usize,
+    /// Saves started and not yet finished, holding a place or not.
+    started_saves: usize,
 }
 
 /// A place in the budget, given back when dropped (unless the job stepped
@@ -181,9 +183,8 @@ impl Drop for Running {
             Kind::Cpu => self.budget.times.cpu_run.record(ran),
             Kind::Io => self.budget.times.io_run.record(ran),
         }
-        if !self.aside.swap(true, Ordering::AcqRel) {
-            self.budget.release(self.kind);
-        }
+        let holds = !self.aside.swap(true, Ordering::AcqRel);
+        self.budget.finish(self.kind, holds);
         let _ = HELD.try_with(|h| {
             let mut h = h.borrow_mut();
             if h.as_ref()
@@ -279,11 +280,12 @@ impl Budget {
                 // A save coming back from a wait while no save runs holds
                 // the lock the other saves wait on: it goes first.
                 Kind::Cpu => free && !(st.resuming > 0 && st.saves == 0),
-                // Behind a waiting password check, unless no save runs, and
-                // behind saves coming back from a wait.
+                // Behind a waiting password check, unless no save is under
+                // way (a save waiting aside still counts), and behind saves
+                // coming back from a wait.
                 Kind::Io => {
                     free && st.resuming == 0
-                        && (st.waiting[Kind::Cpu as usize] == 0 || st.saves == 0)
+                        && (st.waiting[Kind::Cpu as usize] == 0 || st.started_saves == 0)
                 }
             };
             if go {
@@ -291,6 +293,7 @@ impl Budget {
                 st.running += 1;
                 if kind == Kind::Io {
                     st.saves += 1;
+                    st.started_saves += 1;
                 }
                 drop(st);
                 let now = std::time::Instant::now();
@@ -326,6 +329,22 @@ impl Budget {
                 .ok()?
                 .0;
         }
+    }
+
+    /// A job is done: gives its place back if it still holds one.
+    fn finish(&self, kind: Kind, holds: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            if holds {
+                st.running = st.running.saturating_sub(1);
+            }
+            if kind == Kind::Io {
+                if holds {
+                    st.saves = st.saves.saturating_sub(1);
+                }
+                st.started_saves = st.started_saves.saturating_sub(1);
+            }
+        }
+        self.freed.notify_all();
     }
 
     /// Gives one running job's place back.
@@ -537,6 +556,32 @@ mod budget_tests {
         b.state.lock().unwrap().waiting[Kind::Cpu as usize] -= 1;
     }
     #[test]
+    fn a_save_waiting_aside_still_holds_back_new_saves_behind_a_sign_in() {
+        let now = std::time::Instant::now;
+        let b = std::sync::Arc::new(Budget::new(2, Default::default()));
+        let r = b.start(Kind::Io, now(), &|| false).expect("free");
+        let aside = super::step_aside();
+        b.state.lock().unwrap().waiting[Kind::Cpu as usize] += 1; // a sign-in waiting
+        // No place is taken, but a save is under way: a new save waits.
+        assert!(
+            b.start(Kind::Io, now(), &|| true).is_none(),
+            "a save waiting aside still counts for the one-save floor"
+        );
+        drop(aside);
+        drop(r);
+        // Now no save is under way: the floor lets one through.
+        let next = b.start(Kind::Io, now(), &|| true);
+        assert!(next.is_some(), "saves never stop");
+        drop(next);
+        b.state.lock().unwrap().waiting[Kind::Cpu as usize] -= 1;
+        let st = b.state.lock().unwrap();
+        assert_eq!(
+            (st.running, st.saves, st.resuming, st.started_saves),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
     fn a_job_that_steps_aside_frees_its_place_and_comes_back_first() {
         use std::sync::Arc;
         let b = Arc::new(Budget::new(1, Default::default()));
@@ -568,7 +613,10 @@ mod budget_tests {
             saver.join().unwrap();
         });
         let st = b.state.lock().unwrap();
-        assert_eq!((st.running, st.saves, st.resuming), (0, 0, 0));
+        assert_eq!(
+            (st.running, st.saves, st.resuming, st.started_saves),
+            (0, 0, 0, 0)
+        );
     }
 
     #[test]
@@ -644,7 +692,10 @@ mod budget_tests {
         }
         assert!(most.load(Ordering::Acquire) <= total, "past the budget");
         let st = b.state.lock().unwrap();
-        assert_eq!((st.running, st.saves, st.resuming), (0, 0, 0));
+        assert_eq!(
+            (st.running, st.saves, st.resuming, st.started_saves),
+            (0, 0, 0, 0)
+        );
         assert_eq!(st.waiting, [0, 0]);
         assert_eq!(*lock.lock().unwrap(), 8 * 300);
     }
@@ -694,7 +745,10 @@ mod budget_tests {
         assert_eq!(running(), 1);
         drop(r);
         let st = b.state.lock().unwrap();
-        assert_eq!((st.running, st.saves, st.resuming), (0, 0, 0));
+        assert_eq!(
+            (st.running, st.saves, st.resuming, st.started_saves),
+            (0, 0, 0, 0)
+        );
     }
 
     #[test]
@@ -761,7 +815,10 @@ mod budget_tests {
             assert!(late.join().unwrap().is_some());
         });
         let st = b.state.lock().unwrap();
-        assert_eq!((st.running, st.saves, st.resuming), (0, 0, 0));
+        assert_eq!(
+            (st.running, st.saves, st.resuming, st.started_saves),
+            (0, 0, 0, 0)
+        );
     }
 }
 
