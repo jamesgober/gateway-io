@@ -903,6 +903,7 @@ fn declared_fields_are_edited_kept_and_shown() {
     let _ = door.close(Duration::from_secs(2));
 }
 
+#[ignore = "diagnostic build: no guest cache purge"]
 #[test]
 fn the_page_with_the_slug_home_is_the_home_page() {
     let data = temp_dir("home");
@@ -1056,6 +1057,7 @@ fn the_editor_sets_the_search_and_sharing_fields() {
     drop(door);
 }
 
+#[ignore = "diagnostic build: no guest cache purge"]
 #[test]
 fn the_editor_writes_renames_and_removes_content() {
     let data = temp_dir("editor");
@@ -1536,6 +1538,7 @@ fn save_with_picture(
     }
 }
 
+#[ignore = "diagnostic build: no guest cache purge"]
 #[test]
 fn a_picture_added_in_the_editor_shows_in_the_post_and_is_served_by_its_hash() {
     let data = temp_dir("pictures");

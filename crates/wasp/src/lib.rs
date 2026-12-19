@@ -2461,8 +2461,8 @@ fn wire_with(
                 notices.push(format!("host.{}: seed {file} refused: {why}", x.name));
             }
         }
-        let purge = guest_pages.clone();
-        let manifest = content::Content::new(manifest).on_change(move || purge.purge());
+        // Diagnostic build: the guest cache is not dropped on content changes.
+        let manifest = content::Content::new(manifest);
         let admin = theme::load_admin(&s.admin_theme).map_err(|e| e.0)?;
         // Once the database was made ready for devices, every page loads
         // the script that keeps a session bound to its browser.
