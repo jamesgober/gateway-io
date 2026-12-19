@@ -82,58 +82,9 @@ impl<V: Clone> Shards<V> {
         old
     }
 
-    /// Every value, in no set order (cheaper than [`values`](Self::values)).
+    /// Every value, in no set order (sort what needs an order).
     pub(crate) fn values_unordered(&self) -> impl Iterator<Item = &V> {
         self.parts.iter().flat_map(|p| p.values())
-    }
-
-    /// Every value, in the order of their keys, as one ordered map gives.
-    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
-        Ordered::new(&self.parts).map(|(_, v)| v)
-    }
-}
-
-/// The parts' keys merged in order.
-struct Ordered<'a, V> {
-    iters: Vec<std::collections::btree_map::Iter<'a, String, V>>,
-    /// The next key of each part still holding some, smallest on top.
-    heads: std::collections::BinaryHeap<std::cmp::Reverse<(&'a str, usize)>>,
-    values: Vec<Option<&'a V>>,
-}
-
-impl<'a, V> Ordered<'a, V> {
-    fn new(parts: &'a [Arc<BTreeMap<String, V>>]) -> Self {
-        let mut iters: Vec<_> = parts.iter().map(|p| p.iter()).collect();
-        let mut heads = std::collections::BinaryHeap::new();
-        let mut values = Vec::with_capacity(iters.len());
-        for (i, it) in iters.iter_mut().enumerate() {
-            match it.next() {
-                Some((k, v)) => {
-                    heads.push(std::cmp::Reverse((k.as_str(), i)));
-                    values.push(Some(v));
-                }
-                None => values.push(None),
-            }
-        }
-        Ordered {
-            iters,
-            heads,
-            values,
-        }
-    }
-}
-
-impl<'a, V> Iterator for Ordered<'a, V> {
-    type Item = (&'a str, &'a V);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let std::cmp::Reverse((key, i)) = self.heads.pop()?;
-        let value = self.values[i].take()?;
-        if let Some((k, v)) = self.iters[i].next() {
-            self.heads.push(std::cmp::Reverse((k.as_str(), i)));
-            self.values[i] = Some(v);
-        }
-        Some((key, value))
     }
 }
 
@@ -158,7 +109,6 @@ mod tests {
             }
             assert_eq!(s.len(), m.len());
         }
-        assert!(s.values().eq(m.values()), "same values in key order");
         let mut a: Vec<u32> = s.values_unordered().copied().collect();
         let mut b: Vec<u32> = m.values().copied().collect();
         a.sort_unstable();

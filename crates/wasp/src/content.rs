@@ -1490,11 +1490,11 @@ impl Manifest {
     fn rebuild_posts(&mut self) {
         let mut posts: Vec<Arc<Entry>> = self
             .entries
-            .values()
+            .values_unordered()
             .filter(|e| e.kind == "post" && self.live(e))
             .cloned()
             .collect();
-        posts.sort_by(|a, b| newest_first(a, b));
+        posts.sort_unstable_by(|a, b| newest_first(a, b));
         self.posts = Arc::new(posts);
     }
 
@@ -1677,13 +1677,20 @@ impl Manifest {
     #[must_use]
     pub fn all(&self) -> Vec<Arc<Entry>> {
         let mut all: Vec<Arc<Entry>> = self.posts.iter().cloned().collect();
-        all.extend(
-            self.entries
-                .values()
-                .filter(|e| e.kind == "page" && self.live(e))
-                .cloned(),
-        );
+        all.extend(self.pages(|e| self.live(e)));
         all
+    }
+
+    /// The pages `keep` says, by slug.
+    fn pages(&self, keep: impl Fn(&Entry) -> bool) -> Vec<Arc<Entry>> {
+        let mut pages: Vec<Arc<Entry>> = self
+            .entries
+            .values_unordered()
+            .filter(|e| e.kind == "page" && keep(e))
+            .cloned()
+            .collect();
+        pages.sort_unstable_by(|a, b| a.slug.cmp(&b.slug));
+        pages
     }
 
     /// Every entry, live, scheduled or a draft (the editor's list): posts
@@ -1692,12 +1699,12 @@ impl Manifest {
     pub fn all_any(&self) -> Vec<Arc<Entry>> {
         let mut posts: Vec<Arc<Entry>> = self
             .entries
-            .values()
+            .values_unordered()
             .filter(|e| e.kind == "post")
             .cloned()
             .collect();
-        posts.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.slug.cmp(&b.slug)));
-        posts.extend(self.entries.values().filter(|e| e.kind == "page").cloned());
+        posts.sort_unstable_by(|a, b| b.date.cmp(&a.date).then_with(|| a.slug.cmp(&b.slug)));
+        posts.extend(self.pages(|_| true));
         posts
     }
 
@@ -3007,6 +3014,29 @@ mod tests {
         );
         assert_eq!(live.entry_count(), again.entry_count(), "{step}");
         assert_eq!(live.next_due(), again.next_due(), "{step}: next due");
+        // The order on its own terms, not only the same on both sides:
+        // posts newest first (then by slug), then pages by slug.
+        for (list, what) in [
+            (live.all_any(), "every entry"),
+            (live.all(), "live entries"),
+        ] {
+            let posts = list.iter().take_while(|e| e.kind == "post").count();
+            assert!(
+                list[posts..].iter().all(|e| e.kind == "page"),
+                "{step}: {what}: posts first"
+            );
+            assert!(
+                list[..posts]
+                    .windows(2)
+                    .all(|w| newest_first(&w[0], &w[1]) == std::cmp::Ordering::Less),
+                "{step}: {what}: posts newest first"
+            );
+            assert!(
+                list[posts..].windows(2).all(|w| w[0].slug < w[1].slug),
+                "{step}: {what}: pages by slug"
+            );
+        }
+        assert_eq!(live.all_any().len(), live.entry_count(), "{step}");
         for e in again.all_any() {
             assert_eq!(
                 live.find_any(&e.slug),
