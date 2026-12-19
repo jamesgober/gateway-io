@@ -799,9 +799,7 @@ impl From<Invalid> for SaveError {
 pub struct Manifest {
     base: String,
     fields: Arc<Fields>,
-    /// Every entry by slug, in shared parts so a copy for each publish
-    /// copies only what changed.
-    entries: crate::shards::Shards<Arc<Entry>>,
+    entries: BTreeMap<String, Arc<Entry>>,
     /// The live posts, newest first.
     posts: Arc<Vec<Arc<Entry>>>,
     store: Option<Arc<dyn ContentStore>>,
@@ -1555,7 +1553,7 @@ impl Manifest {
     #[must_use]
     pub fn next_due(&self) -> Option<i64> {
         self.entries
-            .values_unordered()
+            .values()
             .filter(|e| !e.draft && e.publish_secs > self.as_of)
             .map(|e| e.publish_secs)
             .min()

@@ -4,6 +4,8 @@
 //! copying the content and its search index for each publish costs what
 //! changed, not what the site holds.
 
+#![allow(dead_code)] // diagnostic build
+
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
