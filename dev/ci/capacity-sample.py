@@ -50,6 +50,19 @@ STATUS = [
     "db_store_retired_runs",
     "db_store_compaction_bytes",
     "db_store_write_buffer_bytes",
+    # The slow routes on the gateway's threads (builds that report them):
+    # password checks and saves, how many, how long they waited for a
+    # thread and how long they ran (mean and p99).
+    "slow_cpu_jobs",
+    "slow_cpu_wait_us",
+    "slow_cpu_wait_p99_us",
+    "slow_cpu_run_us",
+    "slow_cpu_run_p99_us",
+    "slow_io_jobs",
+    "slow_io_wait_us",
+    "slow_io_wait_p99_us",
+    "slow_io_run_us",
+    "slow_io_run_p99_us",
 ]
 # From /proc/<wasp>/io: bytes written to storage and write calls made.
 IO = ["write_bytes", "syscw"]
