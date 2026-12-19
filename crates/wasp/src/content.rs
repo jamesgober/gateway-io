@@ -799,7 +799,9 @@ impl From<Invalid> for SaveError {
 pub struct Manifest {
     base: String,
     fields: Arc<Fields>,
-    entries: BTreeMap<String, Arc<Entry>>,
+    /// Every entry by slug, in shared parts so a copy for each publish
+    /// copies only what changed.
+    entries: crate::shards::Shards<Arc<Entry>>,
     /// The live posts, newest first.
     posts: Arc<Vec<Arc<Entry>>>,
     store: Option<Arc<dyn ContentStore>>,
@@ -1553,7 +1555,7 @@ impl Manifest {
     #[must_use]
     pub fn next_due(&self) -> Option<i64> {
         self.entries
-            .values()
+            .values_unordered()
             .filter(|e| !e.draft && e.publish_secs > self.as_of)
             .map(|e| e.publish_secs)
             .min()
@@ -2018,9 +2020,17 @@ impl Content {
         }
         crate::save_stats::BUILT.add(building.elapsed());
         let swapping = std::time::Instant::now();
-        *self.live.write().unwrap_or_else(PoisonError::into_inner) = next;
-        *self.index.write().unwrap_or_else(PoisonError::into_inner) = index;
+        let old_live = std::mem::replace(
+            &mut *self.live.write().unwrap_or_else(PoisonError::into_inner),
+            next,
+        );
+        let old_index = std::mem::replace(
+            &mut *self.index.write().unwrap_or_else(PoisonError::into_inner),
+            index,
+        );
         crate::save_stats::PUB_SWAP.add(swapping.elapsed());
+        // Freed off this path, outside both locks (at most one waits).
+        crate::drop_later::publishes().later(Box::new((old_live, old_index)));
         crate::save_stats::PUBLISHED_SAVES.fetch_add(
             saves.saturating_sub(*published),
             std::sync::atomic::Ordering::Relaxed,
@@ -2962,6 +2972,159 @@ mod tests {
         for q in ["hull", "twin", "edited", "renamed"] {
             let w = crate::site_search::words(q);
             assert_eq!(content.search_index().search(&w), built.search(&w), "`{q}`");
+        }
+    }
+
+    /// The live content and its search index, against the same content
+    /// built again from the store: every entry, the listings and search
+    /// answers the same, byte for byte.
+    fn same_as_built_again(
+        content: &Content,
+        store: &Arc<dyn ContentStore>,
+        words: &[&str],
+        step: &str,
+    ) {
+        let live = content.snapshot();
+        let mut again = Manifest::open(store.clone(), "", false).expect("reopen");
+        // The same moment for both, so the same scheduled entries are live.
+        again.as_of = live.as_of;
+        again.rebuild_posts();
+        let dump = |v: &[Arc<Entry>]| format!("{v:?}");
+        assert_eq!(
+            dump(&live.all_any()),
+            dump(&again.all_any()),
+            "{step}: every entry"
+        );
+        assert_eq!(
+            dump(&live.all()),
+            dump(&again.all()),
+            "{step}: the live entries"
+        );
+        assert_eq!(
+            dump(&live.posts()),
+            dump(&again.posts()),
+            "{step}: the post listing"
+        );
+        assert_eq!(live.entry_count(), again.entry_count(), "{step}");
+        assert_eq!(live.next_due(), again.next_due(), "{step}: next due");
+        for e in again.all_any() {
+            assert_eq!(
+                live.find_any(&e.slug),
+                Some(e.clone()),
+                "{step}: `{}`",
+                e.slug
+            );
+            assert_eq!(
+                live.find(&e.slug),
+                again.find(&e.slug),
+                "{step}: `{}`",
+                e.slug
+            );
+            assert!(live.contains(&e.slug));
+        }
+        let index = content.search_index();
+        let built = crate::site_search::Index::build(&again.all());
+        assert_eq!(index.word_count(), built.word_count(), "{step}: words");
+        let mut asked: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+        asked.extend(words.iter().map(|w| w.chars().take(2).collect::<String>()));
+        asked.extend(words.windows(2).map(|w| format!("{} {}", w[0], w[1])));
+        asked.extend(["1", "2", "a", "zz"].map(str::to_owned));
+        for q in &asked {
+            let w = crate::site_search::words(q);
+            assert_eq!(index.search(&w), built.search(&w), "{step}: `{q}`");
+        }
+    }
+
+    #[test]
+    fn any_run_of_changes_matches_the_content_built_again_from_the_store() {
+        const WORDS: [&str; 16] = [
+            "hull", "twin", "mercury", "racing", "cabin", "keel", "stepped", "carbon", "miami",
+            "havasu", "console", "skater", "fountain", "paint", "trailer", "garmin",
+        ];
+        for seed in 1..=6u64 {
+            let mut x = 0x9E37_79B9_7F4A_7C15_u64 ^ seed.wrapping_mul(0x1000_0000_01B3);
+            let mut next = move |n: usize| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                usize::try_from(x % n.max(1) as u64).unwrap_or(0)
+            };
+            let store: Arc<dyn ContentStore> = Arc::new(MemoryStore::new());
+            let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"));
+            let mut slugs: Vec<String> = Vec::new();
+            for step in 0..220 {
+                let pick = |i: usize| WORDS[i % WORDS.len()];
+                let title = format!("{} {} {}", pick(next(64)), pick(next(64)), next(3));
+                let summary = if next(3) == 0 {
+                    pick(next(64)).to_owned()
+                } else {
+                    String::new()
+                };
+                let body = (0..1 + next(12))
+                    .map(|_| pick(next(64)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let date = format!("2026-{:02}-{:02}", 1 + next(12), 1 + next(28));
+                let robots = if next(7) == 0 { "noindex" } else { "" }.to_owned();
+                let kind = if next(5) == 0 { Kind::Page } else { Kind::Post };
+                let publish = match next(9) {
+                    0 => Publish {
+                        draft: true,
+                        at: String::new(),
+                    },
+                    1 => Publish {
+                        draft: false,
+                        at: "2099-01-01T00:00".into(),
+                    },
+                    _ => Publish::default(),
+                };
+                let draft = |slug: &str, replaces: Option<&str>| {
+                    let d = Draft {
+                        kind,
+                        slug,
+                        title: &title,
+                        summary: &summary,
+                        body: &body,
+                        date: &date,
+                        meta: Meta {
+                            robots: robots.clone(),
+                            ..Meta::default()
+                        },
+                        fields: Vec::new(),
+                        publish: publish.clone(),
+                    };
+                    content.save(&d, replaces)
+                };
+                match next(10) {
+                    0..=3 => {
+                        let slug = format!("e{seed}-{step}");
+                        draft(&slug, None).expect("new");
+                        slugs.push(slug);
+                    }
+                    4..=6 if !slugs.is_empty() => {
+                        let slug = slugs[next(slugs.len())].clone();
+                        draft(&slug, Some(&slug)).expect("edit");
+                    }
+                    7 if !slugs.is_empty() => {
+                        let at = next(slugs.len());
+                        let renamed = format!("r{seed}-{step}");
+                        let old = slugs[at].clone();
+                        draft(&renamed, Some(&old)).expect("rename");
+                        slugs[at] = renamed;
+                    }
+                    8 | 9 if !slugs.is_empty() => {
+                        let slug = slugs.swap_remove(next(slugs.len()));
+                        assert!(content.remove(&slug).expect("remove"));
+                    }
+                    _ => {}
+                }
+                same_as_built_again(
+                    &content,
+                    &store,
+                    &WORDS,
+                    &format!("seed {seed}, step {step}"),
+                );
+            }
         }
     }
 
