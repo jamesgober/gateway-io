@@ -26,7 +26,7 @@ luminess = { version = "0.10.6", features = ["web-net"] }
 bison-db = { version = "1.1", default-features = false, features = ["std"] }
 gatekeeper-io = "0.10"
 # nex-db is not on crates.io: its git tag, never a path.
-nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.50" }
+nex-db = { git = "https://github.com/jamesgober/nex-db", tag = "v0.9.51" }
 # nex-db's store engine, named only to hold its floor at 1.13.2, which
 # refuses a damaged store without removing anything.
 lsm-db = { version = "1.13.2", default-features = false, features = ["std"] }

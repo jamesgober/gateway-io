@@ -941,8 +941,8 @@ checksum = "c1ce6aeaf581c70ed93b6fbecf728d84a75be3442a41a9be6e002cef15423a61"
 
 [[package]]
 name = "nex-db"
-version = "0.9.50"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.50#be3d6923c87b8853c5a6c70c3e92577523a719bc"
+version = "0.9.51"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.51#688e1a00e06d3b6d7c7e29f59f2c0c9bf939b9d9"
 dependencies = [
  "audit-trail",
  "crypt-io",
@@ -958,7 +958,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
