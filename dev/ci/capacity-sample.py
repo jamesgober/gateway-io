@@ -103,8 +103,9 @@ def proc_cpu(pid):
 
 
 def thread_cpu(pid):
-    """utime + stime in seconds of wasp's slow-work threads, by pool name
-    (gateway-cpu-<n>, gateway-io-<n>), counted since each started."""
+    """utime + stime in seconds of each of wasp's threads still running,
+    by name with a trailing -<n> taken off (gateway-cpu-<n> counts as
+    gateway-cpu), counted since each started."""
     out = {}
     try:
         tids = os.listdir(f"/proc/{pid}/task")
@@ -118,9 +119,9 @@ def thread_cpu(pid):
             rest = raw.rsplit(")", 1)[1].split()
         except (OSError, ValueError, IndexError):
             continue
-        pool = name.rsplit("-", 1)[0]
-        if pool in ("gateway-cpu", "gateway-io"):
-            out[pool] = out.get(pool, 0.0) + (int(rest[11]) + int(rest[12])) / TICK
+        head, _, tail = name.rpartition("-")
+        pool = head if head and tail.isdigit() else name
+        out[pool] = out.get(pool, 0.0) + (int(rest[11]) + int(rest[12])) / TICK
     return out
 
 
@@ -268,7 +269,7 @@ def main():
                         pass
             f.write(",".join(row) + "\n")
             f.flush()
-            # The slow-work threads' CPU so far, kept whole each time so the
+            # Each thread group's CPU so far, kept whole each time so the
             # last reading before wasp stops is there.
             pools = thread_cpu(wasp)
             if pools:
