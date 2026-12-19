@@ -48,6 +48,8 @@ pub struct Extras {
     /// Where TLS loads and reloads are told (the log).
     #[cfg(feature = "tls")]
     pub tls_notes: Option<crate::tls::TlsNotes>,
+    /// Where the slow routes' waiting and running times go.
+    pub slow: Option<Arc<crate::observe::SlowWork>>,
 }
 
 impl std::fmt::Debug for Extras {
@@ -108,6 +110,7 @@ impl Door {
             access,
             #[cfg(feature = "tls")]
             tls_notes,
+            slow,
         } = extras;
         // TLS: what it needs, then the certificate, read now so a bad pair
         // refuses to open.
@@ -278,7 +281,7 @@ impl Door {
                 .with_pools(
                     slow_pool(settings, settings.cpu_threads, "gateway-cpu")?,
                     slow_pool(settings, settings.cpu_threads, "gateway-io")?,
-                    budget(settings),
+                    budget(settings, slow.unwrap_or_default()),
                 ),
             )
             .map_err(|e| OpenError(e.to_string()))?;
@@ -467,13 +470,17 @@ fn slow_pool(
 
 /// One budget of `gateway.cpu_threads` jobs running at once across both
 /// pools. None when they are answered on the worker.
-fn budget(settings: &Settings) -> Option<Arc<crate::offload::Budget>> {
+fn budget(
+    settings: &Settings,
+    times: Arc<crate::observe::SlowWork>,
+) -> Option<Arc<crate::offload::Budget>> {
     if settings.driver != Driver::Reactor || settings.cpu_threads == 0 {
         return None;
     }
-    Some(Arc::new(crate::offload::Budget::new(usize::from(
-        settings.cpu_threads,
-    ))))
+    Some(Arc::new(crate::offload::Budget::new(
+        usize::from(settings.cpu_threads),
+        times,
+    )))
 }
 
 /// The listener that sends plain HTTP to HTTPS (`tls.redirect_from`).
@@ -663,6 +670,8 @@ pub struct Gateway {
     bound: BoundAddress,
     /// Set when the door opens.
     time: ServerTimeHandle,
+    /// The slow routes' waiting and running times.
+    slow: Arc<crate::observe::SlowWork>,
 }
 
 impl Gateway {
@@ -682,7 +691,15 @@ impl Gateway {
             revoker: None,
             bound: BoundAddress::default(),
             time: ServerTimeHandle::default(),
+            slow: Arc::default(),
         }
+    }
+
+    /// How long the slow routes (password checks, saves) waited for a
+    /// place to run and how long they ran, since the gateway opened.
+    #[must_use]
+    pub fn slow_work(&self) -> Arc<crate::observe::SlowWork> {
+        self.slow.clone()
     }
 
     /// A handle to the door's server time once it opened: the request
@@ -786,6 +803,7 @@ impl Subsystem for Gateway {
                     let foundation = link.foundation().clone();
                     Arc::new(move |n| log_tls(&foundation, &n))
                 }),
+                slow: Some(self.slow.clone()),
             },
         )?;
         if let Some(r) = &self.revoker {

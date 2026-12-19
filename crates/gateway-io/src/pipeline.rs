@@ -354,6 +354,7 @@ impl Pipeline {
         let env = env.clone();
         let me = self.clone();
         let budget = self.budget.clone();
+        let queued = std::time::Instant::now();
         let job: crate::offload::Job = Box::new(move || {
             // Nobody waits any more (the client left, the deadline passed,
             // the server stops): dropping the token ends it.
@@ -364,7 +365,7 @@ impl Pipeline {
             // held back, it waits here, and gives up once nobody waits for
             // the reply.
             let _running = match &budget {
-                Some(b) => match b.start(kind, &|| token.is_cancelled()) {
+                Some(b) => match b.start(kind, queued, &|| token.is_cancelled()) {
                     Some(r) => Some(r),
                     None => return,
                 },

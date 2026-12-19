@@ -143,6 +143,38 @@ pub fn watch(time: gateway_io::ServerTimeHandle) {
 
 static TIME: OnceLock<gateway_io::ServerTimeHandle> = OnceLock::new();
 
+static SLOW: OnceLock<std::sync::Arc<gateway_io::SlowWork>> = OnceLock::new();
+
+/// Shows how long the slow routes waited for a place and ran; the first
+/// start's in a process stays.
+pub fn slow_work(slow: std::sync::Arc<gateway_io::SlowWork>) {
+    let _ = SLOW.set(slow);
+}
+
+/// The slow routes' times as status fields, in microseconds: for password
+/// checks (`slow_cpu_*`) and saves (`slow_io_*`), the jobs, and the mean
+/// and p99 of waiting for a place and of running.
+#[must_use]
+pub fn slow_fields() -> Vec<(&'static str, u64)> {
+    let Some(s) = SLOW.get() else {
+        return Vec::new();
+    };
+    let s = s.summary();
+    let us = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+    vec![
+        ("slow_cpu_jobs", s.cpu_run.count),
+        ("slow_cpu_wait_us", us(s.cpu_wait.mean)),
+        ("slow_cpu_wait_p99_us", us(s.cpu_wait.p99)),
+        ("slow_cpu_run_us", us(s.cpu_run.mean)),
+        ("slow_cpu_run_p99_us", us(s.cpu_run.p99)),
+        ("slow_io_jobs", s.io_run.count),
+        ("slow_io_wait_us", us(s.io_wait.mean)),
+        ("slow_io_wait_p99_us", us(s.io_wait.p99)),
+        ("slow_io_run_us", us(s.io_run.mean)),
+        ("slow_io_run_p99_us", us(s.io_run.p99)),
+    ]
+}
+
 #[cfg(feature = "store-nex")]
 static HASHING: OnceLock<std::sync::Arc<crate::site_nex::Hashing>> = OnceLock::new();
 

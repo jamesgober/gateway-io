@@ -140,65 +140,96 @@ pub(crate) enum Kind {
 
 /// One budget of jobs running at once, shared by both pools: as many as
 /// `gateway.cpu_threads`, the same CPU a single pool took, so page views
-/// on the workers keep what they had. Each kind keeps its own queue, and
-/// while both have jobs waiting they take turns, so a burst of one never
-/// holds the other up for longer than one job. A job already running
-/// always finishes.
+/// on the workers keep what they had. Each kind keeps its own queue. A
+/// waiting password check goes first, since it is short and someone is
+/// waiting at the sign-in form, but one save at a time always runs, so a
+/// burst of sign-ins never stops saves. A job already running always
+/// finishes.
 #[derive(Debug)]
 pub(crate) struct Budget {
     state: Mutex<BudgetState>,
     freed: Condvar,
     total: usize,
+    /// How long jobs waited and ran.
+    times: Arc<crate::observe::SlowWork>,
 }
 
 #[derive(Debug, Default)]
 struct BudgetState {
     running: usize,
+    /// Saves running now.
+    saves: usize,
     waiting: [usize; 2],
-    /// The kind that goes next while both wait.
-    turn: usize,
 }
 
 /// A place in the budget, given back when dropped.
-pub(crate) struct Running<'a>(&'a Budget);
+pub(crate) struct Running<'a>(&'a Budget, Kind, std::time::Instant);
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
+        let ran = self.2.elapsed();
+        match self.1 {
+            Kind::Cpu => self.0.times.cpu_run.record(ran),
+            Kind::Io => self.0.times.io_run.record(ran),
+        }
         if let Ok(mut st) = self.0.state.lock() {
             st.running = st.running.saturating_sub(1);
+            if self.1 == Kind::Io {
+                st.saves = st.saves.saturating_sub(1);
+            }
         }
         self.0.freed.notify_all();
     }
 }
 
 impl Budget {
-    /// Up to `total` jobs at once (at least one).
-    pub(crate) fn new(total: usize) -> Budget {
+    /// Up to `total` jobs at once (at least one), timed into `times`.
+    pub(crate) fn new(total: usize, times: Arc<crate::observe::SlowWork>) -> Budget {
         Budget {
             state: Mutex::new(BudgetState::default()),
             freed: Condvar::new(),
             total: total.max(1),
+            times,
         }
     }
 
-    /// Waits for a place to run one job of `kind`; `None` when `give_up`
-    /// says nobody waits for it any more (checked at least every 10 ms).
-    pub(crate) fn start(&self, kind: Kind, give_up: &dyn Fn() -> bool) -> Option<Running<'_>> {
+    /// Waits for a place to run one job of `kind`, handed to its pool at
+    /// `queued`; `None` when `give_up` says nobody waits for it any more
+    /// (checked at least every 10 ms).
+    pub(crate) fn start(
+        &self,
+        kind: Kind,
+        queued: std::time::Instant,
+        give_up: &dyn Fn() -> bool,
+    ) -> Option<Running<'_>> {
         let me = kind as usize;
-        let other = 1 - me;
         let mut st = self.state.lock().ok()?;
         st.waiting[me] += 1;
         loop {
-            if st.running < self.total && (st.waiting[other] == 0 || st.turn == me) {
+            let free = st.running < self.total;
+            let go = match kind {
+                Kind::Cpu => free,
+                // Behind a waiting password check, unless no save runs.
+                Kind::Io => free && (st.waiting[Kind::Cpu as usize] == 0 || st.saves == 0),
+            };
+            if go {
                 st.waiting[me] -= 1;
                 st.running += 1;
-                st.turn = other;
-                return Some(Running(self));
+                if kind == Kind::Io {
+                    st.saves += 1;
+                }
+                drop(st);
+                let now = std::time::Instant::now();
+                match kind {
+                    Kind::Cpu => self.times.cpu_wait.record(now - queued),
+                    Kind::Io => self.times.io_wait.record(now - queued),
+                }
+                return Some(Running(self, kind, now));
             }
             if give_up() {
                 st.waiting[me] -= 1;
                 drop(st);
-                // Its turn may have been the one holding the other kind.
+                // A save may have been held back by this check.
                 self.freed.notify_all();
                 return None;
             }
@@ -233,29 +264,48 @@ mod budget_tests {
 
     #[test]
     fn both_kinds_share_one_budget() {
-        let b = Budget::new(2);
-        let one = b.start(Kind::Io, &|| false).expect("free");
-        let two = b.start(Kind::Cpu, &|| false).expect("free");
-        assert!(b.start(Kind::Io, &|| true).is_none(), "full: never a third");
+        let b = Budget::new(2, Default::default());
+        let one = b
+            .start(Kind::Io, std::time::Instant::now(), &|| false)
+            .expect("free");
+        let two = b
+            .start(Kind::Cpu, std::time::Instant::now(), &|| false)
+            .expect("free");
+        assert!(
+            b.start(Kind::Io, std::time::Instant::now(), &|| true)
+                .is_none(),
+            "full: never a third"
+        );
         drop(one);
-        assert!(b.start(Kind::Io, &|| false).is_some(), "a place came back");
+        assert!(
+            b.start(Kind::Io, std::time::Instant::now(), &|| false)
+                .is_some(),
+            "a place came back"
+        );
         drop(two);
     }
 
     #[test]
     fn one_kind_alone_uses_the_whole_budget() {
-        let b = Budget::new(4);
+        let b = Budget::new(4, Default::default());
         // No sign-ins waiting: saves take every place at once.
         let saves: Vec<_> = (0..4)
-            .map(|_| b.start(Kind::Io, &|| false).expect("a free place"))
+            .map(|_| {
+                b.start(Kind::Io, std::time::Instant::now(), &|| false)
+                    .expect("a free place")
+            })
             .collect();
         assert!(
-            b.start(Kind::Io, &|| true).is_none(),
+            b.start(Kind::Io, std::time::Instant::now(), &|| true)
+                .is_none(),
             "never past the budget"
         );
         drop(saves);
         let checks: Vec<_> = (0..4)
-            .map(|_| b.start(Kind::Cpu, &|| false).expect("a free place"))
+            .map(|_| {
+                b.start(Kind::Cpu, std::time::Instant::now(), &|| false)
+                    .expect("a free place")
+            })
             .collect();
         assert_eq!(checks.len(), 4);
     }
@@ -265,7 +315,7 @@ mod budget_tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         const TOTAL: usize = 3;
-        let b = Arc::new(Budget::new(TOTAL));
+        let b = Arc::new(Budget::new(TOTAL, Default::default()));
         let now = Arc::new(AtomicUsize::new(0));
         let most = Arc::new(AtomicUsize::new(0));
         let done = Arc::new(AtomicUsize::new(0));
@@ -280,7 +330,9 @@ mod budget_tests {
                 std::thread::spawn(move || {
                     let kind = if t % 2 == 0 { Kind::Io } else { Kind::Cpu };
                     for i in 0..400 {
-                        let _r = b.start(kind, &|| false).expect("runs");
+                        let _r = b
+                            .start(kind, std::time::Instant::now(), &|| false)
+                            .expect("runs");
                         let n = now.fetch_add(1, Ordering::AcqRel) + 1;
                         most.fetch_max(n, Ordering::AcqRel);
                         if i % 50 == 0 {
@@ -300,36 +352,59 @@ mod budget_tests {
         assert_eq!(done.load(Ordering::Acquire), 16 * 400);
         assert!(most.load(Ordering::Acquire) <= TOTAL, "past the budget");
         assert_eq!(b.state.lock().unwrap().running, 0);
+        let times = b.times.summary();
+        assert_eq!(times.cpu_run.count + times.io_run.count, 16 * 400);
+        assert_eq!(
+            times.cpu_wait.count, times.cpu_run.count,
+            "each job timed once"
+        );
     }
 
     #[test]
-    fn while_both_wait_they_take_turns() {
-        use std::sync::{Arc, Mutex};
-        let b = Arc::new(Budget::new(1));
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let held = b.start(Kind::Io, &|| false).expect("free");
-        let mut hs = Vec::new();
-        // Three saves queue first, then one sign-in.
-        for (i, k) in [Kind::Io, Kind::Io, Kind::Io, Kind::Cpu]
-            .into_iter()
-            .enumerate()
+    fn a_waiting_sign_in_goes_first_and_a_save_still_moves() {
+        let b = Budget::new(2, Default::default());
+        let save = b
+            .start(Kind::Io, std::time::Instant::now(), &|| false)
+            .expect("free");
+        let check = b
+            .start(Kind::Cpu, std::time::Instant::now(), &|| false)
+            .expect("free");
+        // Full. A sign-in now waits; a save behind it is held back
+        // while a save already runs.
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| {
+                b.start(Kind::Cpu, std::time::Instant::now(), &|| false)
+                    .map(|_| ())
+            });
+            while b.state.lock().unwrap().waiting[Kind::Cpu as usize] == 0 {
+                std::thread::yield_now();
+            }
+            drop(check);
+            assert!(waiting.join().unwrap().is_some(), "the sign-in went first");
+        });
+        // With no save running, a save goes even while sign-ins wait.
+        drop(save);
+        let busy: Vec<_> = (0..2)
+            .map(|_| {
+                b.start(Kind::Cpu, std::time::Instant::now(), &|| false)
+                    .unwrap()
+            })
+            .collect();
         {
-            let (b, order) = (Arc::clone(&b), Arc::clone(&order));
-            hs.push(std::thread::spawn(move || {
-                let _r = b.start(k, &|| false).expect("runs");
-                order.lock().unwrap().push(k);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }));
-            std::thread::sleep(std::time::Duration::from_millis(20 + 5 * i as u64));
+            let mut st = b.state.lock().unwrap();
+            st.waiting[Kind::Cpu as usize] += 1; // a sign-in waiting
         }
-        drop(held);
-        for h in hs {
-            h.join().unwrap();
-        }
-        let order = order.lock().unwrap();
-        // The sign-in runs first or second, never behind all three saves.
-        let at = order.iter().position(|k| *k == Kind::Cpu).unwrap();
-        assert!(at <= 1, "{order:?}");
+        drop(busy);
+        let first = b.start(Kind::Io, std::time::Instant::now(), &|| true);
+        assert!(first.is_some(), "saves never stop");
+        // But a second save waits behind the sign-in while the first runs.
+        assert!(
+            b.start(Kind::Io, std::time::Instant::now(), &|| true)
+                .is_none(),
+            "one save at a time behind a sign-in"
+        );
+        drop(first);
+        b.state.lock().unwrap().waiting[Kind::Cpu as usize] -= 1;
     }
 }
 

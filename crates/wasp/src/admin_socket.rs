@@ -784,6 +784,9 @@ fn status_line(realms: &[NexAuth]) -> String {
     for (k, v) in crate::status::disk_fields() {
         o = o.num(&k, v);
     }
+    for (k, v) in crate::status::slow_fields() {
+        o = o.num(k, v);
+    }
     if let Some((limit, busy)) = crate::status::hashing_now() {
         o = o
             .num("hash_limit", limit as u64)

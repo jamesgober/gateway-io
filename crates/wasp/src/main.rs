@@ -774,6 +774,7 @@ fn main() -> ExitCode {
         .iter()
         .fold(gateway, |g, (path, max)| g.large_body(path, *max));
     wasp::status::watch(gateway.server_time());
+    wasp::status::slow_work(gateway.slow_work());
     if let Err(error) = boot.start(gateway) {
         return failed(boot.foundation(), &error);
     }

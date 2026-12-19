@@ -104,6 +104,43 @@ impl ServerTime {
     }
 }
 
+/// How long the slow routes waited for a place to run and how long they
+/// ran, by kind: password checks (`WorkClass::Cpu`) and saves
+/// (`WorkClass::Io`). Waiting is from being handed to the pool to starting.
+#[derive(Debug, Default)]
+pub struct SlowWork {
+    pub(crate) cpu_wait: ServerTime,
+    pub(crate) cpu_run: ServerTime,
+    pub(crate) io_wait: ServerTime,
+    pub(crate) io_run: ServerTime,
+}
+
+/// A summary of [`SlowWork`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlowWorkSummary {
+    /// Password checks: waiting for a place.
+    pub cpu_wait: ServerTimeSummary,
+    /// Password checks: running.
+    pub cpu_run: ServerTimeSummary,
+    /// Saves: waiting for a place.
+    pub io_wait: ServerTimeSummary,
+    /// Saves: running.
+    pub io_run: ServerTimeSummary,
+}
+
+impl SlowWork {
+    /// The summary so far.
+    #[must_use]
+    pub fn summary(&self) -> SlowWorkSummary {
+        SlowWorkSummary {
+            cpu_wait: self.cpu_wait.summary(),
+            cpu_run: self.cpu_run.summary(),
+            io_wait: self.io_wait.summary(),
+            io_run: self.io_run.summary(),
+        }
+    }
+}
+
 /// The bucket of `ns` (at least 1).
 #[inline]
 fn bucket(ns: u64) -> usize {

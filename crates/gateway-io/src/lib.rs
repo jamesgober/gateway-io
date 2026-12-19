@@ -44,7 +44,7 @@ pub use crate::control::UrgentControl;
 pub use crate::events::LogSink;
 pub use crate::gateway::{BoundAddress, Door, Extras, Gateway, OpenError, ServerTimeHandle};
 pub use crate::load::{LoadSignal, ShedMarks};
-pub use crate::observe::{ServerTime, ServerTimeSummary, TimeObserver};
+pub use crate::observe::{ServerTime, ServerTimeSummary, SlowWork, SlowWorkSummary, TimeObserver};
 pub use crate::pipeline::{PassportAdmit, Pipeline};
 pub use crate::rules::LogRules;
 pub use crate::settings::{
