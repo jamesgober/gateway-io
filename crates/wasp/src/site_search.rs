@@ -23,7 +23,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::content::{Entry, HOME};
-use crate::shards::Shards;
 use crate::theme::SearchHit;
 
 /// The most characters of a question read.
@@ -100,61 +99,20 @@ struct Posting {
     score: u8,
 }
 
-/// Entry places to a chunk, of a word's list and of the entry list: a
-/// change copies only the chunks holding the places it changes. Measured
-/// at 50,000 and 200,000 entries: 1,024 changed four entries in 2.6 and
-/// 4.7 ms, 256 in 1.3 and 6.3 ms, 4,096 in about 10 ms at 50,000, with
-/// less memory the larger the chunk. Tests use small chunks so changes
-/// cross chunk edges often.
-pub(crate) const CHUNK: usize = if cfg!(test) { 8 } else { 1024 };
-
-/// The chunk place `at` is in.
-fn chunk_of(at: u32) -> u32 {
-    at / CHUNK as u32
-}
-
-/// One word's postings in chunks of [`CHUNK`] places, by chunk number;
-/// each chunk's postings by place.
-type Postings = Vec<(u32, Arc<[Posting]>)>;
-
-/// The words that begin with the same three characters (or one shorter
-/// word), shared until one of them changes.
-type Words = BTreeMap<Box<str>, Arc<Postings>>;
-
-/// The group `word` is in: its first three characters, 21 bits each (a
-/// character is at most `0x10FFFF`), 0 past its end. Groups in key order
-/// hold their words in the order one map of every word would.
-fn group(word: &str) -> u64 {
-    let mut c = word.chars().map(|c| u64::from(u32::from(c)));
-    let a = c.next().unwrap_or(0);
-    let b = c.next().unwrap_or(0);
-    let d = c.next().unwrap_or(0);
-    (a << 42) | (b << 21) | d
-}
-
 /// The word index of what every visitor may read.
 ///
 /// A save changes it instead of building it again (G-166): the saved
-/// entry's words are taken out and put back. Everything else is shared
-/// with the index before: the entry list and each word's list are in
-/// chunks of [`CHUNK`] places, the words in groups, and the slugs in
-/// parts, and a change copies only the chunks, groups and parts it
-/// touches, so a publish costs what changed, not what the site holds. A
-/// removed entry leaves its place empty until a quarter of the places are
-/// empty; then the index is built again from what it holds.
+/// entry's words are taken out and put back, and every other word list is
+/// shared with the index before. A removed entry leaves its place empty
+/// until a quarter of the places are empty; then the index is built again
+/// from what it holds.
 #[derive(Debug, Default, Clone)]
 pub struct Index {
-    /// Entries by place, [`CHUNK`] places to a shared chunk.
-    entries: Vec<Arc<Vec<Option<Arc<Entry>>>>>,
-    /// Places in `entries`, empty ones too.
-    slots: usize,
-    /// Each indexed entry's place, by slug (one slug, one entry).
-    places: Shards<u32>,
-    /// Word lists by group of their first three characters (see
-    /// [`group`]).
-    words: BTreeMap<u64, Arc<Words>>,
-    /// How many words there are.
-    word_total: usize,
+    entries: Vec<Option<Arc<Entry>>>,
+    /// Each indexed entry's place in `entries`, by slug (one slug, one
+    /// entry).
+    places: HashMap<Box<str>, u32>,
+    words: BTreeMap<Box<str>, Arc<Vec<Posting>>>,
     /// Empty places in `entries`.
     empty: usize,
 }
@@ -191,75 +149,31 @@ fn scores(e: &Entry) -> HashMap<String, u8> {
 impl Index {
     /// How many words the index holds.
     pub(crate) fn word_count(&self) -> usize {
-        self.word_total
-    }
-
-    /// The entry at place `at`, if one is there.
-    fn entry_at(&self, at: u32) -> Option<&Arc<Entry>> {
-        let at = at as usize;
-        self.entries
-            .get(at / CHUNK)
-            .and_then(|c| c.get(at % CHUNK))
-            .and_then(Option::as_ref)
-    }
-
-    /// Puts `e` at place `at`, copying its chunk if it is shared; what was
-    /// there.
-    fn set(&mut self, at: u32, e: Option<Arc<Entry>>) -> Option<Arc<Entry>> {
-        let at = at as usize;
-        std::mem::replace(
-            &mut Arc::make_mut(&mut self.entries[at / CHUNK])[at % CHUNK],
-            e,
-        )
-    }
-
-    /// A new empty place at the end; `None` past `u32::MAX` places.
-    fn push_place(&mut self) -> Option<u32> {
-        let at = u32::try_from(self.slots).ok()?;
-        if self.slots.is_multiple_of(CHUNK) {
-            self.entries.push(Arc::new(Vec::with_capacity(CHUNK)));
-        }
-        Arc::make_mut(self.entries.last_mut()?).push(None);
-        self.slots += 1;
-        Some(at)
+        self.words.len()
     }
 
     /// The index of `entries`, leaving out what search never shows.
     #[must_use]
     pub fn build(entries: &[Arc<Entry>]) -> Index {
         let mut index = Index::default();
-        let mut lists: HashMap<String, Vec<Posting>> = HashMap::new();
         for e in entries.iter().filter(|e| !left_out(e)) {
-            let Some(at) = index.push_place() else {
+            let Ok(at) = u32::try_from(index.entries.len()) else {
                 break;
             };
             for (w, score) in scores(e) {
-                lists
-                    .entry(w)
-                    .or_default()
+                Arc::make_mut(index.words.entry(w.into_boxed_str()).or_default())
                     .push(Posting { entry: at, score });
             }
-            index.places.insert(e.slug.clone(), at);
-            index.set(at, Some(e.clone()));
-        }
-        index.word_total = lists.len();
-        for (w, list) in lists {
-            // Places only grow above, so each list is in place order.
-            let chunks: Postings = list
-                .chunk_by(|a, b| chunk_of(a.entry) == chunk_of(b.entry))
-                .map(|run| (chunk_of(run[0].entry), Arc::from(run)))
-                .collect();
-            Arc::make_mut(index.words.entry(group(&w)).or_default())
-                .insert(w.into_boxed_str(), Arc::new(chunks));
+            index.places.insert(e.slug.as_str().into(), at);
+            index.entries.push(Some(e.clone()));
         }
         index
     }
 
     /// This index with the entries `touched` (by slug) as `shown` says
     /// the site now shows them: each one's words taken out, and put back
-    /// when it is shown and search may show it. Only the chunks, groups and
-    /// parts those entries are in are copied; the rest are shared with this
-    /// index.
+    /// when it is shown and search may show it. Only the word lists of those
+    /// entries are copied; the rest are shared with this index.
     #[must_use]
     pub(crate) fn change(
         &self,
@@ -270,24 +184,22 @@ impl Index {
         let mut slugs: Vec<&str> = touched.to_vec();
         slugs.sort_unstable();
         slugs.dedup();
-        // The places emptied; and for each word, the chunks it loses
-        // places in and the postings it gains.
+        // The places emptied, and every word list that held them.
         let mut freed: Vec<u32> = Vec::new();
-        let mut lists: HashMap<String, (Vec<u32>, Vec<Posting>)> = HashMap::new();
+        let mut lists: HashMap<String, Vec<Posting>> = HashMap::new();
         for slug in &slugs {
-            let Some(at) = next.places.remove(slug) else {
+            let Some(at) = next.places.remove(*slug) else {
                 continue;
             };
-            if let Some(old) = next.set(at, None) {
+            if let Some(old) = next.entries[at as usize].take() {
                 for w in scores(&old).into_keys() {
-                    lists.entry(w).or_default().0.push(chunk_of(at));
+                    lists.entry(w).or_default();
                 }
                 next.empty += 1;
                 freed.push(at);
             }
         }
-        let mut gone: Vec<u32> = freed.clone();
-        gone.sort_unstable();
+        let gone: std::collections::HashSet<u32> = freed.iter().copied().collect();
         for slug in &slugs {
             let Some(e) = shown(slug).filter(|e| !left_out(e)) else {
                 continue;
@@ -296,134 +208,60 @@ impl Index {
                 next.empty -= 1;
                 at
             } else {
-                let Some(at) = next.push_place() else {
+                let Ok(at) = u32::try_from(next.entries.len()) else {
                     break;
                 };
+                next.entries.push(None);
                 at
             };
             for (w, score) in scores(&e) {
                 lists
                     .entry(w)
                     .or_default()
-                    .1
                     .push(Posting { entry: at, score });
             }
-            next.places.insert(e.slug.clone(), at);
-            next.set(at, Some(e));
+            next.places.insert(e.slug.as_str().into(), at);
+            next.entries[at as usize] = Some(e);
         }
-        for (w, (lost, gained)) in lists {
-            next.relist(w, &lost, &gained, &gone);
+        for (w, new) in lists {
+            let key: Box<str> = w.into_boxed_str();
+            let list = Arc::make_mut(next.words.entry(key.clone()).or_default());
+            list.retain(|p| !gone.contains(&p.entry));
+            list.extend(new);
+            if list.is_empty() {
+                next.words.remove(&key);
+            }
         }
         // A quarter of the places empty: built again from what it holds.
-        if next.empty > next.slots / 4 {
-            let held: Vec<Arc<Entry>> = next
-                .entries
-                .iter()
-                .flat_map(|c| c.iter().flatten().cloned())
-                .collect();
+        if next.empty > next.entries.len() / 4 {
+            let held: Vec<Arc<Entry>> = next.entries.iter().flatten().cloned().collect();
             return Index::build(&held);
         }
         next
     }
 
-    /// `word`'s list with the places `gone` (in order) taken out of the
-    /// chunks `lost` and the postings `gained` added, copying only those
-    /// chunks.
-    fn relist(&mut self, word: String, lost: &[u32], gained: &[Posting], gone: &[u32]) {
-        let key: Box<str> = word.into_boxed_str();
-        let at = group(&key);
-        let words = Arc::make_mut(self.words.entry(at).or_default());
-        let had = words.contains_key(&key);
-        let list = Arc::make_mut(words.entry(key.clone()).or_default());
-        let mut chunks: Vec<u32> = lost.to_vec();
-        chunks.extend(gained.iter().map(|p| chunk_of(p.entry)));
-        chunks.sort_unstable();
-        chunks.dedup();
-        for c in chunks {
-            let found = list.binary_search_by_key(&c, |(n, _)| *n);
-            let mut kept: Vec<Posting> = Vec::new();
-            if let Ok(i) = found {
-                // Both in place order: step past the few places gone.
-                let lo = gone.partition_point(|&g| chunk_of(g) < c);
-                let hi = gone.partition_point(|&g| chunk_of(g) <= c);
-                let mut out = gone[lo..hi].iter().peekable();
-                kept.reserve(list[i].1.len() + gained.len());
-                for p in list[i].1.iter() {
-                    while out.next_if(|&&g| g < p.entry).is_some() {}
-                    if out.next_if(|&&g| g == p.entry).is_none() {
-                        kept.push(*p);
-                    }
-                }
-            }
-            kept.extend(gained.iter().filter(|p| chunk_of(p.entry) == c));
-            kept.sort_unstable_by_key(|p| p.entry);
-            match (found, kept.is_empty()) {
-                (Ok(i), true) => {
-                    list.remove(i);
-                }
-                (Ok(i), false) => list[i].1 = Arc::from(kept),
-                (Err(_), true) => {}
-                (Err(i), false) => list.insert(i, (c, Arc::from(kept))),
-            }
-        }
-        let now = !list.is_empty();
-        if !now {
-            words.remove(&key);
-        }
-        let group_empty = words.is_empty();
-        match (had, now) {
-            (true, false) => self.word_total -= 1,
-            (false, true) => self.word_total += 1,
-            _ => {}
-        }
-        if group_empty {
-            self.words.remove(&at);
-        }
-    }
-
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.slots - self.empty
-    }
-
-    /// Whether `word` is indexed.
-    #[cfg(test)]
-    fn has_word(&self, word: &str) -> bool {
-        self.words
-            .get(&group(word))
-            .is_some_and(|w| w.contains_key(word))
+        self.entries.len() - self.empty
     }
 
     /// Each entry's best score for `word`: the word itself, and for two or
     /// more characters the words it starts.
     fn lookup(&self, word: &str) -> HashMap<u32, u32> {
         let mut out: HashMap<u32, u32> = HashMap::new();
-        let mut add = |list: &Postings| {
-            for (_, chunk) in list {
-                for p in chunk.iter() {
-                    let s = out.entry(p.entry).or_insert(0);
-                    *s = (*s).max(u32::from(p.score));
-                }
+        let mut add = |list: &Vec<Posting>| {
+            for p in list {
+                let s = out.entry(p.entry).or_insert(0);
+                *s = (*s).max(u32::from(p.score));
             }
         };
-        let n = word.chars().count();
-        if n < 2 {
-            if let Some(list) = self.words.get(&group(word)).and_then(|w| w.get(word)) {
+        if word.chars().count() < 2 {
+            if let Some(list) = self.words.get(word) {
                 add(list);
             }
-        } else if n == 2 {
-            // Every group of words starting with these two, in order.
-            let first = group(word);
+        } else {
             for (_, list) in self
                 .words
-                .range(first..=first | 0x1F_FFFF)
-                .flat_map(|(_, w)| w.iter())
-                .take(PREFIX_TERMS)
-            {
-                add(list);
-            }
-        } else if let Some(words) = self.words.get(&group(word)) {
-            for (_, list) in words
                 .range::<str, _>((std::ops::Bound::Included(word), std::ops::Bound::Unbounded))
                 .take_while(|(w, _)| w.starts_with(word))
                 .take(PREFIX_TERMS)
@@ -455,13 +293,17 @@ impl Index {
         let mut found: Vec<(u32, &Entry)> = found
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|(e, s)| self.entry_at(e).map(|x| (s, x.as_ref())))
+            .filter_map(|(e, s)| {
+                self.entries
+                    .get(e as usize)
+                    .and_then(Option::as_ref)
+                    .map(|x| (s, x.as_ref()))
+            })
             .collect();
         let best = |a: &(u32, &Entry), b: &(u32, &Entry)| {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.date.cmp(&a.1.date))
                 .then_with(|| a.1.title.cmp(&b.1.title))
-                .then_with(|| a.1.url.cmp(&b.1.url))
         };
         // Only the ones shown are put in order.
         let more = found.len() > RESULTS_MAX;
@@ -657,7 +499,7 @@ mod tests {
         assert_eq!(titles(&index.search(&words("words")).0), vec!["Seen words"]);
         assert!(index.search(&words("secretword")).0.is_empty());
         assert!(index.search(&words("homeword")).0.is_empty());
-        assert!(!index.has_word("secretword"));
+        assert!(!index.words.contains_key("secretword"));
     }
 
     #[test]
@@ -708,7 +550,7 @@ mod tests {
         let text: String = (0..TEXT_TERMS_MAX + 10).map(|i| format!("w{i} ")).collect();
         let index = Index::build(&[entry("post", "big", "Big", "Sum", &text, "2026-11-01")]);
         assert_eq!(
-            index.word_count(),
+            index.words.len(),
             TEXT_TERMS_MAX + 2,
             "the cap, plus title and summary"
         );
