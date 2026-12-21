@@ -944,7 +944,16 @@ impl Subsystem for Backups {
             .name("wasp-backup".into())
             .spawn(move || {
                 loop {
-                    std::thread::park_timeout(every);
+                    // A park can end early (the platform may wake it):
+                    // wait out the whole interval unless asked to stop.
+                    let due = std::time::Instant::now() + every;
+                    loop {
+                        let now = std::time::Instant::now();
+                        if stop.load(Ordering::Acquire) || now >= due {
+                            break;
+                        }
+                        std::thread::park_timeout(due - now);
+                    }
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
