@@ -293,7 +293,7 @@ fn entry_hash(e: &Entry) -> String {
         s.push_str(e.meta.get(name).unwrap_or_default());
         s.push('\0');
     }
-    for f in e.fields.iter() {
+    for f in e.all_fields.iter() {
         s.push_str(&f.name);
         s.push('=');
         s.push_str(&f.value);

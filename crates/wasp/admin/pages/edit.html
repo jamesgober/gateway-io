@@ -7,6 +7,7 @@
 <form class="stack wide" method="post" action="{{ page.editor.save }}"{% if page.editor.picture_kb %} enctype="multipart/form-data"{% endif %}>
 <input type="hidden" name="csrf_token" value="{{ page.editor.csrf }}">
 <input type="hidden" name="was" value="{{ page.editor.was }}">
+{%- if page.editor.kind == "post" or page.editor.kind == "page" %}
 <label>Kind <select name="kind">
 {%- if page.editor.kind == "page" %}
 <option value="post">Post</option><option value="page" selected>Page</option>
@@ -14,7 +15,15 @@
 <option value="post" selected>Post</option><option value="page">Page</option>
 {%- endif %}
 </select></label>
+{%- else %}
+<input type="hidden" name="kind" value="{{ page.editor.kind }}">
+{%- endif %}
+{%- if page.editor.slug_from and not page.editor.existing %}
+<label>Slug <input name="slug" value="{{ page.editor.slug }}" pattern="[a-z0-9-]+"></label>
+<p class="muted">Left empty, it's made from {{ page.editor.slug_from }}.</p>
+{%- else %}
 <label>Slug <input name="slug" value="{{ page.editor.slug }}" pattern="[a-z0-9-]+" required></label>
+{%- endif %}
 <label>Title <input name="title" value="{{ page.editor.title }}" required></label>
 <label>Summary <input name="summary" value="{{ page.editor.summary }}"></label>
 <label>Date <input type="date" name="date" value="{{ page.editor.date }}"></label>

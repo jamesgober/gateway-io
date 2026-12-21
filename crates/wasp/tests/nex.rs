@@ -412,6 +412,96 @@ fn a_kind_change_survives_a_restart() {
 }
 
 #[test]
+fn every_field_type_owner_only_or_not_survives_a_restart() {
+    use wasp::content::{Draft, Fields, Kind, Manifest, Meta, Publish};
+    let data = temp_dir("every-field");
+    let dir = data.0.join("nex");
+    let picture = format!("/media/{}.png", "ab".repeat(32));
+    // (type, extra keys, value as typed): every type content takes
+    // (`multi` is for forms only)
+    let types: [(&str, &str, String); 12] = [
+        ("text", "", "Cigarette".into()),
+        ("textarea", "", "Line one\nLine two".into()),
+        ("url", "", "https://example.com/boat".into()),
+        ("number", "", "41".into()),
+        ("bool", "", "true".into()),
+        ("date", "", "2026-12-20".into()),
+        (
+            "select",
+            "options = [\"gas\", \"diesel\"]\n",
+            "diesel".into(),
+        ),
+        ("media", "", picture.clone()),
+        ("email", "", "seller@example.com".into()),
+        ("tel", "", "+1 555 0100".into()),
+        ("state", "", "tx".into()),
+        ("media_list", "", format!("{picture} | The lead\n/b.jpg")),
+    ];
+    let mut text = String::new();
+    let mut values = Vec::new();
+    for (kind, extra, value) in &types {
+        for (suffix, visible) in [("", ""), ("_owner", "visible = \"owner\"\n")] {
+            let name = format!("{kind}{suffix}");
+            text.push_str(&format!(
+                "[content.fields.post.{name}]\ntype = \"{kind}\"\n{extra}{visible}\n"
+            ));
+            values.push((name, value.clone()));
+        }
+    }
+    let fields = Fields::from_config(&Config::from_text(&text).expect("toml")).expect("fields");
+    let saved: Vec<(String, String)> = {
+        let db = open_db(&dir).expect("open");
+        let store: Arc<dyn ContentStore> = Arc::new(NexStore::new(db.clone()));
+        let mut m = Manifest::open_with(store, "", false, fields.clone()).expect("manifest");
+        m.save(&Draft {
+            kind: Kind::Post,
+            slug: "boat",
+            title: "Boat",
+            summary: "",
+            body: "Body.",
+            date: "2026-12-20",
+            meta: Meta::default(),
+            fields: values.clone(),
+            publish: Publish::default(),
+        })
+        .expect("saved");
+        let e = m.find("boat").expect("entry");
+        let all: Vec<(String, String)> = e
+            .all_fields
+            .iter()
+            .map(|f| (f.name.clone(), f.value.clone()))
+            .collect();
+        drop(m);
+        db.close(Duration::from_secs(5)).expect("closed");
+        all
+    };
+    assert_eq!(saved.len(), 24, "{saved:?}");
+    for (name, value) in &saved {
+        assert!(
+            !value.is_empty(),
+            "`{name}` was not kept at save: {saved:?}"
+        );
+    }
+    let store: Arc<dyn ContentStore> = Arc::new(NexStore::new(reopen(&dir)));
+    let m = Manifest::open_with(store, "", false, fields).expect("reopened");
+    let e = m.find("boat").expect("entry after the restart");
+    let again: Vec<(String, String)> = e
+        .all_fields
+        .iter()
+        .map(|f| (f.name.clone(), f.value.clone()))
+        .collect();
+    assert_eq!(
+        again, saved,
+        "every field, owner-only ones too, read back as saved"
+    );
+    assert_eq!(
+        e.fields.len(),
+        12,
+        "the public list leaves the owner-only ones out"
+    );
+}
+
+#[test]
 fn a_new_install_makes_its_boot_account_with_the_first_password() {
     let dir = temp_dir("first-password");
     let path = dir.0.join("nex");

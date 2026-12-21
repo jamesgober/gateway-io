@@ -1855,8 +1855,10 @@ impl Manifest {
                     body: draft.body.to_owned(),
                     date: entry.date.clone(),
                     meta: entry.meta.clone(),
+                    // Every field, owner-only ones too: the public list
+                    // leaves those out.
                     fields: entry
-                        .fields
+                        .all_fields
                         .iter()
                         .map(|f| (f.name.clone(), f.value.clone()))
                         .collect(),
@@ -3137,6 +3139,33 @@ mod tests {
         assert!(
             all.contains(&("hin", "ABC123456789")) && all.contains(&("make", "Cigarette")),
             "{all:?}"
+        );
+
+        // Kept by a store with the rest, and read back whole.
+        let declared = m.fields().clone();
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryStore::new());
+        let mut kept =
+            Manifest::open_with(store.clone(), "", false, declared.clone()).expect("open");
+        kept.save(&Draft {
+            kind: Kind::Post,
+            slug: "p",
+            title: "P",
+            summary: "",
+            body: "x",
+            date: "2026-11-20",
+            meta: Meta::default(),
+            fields: vec![("hin".into(), "ABC123456789".into())],
+            publish: Publish::default(),
+        })
+        .expect("saved");
+        let again = Manifest::open_with(store, "", false, declared).expect("again");
+        let e = again.get(Kind::Post, "p").expect("entry");
+        assert!(
+            e.all_fields
+                .iter()
+                .any(|f| f.name == "hin" && f.value == "ABC123456789"),
+            "an owner-only value lost at reopen: {:?}",
+            e.all_fields
         );
 
         // With no owner-only field both are one list.

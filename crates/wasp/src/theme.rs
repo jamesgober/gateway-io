@@ -356,6 +356,9 @@ pub struct Editor {
     pub meta: crate::content::Meta,
     /// The declared custom fields of the entry's kind, with what was typed.
     pub fields: Arc<Vec<Arc<FieldInput>>>,
+    /// The labels of the fields a new entry's slug is made from when it's
+    /// left empty (`Year, Make`), or empty when the slug must be typed.
+    pub slug_from: String,
     /// Whether the visitor manages the accounts (a link to them).
     pub admin: bool,
     /// Whether the site has a messenger (a link to its reports).
@@ -460,6 +463,7 @@ luminess::view!(Editor as "editor" {
     body: text,
     meta: object(crate::content::Meta),
     fields: list(object(FieldInput)),
+    slug_from: text,
     admin: bool,
     chat: bool,
     contact: bool,
