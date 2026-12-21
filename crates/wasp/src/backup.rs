@@ -35,7 +35,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use wasp_core::suite::config::Config;
@@ -107,6 +107,120 @@ const HELD_WARN_MS: u64 = 1000;
 ///
 /// When the folder cannot be made, or nex-db cannot back up.
 pub fn make(db: &NexDb, to: &Path) -> Result<Made, String> {
+    let made = make_once(db, to);
+    if made.is_ok() {
+        FAILURES.store(0, Ordering::Relaxed);
+        if std::fs::remove_file(to.join(NEEDS_A_PERSON)).is_ok() {
+            sync_parent(to);
+        }
+        NEEDS_PERSON.store(false, Ordering::Relaxed);
+    } else {
+        FAILURES.fetch_add(1, Ordering::Relaxed);
+    }
+    made
+}
+
+/// The backups that failed in a row, and whether the last failure needs a
+/// person (a backup folder this build can't read, with no new base allowed
+/// beside it): `backup_failures` and `backup_needs_person` in the status.
+#[must_use]
+pub fn status_fields() -> [(&'static str, u64); 2] {
+    [
+        ("backup_failures", FAILURES.load(Ordering::Relaxed)),
+        (
+            "backup_needs_person",
+            u64::from(NEEDS_PERSON.load(Ordering::Relaxed)),
+        ),
+    ]
+}
+
+static FAILURES: AtomicU64 = AtomicU64::new(0);
+static NEEDS_PERSON: AtomicBool = AtomicBool::new(false);
+
+/// In the backup folder while a backup fails in a way only a person can
+/// clear; it says why. Removed by the next backup that works.
+pub const NEEDS_A_PERSON: &str = "NEEDS-A-PERSON";
+/// When the last new base was made beside an unreadable backup (unix secs).
+const FRESH_BASE_AT: &str = "fresh-base-at";
+/// At most one new base beside an unreadable backup a day.
+const FRESH_BASE_EVERY_S: u64 = 24 * 3600;
+/// No new base beside an unreadable backup once the disk is this full: the
+/// line where the alerts warn.
+const FRESH_BASE_DISK_PCT: f64 = 80.0;
+
+/// Why no new base may be made beside an unreadable backup now, if not.
+fn fresh_base_refused(to: &Path) -> Option<String> {
+    fresh_base_refused_at(to, crate::originals::used_percent)
+}
+
+/// [`fresh_base_refused`], with how full the disk holding a path is (in
+/// percent) read through `used`.
+fn fresh_base_refused_at(to: &Path, used: impl Fn(&Path) -> Option<f64>) -> Option<String> {
+    if let Some(kept) = unreadable_backups(to).first() {
+        return Some(format!(
+            "{} is still there from the last time: look at it, keep it elsewhere or remove it",
+            kept.display()
+        ));
+    }
+    let last = std::fs::read_to_string(to.join(FRESH_BASE_AT))
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok());
+    if let Some(at) = last
+        && now_secs().saturating_sub(at) < FRESH_BASE_EVERY_S
+    {
+        return Some(format!(
+            "one was made at {at} (unix time), and one a day at most is made"
+        ));
+    }
+    match used(to) {
+        Some(used) if used >= FRESH_BASE_DISK_PCT => {
+            Some(format!("the backup disk is {used:.0}% full"))
+        }
+        _ => None,
+    }
+}
+
+/// Backups set aside because this build couldn't read them
+/// (`nex.<time>.unreadable`): never pruned, they wait for a person.
+fn unreadable_backups(to: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(to) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name().to_str().is_some_and(|n| {
+                n.strip_prefix("nex.")
+                    .and_then(|n| n.strip_suffix(".unreadable"))
+                    .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Writes why a person is needed into the backup folder, and says so in
+/// the status.
+fn needs_a_person(to: &Path, why: &str) {
+    NEEDS_PERSON.store(true, Ordering::Relaxed);
+    if std::fs::write(to.join(NEEDS_A_PERSON), format!("{why}\n")).is_ok() {
+        sync_parent(to);
+    }
+}
+
+/// Makes the folder's own entries durable (Unix; elsewhere nothing to do).
+fn sync_parent(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+fn make_once(db: &NexDb, to: &Path) -> Result<Made, String> {
     std::fs::create_dir_all(to).map_err(|e| format!("backup.path {}: {e}", to.display()))?;
     private(to);
     let into = to.join("nex");
@@ -132,14 +246,22 @@ pub fn make(db: &NexDb, to: &Path) -> Result<Made, String> {
         // A backup there that this build can't read (damaged, or made by a
         // newer release in a format it doesn't know): a new base in a
         // folder of its own first. Only when that works was the folder the
-        // trouble, and it is put aside whole; else the database is, and the
-        // folder stays as it was.
+        // trouble, and it is put aside whole, never pruned; else the
+        // database is, and the folder stays as it was. Once a day at most,
+        // one such folder at a time, and never on a nearly full disk: past
+        // that, the backup fails and says a person is needed.
         Err(e) if e.kind() == crate::content::StoreErrorKind::Other && into.exists() => {
+            if let Some(why) = fresh_base_refused(to) {
+                let said = format!("{e}; no new base beside it: {why}");
+                needs_a_person(to, &said);
+                return Err(said);
+            }
             let fresh = to.join("nex.new");
             let _ = std::fs::remove_dir_all(&fresh);
             match db.backup(&fresh) {
                 Ok(incremental) => {
-                    let old = set_aside_name(to, now_secs());
+                    let at = now_secs();
+                    let old = to.join(format!("nex.{at}.unreadable"));
                     std::fs::rename(&into, &old).map_err(|why| {
                         format!("backup.path: setting {} aside: {why}", into.display())
                     })?;
@@ -150,8 +272,9 @@ pub fn make(db: &NexDb, to: &Path) -> Result<Made, String> {
                             into.display()
                         )
                     })?;
+                    let _ = std::fs::write(to.join(FRESH_BASE_AT), format!("{at}\n"));
+                    sync_parent(to);
                     set_aside = Some(old);
-                    prune_set_aside(to);
                     incremental
                 }
                 Err(again) => {
@@ -196,7 +319,8 @@ pub fn set_aside_before(
 ) -> Result<Option<PathBuf>, String> {
     let from = to.join("nex");
     let olds = set_aside_backups(to);
-    if !from.exists() && olds.is_empty() {
+    let unreadable = unreadable_backups(to);
+    if !from.exists() && olds.is_empty() && unreadable.is_empty() {
         return Ok(None);
     }
     let aside = to.join(change.aside);
@@ -214,6 +338,14 @@ pub fn set_aside_before(
     }
     for (at, old) in olds {
         let into = set_aside_name(&aside, at);
+        std::fs::rename(&old, &into)
+            .map_err(|e| format!("setting {} aside: {e}", old.display()))?;
+    }
+    for old in unreadable {
+        let Some(name) = old.file_name() else {
+            continue;
+        };
+        let into = aside.join(name);
         std::fs::rename(&old, &into)
             .map_err(|e| format!("setting {} aside: {e}", old.display()))?;
     }
@@ -1393,6 +1525,76 @@ mod tests {
         assert!(!to.join("nex.new").exists(), "the leftover is cleared");
         db.close(Duration::from_secs(5)).expect("closed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_that_stays_unreadable_gets_one_new_base_then_needs_a_person() {
+        let dir = std::env::temp_dir().join(format!("wasp-backup-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let to = dir.join("backup");
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        crate::nex::NexAuth::new(db.clone())
+            .add_account(
+                "one@example.com",
+                "One",
+                "member",
+                Some("a long password here"),
+            )
+            .expect("account");
+        make(&db, &to).expect("first");
+        let damage = || std::fs::write(to.join("nex/BACKUP"), b"unreadable").expect("damage");
+        let folders = || {
+            std::fs::read_dir(&to)
+                .expect("list")
+                .filter(|e| e.as_ref().is_ok_and(|e| e.path().is_dir()))
+                .count()
+        };
+        damage();
+        let first = make(&db, &to).expect("one new base");
+        assert!(first.set_aside.expect("aside").ends_with(format!(
+            "nex.{}.unreadable",
+            std::fs::read_to_string(to.join(FRESH_BASE_AT)).expect("at").trim()
+        )));
+        // Unreadable again, interval after interval: no second new base,
+        // nothing more set aside, a loud failure each time.
+        let held = folders();
+        for _ in 0..4 {
+            damage();
+            let why = make(&db, &to).expect_err("needs a person");
+            assert!(why.contains("no new base beside it"), "{why}");
+            assert!(why.contains("is still there from the last time"), "{why}");
+            assert_eq!(folders(), held, "nothing more on disk");
+            assert!(to.join(NEEDS_A_PERSON).exists());
+        }
+        // A person keeps the folder elsewhere: still once a day at most.
+        for old in unreadable_backups(&to) {
+            std::fs::remove_dir_all(old).expect("kept elsewhere");
+        }
+        let why = make(&db, &to).expect_err("once a day");
+        assert!(why.contains("one a day at most"), "{why}");
+        // A day on, one new base again, and the person file goes.
+        let day_ago = now_secs() - FRESH_BASE_EVERY_S - 1;
+        std::fs::write(to.join(FRESH_BASE_AT), format!("{day_ago}\n")).expect("a day on");
+        make(&db, &to).expect("a new base a day on");
+        assert!(!to.join(NEEDS_A_PERSON).exists());
+        assert_eq!(unreadable_backups(&to).len(), 1);
+        db.close(Duration::from_secs(5)).expect("closed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_new_base_beside_an_unreadable_backup_once_the_disk_is_80_percent_full() {
+        let to = std::env::temp_dir().join(format!("wasp-backup-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&to);
+        std::fs::create_dir_all(&to).expect("dir");
+        assert_eq!(fresh_base_refused_at(&to, |_| Some(79.0)), None);
+        assert_eq!(fresh_base_refused_at(&to, |_| Some(79.9)), None);
+        let why = fresh_base_refused_at(&to, |_| Some(80.0)).expect("refused at 80%");
+        assert!(why.contains("80% full"), "{why}");
+        assert!(fresh_base_refused_at(&to, |_| Some(97.0)).is_some());
+        // A disk the system says nothing about doesn't stop it.
+        assert_eq!(fresh_base_refused_at(&to, |_| None), None);
+        let _ = std::fs::remove_dir_all(&to);
     }
 
     #[test]
