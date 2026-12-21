@@ -764,6 +764,7 @@ impl Pages {
             message: message.to_owned(),
             form: form.map(Arc::new),
             editor: None,
+            own: None,
             security: None,
             profile: None,
             chat: String::new(),
@@ -844,6 +845,15 @@ impl Pages {
         Page {
             declared: Some(Arc::new(form)),
             ..page
+        }
+    }
+
+    /// An owner's page view.
+    #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+    pub(crate) fn own_page(&self, title: &str, own: crate::theme::Own) -> Page {
+        Page {
+            own: Some(Arc::new(own)),
+            ..self.page(title, None, "", None)
         }
     }
 
@@ -1203,6 +1213,19 @@ pub(crate) fn check_kind_templates(engine: &SiteEngine, pages: &Pages) -> Result
             return Err(format!(
                 "content.kind.{}.template: the theme has no `{}` template",
                 d.name, d.template
+            ));
+        }
+        // The owners' pages are the admin theme's.
+        if let Kind::Declared(d) = kind
+            && d.owners
+            && let Some(t) = ["admin/own", "admin/own-edit"]
+                .into_iter()
+                .find(|t| web_net::Render::template(engine, t).is_none())
+        {
+            return Err(format!(
+                "content.kind.{}.owners: the admin theme has no `{}` template for the owners' pages",
+                d.name,
+                &t["admin/".len()..]
             ));
         }
     }

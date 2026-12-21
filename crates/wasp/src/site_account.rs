@@ -18,6 +18,7 @@
 //! | `POST /account/keys/revoke` | signed in, with the API on | revokes one of the account's keys |
 //! | `GET /admin/accounts` | `admin` | every account |
 //! | `POST /admin/accounts/disable`, `enable`, `remove` | `admin` | never the viewer's own account or the boot account |
+//! | `POST /admin/accounts/role` | `admin` | gives or takes a kind role (`[content.kind.<name>] role`); never the viewer's own account or the boot account |
 //!
 //! Between the two steps of a sign-in the browser holds `__Host-nexstep`:
 //! the account, the step, when it ends (five minutes), and a random nonce,
@@ -407,6 +408,17 @@ form_net::form! {
 }
 
 form_net::form! {
+    /// An administrator giving an account a kind's role (`on` is `true`)
+    /// or taking it away.
+    struct RoleForm {
+        account: String,
+        role: String,
+        on: String,
+    }
+    ignore = ["csrf_token"];
+}
+
+form_net::form! {
     /// An administrator's change to an account's email.
     struct EmailForm {
         account: String,
@@ -549,6 +561,29 @@ impl Accounts {
             required: rules.mfa == MfaMode::Required,
             min_length: i64::try_from(rules.min_length).unwrap_or(i64::MAX),
             editor: perms.contains(EDITOR),
+            own: {
+                let snapshot = self.pages.content.snapshot();
+                let roles = snapshot.fields().owner_roles();
+                let mut own = Vec::new();
+                for kind in snapshot.fields().declared() {
+                    let crate::content::Kind::Declared(d) = kind else {
+                        continue;
+                    };
+                    let held = roles
+                        .iter()
+                        .position(|r| *r == d.role)
+                        .and_then(crate::nex::owner_perm)
+                        .is_some_and(|bit| d.owners && perms.contains(bit));
+                    if held {
+                        own.push(Arc::new(crate::theme::NewKind {
+                            name: d.name.clone(),
+                            label: d.label.clone(),
+                            url: cx.url(&format!("/account/{}", d.name))?,
+                        }));
+                    }
+                }
+                Arc::new(own)
+            },
             admin: perms.contains(ADMIN),
             chat: self.chat.is_some(),
             contact: self.contact,
@@ -1688,6 +1723,18 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                 level: r.level.to_owned(),
                 name: r.name,
                 identifier: r.identifier,
+                owner_roles: Arc::new(
+                    s.auth
+                        .owner_roles()
+                        .into_iter()
+                        .map(|role| {
+                            Arc::new(Choice {
+                                selected: r.roles.contains(&role),
+                                value: role,
+                            })
+                        })
+                        .collect(),
+                ),
                 roles: r.roles.join(", "),
                 standing: r.standing.to_owned(),
                 totp: r.totp,
@@ -1703,6 +1750,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
             add: cx.url("/admin/accounts/add")?,
             edit: cx.url("/admin/accounts/edit")?,
             email: cx.url("/admin/accounts/email")?,
+            role: cx.url("/admin/accounts/role")?,
             levels: levels(&filter),
             account_count: i64::try_from(count).unwrap_or(i64::MAX),
             account_pages: if pages > 1 {
@@ -1971,11 +2019,39 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
     .template("admin/accounts")
     .name("admin-accounts-email");
 
+    let s = acc.clone();
+    let role: NexRoute = post("/admin/accounts/role", move |cx: &mut NexCx<'_>| {
+        let user = me(cx)?;
+        let form: RoleForm = cx.form()?;
+        let (who, identifier) = match target(&s, cx, user, &form.account)? {
+            Ok(t) => t,
+            Err(page) => return page,
+        };
+        let role = form.role.trim();
+        let on = form.on == "true";
+        if !s.auth.set_owner_role(who, role, on).map_err(store)? {
+            cx.status(422);
+            return list(&s, cx, user, "That is not a role here.", "");
+        }
+        crate::events::audit_with(
+            s.auth.realm(),
+            &s.who(user),
+            if on { "role_given" } else { "role_taken" },
+            &identifier,
+            role,
+        );
+        cx.redirect(303, "/admin/accounts")
+    })
+    .allow(ADMINING)
+    .template("admin/accounts")
+    .name("admin-accounts-role");
+
     vec![
         page,
         add,
         edit,
         email,
+        role,
         action(
             "/admin/accounts/disable",
             "admin-accounts-disable",

@@ -64,7 +64,17 @@ pub struct KindDecl {
     /// Entries record the account that made them and have a status
     /// ([`STATUSES`]) in place of draft or published (`owners`).
     pub owners: bool,
+    /// With `owners`: the role whose accounts make and keep their own
+    /// entries of this kind from their account pages (`role`, default
+    /// `dealer`). Empty without `owners`.
+    pub role: String,
+    /// With `owners`: an owner's entry waits for an editor (`review`)
+    /// before it is first on the site (`review`, default true).
+    pub review: bool,
 }
+
+/// The default `role` of a kind with owners.
+pub const OWNER_ROLE: &str = "dealer";
 
 /// The statuses of an entry whose kind has owners, in order: a `draft` is
 /// its owner's, `review` waits for an admin, `live`, `pending` (under
@@ -82,6 +92,78 @@ pub fn owned(kind: Kind) -> bool {
 pub fn status_public(status: &str) -> bool {
     matches!(status, "live" | "pending" | "sold")
 }
+
+/// What an owner may pick on their own entry's form: `draft`, `publish`
+/// (on the site, or to an editor first when the kind has `review` and it
+/// hasn't been on the site), `pending`, `sold` and `removed`.
+pub const OWNER_PICKS: [&str; 5] = ["draft", "publish", "pending", "sold", "removed"];
+
+/// The status an owner's pick `asked` gives an entry of `kind` whose status
+/// is `now` (`None` for a new one), or why it can't. An owner never puts an
+/// entry on the site past `review`: once an editor has made it live, the
+/// owner may keep it there, mark it pending or sold, or take it off.
+pub fn owner_status(
+    kind: &KindDecl,
+    now: Option<&str>,
+    asked: &str,
+) -> Result<&'static str, &'static str> {
+    let approved = now.is_some_and(status_public) || !kind.review;
+    match asked {
+        "draft" => Ok("draft"),
+        "publish" if approved => Ok("live"),
+        "publish" => Ok("review"),
+        "pending" if approved => Ok("pending"),
+        "sold" if approved => Ok("sold"),
+        "pending" | "sold" => Err("It can be marked pending or sold once it is on the site."),
+        "removed" if now.is_some() => Ok("removed"),
+        "removed" => Err("A new one can't be removed: leave it a draft."),
+        _ => Err("Pick a status from the list."),
+    }
+}
+
+/// The picks an owner sees for an entry of `kind` whose status is `now`
+/// (`None` for a new one): (value, words, the entry's status now).
+#[must_use]
+pub fn owner_picks(kind: &KindDecl, now: Option<&str>) -> Vec<(&'static str, &'static str, bool)> {
+    let approved = now.is_some_and(status_public) || !kind.review;
+    let at = match now.unwrap_or("draft") {
+        "review" | "live" => "publish",
+        "pending" => "pending",
+        "sold" => "sold",
+        "removed" => "removed",
+        _ => "draft",
+    };
+    let mut out = vec![("draft", "Draft (only you see it)", at == "draft")];
+    out.push((
+        "publish",
+        if approved {
+            "On the site"
+        } else if now == Some("review") {
+            "Waiting for review"
+        } else {
+            "Send for review"
+        },
+        at == "publish",
+    ));
+    if approved {
+        out.push((
+            "pending",
+            "Pending (under contract, still on the site)",
+            at == "pending",
+        ));
+        out.push(("sold", "Sold (stays on the site)", at == "sold"));
+    }
+    if now.is_some() {
+        out.push(("removed", "Removed (taken off the site)", at == "removed"));
+    }
+    out
+}
+
+/// Account page addresses a kind with owners can't be named after
+/// (`/account/<kind>`).
+const ACCOUNT_TAKEN: [&str; 8] = [
+    "confirm", "email", "keys", "password", "picture", "profile", "security", "sessions",
+];
 
 /// The most kinds a site declares.
 pub const MAX_KINDS: usize = 8;
@@ -422,6 +504,19 @@ impl Fields {
         self.declared.iter().map(|(k, _)| Kind::Declared(k))
     }
 
+    /// The roles of the kinds with owners, each once, in the kinds' order
+    /// (at most [`MAX_KINDS`]).
+    #[must_use]
+    pub fn owner_roles(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (k, _) in &self.declared {
+            if k.owners && !out.contains(&k.role) {
+                out.push(k.role.clone());
+            }
+        }
+        out
+    }
+
     /// The fields `[content.fields.post.*]` and `[content.fields.page.*]`
     /// declare. A bad declaration is refused with its key.
     pub fn from_config(config: &Config) -> Result<Fields, String> {
@@ -562,7 +657,9 @@ fn kind_decl(config: &Config, name: &str) -> Result<KindDecl, String> {
             "{at}: a kind's name is lower case letters, digits and `_`, starting with a letter, at most {MAX_FIELD_NAME} characters, and not `post` or `page`"
         ));
     }
-    const KEYS: [&str; 5] = ["label", "owners", "path", "slug", "template"];
+    const KEYS: [&str; 7] = [
+        "label", "owners", "path", "review", "role", "slug", "template",
+    ];
     if let Some(k) = config.keys(&at).into_iter().find(|k| !KEYS.contains(k)) {
         return Err(format!(
             "unknown key `{at}.{k}`: the keys of a kind are {}",
@@ -603,6 +700,36 @@ fn kind_decl(config: &Config, name: &str) -> Result<KindDecl, String> {
             "{at}.template is `{template}`: a template's name, like `listing`"
         ));
     }
+    let owners: bool = config.get_or(&format!("{at}.owners"), false).map_err(e)?;
+    let has = |k: &str| config.keys(&at).contains(&k);
+    if !owners && let Some(k) = ["role", "review"].into_iter().find(|k| has(k)) {
+        return Err(format!("{at}.{k} is for a kind with `owners = true`"));
+    }
+    let role: String = if owners {
+        config
+            .get_or(&format!("{at}.role"), OWNER_ROLE.to_owned())
+            .map_err(e)?
+    } else {
+        String::new()
+    };
+    let role_ok = role.is_empty()
+        || (role.len() <= MAX_FIELD_NAME
+            && role.starts_with(|c: char| c.is_ascii_lowercase())
+            && role
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            && !matches!(role.as_str(), "member" | "editor" | "admin"));
+    if !role_ok {
+        return Err(format!(
+            "{at}.role is `{role}`: a role's name, lower case letters, digits and `_`, and not `member`, `editor` or `admin`"
+        ));
+    }
+    let review: bool = config.get_or(&format!("{at}.review"), true).map_err(e)?;
+    if owners && ACCOUNT_TAKEN.contains(&name) {
+        return Err(format!(
+            "{at}: a kind with owners has its owners' pages at /account/{name}, which the account pages use"
+        ));
+    }
     Ok(KindDecl {
         name: name.to_owned(),
         label: config
@@ -613,7 +740,9 @@ fn kind_decl(config: &Config, name: &str) -> Result<KindDecl, String> {
         slug_from: config
             .get_or(&format!("{at}.slug"), Vec::new())
             .map_err(e)?,
-        owners: config.get_or(&format!("{at}.owners"), false).map_err(e)?,
+        owners,
+        role,
+        review,
     })
 }
 
@@ -3400,6 +3529,117 @@ mod tests {
     }
 
     #[test]
+    fn a_kind_with_owners_has_a_role_and_review() {
+        let f = fields(
+            "[content.kind.listing]\nowners = true\n[content.kind.yacht]\nowners = true\nrole = \"broker\"\nreview = false\n[content.kind.boat]\nowners = true\n[content.kind.guide]\n",
+        )
+        .expect("fields");
+        assert_eq!(f.owner_roles(), ["dealer", "broker"]);
+        let d = |n: &str| match f.kind(n) {
+            Some(Kind::Declared(d)) => d,
+            _ => panic!("{n}"),
+        };
+        assert_eq!(
+            (d("listing").role.as_str(), d("listing").review),
+            ("dealer", true)
+        );
+        assert_eq!(
+            (d("yacht").role.as_str(), d("yacht").review),
+            ("broker", false)
+        );
+        assert_eq!(d("guide").role, "");
+        for (text, says) in [
+            (
+                "[content.kind.guide]\nrole = \"dealer\"\n",
+                "content.kind.guide.role is for a kind with `owners = true`",
+            ),
+            (
+                "[content.kind.guide]\nreview = false\n",
+                "content.kind.guide.review is for a kind with `owners = true`",
+            ),
+            (
+                "[content.kind.boat]\nowners = true\nrole = \"admin\"\n",
+                "content.kind.boat.role is `admin`",
+            ),
+            (
+                "[content.kind.boat]\nowners = true\nrole = \"Dealer\"\n",
+                "content.kind.boat.role is `Dealer`",
+            ),
+        ] {
+            let e = fields(text).map(|_| ()).expect_err(text);
+            assert!(e.starts_with(says), "{text}: {e}");
+        }
+    }
+
+    #[test]
+    fn an_owner_never_puts_an_entry_on_the_site_past_review() {
+        let f = fields(
+            "[content.kind.listing]\nowners = true\n[content.kind.open]\nowners = true\nreview = false\n",
+        )
+        .expect("fields");
+        let (Some(Kind::Declared(reviewed)), Some(Kind::Declared(open))) =
+            (f.kind("listing"), f.kind("open"))
+        else {
+            panic!("kinds");
+        };
+        for (now, asked, gives) in [
+            (None, "publish", Ok("review")),
+            (None, "draft", Ok("draft")),
+            (
+                None,
+                "sold",
+                Err("It can be marked pending or sold once it is on the site."),
+            ),
+            (None, "live", Err("Pick a status from the list.")),
+            (
+                None,
+                "removed",
+                Err("A new one can't be removed: leave it a draft."),
+            ),
+            (Some("review"), "publish", Ok("review")),
+            (
+                Some("review"),
+                "pending",
+                Err("It can be marked pending or sold once it is on the site."),
+            ),
+            (Some("draft"), "publish", Ok("review")),
+            (Some("removed"), "publish", Ok("review")),
+            (Some("live"), "publish", Ok("live")),
+            (Some("live"), "sold", Ok("sold")),
+            (Some("sold"), "publish", Ok("live")),
+            (Some("pending"), "removed", Ok("removed")),
+            (Some("live"), "review", Err("Pick a status from the list.")),
+        ] {
+            assert_eq!(owner_status(reviewed, now, asked), gives, "{now:?} {asked}");
+        }
+        assert_eq!(owner_status(open, None, "publish"), Ok("live"));
+        assert_eq!(owner_status(open, None, "sold"), Ok("sold"));
+        let values = |k, now| {
+            owner_picks(k, now)
+                .into_iter()
+                .map(|(v, _, _)| v)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(reviewed, None), ["draft", "publish"]);
+        assert_eq!(
+            values(reviewed, Some("review")),
+            ["draft", "publish", "removed"]
+        );
+        assert_eq!(
+            values(reviewed, Some("live")),
+            ["draft", "publish", "pending", "sold", "removed"]
+        );
+        let review = owner_picks(reviewed, Some("review"));
+        assert_eq!(review[1], ("publish", "Waiting for review", true));
+        assert!(
+            fields("[content.kind.keys]\nowners = true\n")
+                .map(|_| ())
+                .expect_err("taken")
+                .contains("/account/keys")
+        );
+    }
+
+    #[test]
     fn a_slug_is_made_from_the_kinds_fields() {
         let kind = KindDecl {
             name: "listing".into(),
@@ -3408,6 +3648,8 @@ mod tests {
             template: "listing".into(),
             slug_from: vec!["year".into(), "make".into(), "model".into()],
             owners: false,
+            role: String::new(),
+            review: false,
         };
         let values = |y: &str, m: &str, o: &str| {
             vec![

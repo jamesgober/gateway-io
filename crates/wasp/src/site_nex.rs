@@ -519,6 +519,295 @@ fn kind_preview_routes(pages: &Pages) -> Vec<NexRoute> {
         .collect()
 }
 
+/// The owners' pages of each kind with owners (G-179), at
+/// `/account/<kind>`: an account holding the kind's role lists, makes and
+/// changes its own entries, and never another account's (those are 404).
+/// An owner picks from [`OWNER_PICKS`](crate::content::OWNER_PICKS) and never
+/// puts an entry on the site past an editor's review. Rendered by the admin
+/// theme, never kept by a cache.
+fn owner_routes(pages: &Pages) -> Vec<NexRoute> {
+    let snapshot = pages.content.snapshot();
+    let roles = snapshot.fields().owner_roles();
+    let mut out = Vec::new();
+    for kind in snapshot.fields().declared() {
+        let Kind::Declared(d) = kind else { continue };
+        if !d.owners {
+            continue;
+        }
+        let Some(n) = roles.iter().position(|r| *r == d.role) else {
+            continue;
+        };
+        let Some(bit) = crate::nex::owner_perm(n) else {
+            continue;
+        };
+        let rule = Rule::needs(16 + n as u32, PermSet(bit.0 | SESSION.0));
+        let base = format!("/account/{}", d.name);
+        // Made once at start, for at most MAX_KINDS kinds.
+        let name = |what: &str| -> &'static str {
+            Box::leak(format!("own-{what}-{}", d.name).into_boxed_str())
+        };
+
+        let p = pages.clone();
+        let b = base.clone();
+        out.push(
+            NexRoute::at(base.clone())
+                .get(move |cx: &mut NexCx<'_>| {
+                    let me = editor_of(cx).to_string();
+                    let snapshot = p.content.snapshot();
+                    let mut entries = Vec::new();
+                    for e in snapshot.all_any() {
+                        if e.kind != d.name || e.owner != me {
+                            continue;
+                        }
+                        let url = if snapshot.find(&e.slug).is_some() {
+                            path_of(kind, &e.slug)
+                        } else {
+                            String::new()
+                        };
+                        entries.push(Arc::new(crate::theme::OwnEntry {
+                            edit: cx.url(&format!("{b}/edit/{}", e.slug))?,
+                            slug: e.slug.clone(),
+                            title: e.title.clone(),
+                            status: e.status.clone(),
+                            url,
+                        }));
+                    }
+                    entries.reverse();
+                    let view = crate::theme::Own {
+                        entries: Arc::new(entries),
+                        ..own_view(cx, &b, d)?
+                    };
+                    cx.render(&p.own_page(&format!("Your {}", d.label), view))
+                })
+                .allow(rule)
+                .template("admin/own")
+                .name(name("list")),
+        );
+
+        let p = pages.clone();
+        let b = base.clone();
+        out.push(
+            NexRoute::at(format!("{base}/new"))
+                .get(move |cx: &mut NexCx<'_>| {
+                    let view = own_form(&p, own_view(cx, &b, d)?, kind, None, &[], true);
+                    cx.render(&p.own_page(&format!("New {}", d.label), view))
+                })
+                .allow(rule)
+                .template("admin/own-edit")
+                .name(name("new")),
+        );
+
+        let p = pages.clone();
+        let b = base.clone();
+        out.push(
+            NexRoute::at(format!("{base}/edit/:slug"))
+                .get(move |cx: &mut NexCx<'_>| {
+                    let slug = cx.param("slug")?.into_owned();
+                    let me = editor_of(cx).to_string();
+                    let Some(e) = p
+                        .content
+                        .snapshot()
+                        .find_any(&slug)
+                        .filter(|e| e.kind == d.name && e.owner == me)
+                    else {
+                        return Err(web_net::Error::not_found("own.unknown"));
+                    };
+                    let values: Vec<(String, String)> = e
+                        .all_fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.value.clone()))
+                        .collect();
+                    let view = crate::theme::Own {
+                        existing: true,
+                        slug: e.slug.clone(),
+                        title: e.title.clone(),
+                        summary: e.summary.clone(),
+                        body: e.text.clone(),
+                        status: e.status.clone(),
+                        ..own_view(cx, &b, d)?
+                    };
+                    let view = own_form(&p, view, kind, Some(&e.status), &values, false);
+                    cx.render(&p.own_page(&format!("Edit {}", e.title), view))
+                })
+                .allow(rule)
+                .template("admin/own-edit")
+                .name(name("edit")),
+        );
+
+        let p = pages.clone();
+        let b = base.clone();
+        out.push(
+            NexRoute::at(format!("{base}/save"))
+                .post(move |cx: &mut NexCx<'_>| {
+                    let form: EntryForm = cx.form()?;
+                    if form.kind != d.name {
+                        return Err(web_net::Error::unprocessable("own.kind"));
+                    }
+                    let me = editor_of(cx).to_string();
+                    let snapshot = p.content.snapshot();
+                    let was = form.was.trim();
+                    let current = if was.is_empty() {
+                        None
+                    } else {
+                        match snapshot
+                            .find_any(was)
+                            .filter(|e| e.kind == d.name && e.owner == me)
+                        {
+                            Some(e) => Some(e),
+                            None => return Err(web_net::Error::not_found("own.unknown")),
+                        }
+                    };
+                    let status = crate::content::owner_status(
+                        d,
+                        current.as_ref().map(|e| e.status.as_str()),
+                        form.status.trim(),
+                    );
+                    // Its slug is fixed once it exists; a new one's is typed
+                    // or made from its fields.
+                    let slug = match &current {
+                        Some(e) => e.slug.clone(),
+                        None if form.slug.trim().is_empty() && !d.slug_from.is_empty() => {
+                            crate::content::slug_from(d, &form.fields, |s| snapshot.contains(s))
+                                .unwrap_or_default()
+                        }
+                        None => form.slug.trim().to_owned(),
+                    };
+                    let today = crate::content::today();
+                    let draft = Draft {
+                        kind,
+                        slug: &slug,
+                        title: form.title.trim(),
+                        summary: form.summary.trim(),
+                        body: &form.body,
+                        date: current.as_ref().map_or(today.as_str(), |e| e.date.as_str()),
+                        meta: current.as_ref().map(|e| e.meta.clone()).unwrap_or_default(),
+                        fields: form.fields.clone(),
+                        publish: crate::content::Publish {
+                            draft: !status.is_ok_and(crate::content::status_public),
+                            at: current
+                                .as_ref()
+                                .map(|e| e.publish_at.clone())
+                                .unwrap_or_default(),
+                            owner: me.clone(),
+                            status: status.unwrap_or_default().to_owned(),
+                        },
+                    };
+                    let saved = match status {
+                        Err(why) => Err(SaveError::Invalid(Invalid(why.to_owned()))),
+                        Ok(_) => p.content.save(&draft, current.as_ref().map(|_| was)),
+                    };
+                    match saved {
+                        Ok(()) => cx.redirect(303, &b),
+                        Err(SaveError::Invalid(why)) => {
+                            let view = crate::theme::Own {
+                                error: why.0,
+                                existing: current.is_some(),
+                                slug: form.slug.clone(),
+                                title: form.title.clone(),
+                                summary: form.summary.clone(),
+                                body: form.body.clone(),
+                                ..own_view(cx, &b, d)?
+                            };
+                            let now = current.as_ref().map(|e| e.status.as_str());
+                            let view = own_form(&p, view, kind, now, &form.fields, false);
+                            cx.status(422);
+                            cx.render(&p.own_page("Not saved", view))
+                        }
+                        Err(SaveError::Store(e)) => Err(store_failed(&e)),
+                    }
+                })
+                .allow(rule)
+                .template("admin/own-edit")
+                .name(name("save"))
+                .work(serve_net::WorkClass::Cpu),
+        );
+    }
+    out
+}
+
+/// The parts of an owner's page every one of them has.
+fn own_view(
+    cx: &mut NexCx<'_>,
+    base: &str,
+    d: &'static crate::content::KindDecl,
+) -> Result<crate::theme::Own, web_net::Error> {
+    cx.set_header("cache-control", "no-store");
+    cx.set_header("content-security-policy", crate::theme::ADMIN_CSP);
+    Ok(crate::theme::Own {
+        kind: d.name.clone(),
+        label: d.label.clone(),
+        list: cx.url(base)?,
+        new: cx.url(&format!("{base}/new"))?,
+        save: cx.url(&format!("{base}/save"))?,
+        csrf: cx.csrf_token()?,
+        review: d.review,
+        ..crate::theme::Own::default()
+    })
+}
+
+/// An owner's form with the kind's fields from `values` (each field's
+/// default for a `new` one) and the statuses the owner may pick for an
+/// entry whose status is `now`.
+fn own_form(
+    pages: &Pages,
+    own: crate::theme::Own,
+    kind: Kind,
+    now: Option<&str>,
+    values: &[(String, String)],
+    new: bool,
+) -> crate::theme::Own {
+    let Kind::Declared(d) = kind else {
+        return own;
+    };
+    let editor = with_fields(Editor::default(), pages, kind, values, new);
+    let snapshot = pages.content.snapshot();
+    let owner_only: Vec<&str> = snapshot
+        .fields()
+        .of(kind)
+        .iter()
+        .filter(|f| f.owner_only)
+        .map(|f| f.name.as_str())
+        .collect();
+    let fields = editor
+        .fields
+        .iter()
+        .map(|f| {
+            let bare = f
+                .name
+                .strip_prefix(crate::content::FIELD_PREFIX)
+                .unwrap_or(&f.name);
+            if owner_only.contains(&bare) {
+                let help = f
+                    .help
+                    .replace("Only editors see this.", "Only you and editors see this.");
+                Arc::new(FieldInput {
+                    help,
+                    ..(**f).clone()
+                })
+            } else {
+                f.clone()
+            }
+        })
+        .collect();
+    crate::theme::Own {
+        fields: Arc::new(fields),
+        slug_from: editor.slug_from,
+        statuses: Arc::new(
+            crate::content::owner_picks(d, now)
+                .into_iter()
+                .map(|(value, label, selected)| {
+                    Arc::new(crate::theme::OwnChoice {
+                        value: value.to_owned(),
+                        label: label.to_owned(),
+                        selected,
+                    })
+                })
+                .collect(),
+        ),
+        ..own
+    }
+}
+
 /// The editor's preview routes (G-151): an entry as the site would show it,
 /// draft or scheduled, for editors only, never kept by a cache and never
 /// indexed.
@@ -1287,6 +1576,7 @@ pub fn build(
     let kinds =
         crate::site::kind_routes::<NexWho, Rule>(&pages, settings.private.then_some(SIGNED_IN));
     let kind_previews = kind_preview_routes(&pages);
+    let owners = owner_routes(&pages);
     let mut builder = builder
         .route(search)
         .route(feed)
@@ -1307,7 +1597,7 @@ pub fn build(
         .route(account)
         .route(sign_in)
         .route(sign_out);
-    for route in kinds.into_iter().chain(kind_previews) {
+    for route in kinds.into_iter().chain(kind_previews).chain(owners) {
         builder = builder.route(route);
     }
     for route in crate::site_account::routes(&accounts) {

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gateway_io::{Door, Settings, WebServices};
-use wasp::nex::{EDITOR_ROLE, MEMBER_ROLE, NexAuth};
+use wasp::nex::{ADMIN_ROLE, EDITOR_ROLE, MEMBER_ROLE, NexAuth};
 use wasp_core::GuestPages;
 use wasp_core::suite::config::Config;
 use wasp_core::suite::kernel::UrgentLine;
@@ -58,6 +58,11 @@ fn open(conf: &Config) -> (Door, SocketAddr) {
 
 /// Opens the site, with its guest cache.
 fn open_cached(conf: &Config) -> (Door, SocketAddr, Arc<GuestPages>) {
+    open_with(conf, &[])
+}
+
+/// Opens the site, with `extra` accounts (email, roles) made once too.
+fn open_with(conf: &Config, extra: &[(&str, &[&str])]) -> (Door, SocketAddr, Arc<GuestPages>) {
     let t = Instant::now();
     let wiring = loop {
         match wasp::wire(conf) {
@@ -78,6 +83,10 @@ fn open_cached(conf: &Config) -> (Door, SocketAddr, Arc<GuestPages>) {
         .expect("account");
     auth.ensure_account(EDITOR, PASSWORD, &[MEMBER_ROLE, EDITOR_ROLE])
         .expect("editor");
+    for (email, roles) in extra {
+        auth.ensure_account(email, PASSWORD, roles)
+            .expect("account");
+    }
     let mut web = WebServices::new();
     web.attach(wiring.core.service_tag("web").expect("web"), wiring.site);
     let settings = Settings {
@@ -1183,6 +1192,228 @@ fn a_kind_with_owners_moves_through_its_statuses() {
         form.contains("<option value=\"removed\" selected>Removed"),
         "{form}"
     );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn owners_keep_their_own_entries_and_an_editor_puts_them_on_the_site() {
+    const DANA: &str = "dana@example.com";
+    const CARL: &str = "carl@example.com";
+    const BOSS: &str = "boss@example.com";
+    let data = temp_dir("owners");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let conf = Config::from_text(&format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n\
+         [content.kind.listing]\nlabel = \"Boat listing\"\npath = \"/boat/\"\ntemplate = \"post\"\nowners = true\nslug = [\"year\", \"make\"]\n\n\
+         [content.fields.listing.year]\ntype = \"number\"\nlabel = \"Year\"\norder = 1\n\n\
+         [content.fields.listing.make]\ntype = \"text\"\nlabel = \"Make\"\norder = 2\n\n\
+         [content.fields.listing.papers]\ntype = \"text\"\nlabel = \"Papers\"\nvisible = \"owner\"\norder = 3\n",
+        slash(&theme),
+        slash(&data.0.join("nex"))
+    ))
+    .expect("config");
+    let (door, addr, _) = open_with(
+        &conf,
+        &[
+            (DANA, &[MEMBER_ROLE, "dealer"]),
+            (CARL, &[MEMBER_ROLE]),
+            (BOSS, &[MEMBER_ROLE, EDITOR_ROLE, ADMIN_ROLE]),
+        ],
+    );
+    let dana = sign_in_as(addr, DANA);
+    let security = get(addr, "/account/security", &[&dana]).body;
+    assert!(
+        security.contains("<a href=\"/account/listing\">Your Boat listing</a>"),
+        "{security}"
+    );
+    let empty = get(addr, "/account/listing", &[&dana]);
+    assert_eq!(empty.status, 200, "{empty:?}");
+    assert!(empty.body.contains("None yet."), "{}", empty.body);
+    assert!(
+        !empty.body.contains(">Content</a>"),
+        "an owner gets no editor link: {}",
+        empty.body
+    );
+    let blank = get(addr, "/account/listing/new", &[&dana]);
+    assert!(
+        blank
+            .body
+            .contains("<option value=\"publish\">Send for review</option>")
+            && !blank.body.contains("value=\"sold\"")
+            && blank.body.contains("Only you and editors see this."),
+        "{}",
+        blank.body
+    );
+    let csrf = blank.csrf();
+    let save = |who: &str, csrf: &str, was: &str, status: &str, title: &str| {
+        post(
+            addr,
+            "/account/listing/save",
+            &[who],
+            "same-origin",
+            &format!(
+                "kind=listing&was={}&slug=&title={}&summary=&body=Twin+engines.&status={status}&f_year=2021&f_make=Cigarette&f_papers=Title+held&csrf_token={}",
+                encode(was),
+                encode(title),
+                encode(csrf)
+            ),
+        )
+    };
+    let r = save(&dana, &csrf, "", "publish", "A fast boat");
+    assert_eq!(r.status, 303, "{r:?}");
+    assert_eq!(r.field("location"), Some("/account/listing"));
+    assert_eq!(
+        get(addr, "/boat/2021-cigarette", &[]).status,
+        404,
+        "waits for review"
+    );
+    let list = get(addr, "/account/listing", &[&dana]).body;
+    assert!(list.contains("Waiting for review"), "{list}");
+    let r = save(&dana, &csrf, "2021-cigarette", "sold", "A fast boat");
+    assert_eq!(r.status, 422, "not past review: {r:?}");
+    assert!(r.body.contains("once it is on the site"), "{}", r.body);
+    assert_eq!(
+        save(&dana, &csrf, "2021-cigarette", "live", "A fast boat").status,
+        422
+    );
+
+    // Without the role: refused; with it, only its own.
+    let carl = sign_in_as(addr, CARL);
+    assert_eq!(get(addr, "/account/listing", &[&carl]).status, 403);
+    let boss = sign_in_as(addr, BOSS);
+    let accounts = get(addr, "/admin/accounts", &[&boss]).body;
+    let row = &accounts[accounts.find(CARL).expect("carl listed")..];
+    let at = row.find("name=\"account\" value=\"").expect("id") + 22;
+    let carl_id = row[at..at + 32].to_owned();
+    let admin_csrf = get(addr, "/admin/accounts", &[&boss]).csrf();
+    assert!(accounts.contains(">Make dealer</button>"), "{accounts}");
+    let give = |id: &str, on: &str| {
+        post(
+            addr,
+            "/admin/accounts/role",
+            &[&boss],
+            "same-origin",
+            &format!(
+                "account={id}&role=dealer&on={on}&csrf_token={}",
+                encode(&admin_csrf)
+            ),
+        )
+    };
+    assert_eq!(give(&carl_id, "true").status, 303);
+    let carl = sign_in_as(addr, CARL);
+    let theirs = get(addr, "/account/listing", &[&carl]);
+    assert_eq!(theirs.status, 200, "{theirs:?}");
+    assert!(theirs.body.contains("None yet."), "{}", theirs.body);
+    let carl_csrf = get(addr, "/account/listing/new", &[&carl]).csrf();
+    assert_eq!(
+        get(addr, "/account/listing/edit/2021-cigarette", &[&carl]).status,
+        404
+    );
+    assert_eq!(
+        save(&carl, &carl_csrf, "2021-cigarette", "draft", "Mine now").status,
+        404
+    );
+    let r = post(
+        addr,
+        "/admin/accounts/role",
+        &[&boss],
+        "same-origin",
+        &format!(
+            "account={carl_id}&role=editor&on=true&csrf_token={}",
+            encode(&admin_csrf)
+        ),
+    );
+    assert_eq!(r.status, 422, "only a kind's role: {r:?}");
+
+    // An editor puts it on the site; the owner keeps it there.
+    let ed = sign_in_as(addr, EDITOR);
+    let ed_csrf = get(addr, "/admin/new/listing", &[&ed]).csrf();
+    let r = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &format!(
+            "{}&status=live&publish_at=&f_year=2021&f_make=Cigarette&f_papers=Title+held",
+            entry_body(
+                "listing",
+                "2021-cigarette",
+                "2021-cigarette",
+                "A fast boat",
+                "Twin engines.",
+                &ed_csrf
+            )
+        ),
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    assert_eq!(get(addr, "/boat/2021-cigarette", &[]).status, 200);
+    let r = save(&dana, &csrf, "2021-cigarette", "publish", "A faster boat");
+    assert_eq!(r.status, 303, "{r:?}");
+    let page = get(addr, "/boat/2021-cigarette", &[]);
+    assert_eq!(page.status, 200, "still live after its owner's change");
+    assert!(page.body.contains("A faster boat"), "{}", page.body);
+    assert!(
+        !page.body.contains("Title held"),
+        "owner-only stays off the site"
+    );
+    let list = get(addr, "/account/listing", &[&dana]).body;
+    assert!(
+        list.contains("On the site") && list.contains("href=\"/boat/2021-cigarette\""),
+        "{list}"
+    );
+    assert_eq!(
+        save(&dana, &csrf, "2021-cigarette", "sold", "A faster boat").status,
+        303
+    );
+    assert_eq!(
+        get(addr, "/boat/2021-cigarette", &[]).status,
+        200,
+        "sold stays up"
+    );
+    let form = get(addr, "/account/listing/edit/2021-cigarette", &[&dana]).body;
+    assert!(
+        form.contains("<option value=\"sold\" selected>Sold")
+            && form.contains("value=\"Title held\""),
+        "{form}"
+    );
+    assert_eq!(
+        save(&dana, &csrf, "2021-cigarette", "removed", "A faster boat").status,
+        303
+    );
+    assert_eq!(get(addr, "/boat/2021-cigarette", &[]).status, 410);
+    // The editor's list still shows it, with its owner kept.
+    let r = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &format!(
+            "{}&status=live&publish_at=&f_year=2021&f_make=Cigarette&f_papers=Title+held",
+            entry_body(
+                "listing",
+                "2021-cigarette",
+                "2021-cigarette",
+                "A faster boat",
+                "Twin engines.",
+                &ed_csrf
+            )
+        ),
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    assert!(
+        get(addr, "/account/listing", &[&dana])
+            .body
+            .contains("On the site")
+    );
+
+    // The role taken away: the pages are refused.
+    let accounts = get(addr, "/admin/accounts", &[&boss]).body;
+    let row = &accounts[accounts.find(DANA).expect("dana listed")..];
+    let at = row.find("name=\"account\" value=\"").expect("id") + 22;
+    let dana_id = row[at..at + 32].to_owned();
+    assert_eq!(give(&dana_id, "false").status, 303);
+    let dana = sign_in_as(addr, DANA);
+    assert_eq!(get(addr, "/account/listing", &[&dana]).status, 403);
     let _ = door.close(Duration::from_secs(2));
 }
 
