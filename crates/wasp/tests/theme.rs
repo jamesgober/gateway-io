@@ -254,6 +254,7 @@ fn error_pages_for_404_405_and_500() {
             message: "fine".into(),
             form: None,
             editor: None,
+            own: None,
             security: None,
             profile: None,
             chat: String::new(),

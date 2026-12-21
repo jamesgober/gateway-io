@@ -1,0 +1,22 @@
+{% extends "base" %}
+{% block content %}
+<article>
+<h1>{{ page.title }}</h1>
+<p><a href="{{ page.own.new }}">New {{ page.own.label }}</a></p>
+{%- if page.own.review %}
+<p class="muted">A new one goes on the site once an editor has looked at it.</p>
+{%- endif %}
+{%- if page.own.entries %}
+<table class="entries">
+<thead><tr><th>Title</th><th>Status</th><th></th></tr></thead>
+<tbody>
+{%- for e in page.own.entries %}
+<tr><td><a href="{{ e.edit }}">{{ e.title }}</a></td><td>{% if e.status == "draft" %}Draft{% elif e.status == "review" %}Waiting for review{% elif e.status == "live" %}On the site{% elif e.status == "pending" %}Pending{% elif e.status == "sold" %}Sold{% else %}Removed{% endif %}</td><td>{% if e.url %}<a href="{{ e.url }}">View</a>{% endif %}</td></tr>
+{%- endfor %}
+</tbody>
+</table>
+{%- else %}
+<p>None yet.</p>
+{%- endif %}
+</article>
+{% endblock %}

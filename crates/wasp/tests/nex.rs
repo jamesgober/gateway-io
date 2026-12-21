@@ -412,6 +412,222 @@ fn a_kind_change_survives_a_restart() {
 }
 
 #[test]
+fn every_field_type_owner_only_or_not_survives_a_restart() {
+    use wasp::content::{Draft, Fields, Kind, Manifest, Meta, Publish};
+    let data = temp_dir("every-field");
+    let dir = data.0.join("nex");
+    let picture = format!("/media/{}.png", "ab".repeat(32));
+    // (type, extra keys, value as typed): every type content takes
+    // (`multi` is for forms only)
+    let types: [(&str, &str, String); 12] = [
+        ("text", "", "Cigarette".into()),
+        ("textarea", "", "Line one\nLine two".into()),
+        ("url", "", "https://example.com/boat".into()),
+        ("number", "", "41".into()),
+        ("bool", "", "true".into()),
+        ("date", "", "2026-12-20".into()),
+        (
+            "select",
+            "options = [\"gas\", \"diesel\"]\n",
+            "diesel".into(),
+        ),
+        ("media", "", picture.clone()),
+        ("email", "", "seller@example.com".into()),
+        ("tel", "", "+1 555 0100".into()),
+        ("state", "", "tx".into()),
+        ("media_list", "", format!("{picture} | The lead\n/b.jpg")),
+    ];
+    let mut text = String::new();
+    let mut values = Vec::new();
+    for (kind, extra, value) in &types {
+        for (suffix, visible) in [("", ""), ("_owner", "visible = \"owner\"\n")] {
+            let name = format!("{kind}{suffix}");
+            text.push_str(&format!(
+                "[content.fields.post.{name}]\ntype = \"{kind}\"\n{extra}{visible}\n"
+            ));
+            values.push((name, value.clone()));
+        }
+    }
+    let fields = Fields::from_config(&Config::from_text(&text).expect("toml")).expect("fields");
+    let saved: Vec<(String, String)> = {
+        let db = open_db(&dir).expect("open");
+        let store: Arc<dyn ContentStore> = Arc::new(NexStore::new(db.clone()));
+        let mut m = Manifest::open_with(store, "", false, fields.clone()).expect("manifest");
+        m.save(&Draft {
+            kind: Kind::Post,
+            slug: "boat",
+            title: "Boat",
+            summary: "",
+            body: "Body.",
+            date: "2026-12-20",
+            meta: Meta::default(),
+            fields: values.clone(),
+            publish: Publish::default(),
+        })
+        .expect("saved");
+        let e = m.find("boat").expect("entry");
+        let all: Vec<(String, String)> = e
+            .all_fields
+            .iter()
+            .map(|f| (f.name.clone(), f.value.clone()))
+            .collect();
+        drop(m);
+        db.close(Duration::from_secs(5)).expect("closed");
+        all
+    };
+    assert_eq!(saved.len(), 24, "{saved:?}");
+    for (name, value) in &saved {
+        assert!(
+            !value.is_empty(),
+            "`{name}` was not kept at save: {saved:?}"
+        );
+    }
+    let store: Arc<dyn ContentStore> = Arc::new(NexStore::new(reopen(&dir)));
+    let m = Manifest::open_with(store, "", false, fields).expect("reopened");
+    let e = m.find("boat").expect("entry after the restart");
+    let again: Vec<(String, String)> = e
+        .all_fields
+        .iter()
+        .map(|f| (f.name.clone(), f.value.clone()))
+        .collect();
+    assert_eq!(
+        again, saved,
+        "every field, owner-only ones too, read back as saved"
+    );
+    assert_eq!(
+        e.fields.len(),
+        12,
+        "the public list leaves the owner-only ones out"
+    );
+}
+
+#[test]
+fn a_status_and_owner_survive_a_restart_with_the_draft_mark_kept() {
+    let data = temp_dir("status");
+    let dir = data.0.join("nex");
+    let entry = |slug: &str, status: &str, draft: bool| Stored {
+        kind: "listing".into(),
+        slug: slug.into(),
+        title: "Boat".into(),
+        summary: String::new(),
+        body: "Body.".into(),
+        date: String::new(),
+        meta: wasp::content::Meta::default(),
+        fields: Vec::new(),
+        publish: wasp::content::Publish {
+            draft,
+            owner: "42".into(),
+            status: status.into(),
+            ..wasp::content::Publish::default()
+        },
+    };
+    {
+        let store = NexStore::new(open_db(&dir).expect("open")).with_kinds(vec!["listing".into()]);
+        store
+            .put(&entry("waiting", "review", true))
+            .expect("review");
+        store.put(&entry("gone", "sold", false)).expect("sold");
+    }
+    let store = NexStore::new(reopen(&dir)).with_kinds(vec!["listing".into()]);
+    let mut got: Vec<(String, bool, String, String)> = store
+        .load()
+        .expect("load")
+        .into_iter()
+        .map(|s| (s.slug, s.publish.draft, s.publish.status, s.publish.owner))
+        .collect();
+    got.sort();
+    // The draft mark is what a build without statuses reads: an entry in
+    // review stays off its site.
+    assert_eq!(
+        got,
+        [
+            ("gone".into(), false, "sold".into(), "42".into()),
+            ("waiting".into(), true, "review".into(), "42".into()),
+        ]
+    );
+}
+
+#[test]
+fn what_the_site_keeps_survives_a_restart() {
+    use wasp::content::{Draft, Fields, Manifest, Meta, Publish};
+    let data = temp_dir("kept");
+    let dir = data.0.join("nex");
+    let fields = Fields::from_config(
+        &Config::from_text(
+            "[content.kind.listing]\nowners = true\nterms = \"/terms\"\n[content.fields.listing.price]\ntype = \"number\"\ntrack = true\n",
+        )
+        .expect("toml"),
+    )
+    .expect("fields");
+    let listing = fields.kind("listing").expect("kind");
+    let draft = |price: &'static str, status: &str| Draft {
+        kind: listing,
+        slug: "boat",
+        title: "Boat",
+        summary: "",
+        body: "Body.",
+        date: "2026-12-20",
+        meta: Meta::default(),
+        fields: vec![("price".to_owned(), price.to_owned())],
+        publish: Publish {
+            status: status.to_owned(),
+            owner: "7".to_owned(),
+            ..Publish::default()
+        },
+    };
+    let today = wasp::content::today();
+    {
+        let db = open_db(&dir).expect("open");
+        let store: Arc<dyn ContentStore> =
+            Arc::new(NexStore::new(db.clone()).with_kinds(vec!["listing".into()]));
+        let mut m = Manifest::open_with(store, "", false, fields.clone()).expect("manifest");
+        m.save(&draft("100000", "review")).expect("saved");
+        assert_eq!(
+            m.find_any("boat").expect("entry").kept.listed,
+            "",
+            "not on the site yet"
+        );
+        m.save(&Draft {
+            publish: Publish {
+                agreed: "7".to_owned(),
+                ..draft("90000", "sold").publish
+            },
+            ..draft("90000", "sold")
+        })
+        .expect("saved");
+        drop(m);
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let store: Arc<dyn ContentStore> =
+        Arc::new(NexStore::new(reopen(&dir)).with_kinds(vec!["listing".into()]));
+    let m = Manifest::open_with(store, "", false, fields).expect("reopened");
+    let e = m.find_any("boat").expect("entry");
+    assert_eq!(
+        (
+            e.kept.created.as_str(),
+            e.kept.listed.as_str(),
+            e.kept.sold.as_str()
+        ),
+        (today.as_str(), today.as_str(), today.as_str())
+    );
+    let values: Vec<&str> = e.kept.history.iter().map(|c| c.value.as_str()).collect();
+    assert_eq!(values, ["100000", "90000"]);
+    let agreed: Vec<(&str, &str)> = e
+        .kept
+        .agreed
+        .iter()
+        .map(|a| (a.who.as_str(), a.terms.as_str()))
+        .collect();
+    assert_eq!(agreed, [("7", "/terms")], "one agreement, with its terms");
+    assert!(e.kept.agreed[0].at.starts_with(&today) && e.kept.agreed[0].at.ends_with('Z'));
+    let price = e.fields.iter().find(|f| f.name == "price").expect("price");
+    assert_eq!(
+        (price.value.as_str(), price.was.as_str()),
+        ("90000", "100000")
+    );
+}
+
+#[test]
 fn a_new_install_makes_its_boot_account_with_the_first_password() {
     let dir = temp_dir("first-password");
     let path = dir.0.join("nex");

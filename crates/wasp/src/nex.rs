@@ -1188,6 +1188,16 @@ impl ContentStore for NexStore {
                         publish: Publish {
                             draft: text("status") == "draft",
                             at: text("publish_at"),
+                            owner: text("owner"),
+                            status: text("state"),
+                            kept: crate::content::Kept {
+                                created: text("created"),
+                                listed: text("listed"),
+                                sold: text("sold"),
+                                history: crate::content::Kept::history_of(&text("history")),
+                                agreed: crate::content::Kept::agreed_of(&text("agreed")),
+                            },
+                            agreed: String::new(),
                         },
                     };
                     let at = e.updated_at();
@@ -1234,7 +1244,22 @@ impl ContentStore for NexStore {
         }
         // Always written, so taking a draft live clears the mark (G-151).
         fields.push(("status", if entry.publish.draft { "draft" } else { "" }));
+        // A kind with owners: its whole status beside the draft mark above,
+        // which stays `draft` for anything off the site, so a build that
+        // reads only `status` hides exactly what it should. Always written,
+        // so a cleared one is cleared.
+        fields.push(("state", &entry.publish.status));
+        fields.push(("owner", &entry.publish.owner));
         fields.push(("publish_at", &entry.publish.at));
+        // What the site keeps on its own (G-181); new fields, so a build
+        // from before this reads past them.
+        let history = entry.publish.kept.history_text();
+        let agreed = entry.publish.kept.agreed_text();
+        fields.push(("created", &entry.publish.kept.created));
+        fields.push(("listed", &entry.publish.kept.listed));
+        fields.push(("sold", &entry.publish.kept.sold));
+        fields.push(("history", &history));
+        fields.push(("agreed", &agreed));
         let custom: Vec<(String, &str)> = entry
             .fields
             .iter()
@@ -1385,6 +1410,18 @@ pub enum PasswordStep {
     Refused,
 }
 
+/// The permission the n-th role of the kinds with owners grants (bits 16
+/// to 23, apart from the levels' and the session's); `None` past the
+/// eighth.
+#[must_use]
+pub const fn owner_perm(n: usize) -> Option<PermSet> {
+    if n < crate::content::MAX_KINDS {
+        Some(PermSet(1 << (16 + n)))
+    } else {
+        None
+    }
+}
+
 impl NexAuth {
     /// The authenticator over `db`, with `member` granting permission bit 0
     /// (the site's account page), `editor` bit 1 (the content editor), and
@@ -1411,6 +1448,57 @@ impl NexAuth {
             #[cfg(feature = "devices")]
             owners: Arc::default(),
         }
+    }
+
+    /// The same authenticator with the roles of the kinds with owners
+    /// (`roles`, from [`Fields::owner_roles`](crate::content::Fields::owner_roles)):
+    /// the n-th grants [`owner_perm`]`(n)`. A build that doesn't know a role
+    /// grants nothing for it, so going back to one never widens access.
+    #[must_use]
+    pub fn with_owner_roles(mut self, roles: &[String]) -> NexAuth {
+        let mut all: Vec<(Box<str>, u64)> = self.roles.to_vec();
+        for (n, role) in roles.iter().enumerate() {
+            if let Some(bit) = owner_perm(n)
+                && !all.iter().any(|(r, _)| **r == **role)
+            {
+                all.push((Box::from(role.as_str()), bit.0));
+            }
+        }
+        self.roles = all.into();
+        self
+    }
+
+    /// The roles of the kinds with owners this authenticator knows, in order.
+    #[must_use]
+    pub fn owner_roles(&self) -> Vec<String> {
+        self.roles
+            .iter()
+            .filter(|(r, _)| !LEVELS.contains(&&**r))
+            .map(|(r, _)| r.to_string())
+            .collect()
+    }
+
+    /// Gives `user` the kind role `role`, or takes it away. `false` when
+    /// `role` isn't one of [`NexAuth::owner_roles`].
+    pub fn set_owner_role(&self, user: UserId, role: &str, on: bool) -> Result<bool, StoreError> {
+        if !self.owner_roles().iter().any(|r| r == role) {
+            return Ok(false);
+        }
+        let id = self.role_ids(&[role])?;
+        let auth = self.auth()?;
+        let account = account_of(user);
+        let mut all: Vec<_> = auth
+            .roles(account)
+            .map_err(nex)?
+            .into_iter()
+            .filter(|r| !id.contains(r))
+            .collect();
+        if on {
+            all.extend(id);
+        }
+        auth.assign_roles(account, &all).map_err(nex)?;
+        self.revoker.account_sockets(user.0);
+        Ok(true)
     }
 
     /// The same authenticator over the realm `name` (made when it is not
