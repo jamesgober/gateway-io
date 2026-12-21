@@ -742,6 +742,110 @@ fn originals_with_files(
     Ok(live.len())
 }
 
+/// What one backup pass did: the database's backup (an error when any
+/// step that a restore relies on failed), the audit files copied, and each
+/// realm whose files could not be copied, with why.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Pass {
+    /// The database's backup, or why the backup isn't whole.
+    pub made: Result<Made, String>,
+    /// The audit files copied, when there are any to copy.
+    pub audit: Option<Result<usize, String>>,
+    /// Realms whose files were not all copied or tidied, and why.
+    pub blobs: Vec<(String, String)>,
+}
+
+/// One backup into `to`, as the running site makes them, without the log:
+/// marked as running, the database, the audit files, the files (only
+/// added), each new original checked in the copy, marked finished, and
+/// only then the files gone from the site since before the database's
+/// backup deleted from the copy. A stop anywhere before the finish mark
+/// leaves a folder that restores to the last backup that finished.
+#[doc(hidden)]
+pub fn back_up_once(
+    db: &NexDb,
+    to: &Path,
+    audit: Option<&Path>,
+    blobs: &Blobs,
+    originals: &crate::originals::OriginalStores,
+) -> Pass {
+    // What each store held before the database's backup: a file gone only
+    // since then may still be named by it, so it stays in the copy.
+    let held_before: Vec<Option<std::collections::HashSet<crate::blob::Name>>> = blobs
+        .iter()
+        .map(|(_, store)| crate::blob::names(store.as_ref()).ok())
+        .collect();
+    // Marked before the database's backup, unmarked once the files are
+    // in: a restore never trusts a backup cut short in between.
+    let mut made = mark_running(to).and_then(|()| make(db, to));
+    // The audit files even when the database's backup failed: they are
+    // the record of what was done.
+    let audit = audit.map(|data| crate::audit::back_up(data, to));
+    // The originals' records before their files are copied: each one's
+    // file was whole before its record was written, so it is copied.
+    let originals: Vec<(
+        crate::originals::Originals,
+        Result<Vec<crate::originals::Original>, String>,
+    )> = originals
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|(_, o)| (o.clone(), o.records()))
+        .collect();
+    // Files after the database: every file its backup names is there still
+    // (records go before their files), so it is copied too.
+    let mut failed: Vec<(String, String)> = blobs
+        .iter()
+        .filter_map(|(realm, store)| {
+            let into = to.join("blobs").join(realm);
+            crate::blob::LocalFiles::open(&into)
+                .and_then(|local| crate::blob::copy_new_files(store.as_ref(), &local))
+                .err()
+                .map(|e| (realm.clone(), e.to_string()))
+        })
+        .collect();
+    for (o, records) in originals {
+        let checked = records.and_then(|records| verify_originals(to, &o, &records));
+        if let (Err(why), Ok(_)) = (checked, &made) {
+            made = Err(format!("originals of realm `{}`: {why}", o.realm()));
+        }
+    }
+    // Finished only with the database, every file and the originals' check
+    // in: else the mark stays and a restore goes back to the last backup
+    // that did finish.
+    let finished = match (&made, failed.is_empty()) {
+        (Ok(m), true) => match mark_finished(to, m.position) {
+            Ok(()) => true,
+            Err(why) => {
+                made = Err(format!(
+                    "the backup was made but not marked finished: {why}"
+                ));
+                false
+            }
+        },
+        _ => false,
+    };
+    // Only now the files the site no longer held before the database's
+    // backup: no finished backup names them any more.
+    if finished {
+        for ((realm, store), before) in blobs.iter().zip(&held_before) {
+            let Some(before) = before else { continue };
+            let into = to.join("blobs").join(realm);
+            if let Err(e) = crate::blob::LocalFiles::open(&into)
+                .and_then(|local| crate::blob::drop_files_gone(store.as_ref(), &local, before))
+            {
+                failed.push((realm.clone(), format!("tidying the copy: {e}")));
+            }
+        }
+    }
+    Pass {
+        made,
+        audit,
+        blobs: failed,
+    }
+}
+
 /// A temporary folder, removed however its use ends.
 struct Scratch(PathBuf);
 
@@ -961,51 +1065,11 @@ impl Backups {
         link: Option<&Link>,
         when: &str,
     ) {
-        // Marked before the database's backup, unmarked once the files are
-        // in: a restore never trusts a backup cut short in between.
-        let mut result = mark_running(to).and_then(|()| make(db, to));
-        // The audit files even when the database's backup failed: they are
-        // the record of what was done.
-        let audit = audit.map(|data| crate::audit::back_up(data, to));
-        // The originals' records before their files are copied: each one's
-        // file was whole before its record was written, so it is copied.
-        let originals: Vec<(
-            crate::originals::Originals,
-            Result<Vec<crate::originals::Original>, String>,
-        )> = originals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(_, o)| (o.clone(), o.records()))
-            .collect();
-        // Blobs after the database: every blob its backup names is there
-        // still (the sweep waits an hour), so it is copied too.
-        let blobs: Vec<(String, String)> = blobs
-            .iter()
-            .filter_map(|(realm, store)| {
-                let into = to.join("blobs").join(realm);
-                crate::blob::LocalFiles::open(&into)
-                    .and_then(|local| crate::blob::mirror_files(store.as_ref(), &local))
-                    .err()
-                    .map(|e| (realm.clone(), e.to_string()))
-            })
-            .collect();
-        for (o, records) in originals {
-            let checked = records.and_then(|records| verify_originals(to, &o, &records));
-            if let (Err(why), Ok(_)) = (checked, &result) {
-                result = Err(format!("originals of realm `{}`: {why}", o.realm()));
-            }
-        }
-        // Finished only with the database, every file and the originals'
-        // check in: else the mark stays and a restore goes back to the
-        // last backup that did finish.
-        if let (Ok(made), true) = (&result, blobs.is_empty())
-            && let Err(why) = mark_finished(to, made.position)
-        {
-            result = Err(format!(
-                "the backup was made but not marked finished: {why}"
-            ));
-        }
+        let Pass {
+            made: result,
+            audit,
+            blobs,
+        } = back_up_once(db, to, audit, blobs, originals);
         let Some(link) = link else {
             return;
         };
@@ -1552,6 +1616,51 @@ mod tests {
     /// The tests that check backups, one at a time: one of them counts the
     /// temporary copies a check leaves.
     static VERIFYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn one_backup_pass_marks_itself_finished_once_the_files_are_in() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use crate::blob::LocalFiles;
+        use crate::originals::{Originals, tests::jpeg};
+        let dir = std::env::temp_dir().join(format!("wasp-backup-pass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let to = dir.join("backup");
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        let auth = crate::nex::NexAuth::new(db.clone());
+        auth.add_account(
+            "one@example.com",
+            "One",
+            "member",
+            Some("a long password here"),
+        )
+        .expect("account");
+        let live =
+            Arc::new(LocalFiles::open(&dir.join("data/blobs/users.originals")).expect("live"));
+        let o = Originals::new(live.clone(), None, Arc::new(auth), "users").expect("store");
+        o.put(&mut jpeg(70_000).as_slice(), None).expect("a");
+        let blobs: Blobs = vec![("users.originals".to_owned(), live.clone())];
+        let originals: crate::originals::OriginalStores =
+            Arc::new(std::sync::Mutex::new(vec![("users".to_owned(), o.clone())]));
+        let pass = back_up_once(&db, &to, None, &blobs, &originals);
+        let made = pass.made.expect("made");
+        assert!(pass.blobs.is_empty(), "{:?}", pass.blobs);
+        assert!(!to.join(RUNNING).exists());
+        assert_eq!(
+            std::fs::read_to_string(to.join(GOOD)).expect("good").trim(),
+            made.position.to_string()
+        );
+        let said = verify(&to, None).expect("verified");
+        assert!(
+            said.contains("users 1 original(s), each with its file"),
+            "{said}"
+        );
+        drop(originals);
+        drop(o);
+        db.close(Duration::from_secs(5)).expect("closed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_backup_check_fails_when_an_original_it_names_has_no_file() {

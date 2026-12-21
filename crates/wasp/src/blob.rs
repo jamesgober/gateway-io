@@ -422,6 +422,28 @@ pub trait Pending: Write + Send {
 ///
 /// Either store's.
 pub fn mirror_files(from: &dyn Objects, to: &dyn Objects) -> Result<usize, BlobError> {
+    let copied = copy_new_files(from, to)?;
+    let have: HashSet<Name> = from.list()?.into_iter().collect();
+    drop_files_gone(from, to, &have)?;
+    Ok(copied)
+}
+
+/// The names `from` holds now, for [`drop_files_gone`].
+///
+/// # Errors
+///
+/// When `from` can't be listed.
+pub fn names(from: &dyn Objects) -> Result<HashSet<Name>, BlobError> {
+    Ok(from.list()?.into_iter().collect())
+}
+
+/// Copies into `to` each file of `from` it lacks, deleting nothing, and
+/// marks `to` sealed as `from` is: how many it copied.
+///
+/// # Errors
+///
+/// When a file can't be read, written or listed.
+pub fn copy_new_files(from: &dyn Objects, to: &dyn Objects) -> Result<usize, BlobError> {
     let have: HashSet<Name> = from.list()?.into_iter().collect();
     let there: HashSet<Name> = to.list()?.into_iter().collect();
     let mut copied = 0;
@@ -438,16 +460,35 @@ pub fn mirror_files(from: &dyn Objects, to: &dyn Objects) -> Result<usize, BlobE
         into.keep(name)?;
         copied += 1;
     }
-    for name in there {
-        if !have.contains(&name) {
-            to.delete(&name)?;
-        }
-    }
     let sealed = from.sealed()?;
     if to.sealed()? != sealed {
         to.set_sealed(sealed)?;
     }
     Ok(copied)
+}
+
+/// Deletes from `to` each file that `from` no longer holds and that was
+/// not among `held_before` either: how many it deleted. A backup passes
+/// the names held before its database's backup began, so a file gone only
+/// since then (its record may still be in that backup) stays.
+///
+/// # Errors
+///
+/// When a file can't be deleted or listed.
+pub fn drop_files_gone(
+    from: &dyn Objects,
+    to: &dyn Objects,
+    held_before: &HashSet<Name>,
+) -> Result<usize, BlobError> {
+    let have: HashSet<Name> = from.list()?.into_iter().collect();
+    let mut dropped = 0;
+    for name in to.list()? {
+        if !have.contains(&name) && !held_before.contains(&name) {
+            to.delete(&name)?;
+            dropped += 1;
+        }
+    }
+    Ok(dropped)
 }
 
 /// Objects as files under one folder on this machine.
@@ -1831,6 +1872,37 @@ mod tests {
             assert_eq!(fs::read_dir(dir.join("tmp")).expect("tmp").count(), 0);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_gone_only_since_a_backup_began_stays_in_the_copy() {
+        let (a, b) = (temp("tidy-a"), temp("tidy-b"));
+        let (from, from_files) = sealed(&a, 1);
+        let to = LocalFiles::open(&b).expect("b");
+        let one = from.put(&mut &b"one"[..], 10).expect("one");
+        let two = from.put(&mut &b"two"[..], 10).expect("two");
+        assert_eq!(copy_new_files(from_files.as_ref(), &to).expect("copy"), 2);
+        // The backup begins holding both; then one goes from the site.
+        let before = names(from_files.as_ref()).expect("names");
+        from.delete(&one.id).expect("delete");
+        assert_eq!(copy_new_files(from_files.as_ref(), &to).expect("again"), 0);
+        assert_eq!(to.list().expect("list").len(), 2, "copying deletes nothing");
+        assert_eq!(
+            drop_files_gone(from_files.as_ref(), &to, &before).expect("tidy"),
+            0,
+            "gone only since the backup began: it stays"
+        );
+        // The next backup began without it: now it goes.
+        let before = names(from_files.as_ref()).expect("names");
+        assert_eq!(
+            drop_files_gone(from_files.as_ref(), &to, &before).expect("tidy"),
+            1
+        );
+        let copy = SealedBlobs::new(Arc::new(to), Arc::new(keys(1))).expect("copy");
+        assert!(!copy.exists(&one.id).expect("gone"));
+        assert!(copy.exists(&two.id).expect("kept"));
+        let _ = fs::remove_dir_all(&a);
+        let _ = fs::remove_dir_all(&b);
     }
 
     #[test]
