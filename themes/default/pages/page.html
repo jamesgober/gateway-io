@@ -5,8 +5,8 @@
 {% if page.entry %}{{ page.entry.body }}
 {%- if page.entry.fields %}
 <dl class="fields">
-{%- for f in page.entry.fields %}{% if f.value and f.value != "false" %}
-<dt>{{ f.label }}</dt><dd>{% if f.kind == "url" or f.kind == "media" %}<a href="{{ f.value }}">{{ f.value }}</a>{% elif f.kind == "media_list" %}{% for i in f.items %}{% if not i.key %}<a href="{{ i.src }}">{% if i.alt %}{{ i.alt }}{% else %}{{ i.src }}{% endif %}</a> {% endif %}{% endfor %}{% elif f.kind == "bool" %}yes{% else %}{{ f.value }}{% endif %}</dd>
+{%- for f in page.entry.fields %}{% if f.value and f.value != "false" and f.kind != "media_list" %}
+<dt>{{ f.label }}</dt><dd>{% if f.kind == "url" or f.kind == "media" %}<a href="{{ f.value }}">{{ f.value }}</a>{% elif f.kind == "bool" %}yes{% else %}{{ f.value }}{% endif %}</dd>
 {%- endif %}{% endfor %}
 </dl>
 {%- endif %}
