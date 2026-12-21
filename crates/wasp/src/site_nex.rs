@@ -268,6 +268,7 @@ impl EntryForm {
             at: self.publish_at.trim().to_owned(),
             owner: String::new(),
             status: self.status.trim().to_owned(),
+            kept: crate::content::Kept::default(),
         }
     }
 }
@@ -723,6 +724,7 @@ fn owner_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) ->
                             .unwrap_or_default(),
                         owner: me.clone(),
                         status: status.unwrap_or_default().to_owned(),
+                        kept: crate::content::Kept::default(),
                     },
                 };
                 let saved = match (refused, status) {

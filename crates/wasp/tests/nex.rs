@@ -548,6 +548,69 @@ fn a_status_and_owner_survive_a_restart_with_the_draft_mark_kept() {
 }
 
 #[test]
+fn what_the_site_keeps_survives_a_restart() {
+    use wasp::content::{Draft, Fields, Kind, Manifest, Meta, Publish};
+    let data = temp_dir("kept");
+    let dir = data.0.join("nex");
+    let fields = Fields::from_config(
+        &Config::from_text(
+            "[content.kind.listing]\nowners = true\n[content.fields.listing.price]\ntype = \"number\"\ntrack = true\n",
+        )
+        .expect("toml"),
+    )
+    .expect("fields");
+    let listing = fields.kind("listing").expect("kind");
+    let draft = |price: &'static str, status: &str| Draft {
+        kind: listing,
+        slug: "boat",
+        title: "Boat",
+        summary: "",
+        body: "Body.",
+        date: "2026-12-20",
+        meta: Meta::default(),
+        fields: vec![("price".to_owned(), price.to_owned())],
+        publish: Publish {
+            status: status.to_owned(),
+            owner: "7".to_owned(),
+            ..Publish::default()
+        },
+    };
+    let today = wasp::content::today();
+    {
+        let db = open_db(&dir).expect("open");
+        let store: Arc<dyn ContentStore> = Arc::new(NexStore::new(db.clone()));
+        let mut m = Manifest::open_with(store, "", false, fields.clone()).expect("manifest");
+        m.save(&draft("100000", "review")).expect("saved");
+        assert_eq!(
+            m.find_any("boat").expect("entry").kept.listed,
+            "",
+            "not on the site yet"
+        );
+        m.save(&draft("90000", "sold")).expect("saved");
+        drop(m);
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let store: Arc<dyn ContentStore> = Arc::new(NexStore::new(reopen(&dir)));
+    let m = Manifest::open_with(store, "", false, fields).expect("reopened");
+    let e = m.find_any("boat").expect("entry");
+    assert_eq!(
+        (
+            e.kept.created.as_str(),
+            e.kept.listed.as_str(),
+            e.kept.sold.as_str()
+        ),
+        (today.as_str(), today.as_str(), today.as_str())
+    );
+    let values: Vec<&str> = e.kept.history.iter().map(|c| c.value.as_str()).collect();
+    assert_eq!(values, ["100000", "90000"]);
+    let price = e.fields.iter().find(|f| f.name == "price").expect("price");
+    assert_eq!(
+        (price.value.as_str(), price.was.as_str()),
+        ("90000", "100000")
+    );
+}
+
+#[test]
 fn a_new_install_makes_its_boot_account_with_the_first_password() {
     let dir = temp_dir("first-password");
     let path = dir.0.join("nex");

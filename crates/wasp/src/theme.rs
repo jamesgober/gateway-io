@@ -123,6 +123,20 @@ luminess::view!(Entry as "entry" {
     publish_at: text,
     state: text,
     status: text,
+    kept: object(crate::content::Kept),
+});
+
+luminess::view!(crate::content::Kept as "kept" {
+    created: text,
+    listed: text,
+    sold: text,
+    history: list(object(crate::content::FieldChange)),
+});
+
+luminess::view!(crate::content::FieldChange as "field_change" {
+    field: text,
+    on: text,
+    value: text,
 });
 
 /// Site-wide values every page reads (`page.site`).
@@ -549,6 +563,7 @@ luminess::view!(crate::content::FieldValue as "field_value" {
     kind: text,
     value: text,
     items: list(object(crate::content::MediaItem)),
+    was: text,
 });
 
 luminess::view!(crate::content::MediaItem as "media_item" {

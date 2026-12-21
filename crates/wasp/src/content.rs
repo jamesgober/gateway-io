@@ -228,6 +228,186 @@ pub struct Entry {
     pub owner: String,
     /// One of [`STATUSES`] for a kind with owners; empty otherwise.
     pub status: String,
+    /// What the site keeps about it on its own (G-181).
+    pub kept: Kept,
+}
+
+/// What the site keeps about an entry on its own, never typed (G-181):
+/// when it was first saved, first on the site and marked sold, and each
+/// change of its `track = true` fields. Dates are `YYYY-MM-DD`, UTC.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    /// The day it was first saved; empty for one saved before this was kept.
+    pub created: String,
+    /// The day it was first on the site; empty until then.
+    pub listed: String,
+    /// The day it was last marked sold; empty while it isn't sold.
+    pub sold: String,
+    /// Each change of a tracked field, oldest first, at most
+    /// [`MAX_CHANGES`].
+    pub history: Vec<FieldChange>,
+}
+
+/// One change of a tracked field: its new value from that day.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldChange {
+    /// The field's name.
+    pub field: String,
+    /// The day, `YYYY-MM-DD`.
+    pub on: String,
+    /// The value from then.
+    pub value: String,
+}
+
+/// The most changes an entry keeps; the oldest go first.
+pub const MAX_CHANGES: usize = 50;
+
+/// How long a drop shows its old value (`field.was`), in days.
+pub const WAS_DAYS: i64 = 30;
+
+impl Kept {
+    /// The history as stored: a line per change, `field<TAB>day<TAB>value`.
+    #[must_use]
+    pub fn history_text(&self) -> String {
+        let mut out = String::new();
+        for c in &self.history {
+            out.push_str(&c.field);
+            out.push('\t');
+            out.push_str(&c.on);
+            out.push('\t');
+            out.push_str(&c.value);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The history from its stored lines; a line that isn't one is left out.
+    #[must_use]
+    pub fn history_of(text: &str) -> Vec<FieldChange> {
+        text.lines()
+            .filter_map(|l| {
+                let mut parts = l.splitn(3, '\t');
+                let (field, on, value) = (parts.next()?, parts.next()?, parts.next()?);
+                Some(FieldChange {
+                    field: field.to_owned(),
+                    on: on.to_owned(),
+                    value: value.to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    /// The value `field` dropped from, when its last change was a drop no
+    /// more than [`WAS_DAYS`] before `today`; empty otherwise.
+    #[must_use]
+    pub fn was(&self, field: &str, today: &str) -> String {
+        let mut of = self.history.iter().rev().filter(|c| c.field == field);
+        let (Some(last), Some(before)) = (of.next(), of.next()) else {
+            return String::new();
+        };
+        let num = |v: &str| v.parse::<f64>().ok();
+        let recent = match (day_number(&last.on), day_number(today)) {
+            (Some(on), Some(now)) => now - on <= WAS_DAYS,
+            _ => false,
+        };
+        match (num(&last.value), num(&before.value)) {
+            (Some(now), Some(then)) if now < then && recent => before.value.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// `previous` (what was kept, and the fields as they were) after a save
+    /// that leaves the entry on the site or not (`public`), sold or not,
+    /// with `tracked` (each tracked field's new value), on `today`.
+    /// `previous` is `None` for a new entry.
+    #[must_use]
+    pub fn after(
+        previous: Option<(&Kept, &[FieldValue])>,
+        public: bool,
+        sold: bool,
+        tracked: &[(&str, &str)],
+        today: &str,
+    ) -> Kept {
+        let mut kept = match previous {
+            Some((k, _)) => k.clone(),
+            None => Kept {
+                created: today.to_owned(),
+                ..Kept::default()
+            },
+        };
+        if public && kept.listed.is_empty() {
+            kept.listed = today.to_owned();
+        }
+        if !sold {
+            kept.sold.clear();
+        } else if kept.sold.is_empty() {
+            kept.sold = today.to_owned();
+        }
+        for (field, value) in tracked {
+            let before = previous
+                .and_then(|(_, fields)| fields.iter().find(|f| f.name == *field))
+                .map_or("", |f| f.value.as_str());
+            let last = kept
+                .history
+                .iter()
+                .rev()
+                .find(|c| c.field == *field)
+                .map_or(before, |c| c.value.as_str())
+                .to_owned();
+            // An older entry's value before its first kept change counts
+            // as its first.
+            if kept.history.iter().all(|c| c.field != *field)
+                && !before.is_empty()
+                && *value != before
+            {
+                kept.history.push(FieldChange {
+                    field: (*field).to_owned(),
+                    on: String::new(),
+                    value: before.to_owned(),
+                });
+            }
+            if !value.is_empty() && *value != last.as_str() {
+                kept.history.push(FieldChange {
+                    field: (*field).to_owned(),
+                    on: today.to_owned(),
+                    value: (*value).to_owned(),
+                });
+            }
+        }
+        let over = kept.history.len().saturating_sub(MAX_CHANGES);
+        kept.history.drain(..over);
+        kept
+    }
+}
+
+/// The status of a draft of a kind with owners; an older record or a form
+/// without one reads it from the draft mark. Empty for any other kind.
+fn status_of(draft: &Draft<'_>) -> String {
+    match (owned(draft.kind), draft.publish.status.as_str()) {
+        (false, _) => String::new(),
+        (true, "") if draft.publish.draft => "draft".to_owned(),
+        (true, "") => "live".to_owned(),
+        (true, s) => s.to_owned(),
+    }
+}
+
+/// Days since 1970-01-01 of a `YYYY-MM-DD` date.
+fn day_number(date: &str) -> Option<i64> {
+    let mut parts = date.splitn(3, '-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
 }
 
 /// One declared field's value on an entry (`page.entry.fields`).
@@ -246,6 +426,9 @@ pub struct FieldValue {
     /// A `media_list`'s items in order, the first the lead (empty for any
     /// other type).
     pub items: Vec<MediaItem>,
+    /// For a `track = true` field whose last change was a drop in the last
+    /// [`WAS_DAYS`] days, the value before it; empty otherwise.
+    pub was: String,
 }
 
 /// One item of a `media_list` field (`field.items`).
@@ -399,6 +582,9 @@ pub struct FieldDecl {
     /// feeds, the sitemap, structured data or search (content entries'
     /// `visible = "owner"`).
     pub owner_only: bool,
+    /// Each change of its value is kept with the day (`track = true`, a
+    /// `number` field only; G-181).
+    pub track: bool,
 }
 
 impl FieldDecl {
@@ -419,6 +605,7 @@ impl FieldDecl {
             max_len: None,
             default: String::new(),
             owner_only: false,
+            track: false,
         }
     }
 }
@@ -560,7 +747,13 @@ impl Fields {
             }
             for name in names {
                 let at = format!("content.fields.{kind}.{name}");
-                let mut decl = field_decl(config, &at, name, &["visible"])?;
+                let mut decl = field_decl(config, &at, name, &["visible", "track"])?;
+                decl.track = config
+                    .get_or(&format!("{at}.track"), false)
+                    .map_err(|e| e.to_string())?;
+                if decl.track && decl.kind != FieldType::Number {
+                    return Err(format!("{at}.track is for a `number` field"));
+                }
                 decl.owner_only = match config
                     .get_or(&format!("{at}.visible"), "everyone".to_owned())
                     .map_err(|e| e.to_string())?
@@ -887,6 +1080,7 @@ pub(crate) fn field_decl(
         max_len,
         default: String::new(),
         owner_only: false,
+        track: false,
     };
     let default: Option<String> = config.get(&format!("{at}.default")).map_err(e)?;
     if let Some(d) = default {
@@ -1374,6 +1568,10 @@ pub struct Publish {
     /// One of [`STATUSES`], for a kind with owners; empty otherwise (and in
     /// an older record: `draft` or `live` from [`draft`](Self::draft)).
     pub status: String,
+    /// What the site keeps on its own (G-181). A save works it out again
+    /// from the entry it replaces; whatever a form or caller puts here is
+    /// not used.
+    pub kept: Kept,
 }
 
 /// `at` (`YYYY-MM-DDTHH:MM`, optionally `:SS`, UTC) as seconds since 1970,
@@ -1999,15 +2197,66 @@ impl Manifest {
     /// Validates and prepares a draft, then stores it (replacing an entry with
     /// the same slug) and rebuilds the post listing, newest first.
     pub fn save(&mut self, draft: &Draft<'_>) -> Result<(), SaveError> {
-        self.save_checked(draft, false)
+        self.save_checked(draft, false, None)
+    }
+
+    /// [`save`](Self::save) of an entry that was `was` before (a new slug),
+    /// so what the site keeps about it carries over.
+    pub(crate) fn save_replacing(
+        &mut self,
+        draft: &Draft<'_>,
+        was: Option<&str>,
+    ) -> Result<(), SaveError> {
+        self.save_checked(draft, false, was)
     }
 
     /// [`save`](Self::save), with `required` custom fields not checked when
     /// `seed` (the sample content a first run gets knows no field the site
     /// declares).
-    fn save_checked(&mut self, draft: &Draft<'_>, seed: bool) -> Result<(), SaveError> {
+    fn save_checked(
+        &mut self,
+        draft: &Draft<'_>,
+        seed: bool,
+        was: Option<&str>,
+    ) -> Result<(), SaveError> {
         self.validate(draft, seed)?;
-        let entry = Arc::new(self.prepare(draft));
+        // What the site keeps on its own, from the entry this replaces
+        // (G-181), never from the caller.
+        let previous = self.entries.get(was.unwrap_or(draft.slug)).cloned();
+        let values: Vec<(&str, String)> = self
+            .fields
+            .of(draft.kind)
+            .iter()
+            .filter(|d| d.track)
+            .map(|d| {
+                // Checked by `validate` already.
+                let v = field_value(d, field_of(draft, &d.name)).unwrap_or_default();
+                (d.name.as_str(), v)
+            })
+            .collect();
+        let tracked: Vec<(&str, &str)> = values.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let status = status_of(draft);
+        let public = if owned(draft.kind) {
+            status_public(&status)
+        } else {
+            !draft.publish.draft
+        };
+        let kept = Kept::after(
+            previous
+                .as_deref()
+                .map(|e| (&e.kept, e.all_fields.as_slice())),
+            public,
+            status == "sold",
+            &tracked,
+            &today(),
+        );
+        let entry = if kept == draft.publish.kept {
+            Arc::new(self.prepare(draft))
+        } else {
+            let mut d = draft.clone();
+            d.publish.kept = kept;
+            Arc::new(self.prepare(&d))
+        };
         if let Some(store) = &self.store {
             // The author's text is what is stored; the HTML is made again
             // from it at every load, never trusted from the store.
@@ -2032,6 +2281,7 @@ impl Manifest {
                         at: entry.publish_at.clone(),
                         owner: entry.owner.clone(),
                         status: entry.status.clone(),
+                        kept: entry.kept.clone(),
                     },
                 })
                 .map_err(SaveError::Store)?;
@@ -2130,14 +2380,7 @@ impl Manifest {
     /// A draft that passed validation, prepared: the body escaped and split
     /// into paragraphs, the URL made for this site's base.
     pub(crate) fn prepare(&self, draft: &Draft<'_>) -> Entry {
-        // A kind with owners has a status; an older record or a form without
-        // one reads it from the draft mark.
-        let status = match (owned(draft.kind), draft.publish.status.as_str()) {
-            (false, _) => String::new(),
-            (true, "") if draft.publish.draft => "draft".to_owned(),
-            (true, "") => "live".to_owned(),
-            (true, s) => s.to_owned(),
-        };
+        let status = status_of(draft);
         // A browser sends a textarea's line breaks as CRLF.
         let text = unix_newlines(draft.body);
         let mut body = String::with_capacity(text.len() + 32);
@@ -2165,6 +2408,7 @@ impl Manifest {
         };
         // Every declared field with its value; owner-only ones never reach
         // the public `fields`.
+        let today = today();
         let every: Vec<(FieldValue, bool)> = self
             .fields
             .of(draft.kind)
@@ -2180,6 +2424,11 @@ impl Manifest {
                         MediaItem::list(&value)
                     } else {
                         Vec::new()
+                    },
+                    was: if d.track {
+                        draft.publish.kept.was(&d.name, &today)
+                    } else {
+                        String::new()
                     },
                     value,
                 };
@@ -2213,6 +2462,7 @@ impl Manifest {
                 .unwrap_or_default(),
             publish_secs: publish_time(&draft.publish.at).map_or(0, |(secs, _)| secs),
             state: String::new(),
+            kept: draft.publish.kept.clone(),
             fields: if every.iter().any(|(_, owner_only)| *owner_only) {
                 Arc::new(
                     every
@@ -2357,7 +2607,7 @@ impl Manifest {
         m.store = Some(store);
         if stored.is_empty() && seed {
             for d in &sample_drafts() {
-                m.save_checked(d, true).map_err(|e| match e {
+                m.save_checked(d, true, None).map_err(|e| match e {
                     SaveError::Store(e) => e,
                     SaveError::Invalid(e) => StoreError::invalid(e.0),
                 })?;
@@ -2815,7 +3065,7 @@ impl Content {
                 ))));
             }
             // Refused by the store: nothing changes.
-            head.save(draft)?;
+            head.save_replacing(draft, renamed)?;
             crate::save_stats::STORE.add(storing.elapsed());
             // What the store took is live, even when removing the old slug
             // fails (both entries are then in the store and in memory).
@@ -3636,6 +3886,123 @@ mod tests {
                 .map(|_| ())
                 .expect_err("taken")
                 .contains("/account/keys")
+        );
+    }
+
+    #[test]
+    fn the_site_keeps_dates_and_each_change_of_a_tracked_field() {
+        let fv = |name: &str, value: &str| FieldValue {
+            name: name.into(),
+            value: value.into(),
+            ..FieldValue::default()
+        };
+        // New, not on the site yet.
+        let k = Kept::after(None, false, false, &[("price", "100000")], "2026-12-01");
+        assert_eq!(
+            (k.created.as_str(), k.listed.as_str(), k.sold.as_str()),
+            ("2026-12-01", "", "")
+        );
+        assert_eq!(k.history.len(), 1);
+        // On the site, the same price: listed, no change kept.
+        let f = [fv("price", "100000")];
+        let k = Kept::after(
+            Some((&k, &f)),
+            true,
+            false,
+            &[("price", "100000")],
+            "2026-12-03",
+        );
+        assert_eq!(
+            (k.created.as_str(), k.listed.as_str()),
+            ("2026-12-01", "2026-12-03")
+        );
+        assert_eq!(k.history.len(), 1);
+        // A drop: kept, and shown for 30 days.
+        let k = Kept::after(
+            Some((&k, &f)),
+            true,
+            false,
+            &[("price", "90000")],
+            "2026-12-10",
+        );
+        assert_eq!(
+            k.history.last().map(|c| (c.on.as_str(), c.value.as_str())),
+            Some(("2026-12-10", "90000"))
+        );
+        assert_eq!(k.was("price", "2026-12-10"), "100000");
+        assert_eq!(k.was("price", "2027-01-09"), "100000", "day 30");
+        assert_eq!(k.was("price", "2027-01-10"), "", "day 31");
+        assert_eq!(k.was("other", "2026-12-10"), "");
+        // A rise shows nothing; sold gets its day, and loses it when it isn't.
+        let f = [fv("price", "90000")];
+        let k = Kept::after(
+            Some((&k, &f)),
+            true,
+            true,
+            &[("price", "95000")],
+            "2026-12-12",
+        );
+        assert_eq!(k.was("price", "2026-12-12"), "");
+        assert_eq!(
+            (k.listed.as_str(), k.sold.as_str()),
+            ("2026-12-03", "2026-12-12")
+        );
+        let k2 = Kept::after(
+            Some((&k, &f)),
+            true,
+            true,
+            &[("price", "95000")],
+            "2026-12-14",
+        );
+        assert_eq!(k2.sold, "2026-12-12", "still sold: its first day");
+        let k3 = Kept::after(
+            Some((&k2, &f)),
+            true,
+            false,
+            &[("price", "95000")],
+            "2026-12-15",
+        );
+        assert_eq!((k3.sold.as_str(), k3.listed.as_str()), ("", "2026-12-03"));
+        // Stored and read back the same.
+        assert_eq!(Kept::history_of(&k3.history_text()), k3.history);
+        // An entry from before this: its old value counts as its first.
+        let old = [fv("price", "50000")];
+        let k = Kept::after(
+            Some((&Kept::default(), &old)),
+            true,
+            false,
+            &[("price", "45000")],
+            "2026-12-20",
+        );
+        assert_eq!(k.created, "", "not known");
+        assert_eq!(k.history.len(), 2);
+        assert_eq!(k.was("price", "2026-12-20"), "50000");
+        // At most MAX_CHANGES, the oldest dropped.
+        let mut k = Kept::default();
+        for n in 0..(MAX_CHANGES + 5) {
+            let f = [fv("price", &n.to_string())];
+            k = Kept::after(
+                Some((&k, &f)),
+                true,
+                false,
+                &[("price", &(n + 1).to_string())],
+                "2026-12-20",
+            );
+        }
+        assert_eq!(k.history.len(), MAX_CHANGES);
+        assert_eq!(k.history.last().map(|c| c.value.as_str()), Some("55"));
+        assert_eq!(day_number("1970-01-01"), Some(0));
+        assert_eq!(
+            day_number("2026-12-21")
+                .zip(day_number("2026-11-21"))
+                .map(|(a, b)| a - b),
+            Some(30)
+        );
+        assert!(
+            fields("[content.fields.post.title_case]\ntype = \"text\"\ntrack = true\n")
+                .map(|_| ())
+                .expect_err("text")
+                .contains("track is for a `number` field")
         );
     }
 

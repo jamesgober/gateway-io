@@ -353,10 +353,22 @@ options = ["small", "large"]
 | `max_len` | none | the longest a `text` (up to 500) or `textarea` (up to 20,000) may be, in characters |
 | `default` | none | what the editor puts in it for a new entry; checked like a value |
 | `visible` | `everyone` | `owner`: only editors see it, never the public site, the feed, the sitemap, structured data, search or the API |
+| `track` | `false` | a `number` field only: each change of its value is kept with the day (below) |
 
 A name is lower case letters, digits and `_`, starting with a letter. Each kind (`post`, `page`) takes up to 32 fields. Every save and every load checks each value against its type, as for the built-in fields. A required field and the limits (`min`, `max`, `whole`, `max_len`) are checked only at save, so adding one to a site with content doesn't stop the boot. Declarations are read at start.
 
 The editor shows the fields of the entry's kind. A theme reads them in `page.entry.fields`, each with `name`, `label`, `kind` and `value`, in the declared order, without the `owner` ones. A `media_list` also has `items`, each with `src`, `key` (the originals key, when `src` is one) and `alt`. The default theme lists the filled ones under the body. Stores keep them as `f_<name>`, and an older record reads them as empty.
+
+The site also keeps some things about each entry on its own. Nobody types them and a form can't change them. A theme reads them in `page.entry.kept`:
+
+| Value | What it is |
+|---|---|
+| `created` | the day it was first saved (empty for one saved before this was kept) |
+| `listed` | the day it was first on the site |
+| `sold` | the day it was marked sold, for a kind with owners; empty while it isn't |
+| `history` | each change of a `track = true` field, oldest first, each with `field`, `on` (the day) and `value`. The last 50 are kept |
+
+A tracked field whose last change was a drop in the last 30 days also has `was`, the value before the drop, so a theme can show "was $100,000". Days are UTC. `was` is worked out when the entry is saved or loaded, so after a long run without either it can show a few days past the 30. An entry saved before this counts the value it had as its first.
 
 ### Kinds of your own
 
