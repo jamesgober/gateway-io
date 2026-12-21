@@ -128,6 +128,11 @@ pub fn saves_line() -> Option<String> {
         }
         line.push_str(&format!("{k}={v}"));
     }
+    let slow = crate::save_stats::slow_stores();
+    if !slow.is_empty() {
+        line.push_str(" slow_stores=");
+        line.push_str(&slow);
+    }
     Some(line)
 }
 

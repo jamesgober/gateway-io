@@ -2606,8 +2606,14 @@ impl Content {
     pub fn save(&self, draft: &Draft<'_>, replaces: Option<&str>) -> Result<(), SaveError> {
         let asked = std::time::Instant::now();
         let (n, removed, stored) = {
+            let waiting = crate::save_stats::Waiting::begin();
             let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-            crate::save_stats::LOCK_WAIT.add(asked.elapsed());
+            drop(waiting);
+            let waited = asked.elapsed();
+            crate::save_stats::LOCK_WAIT.add(waited);
+            if waited > std::time::Duration::from_millis(100) {
+                crate::save_stats::LONG_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let storing = std::time::Instant::now();
             let head = &mut w.manifest;
             let renamed = replaces.filter(|old| *old != draft.slug && head.contains(old));
@@ -2619,7 +2625,7 @@ impl Content {
             }
             // Refused by the store: nothing changes.
             head.save(draft)?;
-            crate::save_stats::STORE.add(storing.elapsed());
+            crate::save_stats::store_took(storing.elapsed());
             // What the store took is live, even when removing the old slug
             // fails (both entries are then in the store and in memory).
             let removed = match renamed {
@@ -2629,7 +2635,9 @@ impl Content {
             w.touched.push(draft.slug.to_owned());
             w.touched.extend(renamed.map(str::to_owned));
             w.saves += 1;
-            (w.saves, removed, std::time::Instant::now())
+            let at = std::time::Instant::now();
+            crate::save_stats::SAVE_HELD.add(at - storing);
+            (w.saves, removed, at)
         };
         self.publish_through(Some(n));
         crate::save_stats::LIVE.add(stored.elapsed());
