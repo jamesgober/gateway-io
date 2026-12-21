@@ -498,6 +498,10 @@ fn every_field_type_owner_only_or_not_survives_a_restart() {
         e.fields.len(),
         12,
         "the public list leaves the owner-only ones out"
+    );
+}
+
+#[test]
 fn a_status_and_owner_survive_a_restart_with_the_draft_mark_kept() {
     let data = temp_dir("status");
     let dir = data.0.join("nex");
