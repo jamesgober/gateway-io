@@ -39,7 +39,9 @@
 <label>{{ f.label }} <textarea name="{{ f.name }}" rows="6"{% if f.required %} required{% endif %}>{{ f.value }}</textarea></label>
 {%- elif f.kind == "bool" %}
 <label class="check"><input type="checkbox" name="{{ f.name }}" value="true"{% if f.value == "true" %} checked{% endif %}{% if f.required %} required{% endif %}> {{ f.label }}</label>
-{%- elif f.kind == "select" %}
+{%- elif f.kind == "media_list" %}
+<label>{{ f.label }} <textarea name="{{ f.name }}" rows="6" placeholder="One per line: /path, https://..., or an originals key, then | alt text"{% if f.required %} required{% endif %}>{{ f.value }}</textarea></label>
+{%- elif f.kind == "select" or f.kind == "state" %}
 <label>{{ f.label }} <select name="{{ f.name }}"{% if f.required %} required{% endif %}>
 <option value="">-</option>
 {%- for o in f.options %}

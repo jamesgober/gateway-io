@@ -5,7 +5,7 @@
 {% if page.entry %}{{ page.entry.body }}
 {%- if page.entry.fields %}
 <dl class="fields">
-{%- for f in page.entry.fields %}{% if f.value and f.value != "false" %}
+{%- for f in page.entry.fields %}{% if f.value and f.value != "false" and f.kind != "media_list" %}
 <dt>{{ f.label }}</dt><dd>{% if f.kind == "url" or f.kind == "media" %}<a href="{{ f.value }}">{{ f.value }}</a>{% elif f.kind == "bool" %}yes{% else %}{{ f.value }}{% endif %}</dd>
 {%- endif %}{% endfor %}
 </dl>

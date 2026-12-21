@@ -825,6 +825,89 @@ fn drafts_and_scheduled_entries_stay_off_the_site() {
 }
 
 #[test]
+fn owner_only_fields_and_defaults_reach_only_the_editor() {
+    let data = temp_dir("owner-fields");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let conf = Config::from_text(&format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n\
+         [content.fields.post.hin]\ntype = \"text\"\nlabel = \"Hull number\"\nvisible = \"owner\"\norder = 1\n\n\
+         [content.fields.post.city_only]\ntype = \"bool\"\nlabel = \"City only\"\ndefault = \"true\"\nvisible = \"owner\"\norder = 2\n\n\
+         [content.fields.post.state]\ntype = \"state\"\nlabel = \"State\"\ndefault = \"FL\"\norder = 3\n\n\
+         [content.fields.post.photos]\ntype = \"media_list\"\nlabel = \"Photos\"\nmax = 3\norder = 4\n",
+        slash(&theme),
+        slash(&data.0.join("nex"))
+    ))
+    .expect("config");
+    let (door, addr) = open(&conf);
+    let ed = sign_in_as(addr, EDITOR);
+    let blank = get(addr, "/admin/new/post", &[&ed]);
+    assert!(
+        blank.body.contains("value=\"true\" checked"),
+        "default on a new entry: {}",
+        blank.body
+    );
+    assert!(
+        blank.body.contains("<option value=\"FL\" selected>"),
+        "{}",
+        blank.body
+    );
+    assert!(
+        blank.body.contains("Only editors see this."),
+        "{}",
+        blank.body
+    );
+    let csrf = blank.csrf();
+    let save = |extra: &str| {
+        post(
+            addr,
+            "/admin/save",
+            &[&ed],
+            "same-origin",
+            &format!(
+                "{}{extra}",
+                entry_body("post", "boat", "", "A boat", "Body.", &csrf)
+            ),
+        )
+    };
+    let many = save("&f_photos=%2Fa.jpg%0A%2Fb.jpg%0A%2Fc.jpg%0A%2Fd.jpg");
+    assert_eq!(many.status, 422, "{many:?}");
+    assert!(
+        many.body.contains("Photos holds at most 3 items"),
+        "{}",
+        many.body
+    );
+    // City only left unchecked: the form sends nothing for it.
+    let saved = save("&f_hin=ABC123456789&f_state=tx&f_photos=%2Fa.jpg+%7C+The+lead%0A%2Fb.jpg");
+    assert_eq!(saved.status, 303, "{saved:?}");
+
+    let page = get(addr, "/posts/boat", &[]).body;
+    assert!(
+        !page.contains("ABC123456789"),
+        "an owner-only value on the public page: {page}"
+    );
+    assert!(
+        !page.contains("Hull number") && !page.contains("City only"),
+        "{page}"
+    );
+    assert!(page.contains("<dt>State</dt><dd>TX</dd>"), "{page}");
+    // The default theme leaves a media list to the site's own templates
+    // for now: a build before this one couldn't load a theme that reads
+    // `items`, and a rollback runs the older build on this theme.
+    assert!(!page.contains("<dt>Photos</dt>"), "{page}");
+    let form = get(addr, "/admin/edit/boat", &[&ed]).body;
+    assert!(
+        form.contains("value=\"ABC123456789\""),
+        "the editor keeps it: {form}"
+    );
+    assert!(
+        !form.contains("value=\"true\" checked"),
+        "unchecked stays unchecked: {form}"
+    );
+    assert!(form.contains("/a.jpg | The lead\n/b.jpg"), "{form}");
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
 fn declared_fields_are_edited_kept_and_shown() {
     let data = temp_dir("fields");
     let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");

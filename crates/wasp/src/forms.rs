@@ -216,9 +216,10 @@ impl Forms {
             let mut fields = Vec::new();
             for f in field_names {
                 let decl = field_decl(config, &format!("{key}.fields.{f}"), f, &[])?;
-                if decl.kind == FieldType::Media {
+                if matches!(decl.kind, FieldType::Media | FieldType::MediaList) {
                     return Err(format!(
-                        "{key}.fields.{f}.type: a form takes no `media` field yet"
+                        "{key}.fields.{f}.type: a form takes no `{}` field yet",
+                        decl.kind.as_str()
                     ));
                 }
                 fields.push(decl);
@@ -368,18 +369,20 @@ pub fn check(form: &FormDecl, posted: &[(String, String)]) -> Result<Values, Val
         } else if values.len() > 1 {
             Err("was sent more than once".to_owned())
         } else {
-            field_value(f, values.first().copied().unwrap_or("")).and_then(|v| {
-                let missing = v.is_empty() || (f.kind == FieldType::Bool && v == "false");
-                if f.required && missing {
-                    Err(if f.kind == FieldType::Bool {
-                        "must be checked".to_owned()
+            field_value(f, values.first().copied().unwrap_or(""))
+                .and_then(|v| crate::content::field_limits(f, &v).map(|()| v))
+                .and_then(|v| {
+                    let missing = v.is_empty() || (f.kind == FieldType::Bool && v == "false");
+                    if f.required && missing {
+                        Err(if f.kind == FieldType::Bool {
+                            "must be checked".to_owned()
+                        } else {
+                            "is required".to_owned()
+                        })
                     } else {
-                        "is required".to_owned()
-                    })
-                } else {
-                    Ok(v)
-                }
-            })
+                        Ok(v)
+                    }
+                })
         };
         match result {
             Ok(v) => kept.push((f.name.clone(), v)),

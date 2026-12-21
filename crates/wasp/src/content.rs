@@ -58,6 +58,10 @@ pub struct Entry {
     /// The declared custom fields of the entry's kind, in declaration order,
     /// each with its checked value (empty when the entry has none).
     pub fields: Arc<Vec<FieldValue>>,
+    /// Every declared field, owner-only ones too, for the editor: never
+    /// given to a template. The same list as `fields` when no field is
+    /// owner-only.
+    pub all_fields: Arc<Vec<FieldValue>>,
     /// A draft: only editors see it, never the public site (G-151).
     pub draft: bool,
     /// When it goes live (`YYYY-MM-DDTHH:MM`, UTC), or empty for at once.
@@ -82,6 +86,53 @@ pub struct FieldValue {
     /// The value, checked against the type (`true` or `false` for a
     /// `bool`); empty when the entry has none.
     pub value: String,
+    /// A `media_list`'s items in order, the first the lead (empty for any
+    /// other type).
+    pub items: Vec<MediaItem>,
+}
+
+/// One item of a `media_list` field (`field.items`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaItem {
+    /// What the author gave: an originals key (64 hex characters), a site
+    /// path or an `http(s)://` address.
+    pub src: String,
+    /// The originals key when `src` is one, else empty.
+    pub key: String,
+    /// The item's alt text (plain text), or empty.
+    pub alt: String,
+}
+
+impl MediaItem {
+    /// The items of a kept `media_list` value, one per line, `src` or
+    /// `src | alt`.
+    #[must_use]
+    pub fn list(value: &str) -> Vec<MediaItem> {
+        value
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                let (src, alt) = l.split_once('|').unwrap_or((l, ""));
+                let src = src.trim().to_owned();
+                MediaItem {
+                    key: if original_key(&src) {
+                        src.clone()
+                    } else {
+                        String::new()
+                    },
+                    src,
+                    alt: alt.trim().to_owned(),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Whether `v` is an originals key: 64 lower case hex characters.
+fn original_key(v: &str) -> bool {
+    v.len() == 64
+        && v.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The kind of value a declared field holds.
@@ -110,6 +161,11 @@ pub enum FieldType {
     Tel,
     /// Any number of the declared options (forms only: `[form.<name>]`).
     Multi,
+    /// A US state or DC, by its two-letter code.
+    State,
+    /// An ordered list of files (originals keys or addresses), each with
+    /// its alt text; the first is the lead (content entries only).
+    MediaList,
 }
 
 impl FieldType {
@@ -128,6 +184,8 @@ impl FieldType {
             FieldType::Email => "email",
             FieldType::Tel => "tel",
             FieldType::Multi => "multi",
+            FieldType::State => "state",
+            FieldType::MediaList => "media_list",
         }
     }
 
@@ -144,6 +202,8 @@ impl FieldType {
             "email" => FieldType::Email,
             "tel" => FieldType::Tel,
             "multi" => FieldType::Multi,
+            "state" => FieldType::State,
+            "media_list" => FieldType::MediaList,
             _ => return None,
         })
     }
@@ -166,7 +226,59 @@ pub struct FieldDecl {
     pub options: Vec<String>,
     /// Where the editor shows it (then by name).
     pub order: i64,
+    /// The least a `number` may be, or the fewest items of a non-empty
+    /// `media_list`. Checked when a value is saved, never when one is read.
+    pub min: Option<i64>,
+    /// The most a `number` may be, or the most items of a `media_list`.
+    pub max: Option<i64>,
+    /// A `number` must be whole.
+    pub whole: bool,
+    /// The longest a `text` or `textarea` may be, in characters, under
+    /// the type's own limit.
+    pub max_len: Option<usize>,
+    /// What the editor puts in it for a new entry (checked as a value).
+    pub default: String,
+    /// Shown only to the entry's editors: never on the public site, in
+    /// feeds, the sitemap, structured data or search (content entries'
+    /// `visible = "owner"`).
+    pub owner_only: bool,
 }
+
+impl FieldDecl {
+    /// A declaration of `name` holding `kind`, with nothing else set.
+    #[must_use]
+    pub fn new(name: &str, kind: FieldType) -> FieldDecl {
+        FieldDecl {
+            name: name.to_owned(),
+            label: name.to_owned(),
+            kind,
+            required: false,
+            help: String::new(),
+            options: Vec::new(),
+            order: 0,
+            min: None,
+            max: None,
+            whole: false,
+            max_len: None,
+            default: String::new(),
+            owner_only: false,
+        }
+    }
+}
+
+/// The US states and DC, the choices of a `state` field.
+pub const STATES: [&str; 51] = [
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID", "IL", "IN", "IA",
+    "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM",
+    "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA",
+    "WV", "WI", "WY",
+];
+
+/// The most items a `media_list` holds.
+pub const MEDIA_LIST_MAX: usize = 100;
+
+/// The longest alt text of a `media_list` item, in characters.
+pub const MEDIA_ALT_MAX: usize = 125;
 
 /// Where a custom field's value is kept in a store record: its name with
 /// this prefix, so it never meets a built-in field.
@@ -231,7 +343,18 @@ impl Fields {
             }
             for name in names {
                 let at = format!("content.fields.{kind}.{name}");
-                let decl = field_decl(config, &at, name, &[])?;
+                let mut decl = field_decl(config, &at, name, &["visible"])?;
+                decl.owner_only = match config
+                    .get_or(&format!("{at}.visible"), "everyone".to_owned())
+                    .map_err(|e| e.to_string())?
+                    .as_str()
+                {
+                    "everyone" => false,
+                    "owner" => true,
+                    other => {
+                        return Err(format!("{at}.visible is `{other}`: everyone, or owner"));
+                    }
+                };
                 if decl.kind == FieldType::Multi {
                     return Err(format!("{at}.type: `multi` is for forms ([form.<name>])"));
                 }
@@ -262,7 +385,10 @@ pub(crate) fn field_decl(
             "{at}: a field name is lower case letters, digits and `_`, starting with a letter, at most {MAX_FIELD_NAME} characters"
         ));
     }
-    const KEYS: [&str; 6] = ["help", "label", "options", "order", "required", "type"];
+    const KEYS: [&str; 11] = [
+        "default", "help", "label", "max", "max_len", "min", "options", "order", "required",
+        "type", "whole",
+    ];
     if let Some(k) = config
         .keys(at)
         .into_iter()
@@ -282,7 +408,7 @@ pub(crate) fn field_decl(
     };
     let Some(field_type) = FieldType::parse(&type_name) else {
         return Err(format!(
-            "{at}.type is `{type_name}`: text, textarea, url, number, bool, date, select, media, email, tel, or multi (forms only)"
+            "{at}.type is `{type_name}`: text, textarea, url, number, bool, date, select, media, email, tel, state, media_list (content only), or multi (forms only)"
         ));
     };
     let options: Vec<String> = config
@@ -319,7 +445,55 @@ pub(crate) fn field_decl(
     let help: String = config
         .get_or(&format!("{at}.help"), String::new())
         .map_err(e)?;
-    Ok(FieldDecl {
+    let min: Option<i64> = config.get(&format!("{at}.min")).map_err(e)?;
+    let max: Option<i64> = config.get(&format!("{at}.max")).map_err(e)?;
+    let whole: bool = config.get_or(&format!("{at}.whole"), false).map_err(e)?;
+    let max_len: Option<i64> = config.get(&format!("{at}.max_len")).map_err(e)?;
+    let counted = matches!(field_type, FieldType::Number | FieldType::MediaList);
+    if (min.is_some() || max.is_some()) && !counted {
+        return Err(format!(
+            "{at}: only a number or a media_list has min and max"
+        ));
+    }
+    if let (Some(lo), Some(hi)) = (min, max)
+        && lo > hi
+    {
+        return Err(format!("{at}: min {lo} is more than max {hi}"));
+    }
+    if field_type == FieldType::MediaList {
+        let top = MEDIA_LIST_MAX as i64;
+        if min.is_some_and(|m| !(0..=top).contains(&m))
+            || max.is_some_and(|m| !(1..=top).contains(&m))
+        {
+            return Err(format!(
+                "{at}: a media_list holds 1 to {MEDIA_LIST_MAX} items (min 0 to {MEDIA_LIST_MAX}, max 1 to {MEDIA_LIST_MAX})"
+            ));
+        }
+    }
+    if whole && field_type != FieldType::Number {
+        return Err(format!("{at}.whole: only a number can be whole"));
+    }
+    let max_len = match (max_len, field_type) {
+        (None, _) => None,
+        (Some(n), FieldType::Text) if (1..=FIELD_TEXT_MAX as i64).contains(&n) => Some(n as usize),
+        (Some(n), FieldType::Textarea) if (1..=FIELD_TEXTAREA_MAX as i64).contains(&n) => {
+            Some(n as usize)
+        }
+        (Some(_), FieldType::Text) => {
+            return Err(format!("{at}.max_len: 1 to {FIELD_TEXT_MAX} for a text"));
+        }
+        (Some(_), FieldType::Textarea) => {
+            return Err(format!(
+                "{at}.max_len: 1 to {FIELD_TEXTAREA_MAX} for a textarea"
+            ));
+        }
+        (Some(_), _) => {
+            return Err(format!(
+                "{at}.max_len: only a text or a textarea has max_len"
+            ));
+        }
+    };
+    let mut decl = FieldDecl {
         name: name.to_owned(),
         label,
         kind: field_type,
@@ -327,7 +501,79 @@ pub(crate) fn field_decl(
         help,
         options,
         order: config.get_or(&format!("{at}.order"), 0_i64).map_err(e)?,
-    })
+        min,
+        max,
+        whole,
+        max_len,
+        default: String::new(),
+        owner_only: false,
+    };
+    let default: Option<String> = config.get(&format!("{at}.default")).map_err(e)?;
+    if let Some(d) = default {
+        if matches!(field_type, FieldType::MediaList | FieldType::Multi) {
+            return Err(format!("{at}.default: a {type_name} has no default"));
+        }
+        let v = field_value(&decl, &d)
+            .and_then(|v| field_limits(&decl, &v).map(|()| v))
+            .map_err(|why| format!("{at}.default {why}"))?;
+        decl.default = v;
+    }
+    Ok(decl)
+}
+
+/// Checks a kept value against `decl`'s limits (`min`, `max`, `whole`,
+/// `max_len`): only when a value is saved, so a limit added later never
+/// stops a store from opening.
+pub(crate) fn field_limits(decl: &FieldDecl, v: &str) -> Result<(), String> {
+    if v.is_empty() {
+        return Ok(());
+    }
+    match decl.kind {
+        FieldType::Number => {
+            if decl.whole
+                && v.contains('.')
+                && !v
+                    .split_once('.')
+                    .is_some_and(|(_, f)| f.bytes().all(|b| b == b'0'))
+            {
+                return Err("must be a whole number".to_owned());
+            }
+            // Checked as a number by `field_value`.
+            let n: f64 = v.parse().unwrap_or(0.0);
+            if let Some(lo) = decl.min
+                && n < lo as f64
+            {
+                return Err(format!("must be {lo} or more"));
+            }
+            if let Some(hi) = decl.max
+                && n > hi as f64
+            {
+                return Err(format!("must be {hi} or less"));
+            }
+        }
+        FieldType::MediaList => {
+            let n = v.lines().filter(|l| !l.trim().is_empty()).count() as i64;
+            if let Some(lo) = decl.min
+                && n < lo
+            {
+                return Err(format!("needs at least {lo} items"));
+            }
+            if let Some(hi) = decl.max
+                && n > hi
+            {
+                return Err(format!("holds at most {hi} items"));
+            }
+        }
+        FieldType::Text | FieldType::Textarea => {
+            if let Some(most) = decl.max_len
+                && v.chars().count() > most
+            {
+                return Err(format!("is longer than {most} characters"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// `value` for `decl`, checked and in the form it is kept: `Err` with the
@@ -416,8 +662,52 @@ pub(crate) fn field_value(decl: &FieldDecl, value: &str) -> Result<String, Strin
             }
             v
         }
+        FieldType::State => {
+            let v = value.trim().to_ascii_uppercase();
+            if !v.is_empty() && !STATES.contains(&v.as_str()) {
+                return Err("must be a US state's two-letter code, like FL".to_owned());
+            }
+            v
+        }
+        FieldType::MediaList => {
+            let mut lines = Vec::new();
+            for line in unix_newlines(value)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+            {
+                let (src, alt) = line.split_once('|').unwrap_or((line, ""));
+                let (src, alt) = (
+                    src.trim(),
+                    alt.split_whitespace().collect::<Vec<_>>().join(" "),
+                );
+                if !original_key(src) && !address_ok(src) {
+                    return Err(format!(
+                        "item `{src}` must be an originals key, a site path starting with `/`, or an `https://` or `http://` address"
+                    ));
+                }
+                if alt.chars().count() > MEDIA_ALT_MAX || alt.contains('|') {
+                    return Err(format!(
+                        "item `{src}`: alt text is one line of at most {MEDIA_ALT_MAX} characters, without `|`"
+                    ));
+                }
+                lines.push(if alt.is_empty() {
+                    src.to_owned()
+                } else {
+                    format!("{src} | {alt}")
+                });
+            }
+            if lines.len() > MEDIA_LIST_MAX {
+                return Err(format!("holds at most {MEDIA_LIST_MAX} items"));
+            }
+            lines.join("\n")
+        }
     };
-    if decl.kind != FieldType::Textarea && v.chars().any(char::is_control) {
+    let multi_line = matches!(decl.kind, FieldType::Textarea | FieldType::MediaList);
+    if v.chars().any(|c| {
+        c.is_control()
+            && !(multi_line && c == '\n')
+            && !(decl.kind == FieldType::Textarea && c == '\t')
+    }) {
         return Err("has a control character".to_owned());
     }
     Ok(v)
@@ -1415,6 +1705,13 @@ impl Manifest {
         for decl in declared {
             let value = field_of(draft, &decl.name);
             let v = field_value(decl, value)
+                .and_then(|v| {
+                    if load {
+                        Ok(v)
+                    } else {
+                        field_limits(decl, &v).map(|()| v)
+                    }
+                })
                 .map_err(|why| Invalid(format!("`{}`: {} {why}", draft.slug, decl.label)))?;
             if !load && decl.required && (v.is_empty() || v == "false") {
                 return Err(Invalid(format!(
@@ -1453,6 +1750,30 @@ impl Manifest {
             Kind::Page => format!("{}/{}", self.base, draft.slug),
             Kind::Post => format!("{}/posts/{}", self.base, draft.slug),
         };
+        // Every declared field with its value; owner-only ones never reach
+        // the public `fields`.
+        let every: Vec<(FieldValue, bool)> = self
+            .fields
+            .of(draft.kind)
+            .iter()
+            .map(|d| {
+                // Checked by `validate` already.
+                let value = field_value(d, field_of(draft, &d.name)).unwrap_or_default();
+                let f = FieldValue {
+                    name: d.name.clone(),
+                    label: d.label.clone(),
+                    kind: d.kind.as_str().to_owned(),
+                    items: if d.kind == FieldType::MediaList {
+                        MediaItem::list(&value)
+                    } else {
+                        Vec::new()
+                    },
+                    value,
+                };
+                (f, d.owner_only)
+            })
+            .collect();
+        let all: Arc<Vec<FieldValue>> = Arc::new(every.iter().map(|(f, _)| f.clone()).collect());
         Entry {
             kind: draft.kind.as_str().to_owned(),
             slug: draft.slug.to_owned(),
@@ -1469,19 +1790,18 @@ impl Manifest {
                 .unwrap_or_default(),
             publish_secs: publish_time(&draft.publish.at).map_or(0, |(secs, _)| secs),
             state: String::new(),
-            fields: Arc::new(
-                self.fields
-                    .of(draft.kind)
-                    .iter()
-                    .map(|d| FieldValue {
-                        name: d.name.clone(),
-                        label: d.label.clone(),
-                        kind: d.kind.as_str().to_owned(),
-                        // Checked by `validate` already.
-                        value: field_value(d, field_of(draft, &d.name)).unwrap_or_default(),
-                    })
-                    .collect(),
-            ),
+            fields: if every.iter().any(|(_, owner_only)| *owner_only) {
+                Arc::new(
+                    every
+                        .iter()
+                        .filter(|(_, owner_only)| !owner_only)
+                        .map(|(f, _)| f.clone())
+                        .collect(),
+                )
+            } else {
+                Arc::clone(&all)
+            },
+            all_fields: all,
         }
     }
 
@@ -2294,13 +2614,9 @@ mod tests {
     #[test]
     fn field_values_are_checked_by_type() {
         let decl = |kind| FieldDecl {
-            name: "f".into(),
             label: "F".into(),
-            kind,
-            required: false,
-            help: String::new(),
             options: vec!["small".into(), "large".into()],
-            order: 0,
+            ..FieldDecl::new("f", kind)
         };
         let ok = |kind, v: &str| field_value(&decl(kind), v);
         assert_eq!(ok(FieldType::Text, "  a\r\n b ").as_deref(), Ok("a b"));
@@ -2377,6 +2693,243 @@ mod tests {
         store.put(&stored("cheap")).expect("put");
         let e = Manifest::open_with(store, "", false, declared).expect_err("not a number");
         assert!(e.message.contains("price must be a number"), "{e:?}");
+    }
+
+    #[test]
+    fn field_limits_are_declared_with_their_types() {
+        for (text, says) in [
+            (
+                "[content.fields.post.t]\ntype = \"text\"\nmin = 1\n",
+                "only a number or a media_list has min and max",
+            ),
+            (
+                "[content.fields.post.n]\ntype = \"number\"\nmin = 5\nmax = 4\n",
+                "min 5 is more than max 4",
+            ),
+            (
+                "[content.fields.post.t]\ntype = \"text\"\nwhole = true\n",
+                "only a number can be whole",
+            ),
+            (
+                "[content.fields.post.n]\ntype = \"number\"\nmax_len = 3\n",
+                "only a text or a textarea has max_len",
+            ),
+            (
+                "[content.fields.post.t]\ntype = \"text\"\nmax_len = 501\n",
+                "1 to 500 for a text",
+            ),
+            (
+                "[content.fields.post.p]\ntype = \"media_list\"\nmax = 101\n",
+                "a media_list holds 1 to 100 items",
+            ),
+            (
+                "[content.fields.post.p]\ntype = \"media_list\"\nmin = -1\n",
+                "a media_list holds 1 to 100 items",
+            ),
+            (
+                "[content.fields.post.p]\ntype = \"media_list\"\ndefault = \"/a.jpg\"\n",
+                "a media_list has no default",
+            ),
+            (
+                "[content.fields.post.n]\ntype = \"number\"\nmax = 10\ndefault = \"11\"\n",
+                "default must be 10 or less",
+            ),
+            (
+                "[content.fields.post.s]\ntype = \"state\"\ndefault = \"XX\"\n",
+                "default must be a US state",
+            ),
+            (
+                "[content.fields.post.h]\ntype = \"text\"\nvisible = \"members\"\n",
+                "everyone, or owner",
+            ),
+        ] {
+            let e = fields(text).expect_err(text);
+            assert!(e.contains(says), "{text}: {e}");
+        }
+        let f = fields(
+            "[content.fields.post.price]\ntype = \"number\"\nmin = 500\nmax = 20000000\nwhole = true\n\n\
+             [content.fields.post.city_only]\ntype = \"bool\"\ndefault = \"true\"\nvisible = \"owner\"\n\n\
+             [content.fields.post.state]\ntype = \"state\"\ndefault = \"fl\"\n",
+        )
+        .expect("fields");
+        let d = f.of(Kind::Post);
+        let price = d.iter().find(|d| d.name == "price").expect("price");
+        assert_eq!(
+            (price.min, price.max, price.whole),
+            (Some(500), Some(20_000_000), true)
+        );
+        let city = d.iter().find(|d| d.name == "city_only").expect("city_only");
+        assert!(city.owner_only);
+        assert_eq!(city.default, "true");
+        assert_eq!(
+            d.iter().find(|d| d.name == "state").expect("state").default,
+            "FL"
+        );
+    }
+
+    #[test]
+    fn states_and_media_lists_are_checked_and_kept_in_one_form() {
+        let state = FieldDecl::new("s", FieldType::State);
+        assert_eq!(field_value(&state, " ny ").as_deref(), Ok("NY"));
+        assert_eq!(field_value(&state, "dc").as_deref(), Ok("DC"));
+        assert!(field_value(&state, "PR").is_err());
+        assert_eq!(field_value(&state, "").as_deref(), Ok(""));
+
+        let list = FieldDecl::new("p", FieldType::MediaList);
+        let key = "ab".repeat(32);
+        let v = field_value(
+            &list,
+            &format!("\r\n  {key} |  The  lead \r\n\n/b.jpg\nhttps://e.com/c.jpg|Side\n"),
+        )
+        .expect("a list");
+        assert_eq!(
+            v,
+            format!("{key} | The lead\n/b.jpg\nhttps://e.com/c.jpg | Side")
+        );
+        let items = MediaItem::list(&v);
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            (items[0].key.as_str(), items[0].alt.as_str()),
+            (key.as_str(), "The lead")
+        );
+        assert_eq!(
+            (
+                items[1].src.as_str(),
+                items[1].key.as_str(),
+                items[1].alt.as_str()
+            ),
+            ("/b.jpg", "", "")
+        );
+        assert!(field_value(&list, "b.jpg").is_err(), "not an address");
+        assert!(
+            field_value(&list, &"A".repeat(64)).is_err(),
+            "upper case is not a key"
+        );
+        assert!(field_value(&list, &format!("/a.jpg | {}", "x".repeat(126))).is_err());
+        assert!(field_value(&list, "/a.jpg | a | b").is_err());
+        assert!(field_value(&list, &"/a.jpg\n".repeat(101)).is_err());
+        assert_eq!(field_value(&list, "").as_deref(), Ok(""));
+    }
+
+    #[test]
+    fn limits_are_checked_at_save_never_at_load() {
+        let declared = fields(
+            "[content.fields.post.price]\ntype = \"number\"\nmin = 500\nwhole = true\n\n\
+             [content.fields.post.model]\ntype = \"text\"\nmax_len = 5\n\n\
+             [content.fields.post.photos]\ntype = \"media_list\"\nmin = 2\nmax = 3\n",
+        )
+        .expect("fields");
+        let draft = |fields: Vec<(&str, &str)>| Draft {
+            kind: Kind::Post,
+            slug: "p",
+            title: "P",
+            summary: "",
+            body: "x",
+            date: "2026-11-20",
+            meta: Meta::default(),
+            fields: fields
+                .into_iter()
+                .map(|(n, v)| (n.to_owned(), v.to_owned()))
+                .collect(),
+            publish: Publish::default(),
+        };
+        let mut m = Manifest::new().with_fields(declared.clone());
+        for (f, says) in [
+            (vec![("price", "499")], "must be 500 or more"),
+            (vec![("price", "600.5")], "must be a whole number"),
+            (vec![("model", "abcdef")], "longer than 5 characters"),
+            (vec![("photos", "/a.jpg")], "needs at least 2 items"),
+            (vec![("photos", "/a\n/b\n/c\n/d")], "holds at most 3 items"),
+        ] {
+            let e = m.save(&draft(f.clone())).expect_err("over a limit");
+            assert!(e.to_string().contains(says), "{f:?}: {e}");
+        }
+        m.save(&draft(vec![
+            ("price", "600.0"),
+            ("model", "abcde"),
+            ("photos", "/a\n/b"),
+        ]))
+        .expect("within the limits");
+        m.save(&draft(vec![]))
+            .expect("an empty value has no limits");
+
+        // A stored value under a limit declared later still loads.
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryStore::new());
+        store
+            .put(&Stored {
+                kind: "post".into(),
+                slug: "p".into(),
+                title: "P".into(),
+                summary: String::new(),
+                body: "x".into(),
+                date: "2026-11-20".into(),
+                meta: Meta::default(),
+                fields: vec![
+                    ("price".into(), "12".into()),
+                    ("photos".into(), "/a".into()),
+                ],
+                publish: Publish::default(),
+            })
+            .expect("put");
+        let m = Manifest::open_with(store, "", false, declared).expect("loads under a newer limit");
+        let e = m.get(Kind::Post, "p").expect("entry");
+        let price = e.fields.iter().find(|f| f.name == "price").expect("price");
+        assert_eq!(price.value, "12");
+    }
+
+    #[test]
+    fn owner_only_fields_stay_out_of_the_public_entry() {
+        let declared = fields(
+            "[content.fields.post.hin]\ntype = \"text\"\nvisible = \"owner\"\n\n\
+             [content.fields.post.make]\ntype = \"text\"\n",
+        )
+        .expect("fields");
+        let mut m = Manifest::new().with_fields(declared);
+        m.save(&Draft {
+            kind: Kind::Post,
+            slug: "p",
+            title: "P",
+            summary: "",
+            body: "x",
+            date: "2026-11-20",
+            meta: Meta::default(),
+            fields: vec![
+                ("hin".into(), "ABC123456789".into()),
+                ("make".into(), "Cigarette".into()),
+            ],
+            publish: Publish::default(),
+        })
+        .expect("saved");
+        let e = m.get(Kind::Post, "p").expect("entry");
+        let names: Vec<&str> = e.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["make"]);
+        let all: Vec<(&str, &str)> = e
+            .all_fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.value.as_str()))
+            .collect();
+        assert!(
+            all.contains(&("hin", "ABC123456789")) && all.contains(&("make", "Cigarette")),
+            "{all:?}"
+        );
+
+        // With no owner-only field both are one list.
+        let mut m = Manifest::new()
+            .with_fields(fields("[content.fields.post.make]\ntype = \"text\"\n").expect("fields"));
+        m.save(&Draft {
+            kind: Kind::Post,
+            slug: "q",
+            title: "Q",
+            summary: "",
+            body: "x",
+            date: "2026-11-20",
+            meta: Meta::default(),
+            fields: vec![("make".into(), "Baja".into())],
+            publish: Publish::default(),
+        })
+        .expect("saved");
+        let e = m.get(Kind::Post, "q").expect("entry");
+        assert!(Arc::ptr_eq(&e.fields, &e.all_fields));
     }
 
     #[test]
