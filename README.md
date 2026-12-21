@@ -381,10 +381,40 @@ required = true
 | `path` | `/<name>/` | where its entries are: `/boat/<slug>`. Lower case letters, digits, `-` and `/`, starting and ending with `/`, and not under the site's own paths (`/posts/`, `/admin/`, `/account/` and the like) |
 | `template` | the name | the theme template its entries use. The site won't start if the theme doesn't have it |
 | `slug` | none | fields whose values make a new entry's slug when the editor leaves it empty: `2021-cigarette-racing-nighthawk`, with `-2`, `-3` and on when one is taken |
+| `owners` | `false` | entries record the account that made them and have a status in place of draft or published (below) |
+| `role` | `dealer` | with `owners`: the accounts that make and keep their own entries of this kind. Lower case letters, digits and `_`, not `member`, `editor` or `admin` |
+| `review` | `true` | with `owners`: a new entry waits for an editor before it is first on the site |
 
 A name is lower case letters, digits and `_`, not `post` or `page`. A site declares up to 8 kinds. Its fields are declared like the others, under `[content.fields.<name>]`.
 
 The editor's list has a **New** link for each kind. An entry of a declared kind has drafts, publish times and previews like a post. It is in search and the sitemap, but not on the home page, in the feed or in the API. Slugs are shared by every kind, so no two entries have the same one. Stores keep an entry under its kind. A store holding entries of a kind that is no longer declared won't open until the declaration is back, so nothing is dropped by mistake.
+
+A kind with `owners = true` gives each entry a status in place of draft or published:
+
+| Status | On the site | Meaning |
+|---|---|---|
+| `draft` | no | its owner's, still being written |
+| `review` | no | waiting for an editor to make it live |
+| `live` | yes | |
+| `pending` | yes | under contract, still listed |
+| `sold` | yes | the page stays up |
+| `removed` | no | the address answers 410 Gone |
+
+The editor picks the status from a list, and the list of entries shows it. A theme reads it in `page.entry.status`. Each entry also records the account that saved it first.
+
+An admin gives an account the kind's role from **Accounts** (**Make dealer**, and **Take away dealer**). That account then has **Your Boat listing** at `/account/<kind>`: its own entries, a form for a new one, and a form for each of its own. It never sees another account's entries; their addresses answer 404. It edits the title, summary, description and every field, the owner-only ones included, but not the slug once the entry exists, the search and sharing fields, or the publish time. It picks from:
+
+| Pick | Gives |
+|---|---|
+| Draft | `draft` |
+| Send for review | `review`, or `live` with `review = false` |
+| On the site | `live`, once an editor has made it live |
+| Pending, Sold | `pending`, `sold`, once it has been live |
+| Removed | `removed` |
+
+So an owner never puts a new entry on the site while `review` is on. An editor makes it live from the content editor, as before. After that the owner can change it, mark it pending or sold, or take it off without waiting again. Back to draft and then sent again, it waits for review again.
+
+Pictures for an owner's entry are addresses for now (`/media/...` or `https://...`). Uploading them from the owner's form comes next. A custom admin theme needs `own.html` and `own-edit.html` for these pages; the site won't start without them while a kind has owners.
 
 ### Older posts
 
