@@ -110,6 +110,10 @@ pub fn make(db: &NexDb, to: &Path) -> Result<Made, String> {
     std::fs::create_dir_all(to).map_err(|e| format!("backup.path {}: {e}", to.display()))?;
     private(to);
     let into = to.join("nex");
+    // A new base left by a stop before it was moved into place: never the
+    // only copy (the folder it would replace was set aside first, or is
+    // still there), and nex-db won't write into a folder that isn't empty.
+    let _ = std::fs::remove_dir_all(to.join("nex.new"));
     let mut set_aside = None;
     let began = std::time::Instant::now();
     let incremental = match db.backup(&into) {
@@ -1379,10 +1383,14 @@ mod tests {
             b"not a manifest this build knows"
         );
         assert!(!to.join("nex.new").exists());
+        // A new base half written when the site stopped is cleared first.
+        std::fs::create_dir_all(to.join("nex.new")).expect("leftover");
+        std::fs::write(to.join("nex.new/part"), b"half").expect("leftover file");
         // The new base restores, and the next backup appends to it.
         let into = dir.join("restored");
         crate::nex::restore(&to.join("nex"), &into).expect("restores");
         assert!(make(&db, &to).expect("append").incremental);
+        assert!(!to.join("nex.new").exists(), "the leftover is cleared");
         db.close(Duration::from_secs(5)).expect("closed");
         let _ = std::fs::remove_dir_all(&dir);
     }
