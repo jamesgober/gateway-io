@@ -71,6 +71,11 @@ pub struct KindDecl {
     /// With `owners`: an owner's entry waits for an editor (`review`)
     /// before it is first on the site (`review`, default true).
     pub review: bool,
+    /// With `owners`: where the terms an owner agrees to are (`terms`, a
+    /// path like `/terms` or an `https://` address); empty for none. An
+    /// owner sending an entry to review or the site ticks that they agree,
+    /// and each time is recorded (G-181).
+    pub terms: String,
 }
 
 /// The default `role` of a kind with owners.
@@ -246,6 +251,20 @@ pub struct Kept {
     /// Each change of a tracked field, oldest first, at most
     /// [`MAX_CHANGES`].
     pub history: Vec<FieldChange>,
+    /// Each time an owner agreed to the kind's terms, oldest first, at most
+    /// [`MAX_CHANGES`]. Never given to a template.
+    pub agreed: Vec<Agreed>,
+}
+
+/// An owner agreeing to a kind's terms (G-181).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Agreed {
+    /// The account (its id).
+    pub who: String,
+    /// When, `YYYY-MM-DDTHH:MM:SSZ`.
+    pub at: String,
+    /// The terms' address as declared then.
+    pub terms: String,
 }
 
 /// One change of a tracked field: its new value from that day.
@@ -279,6 +298,37 @@ impl Kept {
             out.push('\n');
         }
         out
+    }
+
+    /// The agreements as stored: a line per one, `who<TAB>at<TAB>terms`.
+    #[must_use]
+    pub fn agreed_text(&self) -> String {
+        let mut out = String::new();
+        for a in &self.agreed {
+            out.push_str(&a.who);
+            out.push('\t');
+            out.push_str(&a.at);
+            out.push('\t');
+            out.push_str(&a.terms);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The agreements from their stored lines; a line that isn't one is
+    /// left out.
+    #[must_use]
+    pub fn agreed_of(text: &str) -> Vec<Agreed> {
+        text.lines()
+            .filter_map(|l| {
+                let mut parts = l.splitn(3, '\t');
+                Some(Agreed {
+                    who: parts.next()?.to_owned(),
+                    at: parts.next()?.to_owned(),
+                    terms: parts.next()?.to_owned(),
+                })
+            })
+            .collect()
     }
 
     /// The history from its stored lines; a line that isn't one is left out.
@@ -389,6 +439,19 @@ fn status_of(draft: &Draft<'_>) -> String {
         (true, "") => "live".to_owned(),
         (true, s) => s.to_owned(),
     }
+}
+
+/// Now, `YYYY-MM-DDTHH:MM:SSZ`.
+fn now_stamp() -> String {
+    let secs = now_secs();
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        date_of(days),
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
 }
 
 /// Days since 1970-01-01 of a `YYYY-MM-DD` date.
@@ -850,8 +913,8 @@ fn kind_decl(config: &Config, name: &str) -> Result<KindDecl, String> {
             "{at}: a kind's name is lower case letters, digits and `_`, starting with a letter, at most {MAX_FIELD_NAME} characters, and not `post` or `page`"
         ));
     }
-    const KEYS: [&str; 7] = [
-        "label", "owners", "path", "review", "role", "slug", "template",
+    const KEYS: [&str; 8] = [
+        "label", "owners", "path", "review", "role", "slug", "template", "terms",
     ];
     if let Some(k) = config.keys(&at).into_iter().find(|k| !KEYS.contains(k)) {
         return Err(format!(
@@ -895,7 +958,7 @@ fn kind_decl(config: &Config, name: &str) -> Result<KindDecl, String> {
     }
     let owners: bool = config.get_or(&format!("{at}.owners"), false).map_err(e)?;
     let has = |k: &str| config.keys(&at).contains(&k);
-    if !owners && let Some(k) = ["role", "review"].into_iter().find(|k| has(k)) {
+    if !owners && let Some(k) = ["role", "review", "terms"].into_iter().find(|k| has(k)) {
         return Err(format!("{at}.{k} is for a kind with `owners = true`"));
     }
     let role: String = if owners {
@@ -918,6 +981,21 @@ fn kind_decl(config: &Config, name: &str) -> Result<KindDecl, String> {
         ));
     }
     let review: bool = config.get_or(&format!("{at}.review"), true).map_err(e)?;
+    let terms: String = config
+        .get_or(&format!("{at}.terms"), String::new())
+        .map_err(e)?;
+    let terms_ok = terms.is_empty()
+        || (terms.len() <= 300
+            && !terms
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '"')
+            && ((terms.starts_with('/') && !terms.starts_with("//"))
+                || terms.starts_with("https://")));
+    if !terms_ok {
+        return Err(format!(
+            "{at}.terms is `{terms}`: a path like `/terms` or an `https://` address"
+        ));
+    }
     if owners && ACCOUNT_TAKEN.contains(&name) {
         return Err(format!(
             "{at}: a kind with owners has its owners' pages at /account/{name}, which the account pages use"
@@ -936,6 +1014,7 @@ fn kind_decl(config: &Config, name: &str) -> Result<KindDecl, String> {
         owners,
         role,
         review,
+        terms,
     })
 }
 
@@ -1572,6 +1651,9 @@ pub struct Publish {
     /// from the entry it replaces; whatever a form or caller puts here is
     /// not used.
     pub kept: Kept,
+    /// The account that agreed to the kind's terms with this save, or
+    /// empty: the save records it with the time (G-181).
+    pub agreed: String,
 }
 
 /// `at` (`YYYY-MM-DDTHH:MM`, optionally `:SS`, UTC) as seconds since 1970,
@@ -2250,6 +2332,19 @@ impl Manifest {
             &tracked,
             &today(),
         );
+        let mut kept = kept;
+        if let Kind::Declared(d) = draft.kind
+            && !d.terms.is_empty()
+            && !draft.publish.agreed.is_empty()
+        {
+            kept.agreed.push(Agreed {
+                who: draft.publish.agreed.clone(),
+                at: now_stamp(),
+                terms: d.terms.clone(),
+            });
+            let over = kept.agreed.len().saturating_sub(MAX_CHANGES);
+            kept.agreed.drain(..over);
+        }
         let entry = if kept == draft.publish.kept {
             Arc::new(self.prepare(draft))
         } else {
@@ -2282,6 +2377,7 @@ impl Manifest {
                         owner: entry.owner.clone(),
                         status: entry.status.clone(),
                         kept: entry.kept.clone(),
+                        agreed: String::new(),
                     },
                 })
                 .map_err(SaveError::Store)?;
@@ -3815,6 +3911,18 @@ mod tests {
                 "[content.kind.boat]\nowners = true\nrole = \"Dealer\"\n",
                 "content.kind.boat.role is `Dealer`",
             ),
+            (
+                "[content.kind.guide]\nterms = \"/terms\"\n",
+                "content.kind.guide.terms is for a kind with `owners = true`",
+            ),
+            (
+                "[content.kind.boat]\nowners = true\nterms = \"//evil.example\"\n",
+                "content.kind.boat.terms is `//evil.example`",
+            ),
+            (
+                "[content.kind.boat]\nowners = true\nterms = \"javascript:alert(1)\"\n",
+                "content.kind.boat.terms is `javascript:alert(1)`",
+            ),
         ] {
             let e = fields(text).map(|_| ()).expect_err(text);
             assert!(e.starts_with(says), "{text}: {e}");
@@ -4017,6 +4125,7 @@ mod tests {
             owners: false,
             role: String::new(),
             review: false,
+            terms: String::new(),
         };
         let values = |y: &str, m: &str, o: &str| {
             vec![

@@ -1195,7 +1195,9 @@ impl ContentStore for NexStore {
                                 listed: text("listed"),
                                 sold: text("sold"),
                                 history: crate::content::Kept::history_of(&text("history")),
+                                agreed: crate::content::Kept::agreed_of(&text("agreed")),
                             },
+                            agreed: String::new(),
                         },
                     };
                     let at = e.updated_at();
@@ -1252,10 +1254,12 @@ impl ContentStore for NexStore {
         // What the site keeps on its own (G-181); new fields, so a build
         // from before this reads past them.
         let history = entry.publish.kept.history_text();
+        let agreed = entry.publish.kept.agreed_text();
         fields.push(("created", &entry.publish.kept.created));
         fields.push(("listed", &entry.publish.kept.listed));
         fields.push(("sold", &entry.publish.kept.sold));
         fields.push(("history", &history));
+        fields.push(("agreed", &agreed));
         let custom: Vec<(String, &str)> = entry
             .fields
             .iter()

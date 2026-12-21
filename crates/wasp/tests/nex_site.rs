@@ -1526,6 +1526,60 @@ fn an_owners_photo_is_theirs_and_the_editors_until_the_listing_is_live() {
 }
 
 #[test]
+fn an_owner_agrees_to_the_terms_to_send_a_listing() {
+    const DANA: &str = "dana@example.com";
+    let data = temp_dir("terms");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let conf = Config::from_text(&format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n\
+         [content.kind.listing]\nlabel = \"Boat listing\"\npath = \"/boat/\"\ntemplate = \"post\"\nowners = true\nterms = \"/terms\"\n",
+        slash(&theme),
+        slash(&data.0.join("nex"))
+    ))
+    .expect("config");
+    let (door, addr, _) = open_with(&conf, &[(DANA, &[MEMBER_ROLE, "dealer"])]);
+    let dana = sign_in_as(addr, DANA);
+    let blank = get(addr, "/account/listing/new", &[&dana]);
+    assert!(
+        blank
+            .body
+            .contains("name=\"terms\" value=\"true\"> I agree to the <a href=\"/terms\">terms</a>"),
+        "{}",
+        blank.body
+    );
+    let csrf = blank.csrf();
+    let save = |was: &str, status: &str, terms: &str| {
+        post(
+            addr,
+            "/account/listing/save",
+            &[&dana],
+            "same-origin",
+            &format!(
+                "kind=listing&was={was}&slug=fast-boat&title=A+fast+boat&summary=&body=Twin+engines.&status={status}{terms}&csrf_token={}",
+                encode(&csrf)
+            ),
+        )
+    };
+    assert_eq!(save("", "draft", "").status, 303, "a draft needs no terms");
+    let r = save("fast-boat", "publish", "");
+    assert_eq!(r.status, 422, "{r:?}");
+    assert!(
+        r.body.contains("Tick that you agree to the terms."),
+        "{}",
+        r.body
+    );
+    assert_eq!(save("fast-boat", "publish", "&terms=true").status, 303);
+    let form = get(addr, "/account/listing/edit/fast-boat", &[&dana]).body;
+    assert!(!form.contains("name=\"terms\""), "sent already: {form}");
+    assert_eq!(
+        save("fast-boat", "publish", "").status,
+        303,
+        "a change while in review"
+    );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
 fn declared_fields_are_edited_kept_and_shown() {
     let data = temp_dir("fields");
     let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");

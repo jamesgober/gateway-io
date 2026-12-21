@@ -61,6 +61,10 @@
 <p class="muted">PNG, JPEG, WebP or GIF, up to {{ page.own.picture_kb }} KB. It's added to {% if page.own.picture_to %}{{ page.own.picture_to }}{% else %}the description{% endif %} when you save. Camera details such as where a photo was taken are removed. Until it's on the site, only you and the editors can open it.</p>
 </fieldset>
 {%- endif %}
+{%- if page.own.terms and page.own.terms_asked %}
+<label class="check"><input type="checkbox" name="terms" value="true"> I agree to the <a href="{{ page.own.terms }}">terms</a></label>
+<p class="muted">Needed to send it for review or put it on the site.</p>
+{%- endif %}
 <button type="submit">Save</button>
 </form>
 </article>

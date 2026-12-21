@@ -554,7 +554,7 @@ fn what_the_site_keeps_survives_a_restart() {
     let dir = data.0.join("nex");
     let fields = Fields::from_config(
         &Config::from_text(
-            "[content.kind.listing]\nowners = true\n[content.fields.listing.price]\ntype = \"number\"\ntrack = true\n",
+            "[content.kind.listing]\nowners = true\nterms = \"/terms\"\n[content.fields.listing.price]\ntype = \"number\"\ntrack = true\n",
         )
         .expect("toml"),
     )
@@ -587,7 +587,14 @@ fn what_the_site_keeps_survives_a_restart() {
             "",
             "not on the site yet"
         );
-        m.save(&draft("90000", "sold")).expect("saved");
+        m.save(&Draft {
+            publish: Publish {
+                agreed: "7".to_owned(),
+                ..draft("90000", "sold").publish
+            },
+            ..draft("90000", "sold")
+        })
+        .expect("saved");
         drop(m);
         db.close(Duration::from_secs(5)).expect("closed");
     }
@@ -605,6 +612,14 @@ fn what_the_site_keeps_survives_a_restart() {
     );
     let values: Vec<&str> = e.kept.history.iter().map(|c| c.value.as_str()).collect();
     assert_eq!(values, ["100000", "90000"]);
+    let agreed: Vec<(&str, &str)> = e
+        .kept
+        .agreed
+        .iter()
+        .map(|a| (a.who.as_str(), a.terms.as_str()))
+        .collect();
+    assert_eq!(agreed, [("7", "/terms")], "one agreement, with its terms");
+    assert!(e.kept.agreed[0].at.starts_with(&today) && e.kept.agreed[0].at.ends_with('Z'));
     let price = e.fields.iter().find(|f| f.name == "price").expect("price");
     assert_eq!(
         (price.value.as_str(), price.was.as_str()),

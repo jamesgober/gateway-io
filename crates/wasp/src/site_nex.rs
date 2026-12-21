@@ -148,6 +148,8 @@ struct EntryForm {
     picture_alt: String,
     /// `true` when the picture is only decoration (no alt text).
     picture_decorative: String,
+    /// `true` when an owner ticked that they agree to the kind's terms.
+    terms: String,
 }
 
 /// The most custom fields one save carries.
@@ -187,6 +189,7 @@ impl form_net::FormBuilder for EntryFormBuilder {
             "publish_at" => &mut f.publish_at,
             "picture_alt" => &mut f.picture_alt,
             "picture_decorative" => &mut f.picture_decorative,
+            "terms" => &mut f.terms,
             other => {
                 if let Some(m) = f.meta.get_mut(other) {
                     m
@@ -269,6 +272,7 @@ impl EntryForm {
             owner: String::new(),
             status: self.status.trim().to_owned(),
             kept: crate::content::Kept::default(),
+            agreed: String::new(),
         }
     }
 }
@@ -696,6 +700,9 @@ fn owner_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) ->
                     current.as_ref().map(|e| e.status.as_str()),
                     form.status.trim(),
                 );
+                // To review or the site from anywhere else: a new send.
+                let sends = matches!(status, Ok("review" | "live"))
+                    && !current.as_ref().is_some_and(|e| sent(&e.status));
                 // Its slug is fixed once it exists; a new one's is typed
                 // or made from its fields.
                 let slug = match &current {
@@ -725,8 +732,18 @@ fn owner_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) ->
                         owner: me.clone(),
                         status: status.unwrap_or_default().to_owned(),
                         kept: crate::content::Kept::default(),
+                        agreed: if sends && !d.terms.is_empty() {
+                            me.clone()
+                        } else {
+                            String::new()
+                        },
                     },
                 };
+                // Sending it to review or the site takes the kind's terms.
+                let refused = refused.or_else(|| {
+                    (sends && !d.terms.is_empty() && form.terms != "true")
+                        .then(|| "Tick that you agree to the terms.".to_owned())
+                });
                 let saved = match (refused, status) {
                     (Some(why), _) => Err(SaveError::Invalid(Invalid(why))),
                     (None, Err(why)) => Err(SaveError::Invalid(Invalid(why.to_owned()))),
@@ -829,6 +846,12 @@ fn add_picture(pages: &Pages, kind: Kind, form: &mut EntryForm, alt: &str, file:
     }
 }
 
+/// Whether an entry with `status` was sent already: in review, or on the
+/// site.
+fn sent(status: &str) -> bool {
+    matches!(status, "review" | "live" | "pending" | "sold")
+}
+
 /// The parts of an owner's page every one of them has.
 fn own_view(
     cx: &mut NexCx<'_>,
@@ -845,6 +868,7 @@ fn own_view(
         save: cx.url(&format!("{base}/save"))?,
         csrf: cx.csrf_token()?,
         review: d.review,
+        terms: d.terms.clone(),
         ..crate::theme::Own::default()
     })
 }
@@ -916,6 +940,7 @@ fn own_form(
         })
         .collect();
     crate::theme::Own {
+        terms_asked: !now.is_some_and(sent),
         fields: Arc::new(fields),
         slug_from: editor.slug_from,
         statuses: Arc::new(

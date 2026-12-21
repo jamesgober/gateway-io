@@ -455,6 +455,11 @@ pub struct Own {
     /// Where an added picture goes: a field's label, or empty for the
     /// description.
     pub picture_to: String,
+    /// The kind's terms' address, or empty for none.
+    pub terms: String,
+    /// Sending this one to review or the site asks for the terms (it hasn't
+    /// been sent).
+    pub terms_asked: bool,
 }
 
 luminess::view!(Own as "own" {
@@ -478,6 +483,8 @@ luminess::view!(Own as "own" {
     fields: list(object(FieldInput)),
     picture_kb: text,
     picture_to: text,
+    terms: text,
+    terms_asked: bool,
 });
 
 /// One of an owner's entries (`page.own.entries`).

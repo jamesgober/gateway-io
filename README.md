@@ -396,6 +396,7 @@ required = true
 | `owners` | `false` | entries record the account that made them and have a status in place of draft or published (below) |
 | `role` | `dealer` | with `owners`: the accounts that make and keep their own entries of this kind. Lower case letters, digits and `_`, not `member`, `editor` or `admin` |
 | `review` | `true` | with `owners`: a new entry waits for an editor before it is first on the site |
+| `terms` | none | with `owners`: the terms an owner agrees to, a path like `/terms` or an `https://` address (below) |
 
 A name is lower case letters, digits and `_`, not `post` or `page`. A site declares up to 8 kinds. Its fields are declared like the others, under `[content.fields.<name>]`.
 
@@ -423,6 +424,8 @@ An admin gives an account the kind's role from **Accounts** (**Make dealer**, an
 | On the site | `live`, once an editor has made it live |
 | Pending, Sold | `pending`, `sold`, once it has been live |
 | Removed | `removed` |
+
+With `terms` set, the owner's form has an **I agree to the terms** box, linked to them. Sending an entry for review or to the site, from a draft or after it was removed, needs it ticked. A change to an entry already in review or on the site doesn't ask again. Each agreement is recorded with the entry: the account, the time to the second and the terms' address as declared then, the last 50 kept. It isn't shown to anyone, a theme included.
 
 So an owner never puts a new entry on the site while `review` is on. An editor makes it live from the content editor, as before. After that the owner can change it, mark it pending or sold, or take it off without waiting again. Back to draft and then sent again, it waits for review again.
 
