@@ -549,7 +549,7 @@ fn a_status_and_owner_survive_a_restart_with_the_draft_mark_kept() {
 
 #[test]
 fn what_the_site_keeps_survives_a_restart() {
-    use wasp::content::{Draft, Fields, Kind, Manifest, Meta, Publish};
+    use wasp::content::{Draft, Fields, Manifest, Meta, Publish};
     let data = temp_dir("kept");
     let dir = data.0.join("nex");
     let fields = Fields::from_config(
@@ -578,7 +578,8 @@ fn what_the_site_keeps_survives_a_restart() {
     let today = wasp::content::today();
     {
         let db = open_db(&dir).expect("open");
-        let store: Arc<dyn ContentStore> = Arc::new(NexStore::new(db.clone()));
+        let store: Arc<dyn ContentStore> =
+            Arc::new(NexStore::new(db.clone()).with_kinds(vec!["listing".into()]));
         let mut m = Manifest::open_with(store, "", false, fields.clone()).expect("manifest");
         m.save(&draft("100000", "review")).expect("saved");
         assert_eq!(
@@ -590,7 +591,8 @@ fn what_the_site_keeps_survives_a_restart() {
         drop(m);
         db.close(Duration::from_secs(5)).expect("closed");
     }
-    let store: Arc<dyn ContentStore> = Arc::new(NexStore::new(reopen(&dir)));
+    let store: Arc<dyn ContentStore> =
+        Arc::new(NexStore::new(reopen(&dir)).with_kinds(vec!["listing".into()]));
     let m = Manifest::open_with(store, "", false, fields).expect("reopened");
     let e = m.find_any("boat").expect("entry");
     assert_eq!(
