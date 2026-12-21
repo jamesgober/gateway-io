@@ -299,6 +299,18 @@ fn editor(cx: &mut NexCx<'_>, pages: &Pages) -> Result<Editor, web_net::Error> {
         delete: cx.url("/admin/delete")?,
         new_post: cx.url("/admin/new/post")?,
         new_page: cx.url("/admin/new/page")?,
+        new_kinds: {
+            let snapshot = pages.content.snapshot();
+            let mut kinds = Vec::new();
+            for k in snapshot.fields().declared() {
+                kinds.push(crate::theme::NewKind {
+                    name: k.as_str().to_owned(),
+                    label: k.label().to_owned(),
+                    url: cx.url(&format!("/admin/new/{}", k.as_str()))?,
+                });
+            }
+            kinds
+        },
         csrf: cx.csrf_token()?,
         admin: cx.identity().identity.perms().contains(ADMIN),
         // The home page's text: its editor, or a new page with its slug.
@@ -419,6 +431,7 @@ fn path_of(kind: Kind, slug: &str) -> String {
         Kind::Post => format!("/posts/{slug}"),
         Kind::Page if slug == crate::content::HOME => "/".to_owned(),
         Kind::Page => format!("/{slug}"),
+        Kind::Declared(d) => format!("{}{slug}", d.path),
     }
 }
 
@@ -427,7 +440,45 @@ fn preview_of(kind: Kind, slug: &str) -> String {
     match kind {
         Kind::Post => format!("/admin/preview/posts/{slug}"),
         Kind::Page => format!("/admin/preview/{slug}"),
+        Kind::Declared(d) => format!("/admin/preview/{}/{slug}", d.name),
     }
+}
+
+/// The previews of the kinds the site declares, in each kind's template.
+fn kind_preview_routes(pages: &Pages) -> Vec<NexRoute> {
+    let snapshot = pages.content.snapshot();
+    snapshot
+        .fields()
+        .declared()
+        .filter_map(|kind| match kind {
+            Kind::Declared(d) => Some((kind, d)),
+            _ => None,
+        })
+        .map(|(kind, d)| {
+            let p = pages.clone();
+            NexRoute::at(format!("/admin/preview/{}/:slug", d.name))
+                .get(move |cx: &mut NexCx<'_>| {
+                    let slug = cx.param("slug")?.into_owned();
+                    let Some(entry) = p
+                        .content
+                        .snapshot()
+                        .find_any(&slug)
+                        .filter(|e| e.kind == kind.as_str())
+                    else {
+                        return Err(web_net::Error::not_found("admin.unknown"));
+                    };
+                    cx.set_header("cache-control", "no-store");
+                    cx.set_header("x-robots-tag", "noindex");
+                    let view = p.preview(&entry);
+                    cx.render_named(&d.template, &view)
+                })
+                .allow(EDITING)
+                // Made once at start, for at most MAX_KINDS kinds.
+                .name(Box::leak(
+                    format!("admin-preview-{}", d.name).into_boxed_str(),
+                ))
+        })
+        .collect()
 }
 
 /// The editor's preview routes (G-151): an entry as the site would show it,
@@ -485,15 +536,14 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
     let p = pages.clone();
     let new_entry: NexRoute = get("/admin/new/:kind", move |cx: &mut NexCx<'_>| {
         let kind = cx.param("kind")?.into_owned();
-        let (title, date) = match kind.as_str() {
-            "post" => ("New post", crate::content::today()),
-            "page" => ("New page", String::new()),
-            _ => return Err(web_net::Error::not_found("admin.kind")),
+        let Some(of) = p.content.snapshot().fields().kind(&kind) else {
+            return Err(web_net::Error::not_found("admin.kind"));
         };
-        let of = if kind == "post" {
-            Kind::Post
+        let title = format!("New {}", of.label());
+        let date = if of == Kind::Post {
+            crate::content::today()
         } else {
-            Kind::Page
+            String::new()
         };
         // `?slug=home` starts the home page's text, its slug filled in.
         let home = of == Kind::Page && cx.query("slug")?.as_deref() == Some(crate::content::HOME);
@@ -518,7 +568,7 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
             &[],
             true,
         );
-        cx.render(&p.editor_page(title, view))
+        cx.render(&p.editor_page(&title, view))
     })
     .allow(EDITING)
     .template("admin/edit")
@@ -540,10 +590,8 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
             .iter()
             .map(|f| (f.name.clone(), f.value.clone()))
             .collect();
-        let of = if entry.kind == "post" {
-            Kind::Post
-        } else {
-            Kind::Page
+        let Some(of) = p.content.snapshot().fields().kind(&entry.kind) else {
+            return Err(web_net::Error::not_found("admin.kind"));
         };
         let view = with_fields(filled(editor(cx, &p)?, &entry), &p, of, &values, false);
         cx.render(&p.editor_page(&format!("Edit {}", entry.title), view))
@@ -600,14 +648,23 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
                 },
             }
         }
-        let kind = match form.kind.as_str() {
-            "post" => Kind::Post,
-            "page" => Kind::Page,
-            _ => return Err(web_net::Error::unprocessable("admin.kind")),
+        let Some(kind) = p.content.snapshot().fields().kind(&form.kind) else {
+            return Err(web_net::Error::unprocessable("admin.kind"));
+        };
+        // A new entry of a declared kind with a `slug` rule and no slug
+        // typed gets one made from its fields.
+        let made = match kind {
+            Kind::Declared(d)
+                if form.slug.trim().is_empty() && form.was.trim().is_empty() && !d.slug_from.is_empty() =>
+            {
+                let snapshot = p.content.snapshot();
+                crate::content::slug_from(d, &form.fields, |s| snapshot.contains(s))
+            }
+            _ => None,
         };
         let draft = Draft {
             kind,
-            slug: form.slug.trim(),
+            slug: made.as_deref().unwrap_or(form.slug.trim()),
             title: form.title.trim(),
             summary: form.summary.trim(),
             body: &form.body,
@@ -964,6 +1021,8 @@ pub fn build(
     );
     #[cfg(feature = "push")]
     crate::site_push::start(chat.as_ref(), &keys.push, settings);
+    // A declared kind needs its template before anything is served.
+    crate::site::check_kind_templates(&engine, &pages)?;
     // The key outlives a restart (`crate::secret`): a form opened before it
     // still posts after it. web-net checks each request against the origin
     // it came in on, one of the site's hosts.
@@ -1171,6 +1230,9 @@ pub fn build(
     ] = content_routes::<NexWho, Rule>(&pages, settings.private.then_some(SIGNED_IN));
     let [list, new_entry, edit, save, delete] = editor_routes(&pages, pictures.clone());
     let [preview_post, preview_page] = preview_routes(&pages);
+    let kinds =
+        crate::site::kind_routes::<NexWho, Rule>(&pages, settings.private.then_some(SIGNED_IN));
+    let kind_previews = kind_preview_routes(&pages);
     let mut builder = builder
         .route(search)
         .route(feed)
@@ -1191,6 +1253,9 @@ pub fn build(
         .route(account)
         .route(sign_in)
         .route(sign_out);
+    for route in kinds.into_iter().chain(kind_previews) {
+        builder = builder.route(route);
+    }
     for route in crate::site_account::routes(&accounts) {
         builder = builder.route(route);
     }

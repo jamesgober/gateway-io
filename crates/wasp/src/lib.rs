@@ -1027,7 +1027,13 @@ fn open_store_for(
         "memory" => Arc::new(content::MemoryStore::new()),
         #[cfg(feature = "store-nex")]
         "nex" => {
-            let store = nex::NexStore::new(nex_db(config, data_dir, shared)?);
+            let store = nex::NexStore::new(nex_db(config, data_dir, shared)?).with_kinds(
+                config
+                    .keys("content.kind")
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            );
             Arc::new(if label == DEFAULT_CONTENT {
                 store
             } else {
@@ -1805,7 +1811,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "ws_echo",
         ],
     ),
-    ("content", &["fields", "path", "recovery", "store"]),
+    ("content", &["fields", "kind", "path", "recovery", "store"]),
     (
         "auth",
         &[

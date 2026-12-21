@@ -1084,6 +1084,8 @@ impl Provider for NexDb {
 pub struct NexStore {
     db: NexDb,
     site: Arc<str>,
+    /// The kinds the site declares besides `post` and `page`.
+    kinds: Arc<[String]>,
 }
 
 impl NexStore {
@@ -1093,6 +1095,7 @@ impl NexStore {
         NexStore {
             db,
             site: Arc::from(SITE),
+            kinds: Arc::from(Vec::new()),
         }
     }
 
@@ -1102,12 +1105,29 @@ impl NexStore {
         self.site = Arc::from(site);
         self
     }
+
+    /// The store, told the kinds the site declares (`[content.kind]`), so
+    /// that removing an entry or changing its kind finds it under any.
+    #[must_use]
+    pub fn with_kinds(mut self, kinds: Vec<String>) -> NexStore {
+        self.kinds = Arc::from(kinds);
+        self
+    }
+
+    /// Every kind an entry can be: `post`, `page` and the declared ones.
+    fn every_kind(&self) -> impl Iterator<Item = &str> {
+        ["post", "page"]
+            .into_iter()
+            .chain(self.kinds.iter().map(String::as_str))
+    }
 }
 
 fn path_of(kind: &str, slug: &str) -> String {
     match kind {
         "post" => format!("/posts/{slug}"),
-        _ => format!("/{slug}"),
+        "page" => format!("/{slug}"),
+        // A declared kind under its own name, never among the pages.
+        other => format!("/{other}/{slug}"),
     }
 }
 
@@ -1124,15 +1144,15 @@ impl Provider for NexStore {
 }
 
 impl ContentStore for NexStore {
-    /// Every post and page. A slug held by both a post and a page (an entry
-    /// whose kind changed, saved by an older build) reads as the one that
-    /// changed last.
+    /// Every post, page and entry of a declared kind. A slug held by two
+    /// kinds (an entry whose kind changed, saved by an older build) reads
+    /// as the one that changed last.
     fn load(&self) -> Result<Vec<Stored>, StoreError> {
         let content = self.db.db().content();
         let mut out: Vec<Stored> = Vec::new();
         let mut changed: std::collections::HashMap<String, (usize, SystemTime)> =
             std::collections::HashMap::new();
-        for kind in ["post", "page"] {
+        for kind in self.every_kind() {
             let mut page = content
                 .list(&Listing::latest(kind).site(self.site.as_ref()).limit(1000))
                 .map_err(nex)?;
@@ -1240,14 +1260,15 @@ impl ContentStore for NexStore {
                 content.put(entity).map_err(nex)?;
             }
         }
-        // A slug is one entry: when its kind changed, the other kind's
-        // route goes, or the next boot could read the old one back.
-        let other = if entry.kind == "post" { "page" } else { "post" };
-        if let Some(route) = content
-            .resolve(&self.site, &path_of(other, &entry.slug))
-            .map_err(nex)?
-        {
-            content.delete(route.entity()).map_err(nex)?;
+        // A slug is one entry: when its kind changed, the other kinds'
+        // routes go, or the next boot could read the old one back.
+        for other in self.every_kind().filter(|k| *k != entry.kind) {
+            if let Some(route) = content
+                .resolve(&self.site, &path_of(other, &entry.slug))
+                .map_err(nex)?
+            {
+                content.delete(route.entity()).map_err(nex)?;
+            }
         }
         Ok(())
     }
@@ -1255,7 +1276,7 @@ impl ContentStore for NexStore {
     fn remove(&self, slug: &str) -> Result<bool, StoreError> {
         let content = self.db.db().content();
         let mut any = false;
-        for kind in ["post", "page"] {
+        for kind in self.every_kind() {
             if let Some(route) = content
                 .resolve(&self.site, &path_of(kind, slug))
                 .map_err(nex)?

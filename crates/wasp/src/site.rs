@@ -1146,6 +1146,60 @@ pub(crate) fn content_routes<I: web_net::Identity, R: Clone + Send + Sync + 'sta
     ]
 }
 
+/// The kinds the site declares (`[content.kind.<name>]`): each entry at
+/// `<path><slug>` in the kind's own template, public like posts or for
+/// `members` only like the rest of a private site.
+pub(crate) fn kind_routes<I: web_net::Identity, R: Clone + Send + Sync + 'static>(
+    pages: &Pages,
+    members: Option<R>,
+) -> Vec<Route<I, R, SiteEngine>> {
+    let snapshot = pages.content.snapshot();
+    snapshot
+        .fields()
+        .declared()
+        .filter_map(|kind| match kind {
+            Kind::Declared(d) => Some((kind, d)),
+            _ => None,
+        })
+        .map(|(kind, d)| {
+            let p = pages.clone();
+            let route = Route::<I, R, SiteEngine>::at(format!("{}:slug", d.path))
+                .get(move |cx: &mut Context<'_, I, SiteEngine>| {
+                    let slug = cx.param("slug")?.into_owned();
+                    let Some(entry) = p.content.snapshot().get(kind, &slug) else {
+                        return Err(web_net::Error::not_found("entry.unknown"));
+                    };
+                    let view = p.page(&entry.title, Some(entry.clone()), "", None);
+                    cx.render_named(&d.template, &view)
+                })
+                .public()
+                .cache(GUEST_PAGES)
+                // Made once at start, for at most MAX_KINDS kinds.
+                .name(Box::leak(format!("kind-{}", d.name).into_boxed_str()));
+            match &members {
+                Some(m) => route.allow(m.clone()).cache(CachePolicy::NoStore),
+                None => route,
+            }
+        })
+        .collect()
+}
+
+/// Refuses a declared kind whose template the theme doesn't have.
+pub(crate) fn check_kind_templates(engine: &SiteEngine, pages: &Pages) -> Result<(), String> {
+    let snapshot = pages.content.snapshot();
+    for kind in snapshot.fields().declared() {
+        if let Kind::Declared(d) = kind
+            && web_net::Render::template(engine, &d.template).is_none()
+        {
+            return Err(format!(
+                "content.kind.{}.template: the theme has no `{}` template",
+                d.name, d.template
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A finished document with its tag; `304` when the client has it already.
 fn send_doc<I: web_net::Identity>(
     cx: &mut Context<'_, I, SiteEngine>,
@@ -1170,7 +1224,10 @@ mod gatekeeper_site {
     use web_net::form_net::{self, Secret};
     use web_net::{App, Context, Route, get, post};
 
-    use super::{Pages, SiteSettings, configure, content_routes, query_value};
+    use super::{
+        Pages, SiteSettings, check_kind_templates, configure, content_routes, kind_routes,
+        query_value,
+    };
     use crate::auth::ACCOUNT_READ;
     use crate::content::Content;
     use crate::theme::{Form, SiteEngine};
@@ -1217,6 +1274,8 @@ mod gatekeeper_site {
         let members = Rule::signed_in()
             .needs(gatekeeper.schema(), &[ACCOUNT_READ])
             .map_err(|e| format!("site rule: {e}"))?;
+        // A declared kind needs its template before anything is served.
+        check_kind_templates(&engine, &pages)?;
         let builder = configure(
             // One CSRF engine for web-net and the sign-in handlers: one key,
             // one binding (the pre-session cookie, then the session).
@@ -1370,6 +1429,10 @@ mod gatekeeper_site {
             sitemap,
             robots,
         ] = content_routes::<Session, Rule>(&pages, settings.private.then_some(members));
+        let mut builder = builder;
+        for route in kind_routes::<Session, Rule>(&pages, settings.private.then_some(members)) {
+            builder = builder.route(route);
+        }
         builder
             .route(search)
             .route(feed)

@@ -890,10 +890,10 @@ fn owner_only_fields_and_defaults_reach_only_the_editor() {
         "{page}"
     );
     assert!(page.contains("<dt>State</dt><dd>TX</dd>"), "{page}");
-    // The default theme leaves a media list to the site's own templates
-    // for now: a build before this one couldn't load a theme that reads
-    // `items`, and a rollback runs the older build on this theme.
-    assert!(!page.contains("<dt>Photos</dt>"), "{page}");
+    assert!(
+        page.contains("<a href=\"/a.jpg\">The lead</a> <a href=\"/b.jpg\">/b.jpg</a>"),
+        "{page}"
+    );
     let form = get(addr, "/admin/edit/boat", &[&ed]).body;
     assert!(
         form.contains("value=\"ABC123456789\""),
@@ -904,6 +904,136 @@ fn owner_only_fields_and_defaults_reach_only_the_editor() {
         "unchecked stays unchecked: {form}"
     );
     assert!(form.contains("/a.jpg | The lead\n/b.jpg"), "{form}");
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn a_declared_kind_is_edited_served_at_its_path_and_kept() {
+    let data = temp_dir("kinds");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let text = |template: &str| {
+        format!(
+            "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n\
+             [content.kind.listing]\nlabel = \"Boat listing\"\npath = \"/boat/\"\ntemplate = \"{template}\"\nslug = [\"year\", \"make\"]\n\n\
+             [content.fields.listing.year]\ntype = \"number\"\nlabel = \"Year\"\norder = 1\n\n\
+             [content.fields.listing.make]\ntype = \"text\"\nlabel = \"Make\"\norder = 2\n",
+            slash(&theme),
+            slash(&data.0.join("nex"))
+        )
+    };
+    // The theme must have the kind's template.
+    let missing = Config::from_text(&text("listing")).expect("config");
+    let Err(e) = wasp::wire(&missing) else {
+        panic!("a kind without its template is refused");
+    };
+    assert!(e.contains("the theme has no `listing` template"), "{e}");
+
+    let conf = Config::from_text(&text("post")).expect("config");
+    let (door, addr) = open(&conf);
+    let ed = sign_in_as(addr, EDITOR);
+    let list = get(addr, "/admin", &[&ed]).body;
+    assert!(
+        list.contains("<a href=\"/admin/new/listing\">New Boat listing</a>"),
+        "{list}"
+    );
+    let blank = get(addr, "/admin/new/listing", &[&ed]);
+    assert_eq!(blank.status, 200, "{blank:?}");
+    assert!(blank.body.contains("name=\"f_make\""), "{}", blank.body);
+    assert_eq!(get(addr, "/admin/new/ship", &[&ed]).status, 404);
+    let csrf = blank.csrf();
+    // No slug typed: it is made from the year and the make.
+    let saved = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &format!(
+            "{}&f_year=2021&f_make=Cigarette+Racing",
+            entry_body("listing", "", "", "A fast boat", "Twin engines.", &csrf)
+        ),
+    );
+    assert_eq!(saved.status, 303, "{saved:?}");
+    assert_eq!(saved.field("location"), Some("/boat/2021-cigarette-racing"));
+    let page = get(addr, "/boat/2021-cigarette-racing", &[]);
+    assert_eq!(page.status, 200, "{page:?}");
+    assert!(
+        page.body.contains("A fast boat")
+            && page.body.contains("<dt>Make</dt><dd>Cigarette Racing</dd>"),
+        "{}",
+        page.body
+    );
+    assert_eq!(
+        get(addr, "/2021-cigarette-racing", &[]).status,
+        404,
+        "not among the pages"
+    );
+    assert_eq!(get(addr, "/boat/nothing", &[]).status, 404);
+    // A second one with the same fields gets its own slug.
+    let again = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &format!(
+            "{}&f_year=2021&f_make=Cigarette+Racing",
+            entry_body("listing", "", "", "Another", "Body.", &csrf)
+        ),
+    );
+    assert_eq!(
+        again.field("location"),
+        Some("/boat/2021-cigarette-racing-2"),
+        "{again:?}"
+    );
+    // A draft opens its preview, for editors only.
+    let draft = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &publish_body("listing", "quiet-boat", "Quiet", "draft", "", &csrf),
+    );
+    assert_eq!(
+        draft.field("location"),
+        Some("/admin/preview/listing/quiet-boat"),
+        "{draft:?}"
+    );
+    assert_eq!(get(addr, "/boat/quiet-boat", &[]).status, 404);
+    assert_eq!(
+        get(addr, "/admin/preview/listing/quiet-boat", &[&ed]).status,
+        200
+    );
+    let _ = door.close(Duration::from_secs(2));
+
+    // Kept by the store across a restart, edited and removed.
+    let (door, addr) = open(&conf);
+    assert_eq!(get(addr, "/boat/2021-cigarette-racing", &[]).status, 200);
+    let form = get(addr, "/admin/edit/2021-cigarette-racing", &[&ed]);
+    assert_eq!(form.status, 200, "{form:?}");
+    assert!(
+        form.body.contains("value=\"Cigarette Racing\""),
+        "{}",
+        form.body
+    );
+    let gone = post(
+        addr,
+        "/admin/delete",
+        &[&ed],
+        "same-origin",
+        &format!(
+            "slug=2021-cigarette-racing&csrf_token={}",
+            encode(&form.csrf())
+        ),
+    );
+    assert_eq!(gone.status, 303, "{gone:?}");
+    assert_eq!(get(addr, "/boat/2021-cigarette-racing", &[]).status, 404);
+    let _ = door.close(Duration::from_secs(2));
+    let (door, addr) = open(&conf);
+    assert_eq!(
+        get(addr, "/boat/2021-cigarette-racing", &[]).status,
+        404,
+        "removed from the store"
+    );
+    assert_eq!(get(addr, "/boat/2021-cigarette-racing-2", &[]).status, 200);
     let _ = door.close(Duration::from_secs(2));
 }
 

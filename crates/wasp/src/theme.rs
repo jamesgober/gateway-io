@@ -326,6 +326,8 @@ pub struct Editor {
     pub new_post: String,
     /// The new-page form's URL.
     pub new_page: String,
+    /// The kinds the site declares, each with its new-entry form's URL.
+    pub new_kinds: Vec<NewKind>,
     /// The CSRF token, for the hidden `csrf_token` fields.
     pub csrf: String,
     /// Why the last save was refused, or empty.
@@ -368,6 +370,19 @@ pub struct Editor {
     /// keeps no pictures (G-155).
     pub picture_kb: String,
 }
+
+/// A declared kind's new-entry link (`page.editor.new_kinds`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewKind {
+    /// The kind's name.
+    pub name: String,
+    /// What the editor calls one.
+    pub label: String,
+    /// The new-entry form's URL.
+    pub url: String,
+}
+
+luminess::view!(NewKind as "new_kind" { name: text, label: text, url: text });
 
 /// One declared custom field in the editor (`page.editor.fields`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -430,6 +445,7 @@ luminess::view!(Editor as "editor" {
     delete: text,
     new_post: text,
     new_page: text,
+    new_kinds: list(object(NewKind)),
     csrf: text,
     error: text,
     existing: bool,
