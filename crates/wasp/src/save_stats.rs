@@ -76,20 +76,24 @@ pub(crate) static PUBLISHED_SAVES: AtomicU64 = AtomicU64::new(0);
 /// and the microseconds each part took, all together (a mean is a total
 /// over its count).
 #[cfg_attr(not(all(unix, feature = "store-nex")), allow(dead_code))]
-pub(crate) fn fields() -> [(&'static str, u64); 18] {
+pub(crate) fn fields() -> [(&'static str, u64); 22] {
     [
         ("saves", LOCK_WAIT.count()),
         ("save_lock_wait_us", LOCK_WAIT.total_us()),
+        ("save_lock_wait_us_max", LOCK_WAIT.max_us()),
         ("save_store_us", STORE.total_us()),
+        ("save_store_us_max", STORE.max_us()),
         ("save_live_us", LIVE.total_us()),
         ("save_live_us_max", LIVE.max_us()),
         ("publishes", PUBLISH.count()),
         ("publish_us", PUBLISH.total_us()),
         ("publish_built_us", BUILT.total_us()),
+        ("publish_built_us_max", BUILT.max_us()),
         ("publish_saves", PUBLISHED_SAVES.load(Ordering::Relaxed)),
         ("publish_writer_us", PUB_WRITER.total_us()),
         ("publish_copy_us", PUB_COPY.total_us()),
         ("publish_index_us", PUB_INDEX.total_us()),
+        ("publish_index_us_max", PUB_INDEX.max_us()),
         (
             "publish_index_whole",
             PUB_INDEX_WHOLE.load(Ordering::Relaxed),
