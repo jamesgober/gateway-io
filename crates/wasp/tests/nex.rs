@@ -498,6 +498,48 @@ fn every_field_type_owner_only_or_not_survives_a_restart() {
         e.fields.len(),
         12,
         "the public list leaves the owner-only ones out"
+fn a_status_and_owner_survive_a_restart_with_the_draft_mark_kept() {
+    let data = temp_dir("status");
+    let dir = data.0.join("nex");
+    let entry = |slug: &str, status: &str, draft: bool| Stored {
+        kind: "listing".into(),
+        slug: slug.into(),
+        title: "Boat".into(),
+        summary: String::new(),
+        body: "Body.".into(),
+        date: String::new(),
+        meta: wasp::content::Meta::default(),
+        fields: Vec::new(),
+        publish: wasp::content::Publish {
+            draft,
+            owner: "42".into(),
+            status: status.into(),
+            ..wasp::content::Publish::default()
+        },
+    };
+    {
+        let store = NexStore::new(open_db(&dir).expect("open")).with_kinds(vec!["listing".into()]);
+        store
+            .put(&entry("waiting", "review", true))
+            .expect("review");
+        store.put(&entry("gone", "sold", false)).expect("sold");
+    }
+    let store = NexStore::new(reopen(&dir)).with_kinds(vec!["listing".into()]);
+    let mut got: Vec<(String, bool, String, String)> = store
+        .load()
+        .expect("load")
+        .into_iter()
+        .map(|s| (s.slug, s.publish.draft, s.publish.status, s.publish.owner))
+        .collect();
+    got.sort();
+    // The draft mark is what a build without statuses reads: an entry in
+    // review stays off its site.
+    assert_eq!(
+        got,
+        [
+            ("gone".into(), false, "sold".into(), "42".into()),
+            ("waiting".into(), true, "review".into(), "42".into()),
+        ]
     );
 }
 

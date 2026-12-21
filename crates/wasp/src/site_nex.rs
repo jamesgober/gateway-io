@@ -260,11 +260,14 @@ impl EntryForm {
         self.meta.clone()
     }
 
-    /// Draft or live, and when, as typed.
+    /// Draft or live, and when, as typed; for a kind with owners the
+    /// status as typed (the owner is the save's to set).
     fn publish(&self) -> crate::content::Publish {
         crate::content::Publish {
             draft: self.status == "draft",
             at: self.publish_at.trim().to_owned(),
+            owner: String::new(),
+            status: self.status.trim().to_owned(),
         }
     }
 }
@@ -408,9 +411,26 @@ fn with_fields(
             .join(", "),
         _ => String::new(),
     };
+    let statuses = if crate::content::owned(kind) {
+        let current = if editor.status.is_empty() {
+            "draft"
+        } else {
+            editor.status.as_str()
+        };
+        crate::content::STATUSES
+            .iter()
+            .map(|s| Choice {
+                value: (*s).to_owned(),
+                selected: *s == current,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Editor {
         fields: Arc::new(inputs),
         slug_from,
+        statuses,
         ..editor
     }
 }
@@ -429,6 +449,7 @@ fn filled(editor: Editor, entry: &Entry) -> Editor {
         publish_at: entry.publish_at.clone(),
         body: entry.text.clone(),
         meta: entry.meta.clone(),
+        status: entry.status.clone(),
         ..editor
     }
 }
@@ -688,7 +709,22 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
             date: form.date.trim(),
             meta: form.meta(),
             fields: form.fields.clone(),
-            publish: form.publish(),
+            publish: crate::content::Publish {
+                // A kind with owners keeps the account that made the entry;
+                // a new one is the signed-in editor's.
+                owner: if crate::content::owned(kind) {
+                    let was = form.was.trim();
+                    let kept = (!was.is_empty())
+                        .then(|| p.content.snapshot().find_any(was))
+                        .flatten()
+                        .map(|e| e.owner.clone())
+                        .filter(|o| !o.is_empty());
+                    kept.unwrap_or_else(|| editor_of(cx).to_string())
+                } else {
+                    String::new()
+                },
+                ..form.publish()
+            },
         };
         let was = form.was.trim();
         let saved = match refused {
@@ -721,6 +757,7 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
                     publish_at: form.publish_at.clone(),
                     body: form.body.clone(),
                     meta: form.meta(),
+                    status: form.status.clone(),
                     ..editor(cx, &p)?
                 };
                 let view = with_fields(view, &p, kind, &form.fields, false);

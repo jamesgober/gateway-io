@@ -1188,6 +1188,8 @@ impl ContentStore for NexStore {
                         publish: Publish {
                             draft: text("status") == "draft",
                             at: text("publish_at"),
+                            owner: text("owner"),
+                            status: text("state"),
                         },
                     };
                     let at = e.updated_at();
@@ -1234,6 +1236,12 @@ impl ContentStore for NexStore {
         }
         // Always written, so taking a draft live clears the mark (G-151).
         fields.push(("status", if entry.publish.draft { "draft" } else { "" }));
+        // A kind with owners: its whole status beside the draft mark above,
+        // which stays `draft` for anything off the site, so a build that
+        // reads only `status` hides exactly what it should. Always written,
+        // so a cleared one is cleared.
+        fields.push(("state", &entry.publish.status));
+        fields.push(("owner", &entry.publish.owner));
         fields.push(("publish_at", &entry.publish.at));
         let custom: Vec<(String, &str)> = entry
             .fields

@@ -1166,8 +1166,17 @@ pub(crate) fn kind_routes<I: web_net::Identity, R: Clone + Send + Sync + 'static
             let route = Route::<I, R, SiteEngine>::at(format!("{}:slug", d.path))
                 .get(move |cx: &mut Context<'_, I, SiteEngine>| {
                     let slug = cx.param("slug")?.into_owned();
-                    let Some(entry) = p.content.snapshot().get(kind, &slug) else {
-                        return Err(web_net::Error::not_found("entry.unknown"));
+                    let snapshot = p.content.snapshot();
+                    let Some(entry) = snapshot.get(kind, &slug) else {
+                        // A removed entry is gone for good, not missing.
+                        let removed = snapshot
+                            .find_any(&slug)
+                            .is_some_and(|e| e.kind == kind.as_str() && e.status == "removed");
+                        return Err(if removed {
+                            web_net::Error::new(410, "entry.removed")
+                        } else {
+                            web_net::Error::not_found("entry.unknown")
+                        });
                     };
                     let view = p.page(&entry.title, Some(entry.clone()), "", None);
                     cx.render_named(&d.template, &view)
@@ -1545,6 +1554,7 @@ mod tests {
                         publish: crate::content::Publish {
                             draft,
                             at: at.to_owned(),
+                            ..crate::content::Publish::default()
                         },
                     },
                     None,

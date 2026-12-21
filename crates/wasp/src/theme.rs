@@ -120,6 +120,7 @@ luminess::view!(Entry as "entry" {
     draft: bool,
     publish_at: text,
     state: text,
+    status: text,
 });
 
 /// Site-wide values every page reads (`page.site`).
@@ -359,6 +360,11 @@ pub struct Editor {
     /// The labels of the fields a new entry's slug is made from when it's
     /// left empty (`Year, Make`), or empty when the slug must be typed.
     pub slug_from: String,
+    /// The entry's status, for a kind with owners; empty otherwise.
+    pub status: String,
+    /// The statuses to pick from, the entry's selected; empty unless its
+    /// kind has owners.
+    pub statuses: Vec<Choice>,
     /// Whether the visitor manages the accounts (a link to them).
     pub admin: bool,
     /// Whether the site has a messenger (a link to its reports).
@@ -464,6 +470,8 @@ luminess::view!(Editor as "editor" {
     meta: object(crate::content::Meta),
     fields: list(object(FieldInput)),
     slug_from: text,
+    status: text,
+    statuses: list(object(Choice)),
     admin: bool,
     chat: bool,
     contact: bool,
@@ -2415,6 +2423,7 @@ mod editor_entries_tests {
                     publish: Publish {
                         draft,
                         at: String::new(),
+                        ..Publish::default()
                     },
                 },
                 None,
