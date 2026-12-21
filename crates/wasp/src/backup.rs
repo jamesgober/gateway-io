@@ -90,11 +90,13 @@ pub struct Made {
     /// The backup that could not be added to and was put aside, when one
     /// was.
     pub set_aside: Option<PathBuf>,
-    /// How long nex-db's backup took, in milliseconds: the most writes
-    /// waited (reads go on). An append copies what was committed since
-    /// before writes wait, so they wait only for its last part. A base
-    /// takes longer than an append.
+    /// How long commits waited for the backup, in milliseconds (reads never
+    /// wait): while it fixed its starting point and while it added the last
+    /// log records. The stores are copied while writes go on.
     pub held_ms: u64,
+    /// How long the whole backup took, in milliseconds, a set-aside and a
+    /// new base included.
+    pub took_ms: u64,
 }
 
 /// A backup that holds writes longer than this is a warning.
@@ -232,8 +234,8 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
     let _ = std::fs::remove_dir_all(to.join("nex.new"));
     let mut set_aside = None;
     let began = std::time::Instant::now();
-    let incremental = match db.backup(&into) {
-        Ok(incremental) => incremental,
+    let (incremental, held) = match db.backup_held(&into) {
+        Ok(done) => done,
         Err(e) if e.kind() == crate::content::StoreErrorKind::Invalid && into.exists() => {
             let at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -243,7 +245,7 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
                 .map_err(|e| format!("backup.path: setting {} aside: {e}", into.display()))?;
             set_aside = Some(old);
             prune_set_aside(to);
-            db.backup(&into).map_err(|e| e.to_string())?
+            db.backup_held(&into).map_err(|e| e.to_string())?
         }
         // A backup there that this build can't read (damaged, or made by a
         // newer release in a format it doesn't know): a new base in a
@@ -260,8 +262,8 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
             }
             let fresh = to.join("nex.new");
             let _ = std::fs::remove_dir_all(&fresh);
-            match db.backup(&fresh) {
-                Ok(incremental) => {
+            match db.backup_held(&fresh) {
+                Ok(done) => {
                     let at = now_secs();
                     let old = to.join(format!("nex.{at}.unreadable"));
                     std::fs::rename(&into, &old).map_err(|why| {
@@ -277,7 +279,7 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
                     let _ = std::fs::write(to.join(FRESH_BASE_AT), format!("{at}\n"));
                     sync_parent(to);
                     set_aside = Some(old);
-                    incremental
+                    done
                 }
                 Err(again) => {
                     let _ = std::fs::remove_dir_all(&fresh);
@@ -289,7 +291,8 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
         }
         Err(e) => return Err(e.to_string()),
     };
-    let held_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let (held_ms, took_ms) = (ms(held), ms(began.elapsed()));
     // The master secret that backups before this one kept beside them.
     let _ = std::fs::remove_file(to.join("gate.key"));
     Ok(Made {
@@ -297,6 +300,7 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
         keyed_set_aside: keyed_set_aside(to),
         set_aside,
         held_ms,
+        took_ms,
     })
 }
 
@@ -1043,7 +1047,8 @@ impl Backups {
                     when = when,
                     path = shown.as_str(),
                     incremental = made.incremental,
-                    ms = made.held_ms
+                    ms = made.took_ms,
+                    held_ms = made.held_ms
                 );
                 if let Some(why) = before_change_warning(to) {
                     log::warn!(
