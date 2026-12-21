@@ -95,6 +95,81 @@ pub struct Made {
     /// before writes wait, so they wait only for its last part. A base
     /// takes longer than an append.
     pub held_ms: u64,
+    /// The position of the last commit the backup holds.
+    pub position: u64,
+}
+
+/// In a backup folder while a backup is being made, removed once the
+/// database, its files and the originals' check are all in: a backup cut
+/// short leaves it, and a restore then goes back to the last one that
+/// finished ([`GOOD`]).
+pub const RUNNING: &str = "BACKUP-RUNNING";
+
+/// In a backup folder: the position of the last commit of the last backup
+/// that finished, with every file its records name.
+pub const GOOD: &str = "nex.good";
+
+/// Marks `to` as holding a backup being made, on disk before it starts.
+fn mark_running(to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| format!("backup.path {}: {e}", to.display()))?;
+    write_synced(&to.join(RUNNING), &format!("{}\n", now_secs()))
+}
+
+/// Notes that the backup at `position` in `to` finished, then unmarks it.
+fn mark_finished(to: &Path, position: u64) -> Result<(), String> {
+    write_synced(&to.join(GOOD), &format!("{position}\n"))?;
+    let running = to.join(RUNNING);
+    std::fs::remove_file(&running).map_err(|e| format!("{}: {e}", running.display()))?;
+    sync_dir(to);
+    Ok(())
+}
+
+/// Writes `text` to `path` through a name beside it, synced, and the folder
+/// after the rename.
+fn write_synced(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let e = |e: std::io::Error| format!("{}: {e}", path.display());
+    let tmp = path.with_extension("writing");
+    let mut f = std::fs::File::create(&tmp).map_err(e)?;
+    f.write_all(text.as_bytes()).map_err(e)?;
+    f.sync_all().map_err(e)?;
+    drop(f);
+    std::fs::rename(&tmp, path).map_err(e)?;
+    if let Some(dir) = path.parent() {
+        sync_dir(dir);
+    }
+    Ok(())
+}
+
+/// Syncs a folder's entries to disk, where the system can (not Windows).
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// Where a restore from the backup folder `backup` goes up to: `None` for
+/// the last commit, or the last finished backup's position when the newest
+/// was cut short.
+///
+/// # Errors
+///
+/// When the newest backup was cut short and none before it finished.
+fn restore_point(backup: &Path) -> Result<Option<u64>, String> {
+    if !backup.join(RUNNING).exists() {
+        return Ok(None);
+    }
+    let good = std::fs::read_to_string(backup.join(GOOD)).ok();
+    match good.as_deref().map(str::trim).map(str::parse::<u64>) {
+        Some(Ok(position)) => Ok(Some(position)),
+        _ => Err(format!(
+            "the newest backup in {} was cut short before its files were all copied, and no backup before it there finished: restore from an older copy (a `nex.<time>.old` beside it, or another backup folder)",
+            backup.display()
+        )),
+    }
 }
 
 /// A backup that holds writes longer than this is a warning.
@@ -112,8 +187,8 @@ pub fn make(db: &NexDb, to: &Path) -> Result<Made, String> {
     let into = to.join("nex");
     let mut set_aside = None;
     let began = std::time::Instant::now();
-    let incremental = match db.backup(&into) {
-        Ok(incremental) => incremental,
+    let (incremental, position) = match db.backup_at(&into) {
+        Ok(made) => made,
         Err(e) if e.kind() == crate::content::StoreErrorKind::Invalid && into.exists() => {
             let at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -121,9 +196,14 @@ pub fn make(db: &NexDb, to: &Path) -> Result<Made, String> {
             let old = set_aside_name(to, at);
             std::fs::rename(&into, &old)
                 .map_err(|e| format!("backup.path: setting {} aside: {e}", into.display()))?;
+            // The last finished point belongs to the one put aside.
+            let good = to.join(GOOD);
+            if good.exists() {
+                let _ = std::fs::rename(&good, old.with_extension("old.good"));
+            }
             set_aside = Some(old);
             prune_set_aside(to);
-            db.backup(&into).map_err(|e| e.to_string())?
+            db.backup_at(&into).map_err(|e| e.to_string())?
         }
         Err(e) => return Err(e.to_string()),
     };
@@ -135,6 +215,7 @@ pub fn make(db: &NexDb, to: &Path) -> Result<Made, String> {
         keyed_set_aside: keyed_set_aside(to),
         set_aside,
         held_ms,
+        position,
     })
 }
 
@@ -445,9 +526,14 @@ fn restore_into(
             ));
         }
     }
+    let point = if is_aside {
+        None
+    } else {
+        restore_point(backup)?
+    };
     std::fs::create_dir_all(data).map_err(|e| format!("{}: {e}", data.display()))?;
     private(data);
-    crate::nex::restore(&from, &into).map_err(|e| e.to_string())?;
+    crate::nex::restore_at(&from, &into, point).map_err(|e| e.to_string())?;
     // A database whose key comes from the master secret opens with nothing
     // else: without it the restore is no use.
     if key.is_none() && !key_to.exists() && !into.join("auth").join("keys").exists() {
@@ -485,8 +571,13 @@ fn restore_into(
     } else {
         restore_blobs(beside, data)?
     };
+    let cut = if point.is_some() {
+        " (the newest backup was cut short: restored up to the last one that finished)"
+    } else {
+        ""
+    };
     Ok(format!(
-        "restored {} into {}, {said}, with {audit} audit file(s) and {blobs} file(s) sent in chat",
+        "restored {} into {}{cut}, {said}, with {audit} audit file(s) and {blobs} file(s) sent in chat",
         backup.display(),
         into.display()
     ))
@@ -598,7 +689,12 @@ impl Drop for Scratch {
 /// read where it is (`secret`, never copied). Drop the database before the
 /// folder.
 fn open_restored(backup: &Path, secret: Option<&Path>) -> Result<(Scratch, NexDb), String> {
-    let (from, _) = database_in(backup)?;
+    let (from, is_aside) = database_in(backup)?;
+    let point = if is_aside {
+        None
+    } else {
+        restore_point(backup)?
+    };
     let key = match secret {
         Some(s) => {
             let master = crate::secret::read(s)?;
@@ -615,7 +711,7 @@ fn open_restored(backup: &Path, secret: Option<&Path>) -> Result<(Scratch, NexDb
     std::fs::create_dir(&scratch.0).map_err(|e| format!("{}: {e}", scratch.0.display()))?;
     private(&scratch.0);
     let into = scratch.0.join("nex");
-    crate::nex::restore(&from, &into).map_err(|e| e.to_string())?;
+    crate::nex::restore_at(&from, &into, point).map_err(|e| e.to_string())?;
     let db = crate::nex::NexDb::open_keyed(&into, Duration::ZERO, key.as_deref())
         .map_err(|e| format!("the restored database did not open: {e}"))?;
     Ok((scratch, db))
@@ -798,7 +894,9 @@ impl Backups {
         link: Option<&Link>,
         when: &str,
     ) {
-        let mut result = make(db, to);
+        // Marked before the database's backup, unmarked once the files are
+        // in: a restore never trusts a backup cut short in between.
+        let mut result = mark_running(to).and_then(|()| make(db, to));
         // The audit files even when the database's backup failed: they are
         // the record of what was done.
         let audit = audit.map(|data| crate::audit::back_up(data, to));
@@ -830,6 +928,16 @@ impl Backups {
             if let (Err(why), Ok(_)) = (checked, &result) {
                 result = Err(format!("originals of realm `{}`: {why}", o.realm()));
             }
+        }
+        // Finished only with the database, every file and the originals'
+        // check in: else the mark stays and a restore goes back to the
+        // last backup that did finish.
+        if let (Ok(made), true) = (&result, blobs.is_empty())
+            && let Err(why) = mark_finished(to, made.position)
+        {
+            result = Err(format!(
+                "the backup was made but not marked finished: {why}"
+            ));
         }
         let Some(link) = link else {
             return;
@@ -1308,6 +1416,66 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["nex", "nex.300.old", "nex.400.old"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_cut_short_restores_up_to_the_last_one_that_finished() {
+        let dir = std::env::temp_dir().join(format!("wasp-backup-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let to = dir.join("backup");
+        let add = |db: &NexDb, who: &str| {
+            crate::nex::NexAuth::new(db.clone())
+                .add_account(who, "Someone", "member", Some("a long password here"))
+                .expect("account");
+        };
+        {
+            let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+            // The first backup is cut short before its files are copied:
+            // nothing finished, so there is nothing to restore.
+            add(&db, "one@example.com");
+            mark_running(&to).expect("mark");
+            make(&db, &to).expect("first");
+            let refused = restore(&to, &dir.join("r0"), None).expect_err("refused");
+            assert!(refused.contains("was cut short"), "{refused}");
+            assert!(
+                verify(&to, None)
+                    .expect_err("refused")
+                    .contains("was cut short")
+            );
+            // The next one finishes.
+            mark_running(&to).expect("mark");
+            let made = make(&db, &to).expect("second");
+            mark_finished(&to, made.position).expect("finished");
+            assert!(!to.join(RUNNING).exists());
+            // Then one is cut short: the account added before it is in the
+            // database's backup, but its files never were.
+            add(&db, "two@example.com");
+            mark_running(&to).expect("mark");
+            make(&db, &to).expect("third");
+            db.close(Duration::from_secs(5)).expect("closed");
+        }
+        let said = restore(&to, &dir.join("r1"), None).expect("restored");
+        assert!(said.contains("the newest backup was cut short"), "{said}");
+        assert!(
+            verify(&to, None)
+                .expect("verified")
+                .contains("users 1 account(s)"),
+            "the cut-short backup's account is left out"
+        );
+        // A later backup that finishes is trusted whole again.
+        {
+            let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+            mark_running(&to).expect("mark");
+            let made = make(&db, &to).expect("fourth");
+            mark_finished(&to, made.position).expect("finished");
+            db.close(Duration::from_secs(5)).expect("closed");
+        }
+        assert!(
+            verify(&to, None)
+                .expect("verified")
+                .contains("users 2 account(s)")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

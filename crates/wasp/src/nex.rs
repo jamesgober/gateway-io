@@ -1020,8 +1020,18 @@ impl NexDb {
     /// [`StoreErrorKind::Unavailable`] when another backup into `to` is
     /// running.
     pub fn backup(&self, to: &std::path::Path) -> Result<bool, StoreError> {
+        self.backup_at(to).map(|(incremental, _)| incremental)
+    }
+
+    /// As [`backup`](Self::backup), with the position of the last commit
+    /// the backup holds, for [`restore_at`].
+    ///
+    /// # Errors
+    ///
+    /// As [`backup`](Self::backup).
+    pub fn backup_at(&self, to: &std::path::Path) -> Result<(bool, u64), StoreError> {
         match self.db.backup(to) {
-            Ok(info) => Ok(info.incremental()),
+            Ok(info) => Ok((info.incremental(), info.position().get())),
             Err(nex_db::Error::Locked) => Err(StoreError::new(
                 StoreErrorKind::Unavailable,
                 format!("a backup into {} is already running", to.display()),
@@ -1039,7 +1049,24 @@ impl NexDb {
 ///
 /// When `into` is not empty or the backup fails nex-db's checks.
 pub fn restore(backup: &std::path::Path, into: &std::path::Path) -> Result<(), StoreError> {
-    nex_db::restore(backup, into, nex_db::RestorePoint::Latest).map_err(nex)?;
+    restore_at(backup, into, None)
+}
+
+/// As [`restore`], up to and including the commit at `position` when one
+/// is given (a position [`NexDb::backup_at`] gave), else the last.
+///
+/// # Errors
+///
+/// As [`restore`], and when `position` is outside what the backup holds.
+pub fn restore_at(
+    backup: &std::path::Path,
+    into: &std::path::Path,
+    position: Option<u64>,
+) -> Result<(), StoreError> {
+    let point = position.map_or(nex_db::RestorePoint::Latest, |p| {
+        nex_db::RestorePoint::Position(nex_db::Position::from_u64(p))
+    });
+    nex_db::restore(backup, into, point).map_err(nex)?;
     // A finished restore is a whole database, not one left by a crash: once
     // it is all on disk, its first open has nothing to copy.
     unclean::record_restored(into).map_err(|e| {
