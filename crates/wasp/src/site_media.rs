@@ -1676,6 +1676,11 @@ mod tests {
     }
 
     fn swept_site(name: &str, quota: u64) -> Site {
+        swept_site_with(name, quota, crate::content::Fields::default())
+    }
+
+    /// [`swept_site`], its entries with the custom fields `fields` declares.
+    fn swept_site_with(name: &str, quota: u64, fields: crate::content::Fields) -> Site {
         // A folder of its own each time: the pictures here are the same
         // bytes on every run, so a folder left by an earlier process with
         // the same id would hold the same pictures with old times.
@@ -1696,7 +1701,9 @@ mod tests {
         let ahead = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let sweep = ahead_of_now(&store, &ahead);
         let p = Pictures::new(store, 1 << 16, quota).sharing(&sweep);
-        let content = Arc::new(Content::new(crate::content::Manifest::new()));
+        let content = Arc::new(Content::new(
+            crate::content::Manifest::new().with_fields(fields),
+        ));
         sweep.watch(&content);
         Site {
             p,
@@ -1832,6 +1839,49 @@ mod tests {
         site.at(10 * GRACE);
         assert_eq!(site.sweep().removed, 0);
         assert!(site.there(&draft_pic));
+        let _ = std::fs::remove_dir_all(&site.dir);
+    }
+
+    #[test]
+    fn a_picture_named_only_in_an_owner_only_field_stays() {
+        let config = wasp_core::suite::config::Config::from_text(
+            "[content.fields.post.papers]\ntype = \"media\"\nvisible = \"owner\"\n",
+        )
+        .expect("config");
+        let fields = crate::content::Fields::from_config(&config).expect("fields");
+        let site = swept_site_with("owner-only", 1 << 20, fields);
+        let papers = site.p.keep(1, &png_of("papers")).expect("kept");
+        site.content
+            .save(
+                &crate::content::Draft {
+                    kind: crate::content::Kind::Post,
+                    slug: "boat",
+                    title: "A boat",
+                    summary: "",
+                    body: "No picture in the text.",
+                    date: "2026-12-04",
+                    meta: crate::content::Meta::default(),
+                    fields: vec![(
+                        "papers".to_owned(),
+                        format!("{}{papers}", crate::content::PICTURES),
+                    )],
+                    publish: crate::content::Publish::default(),
+                },
+                None,
+            )
+            .expect("saved");
+        assert!(
+            site.content
+                .snapshot()
+                .find("boat")
+                .is_some_and(|e| e.fields.is_empty()),
+            "the field is owner-only: not in the public list"
+        );
+        site.at(10 * GRACE);
+        let before = site.listing();
+        let swept = site.sweep();
+        assert_eq!((swept.removed, swept.shown), (0, 1), "{before}");
+        assert!(site.there(&papers));
         let _ = std::fs::remove_dir_all(&site.dir);
     }
 
