@@ -764,6 +764,7 @@ impl Pages {
             message: message.to_owned(),
             form: form.map(Arc::new),
             editor: None,
+            own: None,
             security: None,
             profile: None,
             chat: String::new(),
@@ -844,6 +845,15 @@ impl Pages {
         Page {
             declared: Some(Arc::new(form)),
             ..page
+        }
+    }
+
+    /// An owner's page view.
+    #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
+    pub(crate) fn own_page(&self, title: &str, own: crate::theme::Own) -> Page {
+        Page {
+            own: Some(Arc::new(own)),
+            ..self.page(title, None, "", None)
         }
     }
 
@@ -1166,8 +1176,17 @@ pub(crate) fn kind_routes<I: web_net::Identity, R: Clone + Send + Sync + 'static
             let route = Route::<I, R, SiteEngine>::at(format!("{}:slug", d.path))
                 .get(move |cx: &mut Context<'_, I, SiteEngine>| {
                     let slug = cx.param("slug")?.into_owned();
-                    let Some(entry) = p.content.snapshot().get(kind, &slug) else {
-                        return Err(web_net::Error::not_found("entry.unknown"));
+                    let snapshot = p.content.snapshot();
+                    let Some(entry) = snapshot.get(kind, &slug) else {
+                        // A removed entry is gone for good, not missing.
+                        let removed = snapshot
+                            .find_any(&slug)
+                            .is_some_and(|e| e.kind == kind.as_str() && e.status == "removed");
+                        return Err(if removed {
+                            web_net::Error::new(410, "entry.removed")
+                        } else {
+                            web_net::Error::not_found("entry.unknown")
+                        });
                     };
                     let view = p.page(&entry.title, Some(entry.clone()), "", None);
                     cx.render_named(&d.template, &view)
@@ -1194,6 +1213,19 @@ pub(crate) fn check_kind_templates(engine: &SiteEngine, pages: &Pages) -> Result
             return Err(format!(
                 "content.kind.{}.template: the theme has no `{}` template",
                 d.name, d.template
+            ));
+        }
+        // The owners' pages are the admin theme's.
+        if let Kind::Declared(d) = kind
+            && d.owners
+            && let Some(t) = ["admin/own", "admin/own-edit"]
+                .into_iter()
+                .find(|t| web_net::Render::template(engine, t).is_none())
+        {
+            return Err(format!(
+                "content.kind.{}.owners: the admin theme has no `{}` template for the owners' pages",
+                d.name,
+                &t["admin/".len()..]
             ));
         }
     }
@@ -1545,6 +1577,7 @@ mod tests {
                         publish: crate::content::Publish {
                             draft,
                             at: at.to_owned(),
+                            ..crate::content::Publish::default()
                         },
                     },
                     None,

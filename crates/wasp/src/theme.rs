@@ -61,6 +61,8 @@ const ADMIN_PAGES: &[(&str, &str)] = &[
     ("codes", include_str!("../admin/pages/codes.html")),
     ("code", include_str!("../admin/pages/code.html")),
     ("accounts", include_str!("../admin/pages/accounts.html")),
+    ("own", include_str!("../admin/pages/own.html")),
+    ("own-edit", include_str!("../admin/pages/own-edit.html")),
     ("reports", include_str!("../admin/pages/reports.html")),
     ("messages", include_str!("../admin/pages/messages.html")),
     ("audit", include_str!("../admin/pages/audit.html")),
@@ -120,6 +122,7 @@ luminess::view!(Entry as "entry" {
     draft: bool,
     publish_at: text,
     state: text,
+    status: text,
 });
 
 /// Site-wide values every page reads (`page.site`).
@@ -356,6 +359,14 @@ pub struct Editor {
     pub meta: crate::content::Meta,
     /// The declared custom fields of the entry's kind, with what was typed.
     pub fields: Arc<Vec<Arc<FieldInput>>>,
+    /// The labels of the fields a new entry's slug is made from when it's
+    /// left empty (`Year, Make`), or empty when the slug must be typed.
+    pub slug_from: String,
+    /// The entry's status, for a kind with owners; empty otherwise.
+    pub status: String,
+    /// The statuses to pick from, the entry's selected; empty unless its
+    /// kind has owners.
+    pub statuses: Vec<Choice>,
     /// Whether the visitor manages the accounts (a link to them).
     pub admin: bool,
     /// Whether the site has a messenger (a link to its reports).
@@ -383,6 +394,113 @@ pub struct NewKind {
 }
 
 luminess::view!(NewKind as "new_kind" { name: text, label: text, url: text });
+
+/// An owner's pages for one kind with owners (`page.own`): the list of the
+/// account's own entries, or the form for one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Own {
+    /// The kind's name.
+    pub kind: String,
+    /// What the editor calls one.
+    pub label: String,
+    /// The list's URL.
+    pub list: String,
+    /// The new-entry form's URL.
+    pub new: String,
+    /// Where the form posts.
+    pub save: String,
+    /// The CSRF token, for the hidden `csrf_token` field.
+    pub csrf: String,
+    /// A new entry waits for an editor before it is on the site.
+    pub review: bool,
+    /// The account's entries of the kind, newest first (the list).
+    pub entries: Arc<Vec<Arc<OwnEntry>>>,
+    /// Why the form was refused, or empty.
+    pub error: String,
+    /// The form is for an entry that exists.
+    pub existing: bool,
+    /// Its slug (fixed once it exists).
+    pub slug: String,
+    /// The fields a slug is made from when none is typed, by label.
+    pub slug_from: String,
+    /// Its title.
+    pub title: String,
+    /// Its summary.
+    pub summary: String,
+    /// Its body.
+    pub body: String,
+    /// Its status, as stored.
+    pub status: String,
+    /// The statuses the owner may pick, its own selected.
+    pub statuses: Arc<Vec<Arc<OwnChoice>>>,
+    /// The kind's fields.
+    pub fields: Arc<Vec<Arc<FieldInput>>>,
+    /// The largest picture the site takes, in KB, or empty when it keeps
+    /// none.
+    pub picture_kb: String,
+    /// Where an added picture goes: a field's label, or empty for the
+    /// description.
+    pub picture_to: String,
+}
+
+luminess::view!(Own as "own" {
+    kind: text,
+    label: text,
+    list: text,
+    new: text,
+    save: text,
+    csrf: text,
+    review: bool,
+    entries: list(object(OwnEntry)),
+    error: text,
+    existing: bool,
+    slug: text,
+    slug_from: text,
+    title: text,
+    summary: text,
+    body: text,
+    status: text,
+    statuses: list(object(OwnChoice)),
+    fields: list(object(FieldInput)),
+    picture_kb: text,
+    picture_to: text,
+});
+
+/// One of an owner's entries (`page.own.entries`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnEntry {
+    /// Its slug.
+    pub slug: String,
+    /// Its title.
+    pub title: String,
+    /// Its status.
+    pub status: String,
+    /// Its form's URL.
+    pub edit: String,
+    /// Its address on the site while it is there, else empty.
+    pub url: String,
+}
+
+luminess::view!(OwnEntry as "own_entry" {
+    slug: text,
+    title: text,
+    status: text,
+    edit: text,
+    url: text,
+});
+
+/// A status an owner may pick, with its words (`page.own.statuses`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnChoice {
+    /// The value the form sends.
+    pub value: String,
+    /// What the list says.
+    pub label: String,
+    /// The entry's status now.
+    pub selected: bool,
+}
+
+luminess::view!(OwnChoice as "own_choice" { value: text, label: text, selected: bool });
 
 /// One declared custom field in the editor (`page.editor.fields`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -460,6 +578,9 @@ luminess::view!(Editor as "editor" {
     body: text,
     meta: object(crate::content::Meta),
     fields: list(object(FieldInput)),
+    slug_from: text,
+    status: text,
+    statuses: list(object(Choice)),
     admin: bool,
     chat: bool,
     contact: bool,
@@ -501,6 +622,8 @@ pub struct AccountView {
     pub level: String,
     /// The levels, its own selected, for its edit form.
     pub levels: Arc<Vec<Arc<Choice>>>,
+    /// The roles of the kinds with owners, `selected` when it holds one.
+    pub owner_roles: Arc<Vec<Arc<Choice>>>,
 }
 
 luminess::view!(AccountView as "account" {
@@ -513,6 +636,7 @@ luminess::view!(AccountView as "account" {
     name: text,
     level: text,
     levels: list(object(Choice)),
+    owner_roles: list(object(Choice)),
 });
 
 /// The account and sign-in security pages (`page.security`): the password
@@ -565,6 +689,9 @@ pub struct Security {
     pub min_length: i64,
     /// The account may edit the content.
     pub editor: bool,
+    /// The kinds with owners whose role the account holds: its own entries'
+    /// pages (`url`).
+    pub own: Arc<Vec<Arc<NewKind>>>,
     /// The account manages the accounts.
     pub admin: bool,
     /// The accounts (administrator only).
@@ -581,6 +708,8 @@ pub struct Security {
     pub edit: String,
     /// The change-an-email form's address (administrator only).
     pub email: String,
+    /// The give-or-take-a-kind-role button's address (administrator only).
+    pub role: String,
     /// The level the list shows, or empty for every account.
     pub filter: String,
     /// The words the list was searched for (email or name), as typed.
@@ -1033,6 +1162,7 @@ luminess::view!(Security as "security" {
     remember_days: int,
     min_length: int,
     editor: bool,
+    own: list(object(NewKind)),
     admin: bool,
     accounts: list(object(AccountView)),
     disable: text,
@@ -1041,6 +1171,7 @@ luminess::view!(Security as "security" {
     add: text,
     edit: text,
     email: text,
+    role: text,
     filter: text,
     account_q: text,
     account_count: int,
@@ -1226,6 +1357,8 @@ pub struct Page {
     pub form: Option<Arc<Form>>,
     /// The content editor, on the editor's pages.
     pub editor: Option<Arc<Editor>>,
+    /// An owner's pages for a kind with owners.
+    pub own: Option<Arc<Own>>,
     /// The account and sign-in security pages.
     pub security: Option<Arc<Security>>,
     /// The profile form, on the account page.
@@ -1252,6 +1385,7 @@ luminess::view!(Page as "page" {
     message: text,
     form: object(Form),
     editor: object(Editor),
+    own: object(Own),
     security: object(Security),
     profile: object(ProfileView),
     chat: text,
@@ -2411,6 +2545,7 @@ mod editor_entries_tests {
                     publish: Publish {
                         draft,
                         at: String::new(),
+                        ..Publish::default()
                     },
                 },
                 None,

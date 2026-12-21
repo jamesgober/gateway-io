@@ -34,6 +34,9 @@
 <form method="post" action="{{ page.security.email }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}"><input type="hidden" name="account" value="{{ a.id }}">
 <label>Email <input type="email" name="email" value="{{ a.identifier }}" required></label>
 <button type="submit">Change the email</button></form>
+{%- for r in a.owner_roles %}
+<form class="inline" method="post" action="{{ page.security.role }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}"><input type="hidden" name="account" value="{{ a.id }}"><input type="hidden" name="role" value="{{ r.value }}"><input type="hidden" name="on" value="{% if r.selected %}false{% else %}true{% endif %}"><button type="submit">{% if r.selected %}Take away {{ r.value }}{% else %}Make {{ r.value }}{% endif %}</button></form>
+{%- endfor %}
 <form method="post" action="{{ page.security.remove }}"><input type="hidden" name="csrf_token" value="{{ page.security.csrf }}"><input type="hidden" name="account" value="{{ a.id }}"><label class="check"><input type="checkbox" name="confirm" value="on" required> sure</label> <button class="danger" type="submit">Remove</button></form>
 </details>
 {%- endif %}</td></tr>

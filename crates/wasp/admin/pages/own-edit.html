@@ -1,0 +1,67 @@
+{% extends "base" %}
+{% block content %}
+<article>
+<h1>{{ page.title }}</h1>
+<p><a href="{{ page.own.list }}">All of yours</a></p>
+{% if page.own.error %}<p class="error" role="alert">{{ page.own.error }}</p>{% endif %}
+<form class="stack wide" method="post" action="{{ page.own.save }}"{% if page.own.picture_kb %} enctype="multipart/form-data"{% endif %}>
+<input type="hidden" name="csrf_token" value="{{ page.own.csrf }}">
+<input type="hidden" name="kind" value="{{ page.own.kind }}">
+{%- if page.own.existing %}
+<input type="hidden" name="was" value="{{ page.own.slug }}">
+<input type="hidden" name="slug" value="{{ page.own.slug }}">
+{%- else %}
+<input type="hidden" name="was" value="">
+{%- if page.own.slug_from %}
+<label>Address <input name="slug" value="{{ page.own.slug }}" pattern="[a-z0-9-]+"></label>
+<p class="muted">Lower case letters, digits and dashes. Left empty, it's made from {{ page.own.slug_from }}.</p>
+{%- else %}
+<label>Address <input name="slug" value="{{ page.own.slug }}" pattern="[a-z0-9-]+" required></label>
+<p class="muted">Lower case letters, digits and dashes.</p>
+{%- endif %}
+{%- endif %}
+<label>Title <input name="title" value="{{ page.own.title }}" required></label>
+<label>Summary <input name="summary" value="{{ page.own.summary }}"></label>
+<label>Status <select name="status">
+{%- for c in page.own.statuses %}
+<option value="{{ c.value }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>
+{%- endfor %}
+</select></label>
+<label>Description <textarea name="body" rows="12">{{ page.own.body }}</textarea></label>
+{%- for f in page.own.fields %}
+{%- if f.kind == "textarea" %}
+<label>{{ f.label }} <textarea name="{{ f.name }}" rows="6"{% if f.required %} required{% endif %}>{{ f.value }}</textarea></label>
+{%- elif f.kind == "bool" %}
+<label class="check"><input type="checkbox" name="{{ f.name }}" value="true"{% if f.value == "true" %} checked{% endif %}{% if f.required %} required{% endif %}> {{ f.label }}</label>
+{%- elif f.kind == "media_list" %}
+<label>{{ f.label }} <textarea name="{{ f.name }}" rows="6" placeholder="One per line: /path or https://..., then | alt text"{% if f.required %} required{% endif %}>{{ f.value }}</textarea></label>
+{%- elif f.kind == "select" or f.kind == "state" %}
+<label>{{ f.label }} <select name="{{ f.name }}"{% if f.required %} required{% endif %}>
+<option value="">-</option>
+{%- for o in f.options %}
+<option value="{{ o.value }}"{% if o.selected %} selected{% endif %}>{{ o.value }}</option>
+{%- endfor %}
+</select></label>
+{%- elif f.kind == "number" %}
+<label>{{ f.label }} <input name="{{ f.name }}" value="{{ f.value }}" inputmode="decimal"{% if f.required %} required{% endif %}></label>
+{%- elif f.kind == "date" %}
+<label>{{ f.label }} <input type="date" name="{{ f.name }}" value="{{ f.value }}"{% if f.required %} required{% endif %}></label>
+{%- elif f.kind == "url" or f.kind == "media" %}
+<label>{{ f.label }} <input name="{{ f.name }}" value="{{ f.value }}" placeholder="/path or https://..."{% if f.required %} required{% endif %}></label>
+{%- else %}
+<label>{{ f.label }} <input name="{{ f.name }}" value="{{ f.value }}"{% if f.required %} required{% endif %}></label>
+{%- endif %}
+{%- if f.help %}<p class="muted">{{ f.help }}</p>{% endif %}
+{%- endfor %}
+{%- if page.own.picture_kb %}
+<fieldset class="stack wide">
+<legend>Add a photo</legend>
+<label>Photo <input type="file" name="picture" accept="image/png,image/jpeg,image/webp,image/gif"></label>
+<label>Describe it for people who can't see it <input name="picture_alt" maxlength="200"></label>
+<p class="muted">PNG, JPEG, WebP or GIF, up to {{ page.own.picture_kb }} KB. It's added to {% if page.own.picture_to %}{{ page.own.picture_to }}{% else %}the description{% endif %} when you save. Camera details such as where a photo was taken are removed. Until it's on the site, only you and the editors can open it.</p>
+</fieldset>
+{%- endif %}
+<button type="submit">Save</button>
+</form>
+</article>
+{% endblock %}

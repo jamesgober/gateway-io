@@ -2122,6 +2122,7 @@ fn wire_with(
                 cfg!(feature = "mfa"),
             )?);
             let a = nex::NexAuth::new(db.clone())
+                .with_owner_roles(&content::Fields::from_config(config)?.owner_roles())
                 .with_policy(cell.clone())
                 .with_revoker(revoker.clone())
                 .with_profile(profile::ProfileFields::from_config(config, "account")?);
