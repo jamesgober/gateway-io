@@ -125,6 +125,39 @@ pub fn make(db: &NexDb, to: &Path) -> Result<Made, String> {
             prune_set_aside(to);
             db.backup(&into).map_err(|e| e.to_string())?
         }
+        // A backup there that this build can't read (damaged, or made by a
+        // newer release in a format it doesn't know): a new base in a
+        // folder of its own first. Only when that works was the folder the
+        // trouble, and it is put aside whole; else the database is, and the
+        // folder stays as it was.
+        Err(e) if e.kind() == crate::content::StoreErrorKind::Other && into.exists() => {
+            let fresh = to.join("nex.new");
+            let _ = std::fs::remove_dir_all(&fresh);
+            match db.backup(&fresh) {
+                Ok(incremental) => {
+                    let old = set_aside_name(to, now_secs());
+                    std::fs::rename(&into, &old).map_err(|why| {
+                        format!("backup.path: setting {} aside: {why}", into.display())
+                    })?;
+                    std::fs::rename(&fresh, &into).map_err(|why| {
+                        format!(
+                            "backup.path: {} to {}: {why}",
+                            fresh.display(),
+                            into.display()
+                        )
+                    })?;
+                    set_aside = Some(old);
+                    prune_set_aside(to);
+                    incremental
+                }
+                Err(again) => {
+                    let _ = std::fs::remove_dir_all(&fresh);
+                    return Err(format!(
+                        "{e} (a new base in a folder of its own failed too: {again})"
+                    ));
+                }
+            }
+        }
         Err(e) => return Err(e.to_string()),
     };
     let held_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1317,6 +1350,40 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["nex", "nex.300.old", "nex.400.old"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_folder_this_build_cannot_read_is_put_aside_for_a_new_base() {
+        let dir =
+            std::env::temp_dir().join(format!("wasp-backup-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let to = dir.join("backup");
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        crate::nex::NexAuth::new(db.clone())
+            .add_account(
+                "one@example.com",
+                "One",
+                "member",
+                Some("a long password here"),
+            )
+            .expect("account");
+        assert!(!make(&db, &to).expect("first").incremental);
+        // A manifest this build can't read: damaged, or a newer format.
+        std::fs::write(to.join("nex/BACKUP"), b"not a manifest this build knows").expect("damage");
+        let made = make(&db, &to).expect("a new base beside it");
+        assert!(!made.incremental);
+        let old = made.set_aside.expect("put aside");
+        assert_eq!(
+            std::fs::read(old.join("BACKUP")).expect("kept whole"),
+            b"not a manifest this build knows"
+        );
+        assert!(!to.join("nex.new").exists());
+        // The new base restores, and the next backup appends to it.
+        let into = dir.join("restored");
+        crate::nex::restore(&to.join("nex"), &into).expect("restores");
+        assert!(make(&db, &to).expect("append").incremental);
+        db.close(Duration::from_secs(5)).expect("closed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
