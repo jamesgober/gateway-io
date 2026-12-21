@@ -358,6 +358,34 @@ A name is lower case letters, digits and `_`, starting with a letter. Each kind 
 
 The editor shows the fields of the entry's kind. A theme reads them in `page.entry.fields`, each with `name`, `label`, `kind` and `value`, in the declared order, without the `owner` ones. A `media_list` also has `items`, each with `src`, `key` (the originals key, when `src` is one) and `alt`. The default theme lists the filled ones under the body, except a `media_list`, which is left to your own templates for now. Stores keep them as `f_<name>`, and an older record reads them as empty.
 
+### Kinds of your own
+
+Besides posts and pages, a site can declare kinds of entry of its own, such as listings, each at its own path with its own template and fields:
+
+```toml
+[content.kind.listing]
+label = "Boat listing"
+path = "/boat/"
+slug = ["year", "make", "model"]
+
+[content.fields.listing.year]
+type = "number"
+min = 1960
+whole = true
+required = true
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `label` | the name | what the editor calls one ("New Boat listing") |
+| `path` | `/<name>/` | where its entries are: `/boat/<slug>`. Lower case letters, digits, `-` and `/`, starting and ending with `/`, and not under the site's own paths (`/posts/`, `/admin/`, `/account/` and the like) |
+| `template` | the name | the theme template its entries use. The site won't start if the theme doesn't have it |
+| `slug` | none | fields whose values make a new entry's slug when the editor leaves it empty: `2021-cigarette-racing-nighthawk`, with `-2`, `-3` and on when one is taken |
+
+A name is lower case letters, digits and `_`, not `post` or `page`. A site declares up to 8 kinds. Its fields are declared like the others, under `[content.fields.<name>]`.
+
+The editor's list has a **New** link for each kind. An entry of a declared kind has drafts, publish times and previews like a post. It is in search and the sitemap, but not on the home page, in the feed or in the API. Slugs are shared by every kind, so no two entries have the same one. Stores keep an entry under its kind. A store holding entries of a kind that is no longer declared won't open until the declaration is back, so nothing is dropped by mistake.
+
 ### Older posts
 
 The home page lists the newest 10 posts (`site.per_page`, 1 to 100), and `/page/2`, `/page/3` and on list the older ones, with **Newer posts** and **Older posts** links between them. A page after the first has the home page's title but not its text, and its own canonical address. `/page/1` sends you to the home page, and a page past the last is 404. The pages are cached for guests like the home page and change as soon as a post is published or deleted.

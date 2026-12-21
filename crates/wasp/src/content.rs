@@ -21,6 +21,9 @@ pub enum Kind {
     Page,
     /// A dated post, listed on the home page (`/posts/:slug`).
     Post,
+    /// A kind the site declares (`[content.kind.<name>]`), such as a
+    /// listing, at its own path.
+    Declared(&'static KindDecl),
 }
 
 impl Kind {
@@ -28,9 +31,56 @@ impl Kind {
         match self {
             Kind::Page => "page",
             Kind::Post => "post",
+            Kind::Declared(d) => &d.name,
+        }
+    }
+
+    /// What the editor calls one (`post`, `page`, or the kind's label).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Page => "page",
+            Kind::Post => "post",
+            Kind::Declared(d) => &d.label,
         }
     }
 }
+
+/// A kind of entry the site declares (`[content.kind.<name>]`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct KindDecl {
+    /// The name: lower case letters, digits and `_`, starting with a letter.
+    pub name: String,
+    /// What the editor calls one (`label`, default the name).
+    pub label: String,
+    /// Where its entries are on the site, starting and ending with `/`
+    /// (`path`, default `/<name>/`): an entry is at `<path><slug>`.
+    pub path: String,
+    /// The theme template its entries use (`template`, default the name).
+    pub template: String,
+    /// The fields whose values make a new entry's slug when the editor
+    /// leaves it empty, in order (`slug`, such as `["year", "make"]`).
+    pub slug_from: Vec<String>,
+}
+
+/// The most kinds a site declares.
+pub const MAX_KINDS: usize = 8;
+
+/// Paths a declared kind can't take: the site's own.
+const TAKEN_PATHS: [&str; 12] = [
+    "/",
+    "/posts/",
+    "/page/",
+    "/admin/",
+    "/account/",
+    "/search/",
+    "/api/",
+    "/_v/",
+    "/feed/",
+    "/files/",
+    "/form/",
+    "/chat/",
+];
 
 /// One entry as the templates see it (`page.entry`, each of `page.posts`);
 /// its view schema is declared with the theme (`theme.rs`).
@@ -304,11 +354,13 @@ pub const FIELD_TEXTAREA_MAX: usize = 20_000;
 /// The most options a `select` declares.
 pub const MAX_OPTIONS: usize = 100;
 
-/// The custom fields declared for posts and pages.
+/// The custom fields declared for posts and pages, and the kinds the site
+/// declares with theirs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fields {
     post: Vec<FieldDecl>,
     page: Vec<FieldDecl>,
+    declared: Vec<(&'static KindDecl, Vec<FieldDecl>)>,
 }
 
 impl Fields {
@@ -318,23 +370,68 @@ impl Fields {
         match kind {
             Kind::Post => &self.post,
             Kind::Page => &self.page,
+            Kind::Declared(d) => self
+                .declared
+                .iter()
+                .find(|(k, _)| k.name == d.name)
+                .map_or(&[][..], |(_, f)| f),
         }
+    }
+
+    /// The kind named `name`: `post`, `page`, or a declared one.
+    #[must_use]
+    pub fn kind(&self, name: &str) -> Option<Kind> {
+        match name {
+            "post" => Some(Kind::Post),
+            "page" => Some(Kind::Page),
+            _ => self
+                .declared
+                .iter()
+                .find(|(k, _)| k.name == name)
+                .map(|(k, _)| Kind::Declared(k)),
+        }
+    }
+
+    /// The kinds the site declares, in name order.
+    pub fn declared(&self) -> impl Iterator<Item = Kind> + '_ {
+        self.declared.iter().map(|(k, _)| Kind::Declared(k))
     }
 
     /// The fields `[content.fields.post.*]` and `[content.fields.page.*]`
     /// declare. A bad declaration is refused with its key.
     pub fn from_config(config: &Config) -> Result<Fields, String> {
-        if let Some(k) = config
-            .keys("content.fields")
-            .into_iter()
-            .find(|k| !matches!(*k, "post" | "page"))
-        {
+        let mut out = Fields::default();
+        let kinds = config.keys("content.kind");
+        if kinds.len() > MAX_KINDS {
+            return Err(format!("content.kind: at most {MAX_KINDS} kinds"));
+        }
+        for name in kinds {
+            let decl = kind_decl(config, name)?;
+            if let Some((other, _)) = out.declared.iter().find(|(k, _)| k.path == decl.path) {
+                return Err(format!(
+                    "content.kind.{name}.path: `{}` is `{}`'s path already",
+                    decl.path, other.name
+                ));
+            }
+            // Read once at start and kept for the process's life.
+            out.declared.push((Box::leak(Box::new(decl)), Vec::new()));
+        }
+        if let Some(k) = config.keys("content.fields").into_iter().find(|k| {
+            !matches!(*k, "post" | "page") && !out.declared.iter().any(|(d, _)| d.name == *k)
+        }) {
             return Err(format!(
-                "content.fields.{k}: fields are declared for `post` or `page`"
+                "content.fields.{k}: fields are declared for `post`, `page`, or a kind in [content.kind]"
             ));
         }
-        let mut out = Fields::default();
-        for (kind, list) in [("post", &mut out.post), ("page", &mut out.page)] {
+        let mut lists: Vec<(String, Vec<FieldDecl>)> =
+            vec![("post".into(), Vec::new()), ("page".into(), Vec::new())];
+        lists.extend(
+            out.declared
+                .iter()
+                .map(|(d, _)| (d.name.clone(), Vec::new())),
+        );
+        for (kind, list) in &mut lists {
+            let kind = kind.as_str();
             let names = config.keys(&format!("content.fields.{kind}"));
             if names.len() > MAX_FIELDS {
                 return Err(format!(
@@ -362,8 +459,136 @@ impl Fields {
             }
             list.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.name.cmp(&b.name)));
         }
+        for (kind, list) in lists {
+            match kind.as_str() {
+                "post" => out.post = list,
+                "page" => out.page = list,
+                name => {
+                    if let Some((d, l)) = out.declared.iter_mut().find(|(d, _)| d.name == name) {
+                        if let Some(f) = d
+                            .slug_from
+                            .iter()
+                            .find(|f| !list.iter().any(|x| x.name == **f))
+                        {
+                            return Err(format!(
+                                "content.kind.{name}.slug: `{f}` is not a field of `{name}`"
+                            ));
+                        }
+                        *l = list;
+                    }
+                }
+            }
+        }
         Ok(out)
     }
+}
+
+/// A new entry's slug made from the values of `kind`'s `slug` fields:
+/// lower case letters and digits, `-` between words, at most 80
+/// characters, with `-2`, `-3` and on when `taken` says it's in use.
+/// `None` when the fields give nothing to make one from.
+#[must_use]
+pub fn slug_from(
+    kind: &KindDecl,
+    values: &[(String, String)],
+    taken: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let mut words = String::new();
+    for name in &kind.slug_from {
+        if let Some((_, v)) = values.iter().find(|(n, _)| n == name) {
+            words.push(' ');
+            words.push_str(v);
+        }
+    }
+    let mut base = String::new();
+    for c in words.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            base.push(c);
+        } else if !base.is_empty() && !base.ends_with('-') {
+            base.push('-');
+        }
+    }
+    let mut base: String = base.trim_end_matches('-').chars().take(80).collect();
+    base = base.trim_end_matches('-').to_owned();
+    if base.is_empty() {
+        return None;
+    }
+    if !taken(&base) {
+        return Some(base);
+    }
+    (2..10_000)
+        .map(|n| format!("{base}-{n}"))
+        .find(|s| !taken(s))
+}
+
+/// The kind `[content.kind.<name>]` declares. A bad declaration is refused
+/// with its key.
+fn kind_decl(config: &Config, name: &str) -> Result<KindDecl, String> {
+    let e = |e: wasp_core::suite::Error| e.to_string();
+    let at = format!("content.kind.{name}");
+    let ok = name.len() <= MAX_FIELD_NAME
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !matches!(name, "post" | "page");
+    if !ok {
+        return Err(format!(
+            "{at}: a kind's name is lower case letters, digits and `_`, starting with a letter, at most {MAX_FIELD_NAME} characters, and not `post` or `page`"
+        ));
+    }
+    const KEYS: [&str; 4] = ["label", "path", "slug", "template"];
+    if let Some(k) = config.keys(&at).into_iter().find(|k| !KEYS.contains(k)) {
+        return Err(format!(
+            "unknown key `{at}.{k}`: the keys of a kind are {}",
+            KEYS.join(", ")
+        ));
+    }
+    let path: String = config
+        .get_or(&format!("{at}.path"), format!("/{name}/"))
+        .map_err(e)?;
+    let path_ok = path.len() >= 3
+        && path.len() <= 40
+        && path.starts_with('/')
+        && path.ends_with('/')
+        && !path.contains("//")
+        && path[1..path.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'/');
+    if !path_ok {
+        return Err(format!(
+            "{at}.path is `{path}`: a path like `/boats/`, lower case letters, digits, `-` and `/`, starting and ending with `/`"
+        ));
+    }
+    if let Some(t) = TAKEN_PATHS
+        .iter()
+        .find(|t| path.starts_with(**t) && **t != "/")
+    {
+        return Err(format!("{at}.path: `{path}` is under the site's own `{t}`"));
+    }
+    let template: String = config
+        .get_or(&format!("{at}.template"), name.to_owned())
+        .map_err(e)?;
+    if template.is_empty()
+        || !template
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "{at}.template is `{template}`: a template's name, like `listing`"
+        ));
+    }
+    Ok(KindDecl {
+        name: name.to_owned(),
+        label: config
+            .get_or(&format!("{at}.label"), name.to_owned())
+            .map_err(e)?,
+        path,
+        template,
+        slug_from: config
+            .get_or(&format!("{at}.slug"), Vec::new())
+            .map_err(e)?,
+    })
 }
 
 /// The field `[<at>]` declares, named `name`; `extra` are keys the caller
@@ -1749,6 +1974,7 @@ impl Manifest {
             Kind::Page if draft.slug == HOME => format!("{}/", self.base),
             Kind::Page => format!("{}/{}", self.base, draft.slug),
             Kind::Post => format!("{}/posts/{}", self.base, draft.slug),
+            Kind::Declared(d) => format!("{}{}{}", self.base, d.path, draft.slug),
         };
         // Every declared field with its value; owner-only ones never reach
         // the public `fields`.
@@ -1906,15 +2132,11 @@ impl Manifest {
             // The same rules and preparation as a save: what any writer put
             // in the store is checked and escaped like an author's draft,
             // never trusted as HTML.
-            let kind = match s.kind.as_str() {
-                "post" => Kind::Post,
-                "page" => Kind::Page,
-                other => {
-                    return Err(StoreError::other(format!(
-                        "`{}`: unknown kind `{other}`",
-                        s.slug
-                    )));
-                }
+            let Some(kind) = m.fields.kind(&s.kind) else {
+                return Err(StoreError::other(format!(
+                    "`{}`: unknown kind `{}`: is its [content.kind.{}] gone from the configuration?",
+                    s.slug, s.kind, s.kind
+                )));
             };
             let draft = Draft {
                 kind,
@@ -1993,7 +2215,8 @@ impl Manifest {
         self.entries.contains_key(slug)
     }
 
-    /// Every live entry: posts newest first, then pages by slug.
+    /// Every live entry: posts newest first, then pages by slug, then the
+    /// declared kinds' entries by kind and slug.
     #[must_use]
     pub fn all(&self) -> Vec<Arc<Entry>> {
         let mut all: Vec<Arc<Entry>> = self.posts.iter().cloned().collect();
@@ -2001,20 +2224,23 @@ impl Manifest {
         all
     }
 
-    /// The pages `keep` says, by slug.
+    /// The entries other than posts that `keep` says: pages by slug, then
+    /// the declared kinds' by kind and slug.
     fn pages(&self, keep: impl Fn(&Entry) -> bool) -> Vec<Arc<Entry>> {
         let mut pages: Vec<Arc<Entry>> = self
             .entries
             .values_unordered()
-            .filter(|e| e.kind == "page" && keep(e))
+            .filter(|e| e.kind != "post" && keep(e))
             .cloned()
             .collect();
-        pages.sort_unstable_by(|a, b| a.slug.cmp(&b.slug));
+        pages.sort_unstable_by(|a, b| {
+            (a.kind != "page", &a.kind, &a.slug).cmp(&(b.kind != "page", &b.kind, &b.slug))
+        });
         pages
     }
 
     /// Every entry, live, scheduled or a draft (the editor's list): posts
-    /// newest first, then pages by slug.
+    /// newest first, then pages by slug, then the declared kinds' entries.
     #[must_use]
     pub fn all_any(&self) -> Vec<Arc<Entry>> {
         let mut posts: Vec<Arc<Entry>> = self
@@ -2596,7 +2822,7 @@ mod tests {
             ),
             (
                 "[content.fields.event.size]\ntype = \"text\"\n",
-                "`post` or `page`",
+                "`post`, `page`, or a kind in [content.kind]",
             ),
         ] {
             let e = fields(text).expect_err(text);
@@ -2930,6 +3156,158 @@ mod tests {
         .expect("saved");
         let e = m.get(Kind::Post, "q").expect("entry");
         assert!(Arc::ptr_eq(&e.fields, &e.all_fields));
+    }
+
+    #[test]
+    fn kinds_are_declared_with_their_paths_templates_and_fields() {
+        for (text, says) in [
+            (
+                "[content.kind.post]\nlabel = \"P\"\n",
+                "not `post` or `page`",
+            ),
+            ("[content.kind.Boat]\nlabel = \"B\"\n", "lower case"),
+            ("[content.kind.boat]\ncolour = \"red\"\n", "unknown key"),
+            (
+                "[content.kind.boat]\npath = \"/boat\"\n",
+                "starting and ending with `/`",
+            ),
+            (
+                "[content.kind.boat]\npath = \"/admin/boats/\"\n",
+                "under the site's own `/admin/`",
+            ),
+            (
+                "[content.kind.boat]\npath = \"/posts/\"\n",
+                "under the site's own `/posts/`",
+            ),
+            (
+                "[content.kind.boat]\ntemplate = \"../x\"\n",
+                "a template's name",
+            ),
+            (
+                "[content.kind.boat]\nlabel = \"B\"\n[content.kind.ship]\npath = \"/boat/\"\n",
+                "`boat`'s path already",
+            ),
+            (
+                "[content.kind.boat]\nslug = [\"year\"]\n",
+                "`year` is not a field of `boat`",
+            ),
+            (
+                "[content.fields.ship.year]\ntype = \"number\"\n",
+                "a kind in [content.kind]",
+            ),
+        ] {
+            let e = fields(text).expect_err(text);
+            assert!(e.contains(says), "{text}: {e}");
+        }
+        let f = fields(
+            "[content.kind.listing]\nlabel = \"Boat listing\"\npath = \"/boat/\"\nslug = [\"year\", \"make\"]\n\n\
+             [content.fields.listing.year]\ntype = \"number\"\n\n\
+             [content.fields.listing.make]\ntype = \"text\"\n",
+        )
+        .expect("fields");
+        let kind = f.kind("listing").expect("declared");
+        assert_eq!((kind.as_str(), kind.label()), ("listing", "Boat listing"));
+        let Kind::Declared(d) = kind else {
+            panic!("declared")
+        };
+        assert_eq!(
+            (d.path.as_str(), d.template.as_str()),
+            ("/boat/", "listing")
+        );
+        assert_eq!(f.of(kind).len(), 2);
+        assert_eq!(f.kind("post"), Some(Kind::Post));
+        assert!(f.kind("ship").is_none());
+        assert_eq!(f.declared().count(), 1);
+        assert_eq!(
+            fields("[content.kind.listing]\nlabel = \"L\"\n")
+                .expect("defaults")
+                .kind("listing")
+                .map(|k| match k {
+                    Kind::Declared(d) => d.path.clone(),
+                    _ => String::new(),
+                }),
+            Some("/listing/".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_slug_is_made_from_the_kinds_fields() {
+        let kind = KindDecl {
+            name: "listing".into(),
+            label: "Listing".into(),
+            path: "/boat/".into(),
+            template: "listing".into(),
+            slug_from: vec!["year".into(), "make".into(), "model".into()],
+        };
+        let values = |y: &str, m: &str, o: &str| {
+            vec![
+                ("year".to_owned(), y.to_owned()),
+                ("make".to_owned(), m.to_owned()),
+                ("model".to_owned(), o.to_owned()),
+            ]
+        };
+        assert_eq!(
+            slug_from(
+                &kind,
+                &values("2021", "Cigarette Racing", "41' Nighthawk"),
+                |_| false
+            )
+            .as_deref(),
+            Some("2021-cigarette-racing-41-nighthawk")
+        );
+        let taken = ["2021-baja-outlaw", "2021-baja-outlaw-2"];
+        assert_eq!(
+            slug_from(&kind, &values("2021", "Baja", "Outlaw"), |s| taken
+                .contains(&s))
+            .as_deref(),
+            Some("2021-baja-outlaw-3")
+        );
+        assert_eq!(slug_from(&kind, &values("", " ", "--"), |_| false), None);
+        assert!(
+            slug_from(&kind, &values(&"x".repeat(200), "", ""), |_| false)
+                .expect("made")
+                .len()
+                <= 80
+        );
+    }
+
+    #[test]
+    fn a_declared_kinds_entries_are_at_its_path_and_listed_after_pages() {
+        let declared = fields("[content.kind.listing]\npath = \"/boat/\"\n").expect("fields");
+        let kind = declared.kind("listing").expect("kind");
+        let mut m = Manifest::new().with_fields(declared.clone());
+        let draft = |kind, slug| Draft {
+            kind,
+            slug,
+            title: "T",
+            summary: "",
+            body: "x",
+            date: "2026-11-20",
+            meta: Meta::default(),
+            fields: Vec::new(),
+            publish: Publish::default(),
+        };
+        m.save(&draft(kind, "2021-baja")).expect("listing");
+        m.save(&draft(Kind::Page, "about")).expect("page");
+        m.save(&draft(Kind::Post, "news")).expect("post");
+        let e = m.get(kind, "2021-baja").expect("entry");
+        assert_eq!(
+            (e.kind.as_str(), e.url.as_str()),
+            ("listing", "/boat/2021-baja")
+        );
+        let all = m.all();
+        let order: Vec<&str> = all.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(order, ["post", "page", "listing"]);
+
+        // Kept by a store and read back with the kind declared; refused
+        // with the kind's name once its declaration is gone.
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryStore::new());
+        let mut m = Manifest::open_with(store.clone(), "", false, declared.clone()).expect("open");
+        m.save(&draft(kind, "2021-baja")).expect("saved");
+        let again = Manifest::open_with(store.clone(), "", false, declared).expect("again");
+        assert!(again.get(kind, "2021-baja").is_some());
+        let e = Manifest::open_with(store, "", false, Fields::default()).expect_err("no kind");
+        assert!(e.message.contains("unknown kind `listing`"), "{e:?}");
     }
 
     #[test]
