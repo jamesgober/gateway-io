@@ -8,7 +8,7 @@
 <thead><tr><th>Title</th><th>Kind</th><th>Date</th><th>Status</th><th></th></tr></thead>
 <tbody>
 {%- for e in page.editor.entries %}
-<tr><td><a href="{{ page.site.admin }}/edit/{{ e.slug }}">{{ e.title }}</a></td><td>{{ e.kind }}</td><td>{{ e.date }}</td><td>{% if e.state == "draft" %}Draft{% elif e.state == "scheduled" %}Scheduled for {{ e.publish_at }} UTC{% else %}Published{% endif %}</td><td>{% if e.state %}<a href="{{ page.site.admin }}/preview/{% if e.kind == "post" %}posts/{% endif %}{{ e.slug }}">Preview</a>{% else %}<a href="{{ e.url }}">View</a>{% endif %}</td></tr>
+<tr><td><a href="{{ page.site.admin }}/edit/{{ e.slug }}">{{ e.title }}</a></td><td>{{ e.kind }}</td><td>{{ e.date }}</td><td>{% if e.state == "draft" %}Draft{% elif e.state == "scheduled" %}Scheduled for {{ e.publish_at }} UTC{% else %}Published{% endif %}</td><td>{% if e.state %}<a href="{{ page.site.admin }}/preview/{% if e.kind == "post" %}posts/{% elif e.kind != "page" %}{{ e.kind }}/{% endif %}{{ e.slug }}">Preview</a>{% else %}<a href="{{ e.url }}">View</a>{% endif %}</td></tr>
 {%- else %}
 <tr><td colspan="5">Nothing yet.</td></tr>
 {%- endfor %}

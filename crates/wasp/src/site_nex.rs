@@ -345,7 +345,7 @@ fn with_fields(
     new: bool,
 ) -> Editor {
     let snapshot = pages.content.snapshot();
-    let inputs = snapshot
+    let inputs: Vec<Arc<FieldInput>> = snapshot
         .fields()
         .of(kind)
         .iter()
@@ -392,8 +392,25 @@ fn with_fields(
             })
         })
         .collect();
+    let slug_from = match kind {
+        Kind::Declared(d) => d
+            .slug_from
+            .iter()
+            .map(|name| {
+                snapshot
+                    .fields()
+                    .of(kind)
+                    .iter()
+                    .find(|f| &f.name == name)
+                    .map_or(name.as_str(), |f| f.label.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => String::new(),
+    };
     Editor {
         fields: Arc::new(inputs),
+        slug_from,
         ..editor
     }
 }

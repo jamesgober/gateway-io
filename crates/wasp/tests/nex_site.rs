@@ -939,6 +939,24 @@ fn a_declared_kind_is_edited_served_at_its_path_and_kept() {
     let blank = get(addr, "/admin/new/listing", &[&ed]);
     assert_eq!(blank.status, 200, "{blank:?}");
     assert!(blank.body.contains("name=\"f_make\""), "{}", blank.body);
+    // The form a browser sends: the kind fixed, the slug left to the fields.
+    assert!(
+        blank
+            .body
+            .contains("<input type=\"hidden\" name=\"kind\" value=\"listing\">")
+            && !blank.body.contains("<option value=\"post\""),
+        "{}",
+        blank.body
+    );
+    assert!(
+        blank.body.contains(
+            "<label>Slug <input name=\"slug\" value=\"\" pattern=\"[a-z0-9-]+\"></label>"
+        ) && blank
+            .body
+            .contains("Left empty, it's made from Year, Make."),
+        "{}",
+        blank.body
+    );
     assert_eq!(get(addr, "/admin/new/ship", &[&ed]).status, 404);
     let csrf = blank.csrf();
     // No slug typed: it is made from the year and the make.
@@ -1002,6 +1020,11 @@ fn a_declared_kind_is_edited_served_at_its_path_and_kept() {
         get(addr, "/admin/preview/listing/quiet-boat", &[&ed]).status,
         200
     );
+    let list = get(addr, "/admin", &[&ed]).body;
+    assert!(
+        list.contains("/admin/preview/listing/quiet-boat\">Preview</a>"),
+        "{list}"
+    );
     let _ = door.close(Duration::from_secs(2));
 
     // Kept by the store across a restart, edited and removed.
@@ -1014,6 +1037,37 @@ fn a_declared_kind_is_edited_served_at_its_path_and_kept() {
         "{}",
         form.body
     );
+    // Saved from its edit form, it stays a listing; the slug is typed now.
+    assert!(
+        form.body
+            .contains("<input type=\"hidden\" name=\"kind\" value=\"listing\">")
+            && form.body.contains("pattern=\"[a-z0-9-]+\" required>"),
+        "{}",
+        form.body
+    );
+    let kept = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &format!(
+            "{}&f_year=2021&f_make=Cigarette+Racing",
+            entry_body(
+                "listing",
+                "2021-cigarette-racing",
+                "2021-cigarette-racing",
+                "A fast boat, again",
+                "Twin engines.",
+                &form.csrf()
+            )
+        ),
+    );
+    assert_eq!(
+        kept.field("location"),
+        Some("/boat/2021-cigarette-racing"),
+        "{kept:?}"
+    );
+    let form = get(addr, "/admin/edit/2021-cigarette-racing", &[&ed]);
     let gone = post(
         addr,
         "/admin/delete",

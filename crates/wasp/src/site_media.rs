@@ -341,7 +341,7 @@ fn sweep_loop(me: &Weak<SweepInner>) {
 
 /// Adds the pictures `entry` names, in any of its text, to `ids`.
 fn shown_in(entry: &Entry, ids: &mut HashSet<BlobId>) {
-    let fields = entry.fields.iter().map(|f| f.value.as_str());
+    let fields = entry.all_fields.iter().map(|f| f.value.as_str());
     for text in [
         entry.text.as_str(),
         entry.body.as_str(),
