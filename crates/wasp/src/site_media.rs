@@ -884,6 +884,9 @@ fn picture_kind(head: &[u8]) -> Option<(&'static str, &'static str)> {
 /// once per manifest.
 type Hidden = HashMap<BlobId, Vec<String>>;
 
+/// [`Hidden`] with the manifest it was worked out from.
+type HiddenOf = (Arc<crate::content::Manifest>, Arc<Hidden>);
+
 fn hidden_of(manifest: &crate::content::Manifest) -> Hidden {
     let mut hidden: Hidden = HashMap::new();
     let mut shown = HashSet::new();
@@ -911,7 +914,7 @@ fn hidden_of(manifest: &crate::content::Manifest) -> Hidden {
 pub(crate) fn routes(pictures: &Pictures, content: &Arc<Content>, private: bool) -> Vec<NexRoute> {
     let p = pictures.clone();
     let content = content.clone();
-    let cache: Arc<Mutex<Option<(Arc<crate::content::Manifest>, Arc<Hidden>)>>> = Arc::default();
+    let cache: Arc<Mutex<Option<HiddenOf>>> = Arc::default();
     let serve: NexRoute = get("/media/:file", move |cx: &mut NexCx<'_>| {
         let none = || web_net::Error::not_found("media.unknown");
         let file = cx.param("file")?.into_owned();
