@@ -381,10 +381,24 @@ required = true
 | `path` | `/<name>/` | where its entries are: `/boat/<slug>`. Lower case letters, digits, `-` and `/`, starting and ending with `/`, and not under the site's own paths (`/posts/`, `/admin/`, `/account/` and the like) |
 | `template` | the name | the theme template its entries use. The site won't start if the theme doesn't have it |
 | `slug` | none | fields whose values make a new entry's slug when the editor leaves it empty: `2021-cigarette-racing-nighthawk`, with `-2`, `-3` and on when one is taken |
+| `owners` | `false` | entries record the account that made them and have a status in place of draft or published (below) |
 
 A name is lower case letters, digits and `_`, not `post` or `page`. A site declares up to 8 kinds. Its fields are declared like the others, under `[content.fields.<name>]`.
 
 The editor's list has a **New** link for each kind. An entry of a declared kind has drafts, publish times and previews like a post. It is in search and the sitemap, but not on the home page, in the feed or in the API. Slugs are shared by every kind, so no two entries have the same one. Stores keep an entry under its kind. A store holding entries of a kind that is no longer declared won't open until the declaration is back, so nothing is dropped by mistake.
+
+A kind with `owners = true` gives each entry a status in place of draft or published:
+
+| Status | On the site | Meaning |
+|---|---|---|
+| `draft` | no | its owner's, still being written |
+| `review` | no | waiting for an editor to make it live |
+| `live` | yes | |
+| `pending` | yes | under contract, still listed |
+| `sold` | yes | the page stays up |
+| `removed` | no | the address answers 410 Gone |
+
+The editor picks the status from a list, and the list of entries shows it. A theme reads it in `page.entry.status`. Each entry also records the account that saved it first. That isn't shown to anyone yet; owners editing their own entries is the next step.
 
 ### Older posts
 

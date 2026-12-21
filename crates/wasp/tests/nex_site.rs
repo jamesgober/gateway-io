@@ -1092,6 +1092,101 @@ fn a_declared_kind_is_edited_served_at_its_path_and_kept() {
 }
 
 #[test]
+fn a_kind_with_owners_moves_through_its_statuses() {
+    let data = temp_dir("statuses");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let conf = Config::from_text(&format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n\
+         [content.kind.listing]\nlabel = \"Boat listing\"\npath = \"/boat/\"\ntemplate = \"post\"\nowners = true\n",
+        slash(&theme),
+        slash(&data.0.join("nex"))
+    ))
+    .expect("config");
+    let (door, addr) = open(&conf);
+    let ed = sign_in_as(addr, EDITOR);
+    let blank = get(addr, "/admin/new/listing", &[&ed]);
+    assert!(
+        blank
+            .body
+            .contains("<option value=\"draft\" selected>Draft")
+            && blank.body.contains("<option value=\"removed\">Removed")
+            && !blank.body.contains(">Published</option>"),
+        "{}",
+        blank.body
+    );
+    let csrf = blank.csrf();
+    let save = |status: &str, was: &str| {
+        post(
+            addr,
+            "/admin/save",
+            &[&ed],
+            "same-origin",
+            &format!(
+                "{}&status={status}&publish_at=",
+                entry_body(
+                    "listing",
+                    "fast-boat",
+                    was,
+                    "A fast boat",
+                    "Twin engines.",
+                    &csrf
+                )
+            ),
+        )
+    };
+    let r = save("review", "");
+    assert_eq!(r.status, 303, "{r:?}");
+    assert_eq!(
+        r.field("location"),
+        Some("/admin/preview/listing/fast-boat")
+    );
+    assert_eq!(
+        get(addr, "/boat/fast-boat", &[]).status,
+        404,
+        "in review: off the site"
+    );
+    let list = get(addr, "/admin", &[&ed]).body;
+    assert!(list.contains("<td>In review</td>"), "{list}");
+    for status in ["live", "pending", "sold"] {
+        let r = save(status, "fast-boat");
+        assert_eq!(
+            r.field("location"),
+            Some("/boat/fast-boat"),
+            "{status}: {r:?}"
+        );
+        let page = get(addr, "/boat/fast-boat", &[]);
+        assert_eq!(page.status, 200, "{status}: on the site");
+    }
+    let list = get(addr, "/admin", &[&ed]).body;
+    assert!(list.contains("<td>Sold</td>"), "{list}");
+    let form = get(addr, "/admin/edit/fast-boat", &[&ed]).body;
+    assert!(
+        form.contains("<option value=\"sold\" selected>Sold"),
+        "{form}"
+    );
+    assert_eq!(save("archived", "fast-boat").status, 422, "not a status");
+    let r = save("removed", "fast-boat");
+    assert_eq!(r.status, 303, "{r:?}");
+    assert_eq!(
+        get(addr, "/boat/fast-boat", &[]).status,
+        410,
+        "removed: gone"
+    );
+    assert_eq!(get(addr, "/boat/never-was", &[]).status, 404);
+    let _ = door.close(Duration::from_secs(2));
+
+    // Kept across a restart.
+    let (door, addr) = open(&conf);
+    assert_eq!(get(addr, "/boat/fast-boat", &[]).status, 410);
+    let form = get(addr, "/admin/edit/fast-boat", &[&ed]).body;
+    assert!(
+        form.contains("<option value=\"removed\" selected>Removed"),
+        "{form}"
+    );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
 fn declared_fields_are_edited_kept_and_shown() {
     let data = temp_dir("fields");
     let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
