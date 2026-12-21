@@ -525,8 +525,15 @@ fn kind_preview_routes(pages: &Pages) -> Vec<NexRoute> {
 /// An owner picks from [`OWNER_PICKS`](crate::content::OWNER_PICKS) and never
 /// puts an entry on the site past an editor's review. Rendered by the admin
 /// theme, never kept by a cache.
-fn owner_routes(pages: &Pages) -> Vec<NexRoute> {
+fn owner_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -> Vec<NexRoute> {
     let snapshot = pages.content.snapshot();
+    let limits = pictures.as_ref().map(|pics| {
+        let max = pics.max_bytes();
+        form_net::Limits::DEFAULT
+            .with_max_files(1)
+            .with_max_file_bytes(2 * max)
+            .with_max_body_bytes(crate::site_media::save_body_max(max))
+    });
     let roles = snapshot.fields().owner_roles();
     let mut out = Vec::new();
     for kind in snapshot.fields().declared() {
@@ -589,7 +596,7 @@ fn owner_routes(pages: &Pages) -> Vec<NexRoute> {
         out.push(
             NexRoute::at(format!("{base}/new"))
                 .get(move |cx: &mut NexCx<'_>| {
-                    let view = own_form(&p, own_view(cx, &b, d)?, kind, None, &[], true);
+                    let view = own_form(&p, own_view_pics(cx, &p, &b, d)?, kind, None, &[], true);
                     cx.render(&p.own_page(&format!("New {}", d.label), view))
                 })
                 .allow(rule)
@@ -624,7 +631,7 @@ fn owner_routes(pages: &Pages) -> Vec<NexRoute> {
                         summary: e.summary.clone(),
                         body: e.text.clone(),
                         status: e.status.clone(),
-                        ..own_view(cx, &b, d)?
+                        ..own_view_pics(cx, &p, &b, d)?
                     };
                     let view = own_form(&p, view, kind, Some(&e.status), &values, false);
                     cx.render(&p.own_page(&format!("Edit {}", e.title), view))
@@ -636,93 +643,188 @@ fn owner_routes(pages: &Pages) -> Vec<NexRoute> {
 
         let p = pages.clone();
         let b = base.clone();
-        out.push(
-            NexRoute::at(format!("{base}/save"))
-                .post(move |cx: &mut NexCx<'_>| {
-                    let form: EntryForm = cx.form()?;
-                    if form.kind != d.name {
-                        return Err(web_net::Error::unprocessable("own.kind"));
-                    }
-                    let me = editor_of(cx).to_string();
-                    let snapshot = p.content.snapshot();
-                    let was = form.was.trim();
-                    let current = if was.is_empty() {
-                        None
-                    } else {
-                        match snapshot
-                            .find_any(was)
-                            .filter(|e| e.kind == d.name && e.owner == me)
-                        {
-                            Some(e) => Some(e),
-                            None => return Err(web_net::Error::not_found("own.unknown")),
+        let pics = pictures.clone();
+        let save = NexRoute::at(format!("{base}/save"))
+            .post(move |cx: &mut NexCx<'_>| {
+                let mut form: EntryForm = cx.form()?;
+                if form.kind != d.name {
+                    return Err(web_net::Error::unprocessable("own.kind"));
+                }
+                let me = editor_of(cx).to_string();
+                // A photo first, kept against the owner's own budget,
+                // then named where the kind keeps photos.
+                let mut refused = None;
+                let mut slow_down = None;
+                if let Some(file) = form.picture.take() {
+                    let alt = form.picture_alt.trim().to_owned();
+                    match &pics {
+                        None => refused = Some("This site doesn't keep pictures.".to_owned()),
+                        Some(_) if alt.is_empty() => {
+                            refused =
+                                Some("Describe the photo for people who can't see it.".to_owned());
                         }
-                    };
-                    let status = crate::content::owner_status(
-                        d,
-                        current.as_ref().map(|e| e.status.as_str()),
-                        form.status.trim(),
-                    );
-                    // Its slug is fixed once it exists; a new one's is typed
-                    // or made from its fields.
-                    let slug = match &current {
-                        Some(e) => e.slug.clone(),
-                        None if form.slug.trim().is_empty() && !d.slug_from.is_empty() => {
-                            crate::content::slug_from(d, &form.fields, |s| snapshot.contains(s))
-                                .unwrap_or_default()
-                        }
-                        None => form.slug.trim().to_owned(),
-                    };
-                    let today = crate::content::today();
-                    let draft = Draft {
-                        kind,
-                        slug: &slug,
-                        title: form.title.trim(),
-                        summary: form.summary.trim(),
-                        body: &form.body,
-                        date: current.as_ref().map_or(today.as_str(), |e| e.date.as_str()),
-                        meta: current.as_ref().map(|e| e.meta.clone()).unwrap_or_default(),
-                        fields: form.fields.clone(),
-                        publish: crate::content::Publish {
-                            draft: !status.is_ok_and(crate::content::status_public),
-                            at: current
-                                .as_ref()
-                                .map(|e| e.publish_at.clone())
-                                .unwrap_or_default(),
-                            owner: me.clone(),
-                            status: status.unwrap_or_default().to_owned(),
+                        Some(pics) => match pics.keep(editor_of(cx), file.bytes()) {
+                            Ok(name) => {
+                                add_picture(&p, kind, &mut form, &alt, &name);
+                                form.picture_alt.clear();
+                            }
+                            Err(why) => {
+                                if let crate::site_media::Refused::SlowDown(ms) = why {
+                                    slow_down = Some(ms);
+                                }
+                                refused = Some(why.words());
+                            }
                         },
-                    };
-                    let saved = match status {
-                        Err(why) => Err(SaveError::Invalid(Invalid(why.to_owned()))),
-                        Ok(_) => p.content.save(&draft, current.as_ref().map(|_| was)),
-                    };
-                    match saved {
-                        Ok(()) => cx.redirect(303, &b),
-                        Err(SaveError::Invalid(why)) => {
-                            let view = crate::theme::Own {
-                                error: why.0,
-                                existing: current.is_some(),
-                                slug: form.slug.clone(),
-                                title: form.title.clone(),
-                                summary: form.summary.clone(),
-                                body: form.body.clone(),
-                                ..own_view(cx, &b, d)?
-                            };
-                            let now = current.as_ref().map(|e| e.status.as_str());
-                            let view = own_form(&p, view, kind, now, &form.fields, false);
-                            cx.status(422);
-                            cx.render(&p.own_page("Not saved", view))
-                        }
-                        Err(SaveError::Store(e)) => Err(store_failed(&e)),
                     }
-                })
-                .allow(rule)
-                .template("admin/own-edit")
-                .name(name("save"))
-                .work(serve_net::WorkClass::Cpu),
-        );
+                }
+                let snapshot = p.content.snapshot();
+                let was = form.was.trim();
+                let current = if was.is_empty() {
+                    None
+                } else {
+                    match snapshot
+                        .find_any(was)
+                        .filter(|e| e.kind == d.name && e.owner == me)
+                    {
+                        Some(e) => Some(e),
+                        None => return Err(web_net::Error::not_found("own.unknown")),
+                    }
+                };
+                let status = crate::content::owner_status(
+                    d,
+                    current.as_ref().map(|e| e.status.as_str()),
+                    form.status.trim(),
+                );
+                // Its slug is fixed once it exists; a new one's is typed
+                // or made from its fields.
+                let slug = match &current {
+                    Some(e) => e.slug.clone(),
+                    None if form.slug.trim().is_empty() && !d.slug_from.is_empty() => {
+                        crate::content::slug_from(d, &form.fields, |s| snapshot.contains(s))
+                            .unwrap_or_default()
+                    }
+                    None => form.slug.trim().to_owned(),
+                };
+                let today = crate::content::today();
+                let draft = Draft {
+                    kind,
+                    slug: &slug,
+                    title: form.title.trim(),
+                    summary: form.summary.trim(),
+                    body: &form.body,
+                    date: current.as_ref().map_or(today.as_str(), |e| e.date.as_str()),
+                    meta: current.as_ref().map(|e| e.meta.clone()).unwrap_or_default(),
+                    fields: form.fields.clone(),
+                    publish: crate::content::Publish {
+                        draft: !status.is_ok_and(crate::content::status_public),
+                        at: current
+                            .as_ref()
+                            .map(|e| e.publish_at.clone())
+                            .unwrap_or_default(),
+                        owner: me.clone(),
+                        status: status.unwrap_or_default().to_owned(),
+                    },
+                };
+                let saved = match (refused, status) {
+                    (Some(why), _) => Err(SaveError::Invalid(Invalid(why))),
+                    (None, Err(why)) => Err(SaveError::Invalid(Invalid(why.to_owned()))),
+                    (None, Ok(_)) => p.content.save(&draft, current.as_ref().map(|_| was)),
+                };
+                match saved {
+                    Ok(()) => cx.redirect(303, &b),
+                    Err(SaveError::Invalid(why)) => {
+                        let view = crate::theme::Own {
+                            error: why.0,
+                            existing: current.is_some(),
+                            slug: form.slug.clone(),
+                            title: form.title.clone(),
+                            summary: form.summary.clone(),
+                            body: form.body.clone(),
+                            ..own_view_pics(cx, &p, &b, d)?
+                        };
+                        let now = current.as_ref().map(|e| e.status.as_str());
+                        let view = own_form(&p, view, kind, now, &form.fields, false);
+                        match slow_down {
+                            Some(ms) => {
+                                cx.status(429);
+                                cx.set_header("retry-after", ms.div_ceil(1000).max(1).to_string());
+                            }
+                            None => {
+                                cx.status(422);
+                            }
+                        }
+                        cx.render(&p.own_page("Not saved", view))
+                    }
+                    Err(SaveError::Store(e)) => Err(store_failed(&e)),
+                }
+            })
+            .allow(rule)
+            .template("admin/own-edit")
+            .name(name("save"))
+            .work(serve_net::WorkClass::Cpu);
+        out.push(match limits {
+            Some(limits) => save.form_limits(limits),
+            None => save,
+        });
     }
     out
+}
+
+/// The field of `kind` an owner's photo goes in: its first media list,
+/// else its first single media field; `None` for the description.
+fn picture_field(pages: &Pages, kind: Kind) -> Option<(String, String, bool)> {
+    let snapshot = pages.content.snapshot();
+    let decls = snapshot.fields().of(kind);
+    decls
+        .iter()
+        .find(|f| f.kind == crate::content::FieldType::MediaList)
+        .map(|f| (f.name.clone(), f.label.clone(), true))
+        .or_else(|| {
+            decls
+                .iter()
+                .find(|f| f.kind == crate::content::FieldType::Media)
+                .map(|f| (f.name.clone(), f.label.clone(), false))
+        })
+}
+
+/// Names the kept picture `file` in `form`: a line of the kind's media
+/// list, its single media field when that is empty, or else the
+/// description.
+fn add_picture(pages: &Pages, kind: Kind, form: &mut EntryForm, alt: &str, file: &str) {
+    let path = format!("{}{file}", crate::content::PICTURES);
+    match picture_field(pages, kind) {
+        Some((name, _, list)) => {
+            let at = form.fields.iter().position(|(n, _)| *n == name);
+            let slot = match at {
+                Some(i) => &mut form.fields[i].1,
+                None => {
+                    form.fields.push((name, String::new()));
+                    let last = form.fields.len() - 1;
+                    &mut form.fields[last].1
+                }
+            };
+            if list {
+                let alt: String = alt
+                    .chars()
+                    .filter(|c| *c != '|' && !c.is_control())
+                    .take(200)
+                    .collect();
+                if !slot.trim().is_empty() {
+                    slot.push('\n');
+                }
+                slot.push_str(&format!("{path} | {}", alt.trim()));
+            } else if slot.trim().is_empty() {
+                *slot = path;
+            } else {
+                let markup = crate::content::picture_markup(alt, file);
+                form.body = crate::content::place_picture(&form.body, &markup);
+            }
+        }
+        None => {
+            let markup = crate::content::picture_markup(alt, file);
+            form.body = crate::content::place_picture(&form.body, &markup);
+        }
+    }
 }
 
 /// The parts of an owner's page every one of them has.
@@ -742,6 +844,28 @@ fn own_view(
         csrf: cx.csrf_token()?,
         review: d.review,
         ..crate::theme::Own::default()
+    })
+}
+
+/// [`own_view`] with the photo part of the form when the site keeps
+/// pictures.
+fn own_view_pics(
+    cx: &mut NexCx<'_>,
+    pages: &Pages,
+    base: &str,
+    d: &'static crate::content::KindDecl,
+) -> Result<crate::theme::Own, web_net::Error> {
+    let own = own_view(cx, base, d)?;
+    Ok(crate::theme::Own {
+        picture_kb: if pages.picture_bytes > 0 {
+            (pages.picture_bytes / 1024).to_string()
+        } else {
+            String::new()
+        },
+        picture_to: picture_field(pages, Kind::Declared(d))
+            .map(|(_, label, _)| label)
+            .unwrap_or_default(),
+        ..own
     })
 }
 
@@ -1576,7 +1700,7 @@ pub fn build(
     let kinds =
         crate::site::kind_routes::<NexWho, Rule>(&pages, settings.private.then_some(SIGNED_IN));
     let kind_previews = kind_preview_routes(&pages);
-    let owners = owner_routes(&pages);
+    let owners = owner_routes(&pages, pictures.clone());
     let mut builder = builder
         .route(search)
         .route(feed)
@@ -1653,7 +1777,7 @@ pub fn build(
     // The pictures entries show (G-155), swept of those none shows.
     if let Some(pictures) = &pictures {
         pictures.sweeper().watch(&pages.content);
-        for route in crate::site_media::routes(pictures, settings.private) {
+        for route in crate::site_media::routes(pictures, &pages.content, settings.private) {
             builder = builder.route(route);
         }
     }

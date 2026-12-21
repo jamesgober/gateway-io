@@ -4,7 +4,7 @@
 //!
 //! | Path | Who | What |
 //! |---|---|---|
-//! | `GET /media/<hash>.<ext>` | anyone | the picture, kept by browsers and caches for a year |
+//! | `GET /media/<hash>.<ext>` | anyone | the picture, kept by browsers and caches for a year; one only drafts name, to editors and those drafts' owners only, never kept (G-180) |
 //!
 //! A picture is known by the hash of its bytes, so its address never
 //! changes what it shows and can't be guessed. Only PNG, JPEG, WebP and GIF
@@ -878,9 +878,40 @@ fn picture_kind(head: &[u8]) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// The picture route; on a private site, for signed-in people only.
-pub(crate) fn routes(pictures: &Pictures, private: bool) -> Vec<NexRoute> {
+/// The pictures only drafts name (G-180), each with the owners of those
+/// drafts: an entry with its draft mark set (a draft, or for a kind with
+/// owners one in review or removed) and no entry without it. Worked out
+/// once per manifest.
+type Hidden = HashMap<BlobId, Vec<String>>;
+
+fn hidden_of(manifest: &crate::content::Manifest) -> Hidden {
+    let mut hidden: Hidden = HashMap::new();
+    let mut shown = HashSet::new();
+    for entry in manifest.all_any() {
+        if entry.draft {
+            let mut ids = HashSet::new();
+            shown_in(&entry, &mut ids);
+            for id in ids {
+                let owners = hidden.entry(id).or_default();
+                if !entry.owner.is_empty() && !owners.contains(&entry.owner) {
+                    owners.push(entry.owner.clone());
+                }
+            }
+        } else {
+            shown_in(&entry, &mut shown);
+        }
+    }
+    hidden.retain(|id, _| !shown.contains(id));
+    hidden
+}
+
+/// The picture route; on a private site, for signed-in people only. A
+/// picture only drafts of `content` name goes only to editors and to those
+/// drafts' owners, never kept by a cache.
+pub(crate) fn routes(pictures: &Pictures, content: &Arc<Content>, private: bool) -> Vec<NexRoute> {
     let p = pictures.clone();
+    let content = content.clone();
+    let cache: Arc<Mutex<Option<(Arc<crate::content::Manifest>, Arc<Hidden>)>>> = Arc::default();
     let serve: NexRoute = get("/media/:file", move |cx: &mut NexCx<'_>| {
         let none = || web_net::Error::not_found("media.unknown");
         let file = cx.param("file")?.into_owned();
@@ -889,6 +920,33 @@ pub(crate) fn routes(pictures: &Pictures, private: bool) -> Vec<NexRoute> {
         }
         let (id, ext) = file.split_once('.').ok_or_else(none)?;
         let id: BlobId = id.parse().map_err(|()| none())?;
+        let hidden = {
+            let snapshot = content.snapshot();
+            let mut cached = lock(&cache);
+            match &*cached {
+                Some((of, h)) if Arc::ptr_eq(of, &snapshot) => h.clone(),
+                _ => {
+                    let h = Arc::new(hidden_of(&snapshot));
+                    *cached = Some((snapshot, h.clone()));
+                    h
+                }
+            }
+        };
+        let only_some = match hidden.get(&id) {
+            None => false,
+            Some(owners) => {
+                let who = &cx.identity().identity;
+                let me = match who.subject() {
+                    wasp_core::Subject::User(u) => u.0.to_string(),
+                    _ => String::new(),
+                };
+                let editor = who.perms().contains(crate::site_nex::EDITOR);
+                if !editor && (me.is_empty() || !owners.contains(&me)) {
+                    return Err(none());
+                }
+                true
+            }
+        };
         let reader = p
             .store
             .open_at(&id)
@@ -918,7 +976,9 @@ pub(crate) fn routes(pictures: &Pictures, private: bool) -> Vec<NexRoute> {
         // private site's pictures stay in the member's own browser.
         cx.set_header(
             "cache-control",
-            if private {
+            if only_some {
+                "private, no-store"
+            } else if private {
                 "private, max-age=31536000, immutable"
             } else {
                 "public, max-age=31536000, immutable"
@@ -1882,6 +1942,64 @@ mod tests {
         let swept = site.sweep();
         assert_eq!((swept.removed, swept.shown), (0, 1), "{before}");
         assert!(site.there(&papers));
+        let _ = std::fs::remove_dir_all(&site.dir);
+    }
+
+    #[test]
+    fn a_picture_only_drafts_name_is_hidden_with_their_owners() {
+        let config =
+            wasp_core::suite::config::Config::from_text("[content.kind.listing]\nowners = true\n")
+                .expect("config");
+        let fields = crate::content::Fields::from_config(&config).expect("fields");
+        let site = swept_site_with("hidden", 1 << 20, fields);
+        let Some(listing) = site.content.snapshot().fields().kind("listing") else {
+            panic!("kind");
+        };
+        let a = site.p.keep(1, &png_of("only-a-draft")).expect("kept");
+        let b = site.p.keep(1, &png_of("draft-and-live")).expect("kept");
+        let save = |slug: &str, files: &[&str], status: &str, owner: &str| {
+            let body: Vec<String> = files
+                .iter()
+                .map(|f| crate::content::picture_markup("", f))
+                .collect();
+            site.content
+                .save(
+                    &crate::content::Draft {
+                        kind: listing,
+                        slug,
+                        title: slug,
+                        summary: "",
+                        body: &body.join("\n\n"),
+                        date: "2026-12-04",
+                        meta: crate::content::Meta::default(),
+                        fields: Vec::new(),
+                        publish: crate::content::Publish {
+                            owner: owner.to_owned(),
+                            status: status.to_owned(),
+                            ..crate::content::Publish::default()
+                        },
+                    },
+                    None,
+                )
+                .expect("saved");
+        };
+        save("one", &[&a, &b], "review", "7");
+        save("two", &[&a], "removed", "9");
+        save("three", &[&b], "live", "7");
+        let hidden = hidden_of(&site.content.snapshot());
+        let id = |f: &str| {
+            f.split('.')
+                .next()
+                .expect("id")
+                .parse::<BlobId>()
+                .expect("hash")
+        };
+        assert_eq!(hidden.len(), 1, "{hidden:?}");
+        assert_eq!(
+            hidden.get(&id(&a)),
+            Some(&vec!["7".to_owned(), "9".to_owned()])
+        );
+        assert!(!hidden.contains_key(&id(&b)), "a live entry shows it");
         let _ = std::fs::remove_dir_all(&site.dir);
     }
 

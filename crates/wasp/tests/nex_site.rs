@@ -1418,6 +1418,114 @@ fn owners_keep_their_own_entries_and_an_editor_puts_them_on_the_site() {
 }
 
 #[test]
+fn an_owners_photo_is_theirs_and_the_editors_until_the_listing_is_live() {
+    const DANA: &str = "dana@example.com";
+    const ERIN: &str = "erin@example.com";
+    let data = temp_dir("owner-photos");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let conf = Config::from_text(&format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\npicture_max_kb = 1\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n[blobs]\npath = \"{}\"\n\n\
+         [content.kind.listing]\nlabel = \"Boat listing\"\npath = \"/boat/\"\ntemplate = \"post\"\nowners = true\n\n\
+         [content.fields.listing.photos]\ntype = \"media_list\"\nlabel = \"Photos\"\n",
+        slash(&theme),
+        slash(&data.0.join("nex")),
+        slash(&data.0.join("blobs")),
+    ))
+    .expect("config");
+    let (door, addr, _) = open_with(
+        &conf,
+        &[
+            (DANA, &[MEMBER_ROLE, "dealer"]),
+            (ERIN, &[MEMBER_ROLE, "dealer"]),
+        ],
+    );
+    let dana = sign_in_as(addr, DANA);
+    let blank = get(addr, "/account/listing/new", &[&dana]);
+    assert!(
+        blank.body.contains("enctype=\"multipart/form-data\"")
+            && blank.body.contains("added to Photos"),
+        "{}",
+        blank.body
+    );
+    let csrf = blank.csrf();
+    let photo = tiny_png(b"a boat photo");
+    let send = |was: &str, status: &str, photos: &str, alt: &str, pic: Option<(&str, &[u8])>| {
+        multipart_to(
+            addr,
+            "/account/listing/save",
+            &dana,
+            &[
+                ("csrf_token", &csrf),
+                ("kind", "listing"),
+                ("was", was),
+                ("slug", "fast-boat"),
+                ("title", "A fast boat"),
+                ("summary", ""),
+                ("body", "Twin engines."),
+                ("status", status),
+                ("f_photos", photos),
+                ("picture_alt", alt),
+            ],
+            pic,
+        )
+    };
+    let r = send("", "publish", "", "", Some(("boat.png", &photo)));
+    assert_eq!(r.status, 422, "a description is needed: {r:?}");
+    let r = send("", "publish", "", "The bow", Some(("boat.png", &photo)));
+    assert_eq!(r.status, 303, "{r:?}");
+    let form = get(addr, "/account/listing/edit/fast-boat", &[&dana]).body;
+    let at = form.find("/media/").expect("the photo is in the list");
+    let src = form[at..at + 7 + 64 + 4].to_owned();
+    assert!(form.contains(&format!("{src} | The bow")), "{form}");
+    // In review: its owner and the editors only, never kept.
+    let mine = get(addr, &src, &[&dana]);
+    assert_eq!(mine.status, 200, "{mine:?}");
+    assert_eq!(mine.field("cache-control"), Some("private, no-store"));
+    assert_eq!(get(addr, &src, &[]).status, 404, "a guest");
+    let erin = sign_in_as(addr, ERIN);
+    assert_eq!(get(addr, &src, &[&erin]).status, 404, "another dealer");
+    let ed = sign_in_as(addr, EDITOR);
+    assert_eq!(get(addr, &src, &[&ed]).status, 200, "an editor");
+    // Live: everyone's.
+    let ed_csrf = get(addr, "/admin/new/listing", &[&ed]).csrf();
+    let r = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &format!(
+            "{}&status=live&publish_at=&f_photos={}",
+            entry_body(
+                "listing",
+                "fast-boat",
+                "fast-boat",
+                "A fast boat",
+                "Twin engines.",
+                &ed_csrf
+            ),
+            encode(&format!("{src} | The bow"))
+        ),
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    assert_eq!(get(addr, &src, &[]).status, 200, "live");
+    // A second photo goes on the end of the list.
+    let r = send(
+        "fast-boat",
+        "publish",
+        &format!("{src} | The bow"),
+        "The stern",
+        Some(("stern.png", &tiny_png(b"stern"))),
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    let form = get(addr, "/account/listing/edit/fast-boat", &[&dana]).body;
+    assert!(
+        form.contains(&format!("{src} | The bow\n/media/")) && form.contains("| The stern"),
+        "{form}"
+    );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
 fn declared_fields_are_edited_kept_and_shown() {
     let data = temp_dir("fields");
     let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
@@ -2079,6 +2187,17 @@ fn save_with_picture(
     fields: &[(&str, &str)],
     picture: Option<(&str, &[u8])>,
 ) -> Got {
+    multipart_to(addr, "/admin/save", cookie, fields, picture)
+}
+
+/// A multipart form to `path`, with one picture when given.
+fn multipart_to(
+    addr: SocketAddr,
+    path: &str,
+    cookie: &str,
+    fields: &[(&str, &str)],
+    picture: Option<(&str, &[u8])>,
+) -> Got {
     let b = "wasptestboundary";
     let mut body = Vec::new();
     for (name, value) in fields {
@@ -2102,7 +2221,7 @@ fn save_with_picture(
     s.set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
     let mut req = format!(
-        "POST /admin/save HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: multipart/form-data; boundary={b}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: multipart/form-data; boundary={b}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
     .into_bytes();
@@ -2333,7 +2452,40 @@ fn a_picture_added_in_the_editor_shows_in_the_post_and_is_served_by_its_hash() {
     let at = preview.body.find("<img src=\"/media/").expect("a picture") + 10;
     let draft_src = &preview.body[at..at + 7 + 64 + 4];
     assert_ne!(draft_src, src);
-    assert_eq!(get(addr, draft_src, &[]).status, 200, "{draft_src}");
+    // Only drafts name it: an editor gets it, never kept; a guest and a
+    // member don't.
+    let pic = get(addr, draft_src, &[&ed]);
+    assert_eq!(pic.status, 200, "{draft_src}");
+    assert_eq!(pic.field("cache-control"), Some("private, no-store"));
+    assert_eq!(
+        get(addr, draft_src, &[]).status,
+        404,
+        "a guest: {draft_src}"
+    );
+    let member = sign_in_as(addr, EMAIL);
+    assert_eq!(get(addr, draft_src, &[&member]).status, 404, "a member");
+    // Published, it is everyone's again.
+    let r = send_form(
+        vec![
+            ("csrf_token", csrf.clone()),
+            ("kind", "post".into()),
+            ("slug", "plan".into()),
+            ("was", "plan".into()),
+            ("title", "Plan".into()),
+            ("summary", String::new()),
+            ("date", "2026-12-04".into()),
+            ("status", "live".into()),
+            ("body", format!("Soon.\n\n![A sketch]({draft_src})")),
+        ],
+        None,
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    let pic = get(addr, draft_src, &[]);
+    assert_eq!(pic.status, 200, "published: {draft_src}");
+    assert_eq!(
+        pic.field("cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
 
     // Without a picture the form saves as before, and with `[picture]`
     // left in the body it stays text.

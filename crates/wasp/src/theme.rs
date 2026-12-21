@@ -435,6 +435,12 @@ pub struct Own {
     pub statuses: Arc<Vec<Arc<OwnChoice>>>,
     /// The kind's fields.
     pub fields: Arc<Vec<Arc<FieldInput>>>,
+    /// The largest picture the site takes, in KB, or empty when it keeps
+    /// none.
+    pub picture_kb: String,
+    /// Where an added picture goes: a field's label, or empty for the
+    /// description.
+    pub picture_to: String,
 }
 
 luminess::view!(Own as "own" {
@@ -456,6 +462,8 @@ luminess::view!(Own as "own" {
     status: text,
     statuses: list(object(OwnChoice)),
     fields: list(object(FieldInput)),
+    picture_kb: text,
+    picture_to: text,
 });
 
 /// One of an owner's entries (`page.own.entries`).

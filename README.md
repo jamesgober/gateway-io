@@ -414,7 +414,7 @@ An admin gives an account the kind's role from **Accounts** (**Make dealer**, an
 
 So an owner never puts a new entry on the site while `review` is on. An editor makes it live from the content editor, as before. After that the owner can change it, mark it pending or sold, or take it off without waiting again. Back to draft and then sent again, it waits for review again.
 
-Pictures for an owner's entry are addresses for now (`/media/...` or `https://...`). Uploading them from the owner's form comes next. A custom admin theme needs `own.html` and `own-edit.html` for these pages; the site won't start without them while a kind has owners.
+The owner's form has an **Add a photo** box, like the editor's, with the description required. A photo goes on the end of the kind's first `media_list` field (`/media/<hash>.png | The bow`), or into its first empty `media` field, or else into the description. Photos count against the owner's own budget: 20 at once, then one every 3 seconds. A custom admin theme needs `own.html` and `own-edit.html` for these pages; the site won't start without them while a kind has owners.
 
 ### Older posts
 
@@ -432,9 +432,9 @@ The post editor has an **Add a picture** box. Pick a PNG, JPEG, WebP or GIF, des
 
 That line shows the picture on the page, and in the feed. Move it, copy it into another post, or delete it like any other text. A line that names an address anywhere else stays text: the site shows only pictures it keeps.
 
-Only editors can add pictures, from the editor's own form. A picture is judged by its bytes, never by its name, so an SVG (which can carry script) or anything else renamed to `.png` is refused. Camera details are taken out when it is kept: only the parts that make up the picture are kept, with its colour profile and which way up it goes (written new). Everything else goes: EXIF, XMP and IPTC data (where the photo was taken, the camera, the date), comments, text chunks, anything unknown, and the extra pictures phones store after the end of a JPEG. Nothing is decoded or re-encoded, so the picture itself is unchanged. Profile pictures (`avatar = true`) are cleaned the same way.
+Editors add pictures from the editor's form, and owners from their own (above). A picture is judged by its bytes, never by its name, so an SVG (which can carry script) or anything else renamed to `.png` is refused. Camera details are taken out when it is kept: only the parts that make up the picture are kept, with its colour profile and which way up it goes (written new). Everything else goes: EXIF, XMP and IPTC data (where the photo was taken, the camera, the date), comments, text chunks, anything unknown, and the extra pictures phones store after the end of a JPEG. Nothing is decoded or re-encoded, so the picture itself is unchanged. Profile pictures (`avatar = true`) are cleaned the same way.
 
-Its address is the hash of its bytes: it never changes what it shows, browsers and caches keep it for a year, and nobody finds a picture in a draft by guessing. `/media/` lists nothing. It is sent with the type its bytes have, `nosniff`, and a policy that runs nothing.
+Its address is the hash of its bytes: it never changes what it shows, browsers and caches keep it for a year, and nobody finds a picture in a draft by guessing. A picture that only drafts name (for a kind with owners, entries in draft, in review or removed) goes only to editors and to those entries' owners, and is never kept by a browser or a cache; anyone else gets 404 until an entry on the site shows it. `/media/` lists nothing. It is sent with the type its bytes have, `nosniff`, and a policy that runs nothing.
 
 Pictures are at most 4,096 KB each (`site.picture_max_kb`, up to 16,384; `0` turns the box off), and all of a site's pictures together at most 1,024 MB (`site.picture_quota_mb`). The same picture saved twice is kept once and counted once. Each editor may add 20 pictures at once, then one every 3 seconds; past that the form comes back as typed and says how long to wait. Pictures are kept beside chat files, in `<realm>.pictures` under `blobs.path`. Backups copy them with the rest.
 

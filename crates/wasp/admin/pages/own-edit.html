@@ -4,7 +4,7 @@
 <h1>{{ page.title }}</h1>
 <p><a href="{{ page.own.list }}">All of yours</a></p>
 {% if page.own.error %}<p class="error" role="alert">{{ page.own.error }}</p>{% endif %}
-<form class="stack wide" method="post" action="{{ page.own.save }}">
+<form class="stack wide" method="post" action="{{ page.own.save }}"{% if page.own.picture_kb %} enctype="multipart/form-data"{% endif %}>
 <input type="hidden" name="csrf_token" value="{{ page.own.csrf }}">
 <input type="hidden" name="kind" value="{{ page.own.kind }}">
 {%- if page.own.existing %}
@@ -53,6 +53,14 @@
 {%- endif %}
 {%- if f.help %}<p class="muted">{{ f.help }}</p>{% endif %}
 {%- endfor %}
+{%- if page.own.picture_kb %}
+<fieldset class="stack wide">
+<legend>Add a photo</legend>
+<label>Photo <input type="file" name="picture" accept="image/png,image/jpeg,image/webp,image/gif"></label>
+<label>Describe it for people who can't see it <input name="picture_alt" maxlength="200"></label>
+<p class="muted">PNG, JPEG, WebP or GIF, up to {{ page.own.picture_kb }} KB. It's added to {% if page.own.picture_to %}{{ page.own.picture_to }}{% else %}the description{% endif %} when you save. Camera details such as where a photo was taken are removed. Until it's on the site, only you and the editors can open it.</p>
+</fieldset>
+{%- endif %}
 <button type="submit">Save</button>
 </form>
 </article>
