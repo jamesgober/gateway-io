@@ -653,6 +653,12 @@ pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
             .account_rows()
             .map_err(|e| format!("realm {realm}: {e}"))?;
         found.push(format!("{realm} {} account(s)", accounts.len()));
+        let originals = originals_with_files(backup, secret, realm, &auth)?;
+        if originals > 0 {
+            found.push(format!(
+                "{realm} {originals} original(s), each with its file"
+            ));
+        }
     }
     for space in &spaces {
         db.check_space(space)
@@ -673,6 +679,67 @@ pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
         found.join(", "),
         spaces.len()
     ))
+}
+
+/// How many of `realm`'s originals (not deleted) the restored database
+/// names, after checking each has its file in the backup's copy: a record
+/// whose file the copy lacks fails the check, whatever left it so.
+fn originals_with_files(
+    backup: &Path,
+    secret: Option<&Path>,
+    realm: &str,
+    records: &dyn crate::originals::OriginalRecords,
+) -> Result<usize, String> {
+    let live: Vec<_> = records
+        .originals()
+        .map_err(|e| format!("realm {realm}: originals: {e}"))?
+        .into_iter()
+        .filter(|o| o.deleted_ms.is_none())
+        .collect();
+    if live.is_empty() {
+        return Ok(0);
+    }
+    // A folder put aside before a change takes its files from beside it.
+    let (_, is_aside) = database_in(backup)?;
+    let beside = backup.parent().filter(|_| is_aside).unwrap_or(backup);
+    let base = if backup.join("blobs").exists() {
+        backup
+    } else {
+        beside
+    };
+    let dir = base.join("blobs").join(format!("{realm}.originals"));
+    if !dir.is_dir() {
+        return Err(format!(
+            "realm {realm}: the backup names {} original(s) and holds none of their files ({} is missing)",
+            live.len(),
+            dir.display()
+        ));
+    }
+    let keys = match secret {
+        Some(s) => Some(Arc::new(crate::blob::BlobKeys::from_master(
+            &*crate::secret::read(s)?,
+        )?)),
+        None => None,
+    };
+    let files: Arc<dyn crate::blob::Objects> =
+        Arc::new(crate::blob::LocalFiles::open(&dir).map_err(|e| e.to_string())?);
+    let store = crate::blob::over(files, keys.as_ref()).map_err(|e| e.to_string())?;
+    let mut missing = 0;
+    for o in &live {
+        if !store
+            .exists(&o.blob)
+            .map_err(|e| format!("realm {realm}: {e}"))?
+        {
+            missing += 1;
+        }
+    }
+    if missing > 0 {
+        return Err(format!(
+            "realm {realm}: {missing} of {} original(s) the backup names have no file in it",
+            live.len()
+        ));
+    }
+    Ok(live.len())
 }
 
 /// A temporary folder, removed however its use ends.
@@ -1421,6 +1488,9 @@ mod tests {
 
     #[test]
     fn a_backup_cut_short_restores_up_to_the_last_one_that_finished() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("wasp-backup-cut-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let to = dir.join("backup");
@@ -1479,8 +1549,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The tests that check backups, one at a time: one of them counts the
+    /// temporary copies a check leaves.
+    static VERIFYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_backup_check_fails_when_an_original_it_names_has_no_file() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use crate::blob::LocalFiles;
+        use crate::originals::{Originals, tests::jpeg};
+        let dir = std::env::temp_dir().join(format!("wasp-backup-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let to = dir.join("backup");
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        let auth = crate::nex::NexAuth::new(db.clone());
+        auth.add_account(
+            "one@example.com",
+            "One",
+            "member",
+            Some("a long password here"),
+        )
+        .expect("account");
+        let live =
+            Arc::new(LocalFiles::open(&dir.join("data/blobs/users.originals")).expect("live"));
+        let o = Originals::new(live.clone(), None, Arc::new(auth), "users").expect("store");
+        o.put(&mut jpeg(70_000).as_slice(), None).expect("a");
+        let copy = LocalFiles::open(&to.join("blobs/users.originals")).expect("copy");
+        crate::blob::mirror_files(live.as_ref(), &copy).expect("mirror");
+        o.put(&mut jpeg(80_000).as_slice(), None).expect("b");
+        // The database's backup names both; the copy holds the first only.
+        db.backup(&to.join("nex")).expect("backup");
+        let said = verify(&to, None).expect_err("a file missing");
+        assert!(
+            said.contains("1 of 2 original(s) the backup names have no file"),
+            "{said}"
+        );
+        crate::blob::mirror_files(live.as_ref(), &copy).expect("mirror");
+        let said = verify(&to, None).expect("verified");
+        assert!(
+            said.contains("users 2 original(s), each with its file"),
+            "{said}"
+        );
+        drop(o);
+        db.close(Duration::from_secs(5)).expect("closed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_backup_check_restores_opens_and_reads_it_then_leaves_nothing() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("wasp-backup-verify-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");

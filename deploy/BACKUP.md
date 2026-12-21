@@ -66,7 +66,9 @@ The first pass copies everything but the log folders' `synced` marks, and the se
 
 A copy can catch a backup being appended. The next copy fixes that, and a restore checks the backup first and refuses a damaged one.
 
-A backup is made in steps: the database first, then the files its records name, then a check of the originals in the copy. While that runs the folder holds `BACKUP-RUNNING`, and `nex.good` names the last backup that got through every step. If the site stops in between (a power cut, a crash, a restart), the database's backup already names files that were never copied. So `wasp restore` and `wasp backup verify` go back to the last backup that finished, say so, and leave out what came after it. If no backup in the folder ever finished, they refuse. The next backup that finishes copies the missing files and is trusted whole again. Copy `nex.good` and `BACKUP-RUNNING` along with the rest.
+A backup is made in steps: the database first, then the files its records name, then a check of the originals in the copy. While that runs the folder holds `BACKUP-RUNNING`, and `nex.good` names the last backup that got through every step. If the site stops in between (a power cut, a crash, a restart), the database's backup already names files that were never copied. So `wasp restore` and `wasp backup verify` go back to the last backup that finished, say so, and leave out what came after it. If no backup in the folder ever finished, they refuse. The next backup that finishes copies the missing files and is trusted whole again. Copy `nex.good` and `BACKUP-RUNNING` along with the rest. Going back to an earlier backup never deletes a file: the files copied for the backup that was cut short stay in the folder, and the next backup that finishes names them again.
+
+`wasp backup verify` also checks that every original the restored database names (deleted ones aside) has its file in the backup's copy. A missing file fails the check, whatever caused it.
 
 ## Restoring
 
