@@ -446,9 +446,9 @@ dependencies = [
 
 [[package]]
 name = "csrf-sec"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8bd9ad80983723f42421623123982f730dca07f8749cea9d1eb88168fc36e87"
+checksum = "37194d5535ae1a57b870faae2232714a6aed3e11dcd9cef365f0f1bd3a09cef2"
 dependencies = [
  "crypt-io",
  "mod-rand",
