@@ -377,7 +377,7 @@ pub struct FieldInput {
     /// The label.
     pub label: String,
     /// The type (`text`, `textarea`, `url`, `number`, `bool`, `date`,
-    /// `select`, `media`).
+    /// `select`, `media`, `state`, `media_list`).
     pub kind: String,
     /// What is in it.
     pub value: String,
@@ -415,6 +415,13 @@ luminess::view!(crate::content::FieldValue as "field_value" {
     label: text,
     kind: text,
     value: text,
+    items: list(object(crate::content::MediaItem)),
+});
+
+luminess::view!(crate::content::MediaItem as "media_item" {
+    src: text,
+    key: text,
+    alt: text,
 });
 
 luminess::view!(Editor as "editor" {

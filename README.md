@@ -342,16 +342,21 @@ options = ["small", "large"]
 
 | Key | Default | Meaning |
 |---|---|---|
-| `type` | required | `text` (one line), `textarea`, `url`, `number`, `bool`, `date` (`YYYY-MM-DD`), `select`, or `media` (a site path or an `https://` address, for now) |
+| `type` | required | `text` (one line), `textarea`, `url`, `number`, `bool`, `date` (`YYYY-MM-DD`), `select`, `media` (a site path or an `https://` address, for now), `state` (a US state or DC by its two-letter code), or `media_list` (files in order, one per line, each a site path, an `https://` address or an originals key, then optionally `\|` and alt text up to 125 characters; the first is the lead) |
 | `label` | the name | what the editor shows |
 | `required` | false | a save without a value is refused (a `bool` must be checked) |
 | `help` | none | a line under the field in the editor |
 | `options` | none | a `select`'s choices (needed there, refused elsewhere) |
 | `order` | 0 | where the editor shows it, then by name |
+| `min`, `max` | none | a `number`'s least and most, or how few and how many items a filled `media_list` holds (up to 100) |
+| `whole` | false | a `number` must be whole |
+| `max_len` | none | the longest a `text` (up to 500) or `textarea` (up to 20,000) may be, in characters |
+| `default` | none | what the editor puts in it for a new entry; checked like a value |
+| `visible` | `everyone` | `owner`: only editors see it, never the public site, the feed, the sitemap, structured data, search or the API |
 
-A name is lower case letters, digits and `_`, starting with a letter. Each kind (`post`, `page`) takes up to 32 fields. Every save and every load checks each value against its type, as for the built-in fields. A required field is checked only at save, so adding one to a site with content doesn't stop the boot. Declarations are read at start.
+A name is lower case letters, digits and `_`, starting with a letter. Each kind (`post`, `page`) takes up to 32 fields. Every save and every load checks each value against its type, as for the built-in fields. A required field and the limits (`min`, `max`, `whole`, `max_len`) are checked only at save, so adding one to a site with content doesn't stop the boot. Declarations are read at start.
 
-The editor shows the fields of the entry's kind. A theme reads them in `page.entry.fields`, each with `name`, `label`, `kind` and `value`, in the declared order. The default theme lists the filled ones under the body. Stores keep them as `f_<name>`, and an older record reads them as empty.
+The editor shows the fields of the entry's kind. A theme reads them in `page.entry.fields`, each with `name`, `label`, `kind` and `value`, in the declared order, without the `owner` ones. A `media_list` also has `items`, each with `src`, `key` (the originals key, when `src` is one) and `alt`. The default theme lists the filled ones under the body. Stores keep them as `f_<name>`, and an older record reads them as empty.
 
 ### Older posts
 

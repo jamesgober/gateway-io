@@ -323,8 +323,15 @@ fn editor(cx: &mut NexCx<'_>, pages: &Pages) -> Result<Editor, web_net::Error> {
     })
 }
 
-/// The editor with the declared fields of `kind`, filled from `values`.
-fn with_fields(editor: Editor, pages: &Pages, kind: Kind, values: &[(String, String)]) -> Editor {
+/// The editor with the declared fields of `kind`, filled from `values`,
+/// or for a `new` entry with each field's default.
+fn with_fields(
+    editor: Editor,
+    pages: &Pages,
+    kind: Kind,
+    values: &[(String, String)],
+    new: bool,
+) -> Editor {
     let snapshot = pages.content.snapshot();
     let inputs = snapshot
         .fields()
@@ -335,22 +342,41 @@ fn with_fields(editor: Editor, pages: &Pages, kind: Kind, values: &[(String, Str
                 .iter()
                 .find(|(n, _)| *n == d.name)
                 .map(|(_, v)| v.clone())
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    if new {
+                        d.default.clone()
+                    } else {
+                        String::new()
+                    }
+                });
+            let options: Vec<String> = if d.kind == crate::content::FieldType::State {
+                crate::content::STATES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect()
+            } else {
+                d.options.clone()
+            };
             Arc::new(FieldInput {
                 name: format!("{}{}", crate::content::FIELD_PREFIX, d.name),
                 label: d.label.clone(),
                 kind: d.kind.as_str().to_owned(),
-                options: d
-                    .options
-                    .iter()
+                options: options
+                    .into_iter()
                     .map(|o| Choice {
-                        value: o.clone(),
-                        selected: *o == value,
+                        selected: o == value,
+                        value: o,
                     })
                     .collect(),
                 value,
                 required: d.required,
-                help: d.help.clone(),
+                help: if d.owner_only && d.help.is_empty() {
+                    "Only editors see this.".to_owned()
+                } else if d.owner_only {
+                    format!("{} Only editors see this.", d.help)
+                } else {
+                    d.help.clone()
+                },
             })
         })
         .collect();
@@ -490,6 +516,7 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
             &p,
             of,
             &[],
+            true,
         );
         cx.render(&p.editor_page(title, view))
     })
@@ -509,7 +536,7 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
             ));
         };
         let values: Vec<(String, String)> = entry
-            .fields
+            .all_fields
             .iter()
             .map(|f| (f.name.clone(), f.value.clone()))
             .collect();
@@ -518,7 +545,7 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
         } else {
             Kind::Page
         };
-        let view = with_fields(filled(editor(cx, &p)?, &entry), &p, of, &values);
+        let view = with_fields(filled(editor(cx, &p)?, &entry), &p, of, &values, false);
         cx.render(&p.editor_page(&format!("Edit {}", entry.title), view))
     })
     .allow(EDITING)
@@ -622,7 +649,7 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
                     meta: form.meta(),
                     ..editor(cx, &p)?
                 };
-                let view = with_fields(view, &p, kind, &form.fields);
+                let view = with_fields(view, &p, kind, &form.fields, false);
                 match slow_down {
                     Some(ms) => {
                         cx.status(429);

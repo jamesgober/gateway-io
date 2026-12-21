@@ -126,6 +126,9 @@ impl ProfileFields {
             if decl.kind == crate::content::FieldType::Multi {
                 return Err(format!("{key}.type: `multi` is for forms ([form.<name>])"));
             }
+            if decl.kind == crate::content::FieldType::MediaList {
+                return Err(format!("{key}.type: `media_list` is for content entries"));
+            }
             let visible = match config
                 .get_or(&format!("{key}.visible"), "members".to_owned())
                 .map_err(e)?
@@ -165,13 +168,9 @@ impl ProfileFields {
                 0,
                 ProfileField {
                     decl: FieldDecl {
-                        name: AVATAR.to_owned(),
                         label: "Picture".to_owned(),
-                        kind: FieldType::Media,
-                        required: false,
-                        help: String::new(),
-                        options: Vec::new(),
                         order: i64::MIN,
+                        ..FieldDecl::new(AVATAR, FieldType::Media)
                     },
                     visible: Visible::Members,
                     in_chat: true,
@@ -186,6 +185,7 @@ impl ProfileFields {
 #[cfg_attr(not(feature = "store-nex"), allow(dead_code))]
 pub(crate) fn check(field: &ProfileField, value: &str) -> Result<String, String> {
     let v = crate::content::field_value(&field.decl, value)?;
+    crate::content::field_limits(&field.decl, &v)?;
     if field.decl.required && (v.is_empty() || (field.decl.kind == FieldType::Bool && v == "false"))
     {
         return Err("is required".to_owned());
