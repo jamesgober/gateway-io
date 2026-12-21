@@ -356,7 +356,7 @@ options = ["small", "large"]
 
 A name is lower case letters, digits and `_`, starting with a letter. Each kind (`post`, `page`) takes up to 32 fields. Every save and every load checks each value against its type, as for the built-in fields. A required field and the limits (`min`, `max`, `whole`, `max_len`) are checked only at save, so adding one to a site with content doesn't stop the boot. Declarations are read at start.
 
-The editor shows the fields of the entry's kind. A theme reads them in `page.entry.fields`, each with `name`, `label`, `kind` and `value`, in the declared order, without the `owner` ones. A `media_list` also has `items`, each with `src`, `key` (the originals key, when `src` is one) and `alt`. The default theme lists the filled ones under the body, except a `media_list`, which is left to your own templates for now. Stores keep them as `f_<name>`, and an older record reads them as empty.
+The editor shows the fields of the entry's kind. A theme reads them in `page.entry.fields`, each with `name`, `label`, `kind` and `value`, in the declared order, without the `owner` ones. A `media_list` also has `items`, each with `src`, `key` (the originals key, when `src` is one) and `alt`. The default theme lists the filled ones under the body. Stores keep them as `f_<name>`, and an older record reads them as empty.
 
 ### Kinds of your own
 

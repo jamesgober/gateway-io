@@ -890,10 +890,10 @@ fn owner_only_fields_and_defaults_reach_only_the_editor() {
         "{page}"
     );
     assert!(page.contains("<dt>State</dt><dd>TX</dd>"), "{page}");
-    // The default theme leaves a media list to the site's own templates
-    // for now: a build before this one couldn't load a theme that reads
-    // `items`, and a rollback runs the older build on this theme.
-    assert!(!page.contains("<dt>Photos</dt>"), "{page}");
+    assert!(
+        page.contains("<a href=\"/a.jpg\">The lead</a> <a href=\"/b.jpg\">/b.jpg</a>"),
+        "{page}"
+    );
     let form = get(addr, "/admin/edit/boat", &[&ed]).body;
     assert!(
         form.contains("value=\"ABC123456789\""),
