@@ -1705,25 +1705,127 @@ impl NexAuth {
         name: &str,
         password: &str,
     ) -> Result<Registered, StoreError> {
+        self.make_member(identifier, name, password, false)
+    }
+
+    /// [`register`](Self::register), the account held until its email is
+    /// confirmed or an administrator approves it (see
+    /// [`hold_new`](Self::hold_new)). The hold comes before the member
+    /// role, so a stop partway leaves an account that may not post.
+    pub fn register_held(
+        &self,
+        identifier: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<Registered, StoreError> {
+        self.make_member(identifier, name, password, true)
+    }
+
+    fn make_member(
+        &self,
+        identifier: &str,
+        name: &str,
+        password: &str,
+        hold: bool,
+    ) -> Result<Registered, StoreError> {
         let identifier = identifier.trim().to_lowercase();
         if let Some(why) = self.policy().rules_for([MEMBER_ROLE]).refuse(password) {
             return Ok(Registered::Weak(why));
         }
         let ids = self.role_ids(&[MEMBER_ROLE])?;
-        let auth = self.auth()?;
-        let hashed = auth.hash_password(password).map_err(nex)?;
+        let hashed = self.auth()?.hash_password(password).map_err(nex)?;
         if self.known(&identifier)?.is_some() {
             return Ok(Registered::Taken);
         }
-        match auth.create_account(&identifier, &hashed) {
-            Ok(account) => {
-                auth.assign_roles(account, &ids).map_err(nex)?;
-                self.record_named(&identifier, account, Some(name))?;
-                Ok(Registered::Made(user_of(account)))
-            }
-            Err(nex_db::Error::AlreadyExists { .. }) => Ok(Registered::Taken),
+        let Some(account) = self.create_listed(&identifier, &hashed, Some(name))? else {
+            return Ok(Registered::Taken);
+        };
+        let user = user_of(account);
+        // Never left able to post: an account that can't be held goes
+        // again (it holds no role yet either way).
+        if hold && let Err(e) = self.hold_new(user) {
+            let _ = self.remove(user);
+            return Err(e);
+        }
+        self.first_roles(account, &ids)?;
+        Ok(Registered::Made(user))
+    }
+
+    /// In one commit: an account for `identifier` and its directory entry,
+    /// so an account is never made that the directory (and the admin page)
+    /// does not show. It holds no role yet, so it may not post: roles come
+    /// last, in [`first_roles`](Self::first_roles). `None` when another
+    /// account has `identifier`.
+    fn create_listed(
+        &self,
+        identifier: &str,
+        hashed: &nex_db::HashedPassword,
+        name: Option<&str>,
+    ) -> Result<Option<nex_db::AccountId>, StoreError> {
+        let made = self.db.db().commit(|tx| {
+            let account = self.auth_in(tx)?.create_account(identifier, hashed)?;
+            let entity = Entity::new(DIRECTORY_KIND)
+                .site(self.directory.as_ref())
+                .path(format!("/{}", hex_of(account)))
+                .field("identifier", identifier.to_owned());
+            let entity = match name {
+                Some(n) if !n.is_empty() => entity.field("name", n.to_owned()),
+                _ => entity,
+            };
+            stop_point("account: made, not yet listed")?;
+            tx.content().put(entity)?;
+            Ok(account)
+        });
+        match made {
+            Ok(account) => Ok(Some(account)),
+            Err(nex_db::Error::AlreadyExists { what: "identifier" }) => Ok(None),
             Err(e) => Err(nex(e)),
         }
+    }
+
+    /// Gives the new `account` its roles: the last step of making one, so a
+    /// stop before it leaves an account that may not post.
+    fn first_roles(
+        &self,
+        account: nex_db::AccountId,
+        ids: &[nex_db::RoleId],
+    ) -> Result<(), StoreError> {
+        stop_point("account: listed, no roles yet").map_err(nex)?;
+        self.auth()?.assign_roles(account, ids).map_err(nex)
+    }
+
+    /// Lists in the directory the account `identifier` names when nex-db
+    /// has it and the directory does not: an account made before account
+    /// and entry were one commit, by a run stopped between the two. Once
+    /// listed, the admin page and tool show it, and can remove it or set
+    /// its password. `None` when no account has `identifier`; `Some(false)`
+    /// when it was listed already.
+    pub fn list_unlisted(&self, identifier: &str) -> Result<Option<bool>, StoreError> {
+        let identifier = identifier.trim().to_lowercase();
+        if self.known(&identifier)?.is_some() {
+            return Ok(Some(false));
+        }
+        // A single-use token for the identifier, redeemed at once, names
+        // its account (nex-db keeps only a digest of the identifier).
+        let auth = self.auth()?;
+        let Some(token) = auth
+            .single_use_token_for(
+                &identifier,
+                nex_db::Purpose::Custom(0x7a),
+                Duration::from_secs(60),
+            )
+            .map_err(nex)?
+        else {
+            return Ok(None);
+        };
+        let Some(account) = auth
+            .redeem(&token, nex_db::Purpose::Custom(0x7a))
+            .map_err(nex)?
+        else {
+            return Ok(None);
+        };
+        self.record(&identifier, account)?;
+        Ok(Some(true))
     }
 
     /// Puts `identifier`'s account in the directory, when it is not there.

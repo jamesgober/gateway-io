@@ -19,6 +19,7 @@
 //! | `account_list` | `match`?, `realm`? | the realm's account emails, one a line (those holding `match` when given) |
 //! | `account_held` | `realm`? | the accounts waiting to be confirmed before they may post, one a line |
 //! | `account_approve` | `account`, `realm`? | lets a waiting account post, as **Approve** on the admin page does |
+//! | `account_repair` | `account`, `realm`? | lists an account the admin page can't see because an earlier version stopped while making it, so it can be removed or given a password |
 //! | `pictures_sweep` | `realm`? | removes the realm's pictures no entry shows that have gone unshown for a day (`wasp pictures sweep`), and says what it did |
 //! | `originals_add` | `path`, `realm`? | keeps the file at `path` (read by the site's own account) as an original, byte for byte (`wasp originals add`) |
 //! | `originals_list` | `realm`? | every original, the newest first: key, type, bytes, when added, and when deleted |
@@ -381,6 +382,7 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
             | "account_list"
             | "account_held"
             | "account_approve"
+            | "account_repair"
             | "open_admin"
             | "device_bind"
             | "device_list"
@@ -443,6 +445,7 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
             )
         }
         "account_approve" => approve(auth, account),
+        "account_repair" => repair(auth, account),
         _ => remove(auth, account),
     };
     match result {
@@ -463,6 +466,9 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
                 }
                 "account_approve" => {
                     crate::events::audit(auth.realm(), BY, "account_approved", account);
+                }
+                "account_repair" => {
+                    crate::events::audit(auth.realm(), BY, "account_repaired", account);
                 }
                 _ => crate::events::audit(auth.realm(), BY, "account_removed", account),
             }
@@ -608,6 +614,20 @@ fn approve(auth: &NexAuth, email: &str) -> Result<String, String> {
         Ok(format!("{email} is approved: it may post now"))
     } else {
         Err(format!("{email} is not waiting to be confirmed"))
+    }
+}
+
+/// Lists `email`'s account in the directory when nex-db has it and the
+/// directory does not (made by an earlier version that stopped partway),
+/// so the admin page and tool can remove it or set its password.
+fn repair(auth: &NexAuth, email: &str) -> Result<String, String> {
+    let email = email.trim();
+    match auth.list_unlisted(email).map_err(|e| e.to_string())? {
+        Some(true) => Ok(format!(
+            "{email} is listed again: remove it, or give it a password"
+        )),
+        Some(false) => Ok(format!("{email} is listed already: nothing to repair")),
+        None => Err(format!("there is no account `{email}`")),
     }
 }
 
@@ -845,6 +865,19 @@ pub fn list_request(matching: &str, realm: Option<&str>) -> String {
 pub fn approve_request(account: &str, realm: Option<&str>) -> String {
     let o = Obj::new()
         .str("op", "account_approve")
+        .str("account", account);
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
+/// The request that lists an account an earlier version left out of the
+/// directory.
+#[must_use]
+pub fn repair_request(account: &str, realm: Option<&str>) -> String {
+    let o = Obj::new()
+        .str("op", "account_repair")
         .str("account", account);
     match realm {
         Some(r) => o.str("realm", r).end(),

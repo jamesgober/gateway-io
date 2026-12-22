@@ -247,6 +247,137 @@ mod stop_tests {
         assert!(auth.secrets_changed_ms(user).expect("after") > before);
         assert_eq!(sessions(), 0, "the session ended");
     }
+
+    fn roles(auth: &NexAuth, user: wasp_core::UserId) -> usize {
+        auth.auth()
+            .expect("auth")
+            .roles(super::super::account_of(user))
+            .expect("roles")
+            .len()
+    }
+
+    #[test]
+    fn an_account_stopped_while_being_made_is_listed_and_may_not_post() {
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        // Stopped inside the commit: no account, no entry, the email free.
+        stop_at(Some("account: made, not yet listed"));
+        assert!(
+            auth.add_account(
+                "two@example.com",
+                "Two",
+                "member",
+                Some("a long enough password")
+            )
+            .is_err()
+        );
+        stop_at(None);
+        assert_eq!(auth.known("two@example.com").expect("known"), None);
+        // Stopped after it, before the roles: listed, holding none.
+        stop_at(Some("account: listed, no roles yet"));
+        assert!(
+            auth.add_account(
+                "two@example.com",
+                "Two",
+                "member",
+                Some("a long enough password")
+            )
+            .is_err()
+        );
+        stop_at(None);
+        let user = auth
+            .known("two@example.com")
+            .expect("known")
+            .expect("listed");
+        assert_eq!(roles(&auth, user), 0, "no role, so it may not post");
+        // The admin page can remove it, and the email can be used again.
+        auth.remove(user).expect("remove");
+        assert!(matches!(
+            auth.add_account(
+                "two@example.com",
+                "Two",
+                "member",
+                Some("a long enough password")
+            ),
+            Ok(Added::Made(_))
+        ));
+    }
+
+    #[test]
+    fn a_held_sign_up_stopped_before_its_role_is_held_with_none() {
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        stop_at(Some("account: listed, no roles yet"));
+        assert!(
+            auth.register_held("three@example.com", "Three", "a long enough password")
+                .is_err()
+        );
+        stop_at(None);
+        let user = auth
+            .known("three@example.com")
+            .expect("known")
+            .expect("listed");
+        assert!(auth.is_held(user).expect("held"), "held before any role");
+        assert_eq!(roles(&auth, user), 0);
+        // Whole: held, with the member role.
+        let made = auth
+            .register_held("four@example.com", "Four", "a long enough password")
+            .expect("register");
+        let super::super::Registered::Made(four) = made else {
+            panic!("not made");
+        };
+        assert!(auth.is_held(four).expect("held"));
+        assert_eq!(roles(&auth, four), 1);
+    }
+
+    #[test]
+    fn an_account_missing_from_the_directory_is_listed_again_by_repair() {
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        // As an older version left one: in nex-db, not in the directory.
+        let hashed = auth
+            .auth()
+            .expect("auth")
+            .hash_password("a long enough password")
+            .expect("hash");
+        auth.auth()
+            .expect("auth")
+            .create_account("five@example.com", &hashed)
+            .expect("create");
+        assert_eq!(auth.known("five@example.com").expect("known"), None);
+        assert!(matches!(
+            auth.add_account(
+                "five@example.com",
+                "Five",
+                "member",
+                Some("a long enough password")
+            ),
+            Ok(Added::Taken)
+        ));
+        assert_eq!(
+            auth.list_unlisted("five@example.com").expect("repair"),
+            Some(true)
+        );
+        let user = auth
+            .known("five@example.com")
+            .expect("known")
+            .expect("listed");
+        assert_eq!(
+            auth.list_unlisted("five@example.com").expect("again"),
+            Some(false)
+        );
+        assert_eq!(
+            auth.list_unlisted("nobody@example.com").expect("none"),
+            None
+        );
+        auth.remove(user).expect("remove");
+        assert!(matches!(
+            auth.add_account(
+                "five@example.com",
+                "Five",
+                "member",
+                Some("a long enough password")
+            ),
+            Ok(Added::Made(_))
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -1066,18 +1197,15 @@ impl NexAuth {
             return Ok(Added::Taken);
         }
         let ids = self.role_ids(roles)?;
-        let auth = self.auth()?;
-        let hashed = auth.hash_password(password).map_err(nex)?;
-        match auth.create_account(&email, &hashed) {
-            Ok(account) => {
-                auth.assign_roles(account, &ids).map_err(nex)?;
-                let name = name.trim();
-                self.record_named(&email, account, (!name.is_empty()).then_some(name))?;
-                Ok(Added::Made(user_of(account)))
-            }
-            Err(nex_db::Error::AlreadyExists { .. }) => Ok(Added::Taken),
-            Err(e) => Err(nex(e)),
-        }
+        let hashed = self.auth()?.hash_password(password).map_err(nex)?;
+        // The account and its directory entry in one commit, the roles last:
+        // a stop partway leaves an account the admin page shows and can
+        // remove, holding no role.
+        let Some(account) = self.create_listed(&email, &hashed, Some(name.trim()))? else {
+            return Ok(Added::Taken);
+        };
+        self.first_roles(account, &ids)?;
+        Ok(Added::Made(user_of(account)))
     }
 
     /// Gives `user` the level `level`: that level's roles of the three, any
@@ -1200,11 +1328,20 @@ impl NexAuth {
     /// Removes `user`: the account, its sessions and secrets, and its
     /// directory entry.
     pub fn remove(&self, user: UserId) -> Result<(), StoreError> {
-        self.auth()?.erase_account(account_of(user)).map_err(nex)?;
+        // The account and its directory entry go in one commit.
+        let entry = self.entry(user)?.map(|(rid, _)| rid);
+        let account = account_of(user);
+        self.db
+            .db()
+            .commit(|tx| {
+                self.auth_in(tx)?.erase_account(account)?;
+                if let Some(rid) = entry {
+                    tx.content().delete(rid)?;
+                }
+                Ok(())
+            })
+            .map_err(nex)?;
         self.revoker.account(user.0);
-        if let Some((rid, _)) = self.entry(user)? {
-            self.db.db().content().delete(rid).map_err(nex)?;
-        }
         Ok(())
     }
 }

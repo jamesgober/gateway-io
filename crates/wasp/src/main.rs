@@ -551,7 +551,7 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("account")
         && matches!(
             args.get(1).map(String::as_str),
-            Some("add" | "remove" | "list" | "held" | "approve")
+            Some("add" | "remove" | "list" | "held" | "approve" | "repair")
         )
     {
         if args.get(1).map(String::as_str) == Some("held") {
@@ -574,13 +574,19 @@ fn main() -> ExitCode {
         }
         let adding = args.get(1).map(String::as_str) == Some("add");
         let approving = args.get(1).map(String::as_str) == Some("approve");
+        let repairing = args.get(1).map(String::as_str) == Some("repair");
         let Some(account) = args.get(2) else {
             wasp::errln!(
-                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], wasp account approve <email> [realm], wasp account held [realm], or wasp account list <text> [realm]"
+                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], wasp account approve <email> [realm], wasp account repair <email> [realm], wasp account held [realm], or wasp account list <text> [realm]"
             );
             return ExitCode::from(64);
         };
-        let (refused, request) = if approving {
+        let (refused, request) = if repairing {
+            (
+                "account not repaired",
+                wasp::admin_socket::repair_request(account, args.get(3).map(String::as_str)),
+            )
+        } else if approving {
             (
                 "account not approved",
                 wasp::admin_socket::approve_request(account, args.get(3).map(String::as_str)),

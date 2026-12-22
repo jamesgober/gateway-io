@@ -331,20 +331,19 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             cx.set_header("retry-after", "2");
             return Err(web_net::Error::unavailable("auth.busy"));
         };
-        match s
-            .auth
-            .register(&email, &name, form.password.expose())
+        // With verification on, the account is held from the start, before
+        // it holds the member role.
+        let made = if verify == Verify::None {
+            s.auth.register(&email, &name, form.password.expose())
+        } else {
+            s.auth.register_held(&email, &name, form.password.expose())
+        };
+        match made
             .map_err(|_| web_net::Error::unavailable("auth.unavailable"))?
         {
             Registered::Made(user) => {
                 crate::events::audit(s.auth.realm(), &email, "registered", &email);
                 if verify != Verify::None {
-                    // Never left able to post: an account that can't be
-                    // held goes again.
-                    if s.auth.hold_new(user).is_err() {
-                        let _ = s.auth.remove(user);
-                        return Err(web_net::Error::unavailable("auth.unavailable"));
-                    }
                     if verify == Verify::Email
                         && !crate::site_confirm::send_link(&s, cx, user, &email)?
                     {
