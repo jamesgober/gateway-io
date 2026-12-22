@@ -210,6 +210,10 @@ fn make_at(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Result
             m.pruned_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
         }
     }
+    if let Ok(m) = &made {
+        HELD_MS_LAST.store(m.held_ms, Ordering::Relaxed);
+        HELD_MS_MAX.fetch_max(m.held_ms, Ordering::Relaxed);
+    }
     if made.is_ok() {
         FAILURES.store(0, Ordering::Relaxed);
         if std::fs::remove_file(to.join(NEEDS_A_PERSON)).is_ok() {
@@ -224,21 +228,28 @@ fn make_at(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Result
     made
 }
 
-/// The backups that failed in a row, and whether the last failure needs a
+/// The backups that failed in a row, whether the last failure needs a
 /// person (a backup folder this build can't read, with no new base allowed
-/// beside it): `backup_failures` and `backup_needs_person` in the status.
+/// beside it), and how long commits waited for the last backup and for the
+/// longest since the start, in milliseconds: `backup_failures`,
+/// `backup_needs_person`, `backup_held_ms_last` and `backup_held_ms_max`
+/// in the status.
 #[must_use]
-pub fn status_fields() -> [(&'static str, u64); 2] {
+pub fn status_fields() -> [(&'static str, u64); 4] {
     [
         ("backup_failures", FAILURES.load(Ordering::Relaxed)),
         (
             "backup_needs_person",
             u64::from(NEEDS_PERSON.load(Ordering::Relaxed)),
         ),
+        ("backup_held_ms_last", HELD_MS_LAST.load(Ordering::Relaxed)),
+        ("backup_held_ms_max", HELD_MS_MAX.load(Ordering::Relaxed)),
     ]
 }
 
 static FAILURES: AtomicU64 = AtomicU64::new(0);
+static HELD_MS_LAST: AtomicU64 = AtomicU64::new(0);
+static HELD_MS_MAX: AtomicU64 = AtomicU64::new(0);
 static NEEDS_PERSON: AtomicBool = AtomicBool::new(false);
 
 /// In the backup folder while a backup fails in a way only a person can
@@ -1846,6 +1857,22 @@ mod tests {
     /// A disk with room, so the tests don't hang on how full the machine's
     /// own disk is.
     const ROOMY: fn(&Path) -> Option<f64> = |_| Some(10.0);
+
+    #[test]
+    fn the_status_says_how_long_the_last_backup_and_the_longest_held_writes() {
+        let dir = std::env::temp_dir().join(format!("wasp-backup-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        let made = make_at(&db, &dir.join("backup"), &ROOMY).expect("made");
+        let fields = status_fields();
+        assert_eq!(fields[2].0, "backup_held_ms_last");
+        assert_eq!(fields[3].0, "backup_held_ms_max");
+        // Other tests back up at the same time: the last is one of theirs or
+        // this one, and the longest is never below this one.
+        assert!(fields[3].1 >= made.held_ms && fields[3].1 >= fields[2].1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_folder_sync_that_fails_fails_the_backup() {

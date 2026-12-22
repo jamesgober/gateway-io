@@ -135,6 +135,22 @@ pub fn line_from(
     text
 }
 
+/// Why a line was not kept, and whether its bytes reached the file anyway
+/// (only the sync after failed: written again, it would be there twice).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotKept {
+    /// The line is in the file, not yet synced.
+    pub written: bool,
+    /// What failed.
+    pub why: String,
+}
+
+impl From<NotKept> for String {
+    fn from(n: NotKept) -> String {
+        n.why
+    }
+}
+
 /// Adds `text` to the file at `path`, made owner-only. With `sync`, the
 /// line is on disk when this returns: the file synced, and its folder too
 /// when the file is new.
@@ -142,8 +158,14 @@ pub fn line_from(
 /// # Errors
 ///
 /// When the file can't be opened, written or synced.
-pub fn append(path: &Path, text: &str, sync: bool) -> Result<(), String> {
-    let e = |e: std::io::Error| format!("{}: {e}", path.display());
+pub fn append(path: &Path, text: &str, sync: bool) -> Result<(), NotKept> {
+    let failed = |written: bool| {
+        move |e: std::io::Error| NotKept {
+            written,
+            why: format!("{}: {e}", path.display()),
+        }
+    };
+    let e = failed(false);
     let new = sync && !path.exists();
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
@@ -152,9 +174,9 @@ pub fn append(path: &Path, text: &str, sync: bool) -> Result<(), String> {
     let mut file = options.open(path).map_err(e)?;
     file.write_all(text.as_bytes()).map_err(e)?;
     if sync {
-        file.sync_data().map_err(e)?;
+        file.sync_data().map_err(failed(true))?;
         if new && let Some(dir) = path.parent() {
-            crate::durable::sync_dir(dir).map_err(e)?;
+            crate::durable::sync_dir(dir).map_err(failed(true))?;
         }
     }
     Ok(())
@@ -603,7 +625,10 @@ mod tests {
         crate::durable::test::fail(true);
         let failed = append(&fresh, "four\n", true);
         crate::durable::test::fail(false);
-        assert!(failed.is_err());
+        assert!(
+            failed.expect_err("not synced").written,
+            "in the file, not synced"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

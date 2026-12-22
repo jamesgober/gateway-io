@@ -46,6 +46,8 @@ enum Line {
         /// Written and synced already, by the request that did it (see
         /// [`audit_synced`]), with the rotation that made room, if any.
         kept: Option<Option<String>>,
+        /// The request's synced write failed: this is the second try.
+        rewrite: bool,
     },
 }
 
@@ -59,6 +61,30 @@ static AUDIT_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 /// and the requests whose lines must be on disk before they answer.
 #[cfg(feature = "store-nex")]
 static AUDIT_OUT: OnceLock<std::sync::Mutex<AuditOut>> = OnceLock::new();
+
+/// Security lines whose synced write failed on the request's thread, and
+/// those whose second write, on the events thread, failed too: a line
+/// lost, which is an alert.
+#[cfg(feature = "store-nex")]
+static AUDIT_SYNC_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "store-nex")]
+static AUDIT_REWRITE_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `audit_sync_failures` and `audit_rewrite_failures` for the status: the
+/// security lines not synced before their answer, and those then not
+/// written at all.
+#[cfg(feature = "store-nex")]
+#[must_use]
+pub fn audit_status_fields() -> [(&'static str, u64); 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [
+        ("audit_sync_failures", AUDIT_SYNC_FAILURES.load(Relaxed)),
+        (
+            "audit_rewrite_failures",
+            AUDIT_REWRITE_FAILURES.load(Relaxed),
+        ),
+    ]
+}
 
 /// Reads audit files from `folder` when the events thread never ran (a
 /// test serving a site without it). The first folder set wins.
@@ -304,6 +330,7 @@ pub fn connect(foundation: &Foundation) {
                         detail,
                         from,
                         kept,
+                        rewrite,
                     } => {
                         // Kept whatever the log's level: the audit file is
                         // the record, the log line a copy for whoever reads
@@ -311,9 +338,16 @@ pub fn connect(foundation: &Foundation) {
                         // again.
                         let written = match kept {
                             Some(rotated) => Ok(rotated),
-                            None => {
-                                keep_audit(&realm, &by, action, &account, &detail, &from, false)
-                            }
+                            None => write_later(
+                                AUDIT_OUT.get(),
+                                &realm,
+                                &by,
+                                action,
+                                &account,
+                                &detail,
+                                &from,
+                                rewrite,
+                            ),
                         };
                         match written {
                             Ok(Some(rotated)) => {
@@ -385,6 +419,7 @@ pub fn connect(foundation: &Foundation) {
                             detail: lost.to_string(),
                             from: String::new(),
                             kept: None,
+                            rewrite: false,
                         });
                     }
                 }
@@ -414,7 +449,7 @@ impl AuditOut {
         detail: &str,
         from: &str,
         sync: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, crate::audit::NotKept> {
         let rotated = crate::audit::rotate(&self.data, self.settings, self.backup.as_deref())
             .unwrap_or_else(|why| Some(format!("not set aside: {why}")));
         crate::audit::append(
@@ -426,9 +461,11 @@ impl AuditOut {
     }
 }
 
-/// Writes one line through the shared writer, one writer at a time.
+/// Writes one line through the shared writer `out`, one writer at a time.
 #[cfg(feature = "store-nex")]
+#[allow(clippy::too_many_arguments)]
 fn keep_audit(
+    out: Option<&std::sync::Mutex<AuditOut>>,
     realm: &str,
     by: &str,
     action: &str,
@@ -436,13 +473,59 @@ fn keep_audit(
     detail: &str,
     from: &str,
     sync: bool,
+) -> Result<Option<String>, crate::audit::NotKept> {
+    out.ok_or_else(|| crate::audit::NotKept {
+        written: false,
+        why: "the audit file is not set up".to_owned(),
+    })?
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .write(realm, by, action, account, detail, from, sync)
+}
+
+/// A security line's synced write, on the request's thread: what it wrote
+/// (with the rotation, if any), or `None` when it wasn't written and the
+/// events thread is to write it again. A failure is counted either way; a
+/// line written whose sync failed is not written twice.
+#[cfg(feature = "store-nex")]
+fn write_now(
+    out: Option<&std::sync::Mutex<AuditOut>>,
+    realm: &str,
+    by: &str,
+    action: &str,
+    account: &str,
+    detail: &str,
+    from: &str,
+) -> Option<Option<String>> {
+    match keep_audit(out, realm, by, action, account, detail, from, true) {
+        Ok(rotated) => Some(rotated),
+        Err(not) => {
+            AUDIT_SYNC_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            not.written.then_some(None)
+        }
+    }
+}
+
+/// A line's write on the events thread; a second try that fails too is
+/// counted, as a line lost.
+#[cfg(feature = "store-nex")]
+#[allow(clippy::too_many_arguments)]
+fn write_later(
+    out: Option<&std::sync::Mutex<AuditOut>>,
+    realm: &str,
+    by: &str,
+    action: &str,
+    account: &str,
+    detail: &str,
+    from: &str,
+    rewrite: bool,
 ) -> Result<Option<String>, String> {
-    let out = AUDIT_OUT
-        .get()
-        .ok_or_else(|| "the audit file is not set up".to_owned())?;
-    out.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .write(realm, by, action, account, detail, from, sync)
+    let written =
+        keep_audit(out, realm, by, action, account, detail, from, false).map_err(String::from);
+    if rewrite && written.is_err() {
+        AUDIT_REWRITE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    written
 }
 
 /// How long an audit line waits for room in a full queue before it goes to
@@ -573,6 +656,7 @@ pub fn append_audit(
         &crate::audit::line(realm, by, action, account, detail),
         true,
     )
+    .map_err(String::from)
 }
 
 /// An account action, in the audit file (see [`AUDIT_FILE`]) and in the
@@ -607,8 +691,9 @@ pub fn audit_from(
     // A security action's line is on disk before the request answers. If
     // that write fails, the events thread tries it again and logs why it
     // failed if it fails there too.
-    let kept = if audit_synced(action) && AUDIT_OUT.get().is_some() {
-        keep_audit(realm, by, action, account, detail, &from, true).ok()
+    let synced = audit_synced(action) && AUDIT_OUT.get().is_some();
+    let kept = if synced {
+        write_now(AUDIT_OUT.get(), realm, by, action, account, detail, &from)
     } else {
         None
     };
@@ -626,6 +711,7 @@ pub fn audit_from(
                 account: account.to_owned(),
                 detail: detail.to_owned(),
                 from,
+                rewrite: synced && kept.is_none(),
                 kept,
             },
             AUDIT_WAIT,
@@ -818,6 +904,60 @@ mod tests {
         ] {
             assert!(!super::audit_synced(action), "{action}");
         }
+    }
+
+    #[test]
+    fn a_failed_synced_write_is_written_again_and_both_failures_are_counted() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("wasp-events-rewrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = |data: std::path::PathBuf| {
+            std::sync::Mutex::new(super::AuditOut {
+                data,
+                settings: crate::audit::AuditSettings::default(),
+                backup: None,
+            })
+        };
+        let line = |o, who| super::write_now(Some(o), "users", who, "signed_in", who, "", "");
+        let again =
+            |o, who| super::write_later(Some(o), "users", who, "signed_in", who, "", "", true);
+        let lines = |who: &str| {
+            std::fs::read_to_string(dir.join(crate::audit::FILE))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains(&format!("\"by\":\"{who}\"")))
+                .count()
+        };
+        let sync0 = super::AUDIT_SYNC_FAILURES.load(Relaxed);
+        let rewrite0 = super::AUDIT_REWRITE_FAILURES.load(Relaxed);
+        // Not written (the folder isn't there yet): counted, then written
+        // again by the events thread, once.
+        let here = out(dir.clone());
+        assert_eq!(line(&here, "a@x.test"), None);
+        assert_eq!(super::AUDIT_SYNC_FAILURES.load(Relaxed), sync0 + 1);
+        std::fs::create_dir_all(&dir).expect("dir");
+        again(&here, "a@x.test").expect("written again");
+        assert_eq!(lines("a@x.test"), 1);
+        assert_eq!(super::AUDIT_REWRITE_FAILURES.load(Relaxed), rewrite0);
+        // Written, but its sync failed: counted, and never written twice.
+        std::fs::remove_file(dir.join(crate::audit::FILE)).expect("a new file");
+        crate::durable::test::fail(true);
+        let kept = line(&here, "b@x.test");
+        crate::durable::test::fail(false);
+        assert_eq!(kept, Some(None));
+        assert_eq!(super::AUDIT_SYNC_FAILURES.load(Relaxed), sync0 + 2);
+        assert_eq!(lines("b@x.test"), 1);
+        // A second write that fails too is a line lost, and counted.
+        let gone = out(dir.join("not-there"));
+        assert_eq!(line(&gone, "c@x.test"), None);
+        assert!(again(&gone, "c@x.test").is_err());
+        assert_eq!(super::AUDIT_SYNC_FAILURES.load(Relaxed), sync0 + 3);
+        assert_eq!(super::AUDIT_REWRITE_FAILURES.load(Relaxed), rewrite0 + 1);
+        assert_eq!(
+            super::audit_status_fields()[1],
+            ("audit_rewrite_failures", rewrite0 + 1)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
