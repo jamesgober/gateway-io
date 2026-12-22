@@ -556,7 +556,10 @@ fn app_code(code: &str) -> bool {
 
 impl NexAuth {
     /// The directory entry of `user`: its entity and published fields.
-    fn entry(&self, user: UserId) -> Result<Option<(nex_db::EntityId, nex_db::Entry)>, StoreError> {
+    pub(super) fn entry(
+        &self,
+        user: UserId,
+    ) -> Result<Option<(nex_db::EntityId, nex_db::Entry)>, StoreError> {
         let content = self.db.db().content();
         let path = format!("/{}", hex_of(account_of(user)));
         let Some(route) = content.resolve(&self.directory, &path).map_err(nex)? else {
@@ -586,16 +589,7 @@ impl NexAuth {
                 "the account is not in the directory",
             ));
         };
-        // The draft and its publish in one commit: a stop between two
-        // would leave a draft the next change to the entry publishes.
-        self.db
-            .db()
-            .commit(|tx| {
-                let mut content = tx.content();
-                content.save_draft(rid, Patch::new().set(name, value))?;
-                content.publish(rid).map(|_| ())
-            })
-            .map_err(nex)
+        super::update_now(self.db.db(), rid, &Patch::new().set(name, value)).map_err(nex)
     }
 
     /// In one commit: `user`'s API keys revoked, every session ended, the
@@ -1439,9 +1433,7 @@ impl NexAuth {
                 "the account is not in the directory",
             ));
         };
-        let content = self.db.db().content();
-        content.save_draft(rid, patch).map_err(nex)?;
-        content.publish(rid).map_err(nex)?;
+        super::update_now(self.db.db(), rid, &patch).map_err(nex)?;
         Ok(Ok(()))
     }
 

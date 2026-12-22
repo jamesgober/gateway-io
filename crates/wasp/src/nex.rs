@@ -35,6 +35,24 @@ use crate::policy::{MfaMode, Policy, PolicyCell, Rules};
 
 mod accounts;
 
+/// Saves `patch` as entity `rid`'s draft and publishes it, inside the
+/// commit `tx`.
+fn update_in(
+    tx: &mut nex_db::Transaction<'_>,
+    rid: nex_db::EntityId,
+    patch: Patch,
+) -> nex_db::Result<()> {
+    let mut content = tx.content();
+    content.save_draft(rid, patch)?;
+    content.publish(rid).map(|_| ())
+}
+
+/// [`update_in`] as a commit of its own: a stop never leaves a draft that
+/// the entity's next change would publish.
+fn update_now(db: &nex_db::Database, rid: nex_db::EntityId, patch: &Patch) -> nex_db::Result<()> {
+    db.commit(|tx| update_in(tx, rid, patch.clone()))
+}
+
 /// A point inside a commit where a test can make the commit fail, as a stop
 /// there would: nothing in the commit lands. Nothing happens outside tests.
 fn stop_point(at: &'static str) -> nex_db::Result<()> {
