@@ -2472,12 +2472,20 @@ const BATCH_SAVES: usize = 64;
 /// About the most bytes one commit takes (a store's own limit is higher:
 /// nex-db's is 16 MiB). A save larger than this goes alone.
 const BATCH_BYTES: usize = 4 << 20;
+/// The most saves that wait at once. Past this, or past [`LANE_BYTES`], a
+/// save is refused as busy (a 503 the editor can retry) rather than wait
+/// without limit.
+const LANE_SAVES: usize = 512;
+/// About the most bytes of saves that wait at once.
+const LANE_BYTES: usize = 32 << 20;
 
 /// Saves waiting for the next commit, and the results of stored ones not
 /// yet picked up.
 #[derive(Default)]
 struct Lane {
     waiting: std::collections::VecDeque<Job>,
+    /// About how many bytes the waiting saves hold.
+    bytes: usize,
     /// A save is storing a batch.
     leading: bool,
     next: u64,
@@ -2518,8 +2526,39 @@ impl Lane {
             n += 1;
         }
         batch.extend(self.waiting.drain(..n));
+        self.bytes -= bytes;
+        crate::save_stats::LANE_WAITING.store(
+            u64::try_from(self.waiting.len()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         batch
     }
+
+    /// Adds a save, unless the lane is full; then the save gets a busy
+    /// error. A lone save larger than the byte limit still gets in.
+    fn join(&mut self, job: Job) -> Result<(), SaveError> {
+        let size = job.staged.bytes();
+        let full = self.waiting.len() >= LANE_SAVES
+            || (!self.waiting.is_empty() && self.bytes + size > LANE_BYTES);
+        if full {
+            crate::save_stats::LANE_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(SaveError::Store(StoreError::unavailable(
+                "too many saves are waiting; try again in a moment",
+            )));
+        }
+        self.bytes += size;
+        self.waiting.push_back(job);
+        let n = u64::try_from(self.waiting.len()).unwrap_or(u64::MAX);
+        crate::save_stats::LANE_WAITING.store(n, std::sync::atomic::Ordering::Relaxed);
+        crate::save_stats::LANE_WAITING_MAX.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Whether a store error is about one save's data (refused input, a value
+/// taken, a lost race), so storing each save alone can find the one.
+fn refused_data(e: &StoreError) -> bool {
+    matches!(e.kind(), StoreErrorKind::Invalid | StoreErrorKind::Conflict)
 }
 
 /// Clears the lead when a batch ends, however it ends: a save whose batch
@@ -2783,12 +2822,12 @@ impl Content {
         let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
         let ticket = lane.next;
         lane.next += 1;
-        lane.waiting.push_back(Job {
+        lane.join(Job {
             ticket,
             staged,
             replaces: replaces.map(str::to_owned),
             asked: std::time::Instant::now(),
-        });
+        })?;
         loop {
             if let Some(result) = lane.done.remove(&ticket) {
                 return result;
@@ -2853,7 +2892,7 @@ impl Content {
                     .filter(|old| old != slug && head.contains(old));
                 ready.push((job, renamed));
             }
-            let together = match &store {
+            let batched = match &store {
                 Some(store) if ready.len() > 1 => {
                     let changes: Vec<StoreChange<'_>> = ready
                         .iter()
@@ -2862,24 +2901,34 @@ impl Content {
                                 .chain(renamed.as_deref().map(StoreChange::Remove))
                         })
                         .collect();
-                    matches!(store.apply_all(&changes), Some(Ok(())))
+                    store.apply_all(&changes)
                 }
-                _ => false,
+                _ => None,
             };
-            if together {
-                crate::save_stats::BATCH.add(storing.elapsed());
-                crate::save_stats::BATCH_SAVES.fetch_max(
-                    u64::try_from(ready.len()).unwrap_or(u64::MAX),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            }
+            let together = matches!(batched, Some(Ok(())));
+            // Storing each save alone helps only when one save's data was
+            // refused. When the store itself failed (down, a disk error, a
+            // store refusing every commit), each would fail the same way:
+            // every save in the batch gets that error at once.
+            let mut failed = match batched {
+                Some(Err(e)) if !refused_data(&e) => Some(e),
+                _ => None,
+            };
             let head = &mut w.manifest;
             let mut touched = Vec::with_capacity(ready.len() * 2);
             let mut applied: u64 = 0;
+            let in_batch = u64::try_from(ready.len()).unwrap_or(u64::MAX);
             for (job, renamed) in ready {
+                if let Some(e) = &failed {
+                    out.push((job.ticket, Err(SaveError::Store(e.clone()))));
+                    continue;
+                }
                 if let (false, Some(store)) = (together, &store) {
                     // Refused by the store: nothing changes.
                     if let Err(e) = store.put(&job.staged.stored) {
+                        if !refused_data(&e) {
+                            failed = Some(e.clone());
+                        }
                         out.push((job.ticket, Err(SaveError::Store(e))));
                         continue;
                     }
@@ -2906,6 +2955,11 @@ impl Content {
             for _ in 0..out.len() {
                 crate::save_stats::STORE.add(took);
             }
+            crate::save_stats::BATCH.add(took);
+            crate::save_stats::BATCH_SAVES_TOTAL
+                .fetch_add(in_batch, std::sync::atomic::Ordering::Relaxed);
+            crate::save_stats::BATCH_SAVES
+                .fetch_max(in_batch, std::sync::atomic::Ordering::Relaxed);
             w.touched.extend(touched);
             w.saves += applied;
             w.saves
@@ -4182,7 +4236,7 @@ mod tests {
         }
         fn put(&self, entry: &Stored) -> Result<(), StoreError> {
             if entry.slug == self.refused {
-                return Err(StoreError::other("refused"));
+                return Err(StoreError::invalid("refused"));
             }
             self.inner.put(entry)
         }
@@ -4195,7 +4249,7 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, StoreChange::Put(e) if e.slug == self.refused))
             {
-                return Some(Err(StoreError::other("refused")));
+                return Some(Err(StoreError::invalid("refused")));
             }
             self.inner.apply_all(changes)
         }
@@ -4206,6 +4260,9 @@ mod tests {
     struct Gated {
         inner: MemoryStore,
         refused: &'static str,
+        /// When set, every commit of a batch fails this way (the store
+        /// itself, not one save's data).
+        fails: Option<StoreErrorKind>,
         open: Mutex<bool>,
         opened: Condvar,
         /// Each write: 1 for a single put, the batch's size for apply_all.
@@ -4217,6 +4274,7 @@ mod tests {
             Gated {
                 inner: MemoryStore::new(),
                 refused,
+                fails: None,
                 open: Mutex::new(false),
                 opened: Condvar::new(),
                 writes: Mutex::new(Vec::new()),
@@ -4255,7 +4313,7 @@ mod tests {
         fn put(&self, entry: &Stored) -> Result<(), StoreError> {
             self.wait_open(1);
             if entry.slug == self.refused {
-                return Err(StoreError::other("refused"));
+                return Err(StoreError::invalid("refused"));
             }
             self.inner.put(entry)
         }
@@ -4264,11 +4322,14 @@ mod tests {
         }
         fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
             self.wait_open(changes.len());
+            if let Some(kind) = self.fails {
+                return Some(Err(StoreError::new(kind, "the disk failed")));
+            }
             if changes
                 .iter()
                 .any(|c| matches!(c, StoreChange::Put(e) if e.slug == self.refused))
             {
-                return Some(Err(StoreError::other("refused")));
+                return Some(Err(StoreError::invalid("refused")));
             }
             self.inner.apply_all(changes)
         }
@@ -4371,22 +4432,98 @@ mod tests {
         };
         let mut lane = Lane::default();
         for t in 0..70 {
-            lane.waiting.push_back(job(t, &format!("s{t}"), "x"));
+            lane.join(job(t, &format!("s{t}"), "x")).expect("joined");
         }
         assert_eq!(lane.take().len(), BATCH_SAVES);
         assert_eq!(lane.take().len(), 70 - BATCH_SAVES);
         let big = "b".repeat(BATCH_BYTES / 2 - 1000);
         for t in 0..5 {
-            lane.waiting.push_back(job(t, &format!("big{t}"), &big));
+            lane.join(job(t, &format!("big{t}"), &big)).expect("joined");
         }
         assert_eq!(lane.take().len(), 2);
+        assert_eq!(lane.take().len(), 2);
+        assert_eq!(lane.take().len(), 1);
         let huge = "h".repeat(BATCH_BYTES + 1);
-        lane.waiting.push_back(job(9, "huge", &huge));
-        lane.waiting.clear();
-        lane.waiting.push_back(job(9, "huge", &huge));
-        lane.waiting.push_back(job(10, "small", "x"));
+        lane.join(job(9, "huge", &huge)).expect("joined");
+        lane.join(job(10, "small", "x")).expect("joined");
         assert_eq!(lane.take().len(), 1, "a save over the limit goes alone");
         assert_eq!(lane.take().len(), 1);
+        assert_eq!(lane.bytes, 0, "every byte taken out again");
+    }
+
+    #[test]
+    fn a_full_lane_turns_a_save_away_as_busy() {
+        let manifest = Manifest::new();
+        let job = |ticket: u64, slug: &str, body: &str| Job {
+            ticket,
+            staged: manifest
+                .stage(&listing(slug, "Hull", body), false)
+                .expect("stage"),
+            replaces: None,
+            asked: std::time::Instant::now(),
+        };
+        let busy = |r: Result<(), SaveError>| matches!(r, Err(SaveError::Store(e)) if e.kind() == StoreErrorKind::Unavailable);
+        let mut lane = Lane::default();
+        for t in 0..LANE_SAVES {
+            lane.join(job(t as u64, &format!("s{t}"), "x"))
+                .expect("room");
+        }
+        assert!(
+            busy(lane.join(job(9999, "one-more", "x"))),
+            "past the count"
+        );
+        lane.take();
+        lane.join(job(9999, "one-more", "x")).expect("room again");
+        let mut lane = Lane::default();
+        let half = "b".repeat(LANE_BYTES / 2 + 1);
+        lane.join(job(1, "big-1", &half)).expect("room");
+        assert!(busy(lane.join(job(2, "big-2", &half))), "past the bytes");
+        let mut lane = Lane::default();
+        let huge = "h".repeat(LANE_BYTES + 1);
+        lane.join(job(3, "huge", &huge))
+            .expect("a lone save always gets in");
+    }
+
+    #[test]
+    fn a_store_that_fails_a_batch_fails_every_save_in_it_at_once() {
+        let mut gated = Gated::new("none");
+        gated.fails = Some(StoreErrorKind::Unavailable);
+        let gated = Arc::new(gated);
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"));
+        let slugs = ["a", "b", "c", "d", "e"];
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || content.save(&listing("first", "Hull 1", "x"), None));
+            queued(content, 0);
+            std::thread::sleep(Duration::from_millis(30));
+            let rest: Vec<_> = slugs
+                .iter()
+                .map(|slug| {
+                    scope.spawn(move || (*slug, content.save(&listing(slug, "Hull", "x"), None)))
+                })
+                .collect();
+            queued(content, 5);
+            gated.open();
+            first
+                .join()
+                .expect("first")
+                .expect("a single put is not a batch");
+            for h in rest {
+                let (slug, r) = h.join().expect("save");
+                assert!(
+                    matches!(&r, Err(SaveError::Store(e)) if e.kind() == StoreErrorKind::Unavailable),
+                    "{slug}: {r:?}"
+                );
+                assert!(
+                    content.snapshot().find_any(slug).is_none(),
+                    "{slug} not live"
+                );
+            }
+        });
+        // The batch's commit failed: no save was tried again alone.
+        assert_eq!(gated.writes(), [1, 5]);
+        agree(&content, store);
     }
 
     fn listing<'d>(slug: &'d str, title: &'d str, body: &'d str) -> Draft<'d> {

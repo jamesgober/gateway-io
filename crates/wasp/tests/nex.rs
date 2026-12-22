@@ -1385,3 +1385,141 @@ fn several_saves_are_stored_in_one_commit_or_none_is() {
         "the first batch whole, nothing of the refused one"
     );
 }
+
+/// The child of [`a_kill_mid_batch_leaves_each_save_whole_or_absent`]:
+/// saves from eight threads until it is killed, printing each save once
+/// it is acked. Does nothing unless the parent started it.
+#[test]
+fn kill_mid_batch_child() {
+    use std::io::Write as _;
+    use wasp::content::{Content, Draft, Kind, Manifest, Meta, Publish};
+    let Some(dir) = std::env::var_os("WASP_KILL_CHILD_DIR") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let db = open_db(&dir).expect("open");
+    let store: Arc<dyn ContentStore> = Arc::new(NexStore::new(db.clone()));
+    let content = Content::new(Manifest::open(store, "", false).expect("manifest"));
+    let out = std::sync::Mutex::new(std::io::stdout());
+    let acked = |line: String| {
+        let mut out = out.lock().expect("stdout");
+        writeln!(out, "{line}").expect("write");
+        out.flush().expect("flush");
+    };
+    let draft = |slug: &str, title: &str, body: &str| -> Draft<'static> {
+        Draft {
+            kind: Kind::Post,
+            slug: Box::leak(slug.to_owned().into_boxed_str()),
+            title: Box::leak(title.to_owned().into_boxed_str()),
+            summary: "",
+            body: Box::leak(body.to_owned().into_boxed_str()),
+            date: "2026-12-22",
+            meta: Meta::default(),
+            fields: Vec::new(),
+            publish: Publish::default(),
+        }
+    };
+    std::thread::scope(|scope| {
+        for t in 0..8 {
+            let (content, acked, draft) = (&content, &acked, &draft);
+            scope.spawn(move || {
+                for k in 0..100_000 {
+                    let slug = format!("c{t}-{k}");
+                    let one = draft(&slug, &format!("One {slug}"), &format!("Body one {slug}"));
+                    content.save(&one, None).expect("save one");
+                    acked(format!("acked 1 {slug}"));
+                    if k % 2 == 0 {
+                        let two = draft(&slug, &format!("Two {slug}"), &format!("Body two {slug}"));
+                        content.save(&two, Some(&slug)).expect("save two");
+                        acked(format!("acked 2 {slug}"));
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_kill_mid_batch_leaves_each_save_whole_or_absent() {
+    use std::collections::HashMap;
+    use std::io::BufRead as _;
+    for (round, kill_after) in [(0, 150), (1, 600), (2, 1500)] {
+        let tmp = temp_dir(&format!("kill-{round}"));
+        let dir = tmp.0.join("nex");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args([
+                "kill_mid_batch_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("WASP_KILL_CHILD_DIR", &dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("child");
+        let stdout = child.stdout.take().expect("stdout");
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let reader = {
+            let lines = lines.clone();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if line.starts_with("acked ") {
+                        lines.lock().expect("lines").push(line);
+                    }
+                }
+            })
+        };
+        let until = Instant::now() + Duration::from_secs(120);
+        while lines.lock().expect("lines").len() < kill_after {
+            assert!(
+                Instant::now() < until,
+                "round {round}: the child never got going"
+            );
+            assert!(
+                child.try_wait().expect("child").is_none(),
+                "round {round}: the child ended"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Killed outright, saves in flight: no close, no flush.
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        reader.join().expect("reader");
+        let acked = lines.lock().expect("lines").clone();
+
+        let store = NexStore::new(reopen(&dir));
+        let held: HashMap<String, (String, String)> = store
+            .load()
+            .expect("load")
+            .into_iter()
+            .map(|s| (s.slug, (s.title, s.body)))
+            .collect();
+        // Everything stored is one save whole, never a mix.
+        for (slug, (title, body)) in &held {
+            let whole = (title == &format!("One {slug}") && body == &format!("Body one {slug}"))
+                || (title == &format!("Two {slug}") && body == &format!("Body two {slug}"));
+            assert!(
+                whole,
+                "round {round}: `{slug}` is part of a save: {title:?} {body:?}"
+            );
+        }
+        // Every acked save is stored.
+        for line in &acked {
+            let mut parts = line.split(' ').skip(1);
+            let (which, slug) = (parts.next().expect("which"), parts.next().expect("slug"));
+            let (title, _) = held
+                .get(slug)
+                .unwrap_or_else(|| panic!("round {round}: acked `{slug}` is not stored"));
+            if which == "2" {
+                assert_eq!(
+                    title,
+                    &format!("Two {slug}"),
+                    "round {round}: acked edit lost"
+                );
+            }
+        }
+        assert!(held.len() >= acked.iter().filter(|l| l.starts_with("acked 1")).count());
+    }
+}
