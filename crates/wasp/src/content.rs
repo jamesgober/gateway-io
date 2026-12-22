@@ -8,7 +8,7 @@
 //! `Arc<Vec<Arc<Entry>>>`, so rendering a page copies no content.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use wasp_core::suite::config::Config;
@@ -1331,6 +1331,34 @@ impl std::fmt::Debug for dyn ContentStore {
     }
 }
 
+/// A draft checked and prepared, ready to store and then show.
+struct Staged {
+    entry: Arc<Entry>,
+    stored: Stored,
+}
+
+impl Staged {
+    /// About how many bytes it adds to a commit.
+    fn bytes(&self) -> usize {
+        let s = &self.stored;
+        s.kind.len()
+            + s.slug.len()
+            + s.title.len()
+            + s.summary.len()
+            + s.body.len()
+            + s.date.len()
+            + s.publish.at.len()
+            + Meta::FIELDS
+                .iter()
+                .map(|n| s.meta.get(n).map_or(0, str::len))
+                .sum::<usize>()
+            + s.fields
+                .iter()
+                .map(|(n, v)| n.len() + v.len())
+                .sum::<usize>()
+    }
+}
+
 /// An entry as stored: what was prepared when it was saved. The URL is not
 /// stored; it depends on where the site is installed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1462,6 +1490,24 @@ pub trait ContentStore: Provider {
     fn put(&self, entry: &Stored) -> Result<(), StoreError>;
     /// Removes the entry with this slug; `false` when there was none.
     fn remove(&self, slug: &str) -> Result<bool, StoreError>;
+    /// Makes every change in `changes` as one, all or nothing: when this
+    /// returns `Some(Ok)` every change is stored, and when it returns
+    /// `Some(Err)` none is. `None` when the store can't make them as one;
+    /// the caller then makes them one at a time. Saves that arrive
+    /// together are stored this way, in one commit (group commit).
+    fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
+        let _ = changes;
+        None
+    }
+}
+
+/// One change for [`ContentStore::apply_all`].
+#[derive(Clone, Copy, Debug)]
+pub enum StoreChange<'a> {
+    /// Store this entry, replacing the one with the same slug.
+    Put(&'a Stored),
+    /// Remove the entry with this slug, if there is one.
+    Remove(&'a str),
 }
 
 /// Content in memory: gone at a restart. For tests and a first run.
@@ -1509,6 +1555,22 @@ impl ContentStore for MemoryStore {
             .lock()
             .map_err(|_| StoreError::other("store lock poisoned"))?;
         Ok(entries.remove(slug).is_some())
+    }
+    fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
+        let Ok(mut entries) = self.entries.lock() else {
+            return Some(Err(StoreError::other("store lock poisoned")));
+        };
+        for change in changes {
+            match change {
+                StoreChange::Put(entry) => {
+                    entries.insert(entry.slug.clone(), (*entry).clone());
+                }
+                StoreChange::Remove(slug) => {
+                    entries.remove(*slug);
+                }
+            }
+        }
+        Some(Ok(()))
     }
 }
 
@@ -1841,34 +1903,47 @@ impl Manifest {
     /// `seed` (the sample content a first run gets knows no field the site
     /// declares).
     fn save_checked(&mut self, draft: &Draft<'_>, seed: bool) -> Result<(), SaveError> {
+        let staged = self.stage(draft, seed)?;
+        if let Some(store) = &self.store {
+            store.put(&staged.stored).map_err(SaveError::Store)?;
+        }
+        self.apply(staged.entry);
+        Ok(())
+    }
+
+    /// Checks and prepares a draft: what [`save`](Self::save) stores and
+    /// then shows. It reads only the site's address and declared fields,
+    /// which never change, so any copy of the manifest stages alike.
+    fn stage(&self, draft: &Draft<'_>, seed: bool) -> Result<Staged, SaveError> {
         self.validate(draft, seed)?;
         let entry = Arc::new(self.prepare(draft));
-        if let Some(store) = &self.store {
-            // The author's text is what is stored; the HTML is made again
-            // from it at every load, never trusted from the store.
-            store
-                .put(&Stored {
-                    kind: entry.kind.clone(),
-                    slug: entry.slug.clone(),
-                    title: entry.title.clone(),
-                    summary: entry.summary.clone(),
-                    body: draft.body.to_owned(),
-                    date: entry.date.clone(),
-                    meta: entry.meta.clone(),
-                    // Every field, owner-only ones too: the public list
-                    // leaves those out.
-                    fields: entry
-                        .all_fields
-                        .iter()
-                        .map(|f| (f.name.clone(), f.value.clone()))
-                        .collect(),
-                    publish: Publish {
-                        draft: entry.draft,
-                        at: entry.publish_at.clone(),
-                    },
-                })
-                .map_err(SaveError::Store)?;
-        }
+        // The author's text is what is stored; the HTML is made again
+        // from it at every load, never trusted from the store.
+        let stored = Stored {
+            kind: entry.kind.clone(),
+            slug: entry.slug.clone(),
+            title: entry.title.clone(),
+            summary: entry.summary.clone(),
+            body: draft.body.to_owned(),
+            date: entry.date.clone(),
+            meta: entry.meta.clone(),
+            // Every field, owner-only ones too: the public list
+            // leaves those out.
+            fields: entry
+                .all_fields
+                .iter()
+                .map(|f| (f.name.clone(), f.value.clone()))
+                .collect(),
+            publish: Publish {
+                draft: entry.draft,
+                at: entry.publish_at.clone(),
+            },
+        };
+        Ok(Staged { entry, stored })
+    }
+
+    /// Shows a staged entry, once the store has it.
+    fn apply(&mut self, entry: Arc<Entry>) {
         let slug = entry.slug.clone();
         self.entries.insert(slug.clone(), entry);
         // A manifest of its own takes the time at its first change; inside
@@ -1879,7 +1954,6 @@ impl Manifest {
         } else {
             self.repost(&slug);
         }
-        Ok(())
     }
 
     /// The rules a draft must meet, at save and at load (`load`: a required
@@ -2176,6 +2250,12 @@ impl Manifest {
         if let Some(store) = &self.store {
             store.remove(slug)?;
         }
+        Ok(self.forget(slug))
+    }
+
+    /// Stops showing the entry with this slug, once the store has removed
+    /// it; `false` when there was none.
+    fn forget(&mut self, slug: &str) -> bool {
         let gone = self.entries.remove(slug).is_some();
         if gone {
             let posts: Vec<Arc<Entry>> = self
@@ -2186,7 +2266,7 @@ impl Manifest {
                 .collect();
             self.posts = Arc::new(posts);
         }
-        Ok(gone)
+        gone
     }
 
     /// The live entry with this slug and kind: what the public site shows.
@@ -2358,6 +2438,11 @@ pub struct Content {
     /// How many saves are live (taken in order): one publish at a time,
     /// each taking every save made by then (G-166).
     published: Mutex<u64>,
+    /// Saves waiting to be stored: one stores all that are waiting in one
+    /// commit, the others wait for their results (group commit).
+    lane: Mutex<Lane>,
+    /// Woken when a batch is stored.
+    lane_turn: Condvar,
     /// Called with each next manifest before it goes live (to make the
     /// feed and sitemap again, G-150).
     built: Vec<OnPublish>,
@@ -2380,6 +2465,91 @@ struct Head {
     manifest: Manifest,
     touched: Vec<String>,
     saves: u64,
+}
+
+/// The most saves one commit takes.
+const BATCH_SAVES: usize = 64;
+/// About the most bytes one commit takes (a store's own limit is higher:
+/// nex-db's is 16 MiB). A save larger than this goes alone.
+const BATCH_BYTES: usize = 4 << 20;
+
+/// Saves waiting for the next commit, and the results of stored ones not
+/// yet picked up.
+#[derive(Default)]
+struct Lane {
+    waiting: std::collections::VecDeque<Job>,
+    /// A save is storing a batch.
+    leading: bool,
+    next: u64,
+    done: std::collections::HashMap<u64, Result<(), SaveError>>,
+}
+
+/// One save in the lane.
+struct Job {
+    ticket: u64,
+    staged: Staged,
+    replaces: Option<String>,
+    asked: std::time::Instant,
+}
+
+impl Lane {
+    /// The next batch, oldest first: up to [`BATCH_SAVES`] saves and about
+    /// [`BATCH_BYTES`], and never one slug twice, so each save is checked
+    /// against the content as it was before the batch.
+    fn take(&mut self) -> Vec<Job> {
+        let mut batch: Vec<Job> = Vec::new();
+        let mut bytes = 0;
+        let mut slugs: Vec<&str> = Vec::new();
+        let mut n = 0;
+        for job in &self.waiting {
+            let size = job.staged.bytes();
+            let slug = job.staged.entry.slug.as_str();
+            let clash = slugs.contains(&slug)
+                || job
+                    .replaces
+                    .as_deref()
+                    .is_some_and(|old| slugs.contains(&old));
+            if n > 0 && (n == BATCH_SAVES || bytes + size > BATCH_BYTES || clash) {
+                break;
+            }
+            bytes += size;
+            slugs.push(slug);
+            slugs.extend(job.replaces.as_deref());
+            n += 1;
+        }
+        batch.extend(self.waiting.drain(..n));
+        batch
+    }
+}
+
+/// Clears the lead when a batch ends, however it ends: a save whose batch
+/// panicked gets an error, never a wait without end.
+struct Leading<'a> {
+    content: &'a Content,
+    tickets: Vec<u64>,
+}
+
+impl Drop for Leading<'_> {
+    fn drop(&mut self) {
+        let mut lane = self
+            .content
+            .lane
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for t in &self.tickets {
+            if !lane.done.contains_key(t) {
+                lane.done.insert(
+                    *t,
+                    Err(SaveError::Store(StoreError::other(
+                        "the save was cut short; try again",
+                    ))),
+                );
+            }
+        }
+        lane.leading = false;
+        drop(lane);
+        self.content.lane_turn.notify_all();
+    }
 }
 
 /// The longest the schedule thread sleeps before it looks again.
@@ -2407,6 +2577,8 @@ impl Content {
                 saves: 0,
             }),
             published: Mutex::new(0),
+            lane: Mutex::new(Lane::default()),
+            lane_turn: Condvar::new(),
             live: RwLock::new(Arc::new(manifest)),
             built: Vec::new(),
             changed: Vec::new(),
@@ -2606,36 +2778,145 @@ impl Content {
     /// a renamed entry's old slug is removed. Returns once the save is
     /// live.
     pub fn save(&self, draft: &Draft<'_>, replaces: Option<&str>) -> Result<(), SaveError> {
-        let asked = std::time::Instant::now();
-        let (n, removed, stored) = {
-            let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-            crate::save_stats::LOCK_WAIT.add(asked.elapsed());
-            let storing = std::time::Instant::now();
-            let head = &mut w.manifest;
-            let renamed = replaces.filter(|old| *old != draft.slug && head.contains(old));
-            if replaces != Some(draft.slug) && head.contains(draft.slug) {
-                return Err(SaveError::Invalid(Invalid(format!(
-                    "slug `{}` is taken: another page or post has it",
-                    draft.slug
-                ))));
+        // Checked before it waits: the rules read nothing a save changes.
+        let staged = self.snapshot().stage(draft, false)?;
+        let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
+        let ticket = lane.next;
+        lane.next += 1;
+        lane.waiting.push_back(Job {
+            ticket,
+            staged,
+            replaces: replaces.map(str::to_owned),
+            asked: std::time::Instant::now(),
+        });
+        loop {
+            if let Some(result) = lane.done.remove(&ticket) {
+                return result;
             }
-            // Refused by the store: nothing changes.
-            head.save(draft)?;
-            crate::save_stats::STORE.add(storing.elapsed());
-            // What the store took is live, even when removing the old slug
-            // fails (both entries are then in the store and in memory).
-            let removed = match renamed {
-                Some(old) => head.remove(old).map(|_| ()),
-                None => Ok(()),
+            if lane.leading {
+                lane = self
+                    .lane_turn
+                    .wait(lane)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            // No one is storing: this save stores every save waiting, its
+            // own among them or ahead of it.
+            lane.leading = true;
+            let batch = lane.take();
+            drop(lane);
+            let lead = Leading {
+                content: self,
+                tickets: batch.iter().map(|j| j.ticket).collect(),
             };
-            w.touched.push(draft.slug.to_owned());
-            w.touched.extend(renamed.map(str::to_owned));
-            w.saves += 1;
-            (w.saves, removed, std::time::Instant::now())
+            let results = self.store_batch(batch);
+            lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
+            lane.done.extend(results);
+            drop(lane);
+            drop(lead);
+            lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Stores a batch of saves, in one commit when the store can, and
+    /// makes them live. Each save gets its own result: when the commit
+    /// fails, the saves are stored again one at a time, so a save the
+    /// store refuses fails alone. A result is given only once its save is
+    /// stored and live.
+    fn store_batch(&self, batch: Vec<Job>) -> Vec<(u64, Result<(), SaveError>)> {
+        let mut out = Vec::with_capacity(batch.len());
+        let n = {
+            let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let storing = std::time::Instant::now();
+            for job in &batch {
+                crate::save_stats::LOCK_WAIT.add(storing - job.asked);
+            }
+            let head = &mut w.manifest;
+            let store = head.store.clone();
+            // A slug another entry has is refused before anything is
+            // stored.
+            let mut ready = Vec::with_capacity(batch.len());
+            for job in batch {
+                let slug = job.staged.entry.slug.as_str();
+                if job.replaces.as_deref() != Some(slug) && head.contains(slug) {
+                    out.push((
+                        job.ticket,
+                        Err(SaveError::Invalid(Invalid(format!(
+                            "slug `{slug}` is taken: another page or post has it"
+                        )))),
+                    ));
+                    continue;
+                }
+                let renamed = job
+                    .replaces
+                    .clone()
+                    .filter(|old| old != slug && head.contains(old));
+                ready.push((job, renamed));
+            }
+            let together = match &store {
+                Some(store) if ready.len() > 1 => {
+                    let changes: Vec<StoreChange<'_>> = ready
+                        .iter()
+                        .flat_map(|(job, renamed)| {
+                            std::iter::once(StoreChange::Put(&job.staged.stored))
+                                .chain(renamed.as_deref().map(StoreChange::Remove))
+                        })
+                        .collect();
+                    matches!(store.apply_all(&changes), Some(Ok(())))
+                }
+                _ => false,
+            };
+            if together {
+                crate::save_stats::BATCH.add(storing.elapsed());
+                crate::save_stats::BATCH_SAVES.fetch_max(
+                    u64::try_from(ready.len()).unwrap_or(u64::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            let head = &mut w.manifest;
+            let mut touched = Vec::with_capacity(ready.len() * 2);
+            let mut applied: u64 = 0;
+            for (job, renamed) in ready {
+                if let (false, Some(store)) = (together, &store) {
+                    // Refused by the store: nothing changes.
+                    if let Err(e) = store.put(&job.staged.stored) {
+                        out.push((job.ticket, Err(SaveError::Store(e))));
+                        continue;
+                    }
+                }
+                applied += 1;
+                let slug = job.staged.entry.slug.clone();
+                head.apply(job.staged.entry);
+                // What the store took is live, even when removing the old
+                // slug fails (both entries are then in the store and in
+                // memory).
+                let removed = match &renamed {
+                    Some(old) if together => {
+                        head.forget(old);
+                        Ok(())
+                    }
+                    Some(old) => head.remove(old).map(|_| ()),
+                    None => Ok(()),
+                };
+                touched.push(slug);
+                touched.extend(renamed);
+                out.push((job.ticket, removed.map_err(SaveError::Store)));
+            }
+            let took = storing.elapsed();
+            for _ in 0..out.len() {
+                crate::save_stats::STORE.add(took);
+            }
+            w.touched.extend(touched);
+            w.saves += applied;
+            w.saves
         };
+        let live = std::time::Instant::now();
         self.publish_through(Some(n));
-        crate::save_stats::LIVE.add(stored.elapsed());
-        removed.map_err(SaveError::Store)
+        let took = live.elapsed();
+        for _ in 0..out.len() {
+            crate::save_stats::LIVE.add(took);
+        }
+        out
     }
 
     /// Removes the entry with this slug; `false` when there was none.
@@ -3908,6 +4189,204 @@ mod tests {
         fn remove(&self, slug: &str) -> Result<bool, StoreError> {
             self.inner.remove(slug)
         }
+        // All or nothing, as a real store's commit.
+        fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
+            if changes
+                .iter()
+                .any(|c| matches!(c, StoreChange::Put(e) if e.slug == self.refused))
+            {
+                return Some(Err(StoreError::other("refused")));
+            }
+            self.inner.apply_all(changes)
+        }
+    }
+
+    /// A store that holds every write until the test opens it, refuses one
+    /// slug, and counts how it was asked.
+    struct Gated {
+        inner: MemoryStore,
+        refused: &'static str,
+        open: Mutex<bool>,
+        opened: Condvar,
+        /// Each write: 1 for a single put, the batch's size for apply_all.
+        writes: Mutex<Vec<usize>>,
+    }
+
+    impl Gated {
+        fn new(refused: &'static str) -> Gated {
+            Gated {
+                inner: MemoryStore::new(),
+                refused,
+                open: Mutex::new(false),
+                opened: Condvar::new(),
+                writes: Mutex::new(Vec::new()),
+            }
+        }
+        fn wait_open(&self, size: usize) {
+            let mut open = self.open.lock().expect("gate");
+            while !*open {
+                open = self.opened.wait(open).expect("gate");
+            }
+            drop(open);
+            self.writes.lock().expect("writes").push(size);
+        }
+        fn open(&self) {
+            *self.open.lock().expect("gate") = true;
+            self.opened.notify_all();
+        }
+        fn writes(&self) -> Vec<usize> {
+            self.writes.lock().expect("writes").clone()
+        }
+    }
+
+    impl Provider for Gated {
+        fn name(&self) -> &str {
+            "content-gated"
+        }
+        fn flush(&self) -> Result<(), wasp_core::ProviderError> {
+            Ok(())
+        }
+    }
+
+    impl ContentStore for Gated {
+        fn load(&self) -> Result<Vec<Stored>, StoreError> {
+            self.inner.load()
+        }
+        fn put(&self, entry: &Stored) -> Result<(), StoreError> {
+            self.wait_open(1);
+            if entry.slug == self.refused {
+                return Err(StoreError::other("refused"));
+            }
+            self.inner.put(entry)
+        }
+        fn remove(&self, slug: &str) -> Result<bool, StoreError> {
+            self.inner.remove(slug)
+        }
+        fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
+            self.wait_open(changes.len());
+            if changes
+                .iter()
+                .any(|c| matches!(c, StoreChange::Put(e) if e.slug == self.refused))
+            {
+                return Some(Err(StoreError::other("refused")));
+            }
+            self.inner.apply_all(changes)
+        }
+    }
+
+    /// Waits until `n` saves are in the lane behind the one storing.
+    fn queued(content: &Content, n: usize) {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while content.lane.lock().expect("lane").waiting.len() < n {
+            assert!(std::time::Instant::now() < until, "saves never queued");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn saves_that_arrive_together_are_stored_in_one_commit_and_a_refused_one_fails_alone() {
+        let gated = Arc::new(Gated::new("bad"));
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"));
+        let slugs = ["first", "a", "b", "bad", "c", "d"];
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || content.save(&listing("first", "Hull 1", "x"), None));
+            // The first save is storing: the gate holds it.
+            queued(content, 0);
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!first.is_finished(), "no answer before the store has it");
+            let rest: Vec<_> = slugs[1..]
+                .iter()
+                .map(|slug| {
+                    scope.spawn(move || (*slug, content.save(&listing(slug, "Hull", "x"), None)))
+                })
+                .collect();
+            queued(content, 5);
+            gated.open();
+            first.join().expect("first").expect("first saved");
+            for h in rest {
+                let (slug, r) = h.join().expect("save");
+                if slug == "bad" {
+                    assert!(matches!(r, Err(SaveError::Store(_))), "refused alone");
+                    assert!(content.snapshot().find_any(slug).is_none());
+                } else {
+                    r.expect("the others are stored");
+                    assert!(content.snapshot().find_any(slug).is_some(), "{slug} live");
+                }
+            }
+        });
+        // The first alone, the five as one commit that failed, then each
+        // of the five on its own.
+        assert_eq!(gated.writes(), [1, 5, 1, 1, 1, 1, 1]);
+        agree(&content, store);
+    }
+
+    #[test]
+    fn saves_in_one_commit_keep_their_order_and_a_slug_twice_goes_in_two() {
+        let gated = Arc::new(Gated::new("none"));
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"));
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || content.save(&listing("first", "Hull", "x"), None));
+            queued(content, 0);
+            std::thread::sleep(Duration::from_millis(30));
+            let mut hs = Vec::new();
+            for (i, (slug, title)) in [("x", "Hull one"), ("y", "Hull y"), ("x", "Hull two")]
+                .into_iter()
+                .enumerate()
+            {
+                let replaces = if slug == "x" && i > 0 {
+                    Some("x")
+                } else {
+                    None
+                };
+                hs.push(scope.spawn(move || content.save(&listing(slug, title, "x"), replaces)));
+                queued(content, i + 1);
+            }
+            gated.open();
+            first.join().expect("first").expect("first saved");
+            for h in hs {
+                h.join().expect("save").expect("saved");
+            }
+        });
+        // x and y together; the second x after them.
+        assert_eq!(gated.writes(), [1, 2, 1]);
+        let x = content.snapshot().find_any("x").expect("x");
+        assert_eq!(x.title, "Hull two", "the later save wins");
+        agree(&content, store);
+    }
+
+    #[test]
+    fn a_batch_stops_at_its_count_and_its_bytes() {
+        let manifest = Manifest::new();
+        let job = |ticket: u64, slug: &str, body: &str| Job {
+            ticket,
+            staged: manifest
+                .stage(&listing(slug, "Hull", body), false)
+                .expect("stage"),
+            replaces: None,
+            asked: std::time::Instant::now(),
+        };
+        let mut lane = Lane::default();
+        for t in 0..70 {
+            lane.waiting.push_back(job(t, &format!("s{t}"), "x"));
+        }
+        assert_eq!(lane.take().len(), BATCH_SAVES);
+        assert_eq!(lane.take().len(), 70 - BATCH_SAVES);
+        let big = "b".repeat(BATCH_BYTES / 2 - 1000);
+        for t in 0..5 {
+            lane.waiting.push_back(job(t, &format!("big{t}"), &big));
+        }
+        assert_eq!(lane.take().len(), 2);
+        let huge = "h".repeat(BATCH_BYTES + 1);
+        lane.waiting.push_back(job(9, "huge", &huge));
+        lane.waiting.clear();
+        lane.waiting.push_back(job(9, "huge", &huge));
+        lane.waiting.push_back(job(10, "small", "x"));
+        assert_eq!(lane.take().len(), 1, "a save over the limit goes alone");
+        assert_eq!(lane.take().len(), 1);
     }
 
     fn listing<'d>(slug: &'d str, title: &'d str, body: &'d str) -> Draft<'d> {

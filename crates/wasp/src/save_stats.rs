@@ -72,17 +72,25 @@ pub(crate) static PUB_WORDS: AtomicU64 = AtomicU64::new(0);
 /// Saves and removals the publishes took, together (a publish takes every one made by then).
 pub(crate) static PUBLISHED_SAVES: AtomicU64 = AtomicU64::new(0);
 
+/// Commits that stored more than one save, and how long each took.
+pub(crate) static BATCH: Timer = Timer::new();
+/// The most saves one commit stored.
+pub(crate) static BATCH_SAVES: AtomicU64 = AtomicU64::new(0);
+
 /// The readings, named for the status line: saves and publishes counted,
 /// and the microseconds each part took, all together (a mean is a total
 /// over its count).
 #[cfg_attr(not(all(unix, feature = "store-nex")), allow(dead_code))]
-pub(crate) fn fields() -> [(&'static str, u64); 18] {
+pub(crate) fn fields() -> [(&'static str, u64); 21] {
     [
         ("saves", LOCK_WAIT.count()),
         ("save_lock_wait_us", LOCK_WAIT.total_us()),
         ("save_store_us", STORE.total_us()),
         ("save_live_us", LIVE.total_us()),
         ("save_live_us_max", LIVE.max_us()),
+        ("save_batches", BATCH.count()),
+        ("save_batch_us", BATCH.total_us()),
+        ("save_batch_saves_max", BATCH_SAVES.load(Ordering::Relaxed)),
         ("publishes", PUBLISH.count()),
         ("publish_us", PUBLISH.total_us()),
         ("publish_built_us", BUILT.total_us()),

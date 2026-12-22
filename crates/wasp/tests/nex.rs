@@ -1320,3 +1320,68 @@ fn a_device_is_bound_only_once_the_database_was_made_ready_for_it() {
     wasp::backup::restore(&aside, &since, Some(&data.0.join("gate.key"))).expect("restore");
     assert!(!devices_ready(&since.join("nex")));
 }
+
+#[test]
+fn several_saves_are_stored_in_one_commit_or_none_is() {
+    use wasp::content::{Meta, Publish, StoreChange};
+    let tmp = temp_dir("batch");
+    let dir = tmp.0.join("nex");
+    let entry = |slug: &str, title: &str| Stored {
+        kind: "post".to_owned(),
+        slug: slug.to_owned(),
+        title: title.to_owned(),
+        summary: String::new(),
+        body: "Body.".to_owned(),
+        date: "2026-12-22".to_owned(),
+        meta: Meta::default(),
+        fields: Vec::new(),
+        publish: Publish::default(),
+    };
+    {
+        let db = open_db(&dir).expect("open");
+        let store = NexStore::new(db.clone());
+        store.put(&entry("old", "Old")).expect("old");
+        store.put(&entry("gone", "Gone")).expect("gone");
+        let (a, b, edited) = (entry("a", "A"), entry("b", "B"), entry("old", "Old edited"));
+        store
+            .apply_all(&[
+                StoreChange::Put(&a),
+                StoreChange::Put(&b),
+                StoreChange::Put(&edited),
+                StoreChange::Remove("gone"),
+            ])
+            .expect("nex-db stores a batch")
+            .expect("stored");
+        // One change nex-db refuses: none of the batch is stored.
+        let d = entry("d", "D");
+        let mut bad = entry("c", "C");
+        bad.fields.push(("bad name!".to_owned(), "x".to_owned()));
+        let refused = store
+            .apply_all(&[
+                StoreChange::Put(&d),
+                StoreChange::Remove("a"),
+                StoreChange::Put(&bad),
+            ])
+            .expect("nex-db stores a batch");
+        assert!(refused.is_err(), "the bad field name is refused");
+        drop(store);
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let store = NexStore::new(reopen(&dir));
+    let mut held: Vec<(String, String)> = store
+        .load()
+        .expect("load")
+        .into_iter()
+        .map(|s| (s.slug, s.title))
+        .collect();
+    held.sort();
+    assert_eq!(
+        held,
+        [
+            ("a".to_owned(), "A".to_owned()),
+            ("b".to_owned(), "B".to_owned()),
+            ("old".to_owned(), "Old edited".to_owned()),
+        ],
+        "the first batch whole, nothing of the refused one"
+    );
+}
