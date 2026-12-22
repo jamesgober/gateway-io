@@ -343,14 +343,12 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         {
             Registered::Made(user) => {
                 crate::events::audit(s.auth.realm(), &email, "registered", &email);
-                if verify != Verify::None {
-                    if verify == Verify::Email
-                        && !crate::site_confirm::send_link(&s, cx, user, &email)?
-                    {
-                        crate::events::warn(format!(
-                            "no confirm link could be made for {email}: the request's host can't go in a link"
-                        ));
-                    }
+                if verify == Verify::Email
+                    && !crate::site_confirm::send_link(&s, cx, user, &email)?
+                {
+                    crate::events::warn(format!(
+                        "no confirm link could be made for {email}: the request's host can't go in a link"
+                    ));
                 }
             }
             Registered::Taken => crate::events::audit(s.auth.realm(), &from, "register_taken", &email),

@@ -19,6 +19,7 @@
 //! | `account_list` | `match`?, `realm`? | the realm's account emails, one a line (those holding `match` when given) |
 //! | `account_held` | `realm`? | the accounts waiting to be confirmed before they may post, one a line |
 //! | `account_approve` | `account`, `realm`? | lets a waiting account post, as **Approve** on the admin page does |
+//! | `content_list` | `site`? | every entry the content store keeps, read only: a count line (`entries`, `same_title`, `same_slug`, `drafts_unpublished`), then one line each (kind, path, status, whether a saved draft differs from what is published, title) |
 //! | `account_repair` | `account`, `realm`? | lists an account the admin page can't see because an earlier version stopped while making it, so it can be removed or given a password |
 //! | `pictures_sweep` | `realm`? | removes the realm's pictures no entry shows that have gone unshown for a day (`wasp pictures sweep`), and says what it did |
 //! | `originals_add` | `path`, `realm`? | keeps the file at `path` (read by the site's own account) as an original, byte for byte (`wasp originals add`) |
@@ -328,6 +329,16 @@ fn answer_any(
     if let Some(what) = op.strip_prefix("originals_") {
         return answer_originals(&kept.originals, what, request);
     }
+    if op == "content_list" {
+        let site = request
+            .get("site")
+            .and_then(Value::as_str)
+            .unwrap_or(crate::DEFAULT_CONTENT);
+        return match content_list(site) {
+            Ok(said) => (true, said),
+            Err(why) => (false, why),
+        };
+    }
     if op != "pictures_sweep" {
         return answer(realms, keys, request);
     }
@@ -614,6 +625,59 @@ fn approve(auth: &NexAuth, email: &str) -> Result<String, String> {
         Ok(format!("{email} is approved: it may post now"))
     } else {
         Err(format!("{email} is not waiting to be confirmed"))
+    }
+}
+
+/// Every entry of the content store labelled `site`, read only: a count
+/// line, then one line each.
+fn content_list(site: &str) -> Result<String, String> {
+    let Some(store) = crate::nex::content_store_named(site) else {
+        return Err(format!("this site keeps no content `{site}` in nex-db"));
+    };
+    let entries = store.listing().map_err(|e| e.to_string())?;
+    let mut titles: std::collections::HashMap<(&str, &str), usize> =
+        std::collections::HashMap::new();
+    let mut slugs: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for e in &entries {
+        if !e.title.is_empty() {
+            *titles
+                .entry((e.kind.as_str(), e.title.as_str()))
+                .or_default() += 1;
+        }
+        *slugs.entry(e.slug.as_str()).or_default() += 1;
+    }
+    let same_title: usize = titles.values().filter(|n| **n > 1).sum();
+    let same_slug: usize = slugs.values().filter(|n| **n > 1).sum();
+    let drafts = entries.iter().filter(|e| e.draft_differs).count();
+    let mut out = format!(
+        "entries={} same_title={same_title} same_slug={same_slug} drafts_unpublished={drafts}",
+        entries.len()
+    );
+    for e in &entries {
+        out.push_str(&format!(
+            "\n{}\t{}\t{}\t{}\t{}",
+            e.kind,
+            e.path,
+            if e.status.is_empty() { "-" } else { &e.status },
+            if e.draft_differs {
+                "draft-differs"
+            } else {
+                "-"
+            },
+            e.title
+        ));
+    }
+    Ok(out)
+}
+
+/// The request that lists the content store labelled `site` (the default
+/// one when `None`).
+#[must_use]
+pub fn content_list_request(site: Option<&str>) -> String {
+    let o = Obj::new().str("op", "content_list");
+    match site {
+        Some(s) => o.str("site", s).end(),
+        None => o.end(),
     }
 }
 

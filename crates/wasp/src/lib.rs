@@ -1034,11 +1034,13 @@ fn open_store_for(
                     .map(String::from)
                     .collect(),
             );
-            Arc::new(if label == DEFAULT_CONTENT {
+            let store = if label == DEFAULT_CONTENT {
                 store
             } else {
                 store.on_site(label)
-            })
+            };
+            nex::register_content(label, &store);
+            Arc::new(store)
         }
         #[cfg(not(feature = "store-nex"))]
         "nex" => {

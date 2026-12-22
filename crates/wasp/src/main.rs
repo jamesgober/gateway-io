@@ -543,6 +543,20 @@ fn main() -> ExitCode {
         return ExitCode::from(REFUSED);
     }
 
+    // `wasp content list [site]`: every entry the running site's content
+    // store keeps, read only, through its admin socket.
+    #[cfg(all(unix, feature = "store-nex"))]
+    if args.first().map(String::as_str) == Some("content")
+        && args.get(1).map(String::as_str) == Some("list")
+    {
+        let request = wasp::admin_socket::content_list_request(args.get(2).map(String::as_str));
+        if let Some(done) = ask_running(&boot.foundation().config(), &request, "no list") {
+            return done;
+        }
+        wasp::errln!("no list: no running site answered on its admin socket");
+        return ExitCode::from(REFUSED);
+    }
+
     // `wasp account add <email> [name] [realm] [level]`, `wasp account
     // remove <email> [realm]`, `wasp account held [realm]` and `wasp account
     // approve <email> [realm]`: on a running site, through its admin socket.

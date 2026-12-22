@@ -1176,6 +1176,96 @@ impl NexStore {
             .into_iter()
             .chain(self.kinds.iter().map(String::as_str))
     }
+
+    /// Every entry kept, read only: for the admin socket's `content_list`,
+    /// to find a post kept under two slugs or a draft never published.
+    pub fn listing(&self) -> Result<Vec<Listed>, StoreError> {
+        let content = self.db.db().content();
+        let mut out = Vec::new();
+        for kind in self.every_kind() {
+            let mut page = content
+                .list(&Listing::latest(kind).site(self.site.as_ref()).limit(1000))
+                .map_err(nex)?;
+            loop {
+                for e in page.items() {
+                    let text = |name: &str| {
+                        e.field(name)
+                            .and_then(nex_db::Value::as_text)
+                            .unwrap_or("")
+                            .to_owned()
+                    };
+                    // A working draft that differs from what is published:
+                    // saved, and never published.
+                    let draft_differs = match content.draft(e.id()).map_err(nex)? {
+                        Some(d) => d.route() != e.route() || d.fields().ne(e.fields()),
+                        None => false,
+                    };
+                    out.push(Listed {
+                        kind: kind.to_owned(),
+                        path: e.route().map(|(_, p)| p.to_owned()).unwrap_or_default(),
+                        slug: text("slug"),
+                        status: text("status"),
+                        title: text("title"),
+                        draft_differs,
+                    });
+                    if out.len() > MAX_ENTRIES {
+                        return Err(StoreError::other(format!(
+                            "more than {MAX_ENTRIES} entries"
+                        )));
+                    }
+                }
+                let next = match page.next() {
+                    Some(cursor) => content.next_page(cursor).map_err(nex)?,
+                    None => break,
+                };
+                page = next;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One entry in [`NexStore::listing`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// Its kind.
+    pub kind: String,
+    /// The path it is published at.
+    pub path: String,
+    /// Its slug field.
+    pub slug: String,
+    /// Its status field (`draft` for one kept unpublished by an editor).
+    pub status: String,
+    /// Its title.
+    pub title: String,
+    /// Whether its working draft differs from what is published.
+    pub draft_differs: bool,
+}
+
+/// The content stores the running site made, by label, for the admin
+/// socket's `content_list`.
+static CONTENT_STORES: std::sync::Mutex<Vec<(String, NexStore)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Keeps `store`, the site's content store labelled `label`, for
+/// [`content_store_named`]; a reload's store replaces the one before.
+pub fn register_content(label: &str, store: &NexStore) {
+    let mut stores = CONTENT_STORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    stores.retain(|(l, _)| l != label);
+    stores.push((label.to_owned(), store.clone()));
+}
+
+/// The content store labelled `label`, when the site made one.
+#[must_use]
+pub fn content_store_named(label: &str) -> Option<NexStore> {
+    CONTENT_STORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(l, _)| l == label)
+        .map(|(_, s)| s.clone())
 }
 
 fn path_of(kind: &str, slug: &str) -> String {
@@ -2358,6 +2448,45 @@ mod tests {
     use super::bearer;
     use super::{NexDb, Upgrading, upgrading};
     use std::time::Duration;
+
+    #[test]
+    fn the_content_listing_finds_a_post_under_two_slugs_and_a_draft_never_published() {
+        let db = NexDb::open_temporary().expect("open");
+        let store = super::NexStore::new(db.clone());
+        let content = db.db().content();
+        for slug in ["old-name", "new-name", "other"] {
+            let title = if slug == "other" { "Other" } else { "Hello" };
+            content
+                .put(
+                    nex_db::Entity::new("post")
+                        .site(super::SITE)
+                        .path(format!("/{slug}"))
+                        .field("slug", slug)
+                        .field("title", title),
+                )
+                .expect("put");
+        }
+        let listed = store.listing().expect("list");
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().all(|e| !e.draft_differs));
+        let rid = content
+            .resolve(super::SITE, "/other")
+            .expect("resolve")
+            .expect("there")
+            .entity();
+        content
+            .save_draft(rid, nex_db::Patch::new().set("title", "Other, edited"))
+            .expect("draft");
+        let listed = store.listing().expect("list");
+        let other = listed.iter().find(|e| e.slug == "other").expect("other");
+        assert!(other.draft_differs, "{other:?}");
+        assert_eq!(other.title, "Other", "what is published");
+        assert_eq!(
+            listed.iter().filter(|e| e.title == "Hello").count(),
+            2,
+            "one post under two slugs"
+        );
+    }
 
     #[test]
     fn a_damaged_store_is_refused_with_copy_first_steps() {
