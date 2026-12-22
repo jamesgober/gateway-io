@@ -1834,7 +1834,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ("api", &["burst", "enabled", "prefix", "rate"]),
     ("apps", &["keys"]),
     ("audit_log", &["keep", "max_size"]),
-    ("backup", &["every", "path"]),
+    ("backup", &["every", "path", "prune_after_start"]),
     ("blobs", &["path"]),
     (
         "chat",
