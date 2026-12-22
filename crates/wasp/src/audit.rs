@@ -285,11 +285,20 @@ pub fn restore(backup: &Path, data: &Path) -> Result<usize, String> {
 }
 
 /// Copies `file` into the folder `to` through a name beside it, owner-only.
+/// The file is read through a handle that lets writers go on: on Windows,
+/// `std::fs::copy` opens the source without write sharing, so a line
+/// appended while a backup copied the log was refused and lost.
 fn copy(file: &Path, to: &Path) -> Result<(), String> {
     let name = file.file_name().ok_or("no file name")?;
     let target = to.join(name);
     let tmp = to.join(format!(".{}.copying", name.to_string_lossy()));
-    std::fs::copy(file, &tmp).map_err(|e| format!("{}: {e}", file.display()))?;
+    let from_error = |e: std::io::Error| format!("{}: {e}", file.display());
+    let mut from = std::fs::File::open(file).map_err(from_error)?;
+    let mut into = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::io::copy(&mut from, &mut into).map_err(from_error)?;
+    into.sync_all()
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    drop(into);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -776,6 +785,39 @@ path = \"nex\"
         fill(&data, 100);
         rotate(&data, settings, None).expect("rotate");
         assert_eq!(set_aside(&data).len(), 3);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+
+    #[test]
+    fn lines_are_kept_while_a_backup_copies_the_log() {
+        let data = folder("copying-data");
+        let backup = folder("copying-backup");
+        let log = data.join(FILE);
+        // A log big enough that its copy takes a while.
+        let filler = line("", "x", "a", "b", "");
+        let mut big = String::new();
+        while big.len() < 48 * 1024 * 1024 {
+            big.push_str(&filler);
+        }
+        std::fs::write(&log, &big).expect("filler");
+        let copying = {
+            let (data, backup) = (data.clone(), backup.clone());
+            std::thread::spawn(move || {
+                for _ in 0..4 {
+                    back_up(&data, &backup).expect("back up");
+                }
+            })
+        };
+        let mut appended = 0;
+        while !copying.is_finished() {
+            append(&log, &line("", "x", "during", "copy", "")).expect("a line during the copy");
+            appended += 1;
+        }
+        copying.join().expect("copied");
+        assert!(appended > 0);
+        let kept = std::fs::read_to_string(&log).expect("log");
+        assert_eq!(kept.matches("during").count(), appended);
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&backup);
     }
