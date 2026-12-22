@@ -34,6 +34,32 @@ use crate::content::{
 use crate::policy::{MfaMode, Policy, PolicyCell, Rules};
 
 mod accounts;
+
+/// A point inside a commit where a test can make the commit fail, as a stop
+/// there would: nothing in the commit lands. Nothing happens outside tests.
+fn stop_point(at: &'static str) -> nex_db::Result<()> {
+    #[cfg(test)]
+    if STOP_AT.with(std::cell::Cell::get) == Some(at) {
+        return Err(nex_db::Error::Invalid {
+            field: "test",
+            reason: "stopped here",
+        });
+    }
+    let _ = at;
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The stop point this thread's commits fail at, if any.
+    static STOP_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes this thread's commits fail at `at`, or at none.
+#[cfg(test)]
+fn stop_at(at: Option<&'static str>) {
+    STOP_AT.with(|s| s.set(at));
+}
 pub mod chat;
 mod contact;
 #[cfg(feature = "devices")]
@@ -1471,6 +1497,19 @@ impl NexAuth {
             Ok(self.db.db().auth())
         } else {
             self.db.db().auth_realm(&self.realm).map_err(nex)
+        }
+    }
+
+    /// This realm's account operations inside the transaction `tx`, for a
+    /// change that must land in one commit with others.
+    fn auth_in<'t, 'db>(
+        &self,
+        tx: &'t mut nex_db::Transaction<'db>,
+    ) -> nex_db::Result<nex_db::AuthTx<'t, 'db>> {
+        if &*self.realm == DEFAULT_REALM {
+            Ok(tx.auth())
+        } else {
+            tx.auth_realm(&self.realm)
         }
     }
 

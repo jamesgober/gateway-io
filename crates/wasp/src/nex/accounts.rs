@@ -188,6 +188,68 @@ pub fn device_of(ua: &str) -> String {
 }
 
 #[cfg(test)]
+mod stop_tests {
+    use super::super::{NexAuth, NexDb, stop_at};
+    use super::Added;
+
+    fn auth_with(email: &str, password: &str) -> (NexAuth, wasp_core::UserId) {
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        let Added::Made(user) = auth
+            .add_account(email, "One", "member", Some(password))
+            .expect("add")
+        else {
+            panic!("not made");
+        };
+        (auth, user)
+    }
+
+    #[test]
+    fn a_password_reset_stopped_partway_changes_nothing_and_a_whole_one_everything() {
+        let (auth, user) = auth_with("one@example.com", "the first long password");
+        auth.sign_in("one@example.com", "the first long password")
+            .expect("sign in")
+            .expect("signed in");
+        let sessions = || {
+            auth.auth()
+                .expect("auth")
+                .sessions(super::super::account_of(user))
+                .expect("sessions")
+                .len()
+        };
+        assert_eq!(sessions(), 1);
+        let before = auth.secrets_changed_ms(user).expect("before");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        stop_at(Some("secrets: password set, devices not yet"));
+        let stopped = auth.reset_password("one@example.com", "the second long password");
+        stop_at(None);
+        assert!(stopped.is_err(), "the commit stopped");
+        // Nothing landed: the old password, the session, the devices and
+        // the reset links all as they were.
+        assert!(
+            auth.password_is(user, "the first long password")
+                .expect("old")
+        );
+        assert_eq!(auth.secrets_changed_ms(user).expect("same"), before);
+        assert_eq!(sessions(), 1, "the session holds");
+        // Whole: every part at once.
+        auth.reset_password("one@example.com", "the second long password")
+            .expect("reset")
+            .expect("allowed");
+        assert!(
+            auth.password_is(user, "the second long password")
+                .expect("new")
+        );
+        assert!(
+            !auth
+                .password_is(user, "the first long password")
+                .expect("old")
+        );
+        assert!(auth.secrets_changed_ms(user).expect("after") > before);
+        assert_eq!(sessions(), 0, "the session ended");
+    }
+}
+
+#[cfg(test)]
 mod device_tests {
     use super::device_of;
 
@@ -301,12 +363,88 @@ impl NexAuth {
                 "the account is not in the directory",
             ));
         };
-        let content = self.db.db().content();
-        content
-            .save_draft(rid, Patch::new().set(name, value))
+        // The draft and its publish in one commit: a stop between two
+        // would leave a draft the next change to the entry publishes.
+        self.db
+            .db()
+            .commit(|tx| {
+                let mut content = tx.content();
+                content.save_draft(rid, Patch::new().set(name, value))?;
+                content.publish(rid).map(|_| ())
+            })
+            .map_err(nex)
+    }
+
+    /// In one commit: `user`'s API keys revoked, every session ended, the
+    /// devices remembered and the reset links made before now retired, and,
+    /// when given, the new password set and a lockout lifted. All of it
+    /// lands or none does, so a stop never leaves a new password beside old
+    /// keys, sessions or links. How many sessions ended.
+    fn retire_secrets(
+        &self,
+        user: UserId,
+        password: Option<&nex_db::HashedPassword>,
+        unlock: bool,
+    ) -> Result<u32, StoreError> {
+        let Some((rid, _)) = self.entry(user)? else {
+            return Err(StoreError::new(
+                StoreErrorKind::Invalid,
+                "the account is not in the directory",
+            ));
+        };
+        let account = account_of(user);
+        let auth = self.auth()?;
+        let keys: Vec<nex_db::ApiKeyId> = auth
+            .api_keys(account)
+            .map_err(nex)?
+            .iter()
+            .filter(|k| k.revoked_at().is_none())
+            .map(nex_db::ApiKeyInfo::id)
+            .collect();
+        let locked = unlock
+            && matches!(
+                auth.standing(account).map_err(nex)?,
+                Some(nex_db::Standing::LockedOut { .. })
+            );
+        let now = now_ms().to_string();
+        let ended = self
+            .db
+            .db()
+            .commit(|tx| {
+                let ended = {
+                    let mut auth = self.auth_in(tx)?;
+                    for &kid in &keys {
+                        auth.revoke_api_key(kid)?;
+                    }
+                    if let Some(hashed) = password {
+                        auth.set_password(account, hashed)?;
+                    }
+                    let ended = auth.revoke_all(account)?;
+                    if locked {
+                        auth.set_standing(account, nex_db::Standing::Active, None)?;
+                    }
+                    ended
+                };
+                super::stop_point("secrets: password set, devices not yet")?;
+                let mut content = tx.content();
+                content.save_draft(rid, Patch::new().set("devices_after", now.as_str()))?;
+                content.publish(rid)?;
+                Ok(ended)
+            })
             .map_err(nex)?;
-        content.publish(rid).map_err(nex)?;
-        Ok(())
+        // After the commit, what the keys and sessions had open ends, and
+        // the revoked keys leave the account's list (a row left by a stop
+        // names a revoked key, and goes with the next revoke).
+        for kid in keys {
+            self.revoker.session(super::keys::key_session(kid).0);
+            let path = format!("/{}/k/{kid}", hex_of(account));
+            let content = self.db.db().content();
+            if let Ok(Some(route)) = content.resolve(&self.directory, &path) {
+                let _ = content.delete(route.entity());
+            }
+        }
+        self.revoker.account_sockets(user.0);
+        Ok(ended)
     }
 
     /// The email `user` signs in with, when the directory knows it.
@@ -505,18 +643,10 @@ impl NexAuth {
         if let Some(why) = self.rules(user)?.refuse(new) {
             return Ok(Err(why));
         }
-        let auth = self.auth()?;
-        let hashed = auth.hash_password(new).map_err(nex)?;
-        let account = account_of(user);
+        let hashed = self.auth()?.hash_password(new).map_err(nex)?;
         // A key made by whoever had the old password goes with it, and so
-        // does everything open with the old sessions. The keys go first:
-        // when they cannot be listed now, nothing has changed yet and the
-        // person tries again, never left with a new password and old keys.
-        self.revoke_api_keys(user)?;
-        auth.set_password(account, &hashed).map_err(nex)?;
-        let _ = auth.revoke_all(account).map_err(nex)?;
-        self.forget_devices(user)?;
-        self.revoker.account_sockets(user.0);
+        // does everything open with the old sessions: one commit.
+        self.retire_secrets(user, Some(&hashed), false)?;
         self.open_session_on(user, from, device).map(Ok)
     }
 
@@ -700,12 +830,7 @@ impl NexAuth {
     /// remembered devices and revokes its API keys; how many sessions
     /// ended.
     pub fn sign_out_everywhere(&self, user: UserId) -> Result<u32, StoreError> {
-        // Keys first, as for a password change.
-        self.revoke_api_keys(user)?;
-        let ended = self.auth()?.revoke_all(account_of(user)).map_err(nex)?;
-        self.forget_devices(user)?;
-        self.revoker.account_sockets(user.0);
-        Ok(ended)
+        self.retire_secrets(user, None, false)
     }
 
     /// Starts two-step sign-in for `user`: the secret to type into an
@@ -806,23 +931,10 @@ impl NexAuth {
         if let Some(why) = self.rules(user)?.refuse(new) {
             return Ok(Err(why));
         }
-        let auth = self.auth()?;
-        let hashed = auth.hash_password(new).map_err(nex)?;
-        let account = account_of(user);
-        // Keys first, as for a password change.
-        self.revoke_api_keys(user)?;
-        auth.set_password(account, &hashed).map_err(nex)?;
-        let _ = auth.revoke_all(account).map_err(nex)?;
-        if matches!(
-            auth.standing(account).map_err(nex)?,
-            Some(nex_db::Standing::LockedOut { .. })
-        ) {
-            auth.set_standing(account, nex_db::Standing::Active, None)
-                .map_err(nex)?;
-        }
+        let hashed = self.auth()?.hash_password(new).map_err(nex)?;
+        // As for a password change, in one commit, with a lockout lifted.
+        self.retire_secrets(user, Some(&hashed), true)?;
         self.failures.clear(user);
-        self.forget_devices(user)?;
-        self.revoker.account_sockets(user.0);
         Ok(Ok(()))
     }
 
