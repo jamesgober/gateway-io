@@ -1243,9 +1243,17 @@ pub struct Listed {
 }
 
 /// The content stores the running site made, by label, for the admin
-/// socket's `content_list`.
-static CONTENT_STORES: std::sync::Mutex<Vec<(String, NexStore)>> =
+/// socket's `content_list`. Held weakly: this list never keeps a database
+/// open, so a site that stops closes its database as before.
+static CONTENT_STORES: std::sync::Mutex<Vec<(String, WeakStore)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// A [`NexStore`] that does not keep its database open.
+struct WeakStore {
+    db: std::sync::Weak<Held>,
+    site: Arc<str>,
+    kinds: Arc<[String]>,
+}
 
 /// Keeps `store`, the site's content store labelled `label`, for
 /// [`content_store_named`]; a reload's store replaces the one before.
@@ -1253,19 +1261,32 @@ pub fn register_content(label: &str, store: &NexStore) {
     let mut stores = CONTENT_STORES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    stores.retain(|(l, _)| l != label);
-    stores.push((label.to_owned(), store.clone()));
+    stores.retain(|(l, s)| l != label && s.db.strong_count() > 0);
+    stores.push((
+        label.to_owned(),
+        WeakStore {
+            db: Arc::downgrade(&store.db.db),
+            site: store.site.clone(),
+            kinds: store.kinds.clone(),
+        },
+    ));
 }
 
-/// The content store labelled `label`, when the site made one.
+/// The content store labelled `label`, while the site that made it runs.
 #[must_use]
 pub fn content_store_named(label: &str) -> Option<NexStore> {
-    CONTENT_STORES
+    let stores = CONTENT_STORES
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .find(|(l, _)| l == label)
-        .map(|(_, s)| s.clone())
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, s) = stores.iter().find(|(l, _)| l == label)?;
+    Some(NexStore {
+        db: NexDb {
+            db: s.db.upgrade()?,
+            temporary: None,
+        },
+        site: s.site.clone(),
+        kinds: s.kinds.clone(),
+    })
 }
 
 fn path_of(kind: &str, slug: &str) -> String {
@@ -2499,6 +2520,18 @@ mod tests {
             2,
             "one post under two slugs"
         );
+    }
+
+    #[test]
+    fn the_content_list_registry_never_keeps_a_database_open() {
+        let db = NexDb::open_temporary().expect("open");
+        let store = super::NexStore::new(db.clone());
+        super::register_content("registry-test", &store);
+        assert!(super::content_store_named("registry-test").is_some());
+        drop(store);
+        db.close(Duration::from_secs(5))
+            .expect("closes with the store registered");
+        assert!(super::content_store_named("registry-test").is_none());
     }
 
     #[test]
