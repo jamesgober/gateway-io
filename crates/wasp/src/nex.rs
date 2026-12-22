@@ -1842,7 +1842,20 @@ impl NexAuth {
         }
         let ids = self.role_ids(&[MEMBER_ROLE])?;
         let hashed = self.auth()?.hash_password(password).map_err(nex)?;
-        if self.known(&identifier)?.is_some() {
+        if let Some(user) = self.known(&identifier)? {
+            // A sign-up stopped before its role, tried again by the same
+            // person (the same password): finished now, so the email is
+            // never left stuck. Anyone else is told it is taken.
+            let account = account_of(user);
+            if self.auth()?.roles(account).map_err(nex)?.is_empty()
+                && self.password_is(user, password)?
+            {
+                if hold {
+                    self.hold_new(user)?;
+                }
+                self.first_roles(account, &ids)?;
+                return Ok(Registered::Made(user));
+            }
             return Ok(Registered::Taken);
         }
         let Some(account) = self.create_listed(&identifier, &hashed, Some(name))? else {

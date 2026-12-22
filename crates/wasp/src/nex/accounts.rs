@@ -409,6 +409,19 @@ mod stop_tests {
             .expect("listed");
         assert!(auth.is_held(user).expect("held"), "held before any role");
         assert_eq!(roles(&auth, user), 0);
+        // Someone else trying that email is told it is taken; the same
+        // person trying again finishes it.
+        assert!(matches!(
+            auth.register_held("three@example.com", "Three", "a different long password"),
+            Ok(super::super::Registered::Taken)
+        ));
+        assert_eq!(roles(&auth, user), 0);
+        assert!(matches!(
+            auth.register_held("three@example.com", "Three", "a long enough password"),
+            Ok(super::super::Registered::Made(u)) if u == user
+        ));
+        assert!(auth.is_held(user).expect("held"));
+        assert_eq!(roles(&auth, user), 1);
         // Whole: held, with the member role.
         let made = auth
             .register_held("four@example.com", "Four", "a long enough password")
