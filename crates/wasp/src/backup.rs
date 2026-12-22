@@ -340,13 +340,19 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
             }
             let fresh = to.join("nex.new");
             let _ = std::fs::remove_dir_all(&fresh);
-            match db.backup(&fresh) {
-                Ok(incremental) => {
+            match db.backup_at(&fresh) {
+                Ok(made) => {
                     let at = now_secs();
                     let old = to.join(format!("nex.{at}.unreadable"));
                     std::fs::rename(&into, &old).map_err(|why| {
                         format!("backup.path: setting {} aside: {why}", into.display())
                     })?;
+                    // The last finished point belongs to the one put aside:
+                    // the new base has none until its pass finishes.
+                    let good = to.join(GOOD);
+                    if good.exists() {
+                        let _ = std::fs::rename(&good, old.with_extension("unreadable.good"));
+                    }
                     std::fs::rename(&fresh, &into).map_err(|why| {
                         format!(
                             "backup.path: {} to {}: {why}",
@@ -357,7 +363,7 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
                     let _ = std::fs::write(to.join(FRESH_BASE_AT), format!("{at}\n"));
                     sync_parent(to);
                     set_aside = Some(old);
-                    incremental
+                    made
                 }
                 Err(again) => {
                     let _ = std::fs::remove_dir_all(&fresh);
@@ -1750,11 +1756,20 @@ mod tests {
             )
             .expect("account");
         assert!(!make_at(&db, &to, &ROOMY).expect("first").incremental);
+        // The last pass there finished.
+        std::fs::write(to.join(GOOD), b"7\n").expect("good");
         // A manifest this build can't read: damaged, or a newer format.
         std::fs::write(to.join("nex/BACKUP"), b"not a manifest this build knows").expect("damage");
         let made = make_at(&db, &to, &ROOMY).expect("a new base beside it");
         assert!(!made.incremental);
         let old = made.set_aside.expect("put aside");
+        // Its finished point goes with it: the new base has none until its
+        // own pass finishes, so a restore never takes the old one's.
+        assert!(!to.join(GOOD).exists());
+        assert_eq!(
+            std::fs::read(old.with_extension("unreadable.good")).expect("moved"),
+            b"7\n"
+        );
         assert_eq!(
             std::fs::read(old.join("BACKUP")).expect("kept whole"),
             b"not a manifest this build knows"
