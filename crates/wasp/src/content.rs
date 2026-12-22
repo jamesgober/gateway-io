@@ -2892,10 +2892,11 @@ impl Content {
                     .filter(|old| old != slug && head.contains(old));
                 ready.push((job, renamed));
             }
-            // A rename is the new entry and the old one's removal: one
-            // commit even alone, so a stop never leaves both.
+            // Every save takes this one path, a batch of one included: a
+            // rename is the new entry and the old one's removal in one
+            // commit, so a stop never leaves both.
             let batched = match &store {
-                Some(store) if ready.len() > 1 || ready.iter().any(|(_, r)| r.is_some()) => {
+                Some(store) if !ready.is_empty() => {
                     let changes: Vec<StoreChange<'_>> = ready
                         .iter()
                         .flat_map(|(job, renamed)| {
@@ -2928,14 +2929,14 @@ impl Content {
                 // Whether the old slug's removal went in the same commit.
                 let mut one_commit = together;
                 if let (false, Some(store)) = (together, &store) {
-                    // A rename on its own still in one commit, where the
-                    // store can; else the put, and the removal after.
-                    let alone = renamed.as_deref().and_then(|old| {
-                        store.apply_all(&[
-                            StoreChange::Put(&job.staged.stored),
-                            StoreChange::Remove(old),
-                        ])
-                    });
+                    // Stored on its own after its batch was refused: still one
+                    // commit with its old slug's removal, where the store can;
+                    // else the put, and the removal after.
+                    let put = StoreChange::Put(&job.staged.stored);
+                    let alone = match renamed.as_deref() {
+                        Some(old) => store.apply_all(&[put, StoreChange::Remove(old)]),
+                        None => store.apply_all(&[put]),
+                    };
                     one_commit = alone.is_some();
                     // Refused by the store: nothing changes.
                     if let Err(e) = alone.unwrap_or_else(|| store.put(&job.staged.stored)) {
@@ -4273,8 +4274,8 @@ mod tests {
     struct Gated {
         inner: MemoryStore,
         refused: &'static str,
-        /// When set, every commit of a batch fails this way (the store
-        /// itself, not one save's data).
+        /// When set, every commit after the first fails this way (the
+        /// store itself, not one save's data).
         fails: Option<StoreErrorKind>,
         open: Mutex<bool>,
         opened: Condvar,
@@ -4336,7 +4337,9 @@ mod tests {
         }
         fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
             self.wait_open(changes.len());
-            if let Some(kind) = self.fails {
+            if let Some(kind) = self.fails
+                && self.writes().len() > 1
+            {
                 return Some(Err(StoreError::new(kind, "the disk failed")));
             }
             if changes
@@ -4568,7 +4571,7 @@ mod tests {
             first
                 .join()
                 .expect("first")
-                .expect("a single put is not a batch");
+                .expect("the first commit, before the disk failed");
             for h in rest {
                 let (slug, r) = h.join().expect("save");
                 assert!(

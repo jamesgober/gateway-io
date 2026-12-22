@@ -1433,6 +1433,14 @@ fn kill_mid_batch_child() {
                         content.save(&two, Some(&slug)).expect("save two");
                         acked(format!("acked 2 {slug}"));
                     }
+                    // A rename: the new slug and the old one's removal.
+                    if k % 3 == 1 {
+                        let new = format!("r{t}-{k}");
+                        let moved =
+                            draft(&new, &format!("Moved {new}"), &format!("Body moved {new}"));
+                        content.save(&moved, Some(&slug)).expect("rename");
+                        acked(format!("acked 3 {slug} {new}"));
+                    }
                 }
             });
         }
@@ -1499,16 +1507,41 @@ fn a_kill_mid_batch_leaves_each_save_whole_or_absent() {
         // Everything stored is one save whole, never a mix.
         for (slug, (title, body)) in &held {
             let whole = (title == &format!("One {slug}") && body == &format!("Body one {slug}"))
-                || (title == &format!("Two {slug}") && body == &format!("Body two {slug}"));
+                || (title == &format!("Two {slug}") && body == &format!("Body two {slug}"))
+                || (title == &format!("Moved {slug}") && body == &format!("Body moved {slug}"));
             assert!(
                 whole,
                 "round {round}: `{slug}` is part of a save: {title:?} {body:?}"
             );
         }
-        // Every acked save is stored.
+        // A rename is whole too: never the new slug and the old one both.
+        for slug in held.keys().filter(|s| s.starts_with('r')) {
+            let old = format!("c{}", &slug[1..]);
+            assert!(
+                !held.contains_key(&old),
+                "round {round}: `{slug}` and its old slug `{old}` are both stored"
+            );
+        }
+        // Every acked save is stored, under its new slug once renamed (the
+        // rename may be stored and not yet acked).
         for line in &acked {
             let mut parts = line.split(' ').skip(1);
             let (which, slug) = (parts.next().expect("which"), parts.next().expect("slug"));
+            if which == "3" {
+                let new = parts.next().expect("new slug");
+                assert!(
+                    held.contains_key(new),
+                    "round {round}: acked rename `{new}` lost"
+                );
+                assert!(
+                    !held.contains_key(slug),
+                    "round {round}: `{slug}` kept after its rename"
+                );
+                continue;
+            }
+            if held.contains_key(&format!("r{}", &slug[1..])) {
+                continue;
+            }
             let (title, _) = held
                 .get(slug)
                 .unwrap_or_else(|| panic!("round {round}: acked `{slug}` is not stored"));
