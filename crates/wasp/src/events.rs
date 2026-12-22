@@ -43,6 +43,9 @@ enum Line {
         detail: String,
         /// The client's address, or empty.
         from: String,
+        /// Written and synced already, by the request that did it (see
+        /// [`audit_synced`]), with the rotation that made room, if any.
+        kept: Option<Option<String>>,
     },
 }
 
@@ -51,6 +54,11 @@ static QUEUE_TX: OnceLock<SyncSender<Line>> = OnceLock::new();
 /// The folder the audit files are written to, once [`connect`] ran.
 #[cfg(feature = "store-nex")]
 static AUDIT_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// The audit file's writer, shared by the events thread (routine lines)
+/// and the requests whose lines must be on disk before they answer.
+#[cfg(feature = "store-nex")]
+static AUDIT_OUT: OnceLock<std::sync::Mutex<AuditOut>> = OnceLock::new();
 
 /// Reads audit files from `folder` when the events thread never ran (a
 /// test serving a site without it). The first folder set wins.
@@ -82,6 +90,7 @@ pub fn capture_audit() -> Option<mpsc::Receiver<String>> {
                         account,
                         detail,
                         from,
+                        ..
                     } => out.send(crate::audit::line_from(
                         &realm, &by, action, &account, &detail, &from,
                     )),
@@ -118,6 +127,69 @@ fn push(line: Line) {
 #[must_use]
 pub fn security_warns(event: &str) -> bool {
     event != "sign_in_failed"
+}
+
+/// The audit actions that go to the log at warn as well as to the audit
+/// file: sessions ended by their owner or the operator, devices removed,
+/// and a device's proof that did not hold. Routine ones (a device bound at
+/// sign-in, a sign-in without a device key) stay at info.
+/// The audit actions whose line is written and synced to disk before
+/// the request that did them answers: sign-ins, what lets someone in, roles
+/// and access, deletions and restores. Routine lines (refusals, forms,
+/// profile changes) go through the events thread, written soon after.
+#[cfg(feature = "store-nex")]
+#[must_use]
+pub fn audit_synced(action: &str) -> bool {
+    matches!(
+        action,
+        // Sign-ins, and the admin pages opened.
+        "signed_in"
+            | "sign_in_failed"
+            | "sign_in_refused"
+            | "admin_opened"
+            | "admin_open_token"
+            | "admin_open_refused"
+            // What lets someone in: passwords, two-step, keys, devices,
+            // sessions.
+            | "password_changed"
+            | "password_reset"
+            | "password_reset_by_operator"
+            | "email_changed"
+            | "two_step_on"
+            | "two_step_off"
+            | "recovery_codes_made"
+            | "recovery_code_used"
+            | "api_key_made"
+            | "api_key_revoked"
+            | "device_bound"
+            | "device_unbound"
+            | "device_removed"
+            | "devices_forgotten"
+            | "session_revoked"
+            | "other_sessions_revoked"
+            | "signed_out_everywhere"
+            // Roles and access.
+            | "account_added"
+            | "account_approved"
+            | "account_enabled"
+            | "account_disabled"
+            | "level_changed"
+            | "chat.role"
+            | "chat.room_role"
+            | "chat.transfer"
+            | "chat.ban"
+            | "chat.room_ban"
+            | "chat.staff_ban_account"
+            | "chat.staff_room_ban"
+            // Deletions and restores.
+            | "account_removed"
+            | "original_deleted"
+            | "original_restored"
+            | "original_removed"
+            | "chat.message_deleted"
+            | "chat.group_deleted"
+            | "chat.staff_delete_room"
+    )
 }
 
 /// The audit actions that go to the log at warn as well as to the audit
@@ -161,6 +233,8 @@ pub fn connect(foundation: &Foundation) {
             .flatten()
             .map(|b| b.path),
     };
+    #[cfg(feature = "store-nex")]
+    let _ = AUDIT_OUT.set(std::sync::Mutex::new(audit));
     let _ = std::thread::Builder::new()
         .name("wasp-events".into())
         .spawn(move || {
@@ -229,11 +303,19 @@ pub fn connect(foundation: &Foundation) {
                         account,
                         detail,
                         from,
+                        kept,
                     } => {
                         // Kept whatever the log's level: the audit file is
                         // the record, the log line a copy for whoever reads
-                        // the log.
-                        match audit.write(&realm, &by, action, &account, &detail, &from) {
+                        // the log. A line the request synced is not written
+                        // again.
+                        let written = match kept {
+                            Some(rotated) => Ok(rotated),
+                            None => {
+                                keep_audit(&realm, &by, action, &account, &detail, &from, false)
+                            }
+                        };
+                        match written {
                             Ok(Some(rotated)) => {
                                 log::info!(f.log(), "audit file", rotated = rotated.as_str());
                             }
@@ -302,6 +384,7 @@ pub fn connect(foundation: &Foundation) {
                             account: String::new(),
                             detail: lost.to_string(),
                             from: String::new(),
+                            kept: None,
                         });
                     }
                 }
@@ -319,7 +402,9 @@ struct AuditOut {
 
 #[cfg(feature = "store-nex")]
 impl AuditOut {
-    /// Sets a full file aside first, then adds the line. Says a rotation.
+    /// Sets a full file aside first, then adds the line, synced to disk
+    /// when `sync`. Says a rotation.
+    #[allow(clippy::too_many_arguments)]
     fn write(
         &self,
         realm: &str,
@@ -328,15 +413,36 @@ impl AuditOut {
         account: &str,
         detail: &str,
         from: &str,
+        sync: bool,
     ) -> Result<Option<String>, String> {
         let rotated = crate::audit::rotate(&self.data, self.settings, self.backup.as_deref())
             .unwrap_or_else(|why| Some(format!("not set aside: {why}")));
         crate::audit::append(
             &self.data.join(crate::audit::FILE),
             &crate::audit::line_from(realm, by, action, account, detail, from),
+            sync,
         )?;
         Ok(rotated)
     }
+}
+
+/// Writes one line through the shared writer, one writer at a time.
+#[cfg(feature = "store-nex")]
+fn keep_audit(
+    realm: &str,
+    by: &str,
+    action: &str,
+    account: &str,
+    detail: &str,
+    from: &str,
+    sync: bool,
+) -> Result<Option<String>, String> {
+    let out = AUDIT_OUT
+        .get()
+        .ok_or_else(|| "the audit file is not set up".to_owned())?;
+    out.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .write(realm, by, action, account, detail, from, sync)
 }
 
 /// How long an audit line waits for room in a full queue before it goes to
@@ -461,9 +567,11 @@ pub fn append_audit(
     account: &str,
     detail: &str,
 ) -> Result<(), String> {
+    // Rare, and each one changes the site: on disk before it answers.
     crate::audit::append(
         path,
         &crate::audit::line(realm, by, action, account, detail),
+        true,
     )
 }
 
@@ -495,6 +603,15 @@ pub fn audit_from(
     detail: &str,
     from: Option<std::net::IpAddr>,
 ) {
+    let from = from.map(|a| a.to_string()).unwrap_or_default();
+    // A security action's line is on disk before the request answers. If
+    // that write fails, the events thread tries it again and logs why it
+    // failed if it fails there too.
+    let kept = if audit_synced(action) && AUDIT_OUT.get().is_some() {
+        keep_audit(realm, by, action, account, detail, &from, true).ok()
+    } else {
+        None
+    };
     // An audit line is a record: it waits a moment for room, then goes to
     // the overflow, and is counted if even that is full. Never dropped
     // silently, and the caller is never held for long.
@@ -508,7 +625,8 @@ pub fn audit_from(
                 action,
                 account: account.to_owned(),
                 detail: detail.to_owned(),
-                from: from.map(|a| a.to_string()).unwrap_or_default(),
+                from,
+                kept,
             },
             AUDIT_WAIT,
         );
@@ -674,6 +792,60 @@ mod tests {
     use super::{Offered, Spill, offer};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn security_actions_are_synced_and_routine_ones_are_not() {
+        for action in [
+            "signed_in",
+            "sign_in_failed",
+            "level_changed",
+            "chat.room_role",
+            "account_removed",
+            "original_deleted",
+            "original_restored",
+            "password_changed",
+            "api_key_made",
+        ] {
+            assert!(super::audit_synced(action), "{action}");
+        }
+        for action in [
+            "form_received",
+            "contact_refused_bot",
+            "register_refused_busy",
+            "name_changed",
+            "picture_changed",
+            "audit_lines_lost",
+        ] {
+            assert!(!super::audit_synced(action), "{action}");
+        }
+    }
+
+    #[test]
+    fn a_synced_write_is_in_the_file_when_it_returns() {
+        let dir = std::env::temp_dir().join(format!("wasp-events-synced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let out = super::AuditOut {
+            data: dir.clone(),
+            settings: crate::audit::AuditSettings::default(),
+            backup: None,
+        };
+        let _ = crate::durable::test::synced();
+        out.write(
+            "users",
+            "a@example.com",
+            "signed_in",
+            "a@example.com",
+            "",
+            "",
+            true,
+        )
+        .expect("written");
+        assert_eq!(crate::durable::test::synced(), vec![dir.clone()]);
+        let text = std::fs::read_to_string(dir.join(crate::audit::FILE)).expect("read");
+        assert!(text.contains("\"action\":\"signed_in\""), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_stalled_writer_never_holds_the_caller_and_nothing_goes_silently() {

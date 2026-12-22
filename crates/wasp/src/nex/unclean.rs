@@ -113,7 +113,9 @@ impl Drop for CloseRecord {
             f.sync_all()
         });
         if written.is_ok() {
-            sync_dir(&self.0);
+            // Not on disk means no record, and the next open copies the
+            // folder: the safe side, as above.
+            let _ = crate::durable::sync_dir(&self.0);
         }
     }
 }
@@ -170,13 +172,15 @@ pub(super) fn before_open(dir: &Path) -> Result<Option<(PathBuf, &'static str)>,
                     to.display()
                 ));
             }
-            sync_dir(&copies);
+            crate::durable::sync_dir(&copies).map_err(|e| format!("{}: {e}", copies.display()))?;
             prune(&copies);
             Some((to, why))
         }
     };
     match fs::remove_file(dir.join(RECORD)) {
-        Ok(()) => sync_dir(dir),
+        // A removal not on disk could bring the record back after a crash,
+        // and the next start would skip the copy: so it must be.
+        Ok(()) => crate::durable::sync_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{}: {e}", dir.join(RECORD).display())),
     }
@@ -306,13 +310,8 @@ fn prune(copies: &Path) {
         let _ = fs::remove_dir_all(old);
     }
     if extra > 0 {
-        sync_dir(copies);
-    }
-}
-
-fn sync_dir(dir: &Path) {
-    if let Ok(d) = fs::File::open(dir) {
-        let _ = d.sync_all();
+        // An old copy back after a crash is harmless: the next prune takes it.
+        let _ = crate::durable::sync_dir(copies);
     }
 }
 
@@ -434,6 +433,24 @@ mod tests {
             !db.join(RECORD).exists(),
             "a failed sync is never recorded as a clean close"
         );
+    }
+
+    #[test]
+    fn a_record_whose_removal_cannot_be_synced_stops_the_open() {
+        let dir = folder("sync-refused");
+        let db = dir.0.join("nex");
+        drop(NexDb::open(&db).expect("open"));
+        assert!(db.join(RECORD).exists());
+        crate::durable::test::fail(true);
+        let opened = NexDb::open(&db);
+        crate::durable::test::fail(false);
+        assert!(
+            opened.is_err(),
+            "never opened on a removal that may come back"
+        );
+        // The next open finds no record, and copies first: the safe side.
+        drop(NexDb::open(&db).expect("open after"));
+        assert_eq!(copies(&db).len(), 1);
     }
 
     #[test]

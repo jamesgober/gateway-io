@@ -120,7 +120,7 @@ fn mark_finished(to: &Path, position: u64) -> Result<(), String> {
     write_synced(&to.join(GOOD), &format!("{position}\n"))?;
     let running = to.join(RUNNING);
     std::fs::remove_file(&running).map_err(|e| format!("{}: {e}", running.display()))?;
-    sync_dir(to);
+    crate::durable::sync_dir(to).map_err(|e| format!("{}: {e}", to.display()))?;
     Ok(())
 }
 
@@ -136,19 +136,9 @@ fn write_synced(path: &Path, text: &str) -> Result<(), String> {
     drop(f);
     std::fs::rename(&tmp, path).map_err(e)?;
     if let Some(dir) = path.parent() {
-        sync_dir(dir);
+        crate::durable::sync_dir(dir).map_err(e)?;
     }
     Ok(())
-}
-
-/// Syncs a folder's entries to disk, where the system can (not Windows).
-fn sync_dir(dir: &Path) {
-    #[cfg(unix)]
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
 }
 
 /// Where a restore from the backup folder `backup` goes up to: `None` for
@@ -192,7 +182,9 @@ fn make_at(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Result
     if made.is_ok() {
         FAILURES.store(0, Ordering::Relaxed);
         if std::fs::remove_file(to.join(NEEDS_A_PERSON)).is_ok() {
-            sync_parent(to);
+            // Only a note for a person: if its removal doesn't reach the
+            // disk, the next good pass removes it again.
+            let _ = crate::durable::sync_dir(to);
         }
         NEEDS_PERSON.store(false, Ordering::Relaxed);
     } else {
@@ -283,18 +275,9 @@ fn unreadable_backups(to: &Path) -> Vec<PathBuf> {
 fn needs_a_person(to: &Path, why: &str) {
     NEEDS_PERSON.store(true, Ordering::Relaxed);
     if std::fs::write(to.join(NEEDS_A_PERSON), format!("{why}\n")).is_ok() {
-        sync_parent(to);
+        // Already the failure path: the status says it either way.
+        let _ = crate::durable::sync_dir(to);
     }
-}
-
-/// Makes the folder's own entries durable (Unix; elsewhere nothing to do).
-fn sync_parent(dir: &Path) {
-    #[cfg(unix)]
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
 }
 
 fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Result<Made, String> {
@@ -361,7 +344,9 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
                         )
                     })?;
                     let _ = std::fs::write(to.join(FRESH_BASE_AT), format!("{at}\n"));
-                    sync_parent(to);
+                    // The new base's rename: on disk, or this backup failed.
+                    crate::durable::sync_dir(to)
+                        .map_err(|why| format!("backup.path {}: {why}", to.display()))?;
                     set_aside = Some(old);
                     made
                 }
@@ -1739,6 +1724,26 @@ mod tests {
     /// A disk with room, so the tests don't hang on how full the machine's
     /// own disk is.
     const ROOMY: fn(&Path) -> Option<f64> = |_| Some(10.0);
+
+    #[test]
+    fn a_folder_sync_that_fails_fails_the_backup() {
+        let to =
+            std::env::temp_dir().join(format!("wasp-backup-sync-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&to);
+        crate::durable::test::fail(true);
+        let running = mark_running(&to);
+        let finished = mark_finished(&to, 7);
+        crate::durable::test::fail(false);
+        // Not marked running: the pass stops before the database's backup.
+        assert!(running.is_err());
+        // Not marked finished: the pass reports its backup failed.
+        assert!(finished.is_err());
+        mark_running(&to).expect("running once the disk syncs");
+        mark_finished(&to, 7).expect("finished");
+        assert_eq!(std::fs::read(to.join(GOOD)).expect("good"), b"7\n");
+        assert!(!to.join(RUNNING).exists());
+        let _ = std::fs::remove_dir_all(&to);
+    }
 
     #[test]
     fn a_backup_folder_this_build_cannot_read_is_put_aside_for_a_new_base() {

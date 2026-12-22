@@ -135,21 +135,29 @@ pub fn line_from(
     text
 }
 
-/// Adds `text` to the file at `path`, made owner-only.
+/// Adds `text` to the file at `path`, made owner-only. With `sync`, the
+/// line is on disk when this returns: the file synced, and its folder too
+/// when the file is new.
 ///
 /// # Errors
 ///
-/// When the file can't be opened or written.
-pub fn append(path: &Path, text: &str) -> Result<(), String> {
+/// When the file can't be opened, written or synced.
+pub fn append(path: &Path, text: &str, sync: bool) -> Result<(), String> {
+    let e = |e: std::io::Error| format!("{}: {e}", path.display());
+    let new = sync && !path.exists();
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(text.as_bytes())
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let mut file = options.open(path).map_err(e)?;
+    file.write_all(text.as_bytes()).map_err(e)?;
+    if sync {
+        file.sync_data().map_err(e)?;
+        if new && let Some(dir) = path.parent() {
+            crate::durable::sync_dir(dir).map_err(e)?;
+        }
+    }
+    Ok(())
 }
 
 /// The files set aside in `data`, oldest first.
@@ -570,6 +578,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_synced_line_is_on_disk_with_its_new_file_and_a_routine_one_waits() {
+        let dir = std::env::temp_dir().join(format!("wasp-audit-synced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join(FILE);
+        let _ = crate::durable::test::synced();
+        append(&file, "one\n", true).expect("new file");
+        assert_eq!(
+            crate::durable::test::synced(),
+            vec![dir.clone()],
+            "its folder too"
+        );
+        append(&file, "two\n", true).expect("there already");
+        append(&file, "three\n", false).expect("routine");
+        assert!(crate::durable::test::synced().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "one\ntwo\nthree\n"
+        );
+        // A folder that won't sync fails the line, so the action isn't
+        // answered as recorded.
+        let fresh = dir.join("fresh.log");
+        crate::durable::test::fail(true);
+        let failed = append(&fresh, "four\n", true);
+        crate::durable::test::fail(false);
+        assert!(failed.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_audit_file_goes_where_the_database_is() {
         let c = |t: &str| Config::from_text(t).expect("config");
         let data = Path::new("/home/me/.local/share/wasp");
@@ -611,7 +649,7 @@ path = \"nex\"
     }
 
     fn fill(data: &Path, bytes: usize) {
-        append(&data.join(FILE), &"x".repeat(bytes)).expect("append");
+        append(&data.join(FILE), &"x".repeat(bytes), false).expect("append");
     }
 
     #[test]
@@ -811,7 +849,8 @@ path = \"nex\"
         };
         let mut appended = 0;
         while !copying.is_finished() {
-            append(&log, &line("", "x", "during", "copy", "")).expect("a line during the copy");
+            append(&log, &line("", "x", "during", "copy", ""), false)
+                .expect("a line during the copy");
             appended += 1;
         }
         copying.join().expect("copied");
@@ -827,9 +866,9 @@ path = \"nex\"
         let data = folder("backup-data");
         let backup = folder("backup-backup");
         let restored = folder("backup-restored");
-        append(&data.join(FILE), &line("", "x", "a", "b", "")).expect("append");
+        append(&data.join(FILE), &line("", "x", "a", "b", ""), false).expect("append");
         assert_eq!(back_up(&data, &backup).expect("back up"), 1);
-        append(&data.join(FILE), &line("", "x", "c", "d", "")).expect("append");
+        append(&data.join(FILE), &line("", "x", "c", "d", ""), false).expect("append");
         back_up(&data, &backup).expect("again");
         let copy = std::fs::read_to_string(backup.join(BACKUP_FOLDER).join(FILE)).expect("copy");
         assert_eq!(

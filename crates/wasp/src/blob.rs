@@ -632,19 +632,31 @@ impl Pending for LocalPending {
         file.sync_all().map_err(|e| fail(&self.tmp, &e))?;
         drop(file);
         let to = object_path(&self.root, name);
+        let dir = to.parent().unwrap_or(&self.root);
         if to.exists() {
-            // Kept already: the same blob put again now.
+            // Kept already: the same blob put again now. Its folder is
+            // synced again, in case the put that renamed it failed after.
             let _ = touch_file(&to);
+            crate::durable::sync_dir(dir).map_err(|e| fail(dir, &e))?;
             return Ok(false);
         }
-        let dir = to.parent().unwrap_or(&self.root);
+        let mid = dir.parent().unwrap_or(&self.root);
+        let new_mid = !mid.exists();
+        let new_dir = new_mid || !dir.exists();
         fs::create_dir_all(dir).map_err(|e| fail(dir, &e))?;
-        if let Some(mid) = dir.parent() {
-            private_dir(mid);
-        }
+        private_dir(mid);
         private_dir(dir);
         fs::rename(&self.tmp, &to).map_err(|e| fail(&to, &e))?;
-        sync_dir(dir);
+        // The file's name in its folder, then each folder made for it in
+        // the one above: all on disk before the save is answered, or the
+        // save fails.
+        crate::durable::sync_dir(dir).map_err(|e| fail(dir, &e))?;
+        if new_dir {
+            crate::durable::sync_dir(mid).map_err(|e| fail(mid, &e))?;
+        }
+        if new_mid {
+            crate::durable::sync_dir(&self.root).map_err(|e| fail(&self.root, &e))?;
+        }
         Ok(true)
     }
 }
@@ -823,7 +835,7 @@ impl Objects for LocalFiles {
                 Err(e) => return Err(fail(&mark, &e)),
             }
         }
-        sync_dir(&self.root);
+        crate::durable::sync_dir(&self.root).map_err(|e| fail(&self.root, &e))?;
         Ok(())
     }
 }
@@ -1627,17 +1639,6 @@ fn private_dir(dir: &Path) {
     let _ = dir;
 }
 
-/// Makes a rename in `dir` durable (Unix; Windows has no folder handle to
-/// sync).
-fn sync_dir(dir: &Path) {
-    #[cfg(unix)]
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-}
-
 /// Sets `path`'s modified time to now.
 fn touch_file(path: &Path) -> io::Result<()> {
     OpenOptions::new()
@@ -1676,6 +1677,35 @@ mod tests {
     /// The file blob `id` is kept in, plain.
     fn plain_path(files: &LocalFiles, id: &BlobId) -> PathBuf {
         files.path(&Name(id.0))
+    }
+
+    #[test]
+    fn a_new_blob_and_each_folder_made_for_it_are_synced_before_the_put_returns() {
+        let dir = temp("synced");
+        let (s, files) = plain(&dir);
+        let _ = crate::durable::test::synced();
+        let id = s.put(&mut &b"first"[..], 64).expect("put").id;
+        let path = plain_path(&files, &id);
+        let leaf = path.parent().expect("leaf").to_path_buf();
+        let mid = leaf.parent().expect("mid").to_path_buf();
+        let root = mid.parent().expect("root").to_path_buf();
+        assert_eq!(
+            crate::durable::test::synced(),
+            vec![leaf.clone(), mid, root],
+            "the file's folder, then each new folder in the one above"
+        );
+        s.put(&mut &b"first"[..], 64).expect("again");
+        assert_eq!(crate::durable::test::synced(), vec![leaf], "kept already");
+    }
+
+    #[test]
+    fn a_folder_sync_that_fails_fails_the_put() {
+        let dir = temp("sync-refused");
+        let (s, _files) = plain(&dir);
+        crate::durable::test::fail(true);
+        let put = s.put(&mut &b"refused"[..], 64);
+        crate::durable::test::fail(false);
+        assert!(put.is_err(), "never answered as kept");
     }
 
     #[test]

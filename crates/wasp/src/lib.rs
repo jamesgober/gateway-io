@@ -21,6 +21,8 @@ pub mod content;
 #[cfg(all(unix, feature = "store-nex"))]
 pub mod cpanel;
 mod drop_later;
+#[cfg(feature = "store-nex")]
+mod durable;
 pub mod events;
 #[cfg(feature = "store-nex")]
 pub mod format;
