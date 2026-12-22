@@ -107,7 +107,13 @@ const HELD_WARN_MS: u64 = 1000;
 ///
 /// When the folder cannot be made, or nex-db cannot back up.
 pub fn make(db: &NexDb, to: &Path) -> Result<Made, String> {
-    let made = make_once(db, to);
+    make_at(db, to, &crate::originals::used_percent)
+}
+
+/// [`make`], with how full the disk holding a path is (in percent) read
+/// through `used`.
+fn make_at(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Result<Made, String> {
+    let made = make_once(db, to, used);
     if made.is_ok() {
         FAILURES.store(0, Ordering::Relaxed);
         if std::fs::remove_file(to.join(NEEDS_A_PERSON)).is_ok() {
@@ -148,14 +154,10 @@ const FRESH_BASE_EVERY_S: u64 = 24 * 3600;
 /// line where the alerts warn.
 const FRESH_BASE_DISK_PCT: f64 = 80.0;
 
-/// Why no new base may be made beside an unreadable backup now, if not.
-fn fresh_base_refused(to: &Path) -> Option<String> {
-    fresh_base_refused_at(to, crate::originals::used_percent)
-}
-
-/// [`fresh_base_refused`], with how full the disk holding a path is (in
-/// percent) read through `used`.
-fn fresh_base_refused_at(to: &Path, used: impl Fn(&Path) -> Option<f64>) -> Option<String> {
+/// Why no new base may be made beside an unreadable backup now, if not,
+/// with how full the disk holding a path is (in percent) read through
+/// `used`.
+fn fresh_base_refused_at(to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Option<String> {
     if let Some(kept) = unreadable_backups(to).first() {
         return Some(format!(
             "{} is still there from the last time: look at it, keep it elsewhere or remove it",
@@ -220,7 +222,7 @@ fn sync_parent(dir: &Path) {
     let _ = dir;
 }
 
-fn make_once(db: &NexDb, to: &Path) -> Result<Made, String> {
+fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Result<Made, String> {
     std::fs::create_dir_all(to).map_err(|e| format!("backup.path {}: {e}", to.display()))?;
     private(to);
     let into = to.join("nex");
@@ -251,7 +253,7 @@ fn make_once(db: &NexDb, to: &Path) -> Result<Made, String> {
         // one such folder at a time, and never on a nearly full disk: past
         // that, the backup fails and says a person is needed.
         Err(e) if e.kind() == crate::content::StoreErrorKind::Other && into.exists() => {
-            if let Some(why) = fresh_base_refused(to) {
+            if let Some(why) = fresh_base_refused_at(to, used) {
                 let said = format!("{e}; no new base beside it: {why}");
                 needs_a_person(to, &said);
                 return Err(said);
@@ -1489,6 +1491,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A disk with room, so the tests don't hang on how full the machine's
+    /// own disk is.
+    const ROOMY: fn(&Path) -> Option<f64> = |_| Some(10.0);
+
     #[test]
     fn a_backup_folder_this_build_cannot_read_is_put_aside_for_a_new_base() {
         let dir =
@@ -1504,10 +1510,10 @@ mod tests {
                 Some("a long password here"),
             )
             .expect("account");
-        assert!(!make(&db, &to).expect("first").incremental);
+        assert!(!make_at(&db, &to, &ROOMY).expect("first").incremental);
         // A manifest this build can't read: damaged, or a newer format.
         std::fs::write(to.join("nex/BACKUP"), b"not a manifest this build knows").expect("damage");
-        let made = make(&db, &to).expect("a new base beside it");
+        let made = make_at(&db, &to, &ROOMY).expect("a new base beside it");
         assert!(!made.incremental);
         let old = made.set_aside.expect("put aside");
         assert_eq!(
@@ -1521,7 +1527,7 @@ mod tests {
         // The new base restores, and the next backup appends to it.
         let into = dir.join("restored");
         crate::nex::restore(&to.join("nex"), &into).expect("restores");
-        assert!(make(&db, &to).expect("append").incremental);
+        assert!(make_at(&db, &to, &ROOMY).expect("append").incremental);
         assert!(!to.join("nex.new").exists(), "the leftover is cleared");
         db.close(Duration::from_secs(5)).expect("closed");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1541,7 +1547,7 @@ mod tests {
                 Some("a long password here"),
             )
             .expect("account");
-        make(&db, &to).expect("first");
+        make_at(&db, &to, &ROOMY).expect("first");
         let damage = || std::fs::write(to.join("nex/BACKUP"), b"unreadable").expect("damage");
         let folders = || {
             std::fs::read_dir(&to)
@@ -1550,7 +1556,7 @@ mod tests {
                 .count()
         };
         damage();
-        let first = make(&db, &to).expect("one new base");
+        let first = make_at(&db, &to, &ROOMY).expect("one new base");
         assert!(first.set_aside.expect("aside").ends_with(format!(
             "nex.{}.unreadable",
             std::fs::read_to_string(to.join(FRESH_BASE_AT)).expect("at").trim()
@@ -1560,7 +1566,7 @@ mod tests {
         let held = folders();
         for _ in 0..4 {
             damage();
-            let why = make(&db, &to).expect_err("needs a person");
+            let why = make_at(&db, &to, &ROOMY).expect_err("needs a person");
             assert!(why.contains("no new base beside it"), "{why}");
             assert!(why.contains("is still there from the last time"), "{why}");
             assert_eq!(folders(), held, "nothing more on disk");
@@ -1570,12 +1576,12 @@ mod tests {
         for old in unreadable_backups(&to) {
             std::fs::remove_dir_all(old).expect("kept elsewhere");
         }
-        let why = make(&db, &to).expect_err("once a day");
+        let why = make_at(&db, &to, &ROOMY).expect_err("once a day");
         assert!(why.contains("one a day at most"), "{why}");
         // A day on, one new base again, and the person file goes.
         let day_ago = now_secs() - FRESH_BASE_EVERY_S - 1;
         std::fs::write(to.join(FRESH_BASE_AT), format!("{day_ago}\n")).expect("a day on");
-        make(&db, &to).expect("a new base a day on");
+        make_at(&db, &to, &ROOMY).expect("a new base a day on");
         assert!(!to.join(NEEDS_A_PERSON).exists());
         assert_eq!(unreadable_backups(&to).len(), 1);
         db.close(Duration::from_secs(5)).expect("closed");
@@ -1587,13 +1593,13 @@ mod tests {
         let to = std::env::temp_dir().join(format!("wasp-backup-disk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&to);
         std::fs::create_dir_all(&to).expect("dir");
-        assert_eq!(fresh_base_refused_at(&to, |_| Some(79.0)), None);
-        assert_eq!(fresh_base_refused_at(&to, |_| Some(79.9)), None);
-        let why = fresh_base_refused_at(&to, |_| Some(80.0)).expect("refused at 80%");
+        assert_eq!(fresh_base_refused_at(&to, &|_| Some(79.0)), None);
+        assert_eq!(fresh_base_refused_at(&to, &|_| Some(79.9)), None);
+        let why = fresh_base_refused_at(&to, &|_| Some(80.0)).expect("refused at 80%");
         assert!(why.contains("80% full"), "{why}");
-        assert!(fresh_base_refused_at(&to, |_| Some(97.0)).is_some());
+        assert!(fresh_base_refused_at(&to, &|_| Some(97.0)).is_some());
         // A disk the system says nothing about doesn't stop it.
-        assert_eq!(fresh_base_refused_at(&to, |_| None), None);
+        assert_eq!(fresh_base_refused_at(&to, &|_| None), None);
         let _ = std::fs::remove_dir_all(&to);
     }
 
