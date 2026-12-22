@@ -1946,6 +1946,13 @@ impl NexAuth {
                 // joins it the first time it signs in.
                 self.record(identifier, account)?;
                 let user = user_of(account);
+                // The directory says two-step is on and nex-db does not
+                // (left by an older version stopped while turning it off):
+                // the stricter side wins, and a code is asked for. A
+                // recovery code still signs in.
+                if self.totp_on(user)? {
+                    return Ok(PasswordStep::Code(user));
+                }
                 if self.rules(user)?.mfa == MfaMode::Required && !self.totp_on(user)? {
                     return Ok(PasswordStep::Setup(user));
                 }
@@ -1953,7 +1960,15 @@ impl NexAuth {
             }
             PasswordCheck::NeedsSecondFactor { account } => {
                 self.record(identifier, account)?;
-                Ok(PasswordStep::Code(user_of(account)))
+                let user = user_of(account);
+                // nex-db asks for a code and the directory says two-step is
+                // off (left by an older version stopped while turning it
+                // on): the stricter side wins, and the directory is set to
+                // match, so the account page and role checks agree.
+                if !self.totp_on(user)? {
+                    self.set_field(user, "totp", "on")?;
+                }
+                Ok(PasswordStep::Code(user))
             }
             _ => Ok(PasswordStep::Refused),
         }

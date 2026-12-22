@@ -248,6 +248,98 @@ mod stop_tests {
         assert_eq!(sessions(), 0, "the session ended");
     }
 
+    /// The code an authenticator app shows now for the base32 `secret`.
+    #[cfg(feature = "mfa")]
+    fn code_now(secret: &str) -> String {
+        let mut bits = 0u64;
+        let mut n = 0;
+        let mut key = Vec::new();
+        for c in secret.bytes() {
+            let v = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'2'..=b'7' => c - b'2' + 26,
+                _ => continue,
+            };
+            bits = (bits << 5) | u64::from(v);
+            n += 5;
+            if n >= 8 {
+                n -= 8;
+                key.push((bits >> n) as u8);
+            }
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        format!("{:06}", crypt_io::otp::totp(&key, now, 6).expect("totp"))
+    }
+
+    #[cfg(feature = "mfa")]
+    fn step(auth: &NexAuth, email: &str, password: &str) -> &'static str {
+        match auth.check_password(email, password).expect("check") {
+            super::super::PasswordStep::Done(_) => "done",
+            super::super::PasswordStep::Code(_) => "code",
+            super::super::PasswordStep::Setup(_) => "setup",
+            _ => "refused",
+        }
+    }
+
+    #[cfg(feature = "mfa")]
+    #[test]
+    fn two_step_stopped_while_turning_on_or_off_stays_as_it_was() {
+        let pw = "the first long password";
+        let (auth, user) = auth_with("six@example.com", pw);
+        let (secret, _) = auth.start_totp(user, "test").expect("start");
+        // Stopped while turning on: still off on both sides, nothing asked.
+        stop_at(Some("two-step: confirmed, not yet marked on"));
+        assert!(auth.confirm_totp(user, &code_now(&secret)).is_err());
+        stop_at(None);
+        assert!(!auth.totp_on(user).expect("field"));
+        assert_eq!(step(&auth, "six@example.com", pw), "done");
+        // Whole: on on both sides, with recovery codes.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let codes = auth
+            .confirm_totp(user, &code_now(&secret))
+            .expect("confirm")
+            .expect("right code");
+        assert!(!codes.is_empty());
+        assert!(auth.totp_on(user).expect("field"));
+        assert_eq!(step(&auth, "six@example.com", pw), "code");
+        // Stopped while turning off: still on on both sides.
+        stop_at(Some("two-step off: marked off, not yet removed"));
+        assert!(auth.remove_totp(user).is_err());
+        stop_at(None);
+        assert!(auth.totp_on(user).expect("field"));
+        assert_eq!(step(&auth, "six@example.com", pw), "code");
+        // Whole: off on both sides.
+        auth.remove_totp(user).expect("off");
+        assert!(!auth.totp_on(user).expect("field"));
+        assert_eq!(step(&auth, "six@example.com", pw), "done");
+    }
+
+    #[cfg(feature = "mfa")]
+    #[test]
+    fn when_nex_db_and_the_directory_disagree_on_two_step_the_stricter_side_wins() {
+        let pw = "the first long password";
+        // The directory says on, nex-db says off: a code is asked for.
+        let (auth, user) = auth_with("seven@example.com", pw);
+        auth.set_field(user, "totp", "on").expect("field");
+        assert_eq!(step(&auth, "seven@example.com", pw), "code");
+        // nex-db says on, the directory off: a code is asked for, and the
+        // directory comes to say on.
+        let (secret, _) = auth.start_totp(user, "test").expect("start");
+        auth.set_field(user, "totp", "").expect("field");
+        assert!(
+            auth.auth()
+                .expect("auth")
+                .confirm_totp(super::super::account_of(user), &code_now(&secret))
+                .expect("confirm")
+        );
+        assert!(!auth.totp_on(user).expect("field"));
+        assert_eq!(step(&auth, "seven@example.com", pw), "code");
+        assert!(auth.totp_on(user).expect("now on"));
+    }
+
     fn roles(auth: &NexAuth, user: wasp_core::UserId) -> usize {
         auth.auth()
             .expect("auth")
@@ -988,14 +1080,43 @@ impl NexAuth {
         code: &str,
     ) -> Result<Option<Vec<String>>, StoreError> {
         let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-        let account = account_of(user);
-        let auth = self.auth()?;
-        if !app_code(&code) || !auth.confirm_totp(account, &code).map_err(nex)? {
+        if !app_code(&code) {
             return Ok(None);
         }
-        self.set_field(user, "totp", "on")?;
-        self.forget_devices(user)?;
-        self.recovery_codes(user).map(Some)
+        let Some((rid, _)) = self.entry(user)? else {
+            return Err(StoreError::new(
+                StoreErrorKind::Invalid,
+                "the account is not in the directory",
+            ));
+        };
+        let account = account_of(user);
+        let show = self.policy().recovery_codes;
+        let now = now_ms().to_string();
+        // One commit: the recovery codes, remembered devices forgotten, and
+        // two-step turned on in nex-db and in the directory together. Until
+        // it lands, the secret is only pending and nothing asks for codes.
+        self.db
+            .db()
+            .commit(|tx| {
+                let codes = {
+                    let mut auth = self.auth_in(tx)?;
+                    if !auth.confirm_totp(account, &code)? {
+                        return Ok(None);
+                    }
+                    auth.new_recovery_codes(account)?
+                };
+                super::stop_point("two-step: confirmed, not yet marked on")?;
+                let mut content = tx.content();
+                content.save_draft(
+                    rid,
+                    Patch::new()
+                        .set("totp", "on")
+                        .set("devices_after", now.as_str()),
+                )?;
+                content.publish(rid)?;
+                Ok(Some(codes.codes().take(show).map(str::to_owned).collect()))
+            })
+            .map_err(nex)
     }
 
     /// New recovery codes for `user`, replacing the old ones: the ones to
@@ -1012,9 +1133,33 @@ impl NexAuth {
     /// Turns two-step sign-in off for `user`.
     #[cfg(feature = "mfa")]
     pub fn remove_totp(&self, user: UserId) -> Result<(), StoreError> {
-        let _ = self.auth()?.remove_totp(account_of(user)).map_err(nex)?;
-        self.set_field(user, "totp", "")?;
-        self.forget_devices(user)
+        let Some((rid, _)) = self.entry(user)? else {
+            return Err(StoreError::new(
+                StoreErrorKind::Invalid,
+                "the account is not in the directory",
+            ));
+        };
+        let account = account_of(user);
+        let now = now_ms().to_string();
+        // One commit: remembered devices forgotten, and two-step turned off
+        // in the directory and in nex-db together.
+        self.db
+            .db()
+            .commit(|tx| {
+                {
+                    let mut content = tx.content();
+                    content.save_draft(
+                        rid,
+                        Patch::new()
+                            .set("totp", "")
+                            .set("devices_after", now.as_str()),
+                    )?;
+                    content.publish(rid)?;
+                }
+                super::stop_point("two-step off: marked off, not yet removed")?;
+                self.auth_in(tx)?.remove_totp(account).map(|_| ())
+            })
+            .map_err(nex)
     }
 
     /// Every account, for the administrator.
