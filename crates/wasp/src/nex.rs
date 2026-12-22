@@ -1020,18 +1020,21 @@ impl NexDb {
     /// [`StoreErrorKind::Unavailable`] when another backup into `to` is
     /// running.
     pub fn backup(&self, to: &std::path::Path) -> Result<bool, StoreError> {
-        self.backup_at(to).map(|(incremental, _)| incremental)
+        self.backup_at(to).map(|(incremental, _, _)| incremental)
     }
 
-    /// As [`backup`](Self::backup), with the position of the last commit
-    /// the backup holds, for [`restore_at`].
+    /// As [`backup`](Self::backup), with how long commits waited for it
+    /// and the position of the last commit it holds, for [`restore_at`].
     ///
     /// # Errors
     ///
     /// As [`backup`](Self::backup).
-    pub fn backup_at(&self, to: &std::path::Path) -> Result<(bool, u64), StoreError> {
+    pub fn backup_at(
+        &self,
+        to: &std::path::Path,
+    ) -> Result<(bool, std::time::Duration, u64), StoreError> {
         match self.db.backup(to) {
-            Ok(info) => Ok((info.incremental(), info.position().get())),
+            Ok(info) => Ok((info.incremental(), info.held(), info.position().get())),
             Err(nex_db::Error::Locked) => Err(StoreError::new(
                 StoreErrorKind::Unavailable,
                 format!("a backup into {} is already running", to.display()),
