@@ -2892,8 +2892,10 @@ impl Content {
                     .filter(|old| old != slug && head.contains(old));
                 ready.push((job, renamed));
             }
+            // A rename is the new entry and the old one's removal: one
+            // commit even alone, so a stop never leaves both.
             let batched = match &store {
-                Some(store) if ready.len() > 1 => {
+                Some(store) if ready.len() > 1 || ready.iter().any(|(_, r)| r.is_some()) => {
                     let changes: Vec<StoreChange<'_>> = ready
                         .iter()
                         .flat_map(|(job, renamed)| {
@@ -2923,9 +2925,20 @@ impl Content {
                     out.push((job.ticket, Err(SaveError::Store(e.clone()))));
                     continue;
                 }
+                // Whether the old slug's removal went in the same commit.
+                let mut one_commit = together;
                 if let (false, Some(store)) = (together, &store) {
+                    // A rename on its own still in one commit, where the
+                    // store can; else the put, and the removal after.
+                    let alone = renamed.as_deref().and_then(|old| {
+                        store.apply_all(&[
+                            StoreChange::Put(&job.staged.stored),
+                            StoreChange::Remove(old),
+                        ])
+                    });
+                    one_commit = alone.is_some();
                     // Refused by the store: nothing changes.
-                    if let Err(e) = store.put(&job.staged.stored) {
+                    if let Err(e) = alone.unwrap_or_else(|| store.put(&job.staged.stored)) {
                         if !refused_data(&e) {
                             failed = Some(e.clone());
                         }
@@ -2940,7 +2953,7 @@ impl Content {
                 // slug fails (both entries are then in the store and in
                 // memory).
                 let removed = match &renamed {
-                    Some(old) if together => {
+                    Some(old) if one_commit => {
                         head.forget(old);
                         Ok(())
                     }
@@ -4318,6 +4331,7 @@ mod tests {
             self.inner.put(entry)
         }
         fn remove(&self, slug: &str) -> Result<bool, StoreError> {
+            self.wait_open(1);
             self.inner.remove(slug)
         }
         fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
@@ -4380,6 +4394,52 @@ mod tests {
         // The first alone, the five as one commit that failed, then each
         // of the five on its own.
         assert_eq!(gated.writes(), [1, 5, 1, 1, 1, 1, 1]);
+        agree(&content, store);
+    }
+
+    #[test]
+    fn a_rename_saved_alone_is_one_commit() {
+        let gated = Arc::new(Gated::new("none"));
+        gated.open();
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"));
+        content
+            .save(&listing("old", "Hull", "x"), None)
+            .expect("old");
+        content
+            .save(&listing("new", "Hull", "x"), Some("old"))
+            .expect("renamed");
+        // The new entry and the old one's removal in one commit: a stop
+        // can't leave both.
+        assert_eq!(gated.writes(), [1, 2]);
+        assert!(content.snapshot().find_any("old").is_none());
+        assert!(content.snapshot().find_any("new").is_some());
+        agree(&content, store);
+    }
+
+    #[test]
+    fn a_rename_stored_alone_after_a_refused_batch_is_still_one_commit() {
+        let gated = Arc::new(Gated::new("bad"));
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"));
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || content.save(&listing("old", "Hull", "x"), None));
+            queued(content, 0);
+            std::thread::sleep(Duration::from_millis(30));
+            let bad = scope.spawn(move || content.save(&listing("bad", "Hull", "x"), None));
+            queued(content, 1);
+            let new = scope.spawn(move || content.save(&listing("new", "Hull", "x"), Some("old")));
+            queued(content, 2);
+            gated.open();
+            first.join().expect("first").expect("old saved");
+            assert!(bad.join().expect("bad").is_err(), "refused alone");
+            new.join().expect("new").expect("renamed");
+        });
+        // old; the batch (bad, new, old's removal) refused; bad alone;
+        // then new with old's removal, still one commit.
+        assert_eq!(gated.writes(), [1, 3, 1, 2]);
+        assert!(content.snapshot().find_any("old").is_none());
         agree(&content, store);
     }
 
