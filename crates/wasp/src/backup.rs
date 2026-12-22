@@ -52,10 +52,15 @@ pub struct BackupSettings {
     pub path: PathBuf,
     /// How often a running site backs up (`backup.every`, 1 h).
     pub every: Duration,
+    /// How long after the site starts old set-aside backups may be deleted
+    /// (`backup.prune_after_start`, 2 h): deleting a large folder makes
+    /// the disk slow for everything else for a moment, so never while a
+    /// fresh start is being watched.
+    pub prune_after_start: Duration,
 }
 
 /// The keys of `[backup]`.
-pub const KEYS: &[&str] = &["every", "path"];
+pub const KEYS: &[&str] = &["every", "path", "prune_after_start"];
 
 impl BackupSettings {
     /// Reads `[backup]`: `None` when `backup.path` is not set (no backups).
@@ -74,7 +79,17 @@ impl BackupSettings {
         if every < Duration::from_secs(60) || every > Duration::from_secs(7 * 24 * 3600) {
             return Err("backup.every must be 1m to 7d".to_owned());
         }
-        Ok(Some(BackupSettings { path, every }))
+        let prune_after_start: Duration = config
+            .get_or("backup.prune_after_start", Duration::from_secs(2 * 3600))
+            .map_err(e)?;
+        if prune_after_start > Duration::from_secs(24 * 3600) {
+            return Err("backup.prune_after_start must be 0s to 24h".to_owned());
+        }
+        Ok(Some(BackupSettings {
+            path,
+            every,
+            prune_after_start,
+        }))
     }
 }
 
@@ -90,11 +105,18 @@ pub struct Made {
     /// The backup that could not be added to and was put aside, when one
     /// was.
     pub set_aside: Option<PathBuf>,
-    /// How long nex-db's backup took, in milliseconds: the most writes
-    /// waited (reads go on). An append copies what was committed since
-    /// before writes wait, so they wait only for its last part. A base
-    /// takes longer than an append.
+    /// How long commits waited for the backup, in milliseconds (reads never
+    /// wait): while it fixed its starting point and while it added the last
+    /// log records. The stores are copied while writes go on.
     pub held_ms: u64,
+    /// How long the whole backup took, in milliseconds, a set-aside and a
+    /// new base included.
+    pub took_ms: u64,
+    /// Bytes of old set-aside backups deleted after it, and how long that
+    /// took in milliseconds (0 when none were).
+    pub pruned_bytes: u64,
+    /// See `pruned_bytes`.
+    pub pruned_ms: u64,
 }
 
 /// A backup that holds writes longer than this is a warning.
@@ -113,7 +135,16 @@ pub fn make(db: &NexDb, to: &Path) -> Result<Made, String> {
 /// [`make`], with how full the disk holding a path is (in percent) read
 /// through `used`.
 fn make_at(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Result<Made, String> {
-    let made = make_once(db, to, used);
+    let mut made = make_once(db, to, used);
+    if let Ok(m) = made.as_mut()
+        && prune_allowed()
+    {
+        let began = std::time::Instant::now();
+        m.pruned_bytes = prune_set_aside(to);
+        if m.pruned_bytes > 0 {
+            m.pruned_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
+    }
     if made.is_ok() {
         FAILURES.store(0, Ordering::Relaxed);
         if std::fs::remove_file(to.join(NEEDS_A_PERSON)).is_ok() {
@@ -232,8 +263,8 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
     let _ = std::fs::remove_dir_all(to.join("nex.new"));
     let mut set_aside = None;
     let began = std::time::Instant::now();
-    let incremental = match db.backup(&into) {
-        Ok(incremental) => incremental,
+    let (incremental, held) = match db.backup_held(&into) {
+        Ok(done) => done,
         Err(e) if e.kind() == crate::content::StoreErrorKind::Invalid && into.exists() => {
             let at = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -242,8 +273,7 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
             std::fs::rename(&into, &old)
                 .map_err(|e| format!("backup.path: setting {} aside: {e}", into.display()))?;
             set_aside = Some(old);
-            prune_set_aside(to);
-            db.backup(&into).map_err(|e| e.to_string())?
+            db.backup_held(&into).map_err(|e| e.to_string())?
         }
         // A backup there that this build can't read (damaged, or made by a
         // newer release in a format it doesn't know): a new base in a
@@ -260,8 +290,8 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
             }
             let fresh = to.join("nex.new");
             let _ = std::fs::remove_dir_all(&fresh);
-            match db.backup(&fresh) {
-                Ok(incremental) => {
+            match db.backup_held(&fresh) {
+                Ok(done) => {
                     let at = now_secs();
                     let old = to.join(format!("nex.{at}.unreadable"));
                     std::fs::rename(&into, &old).map_err(|why| {
@@ -277,7 +307,7 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
                     let _ = std::fs::write(to.join(FRESH_BASE_AT), format!("{at}\n"));
                     sync_parent(to);
                     set_aside = Some(old);
-                    incremental
+                    done
                 }
                 Err(again) => {
                     let _ = std::fs::remove_dir_all(&fresh);
@@ -289,7 +319,8 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
         }
         Err(e) => return Err(e.to_string()),
     };
-    let held_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let (held_ms, took_ms) = (ms(held), ms(began.elapsed()));
     // The master secret that backups before this one kept beside them.
     let _ = std::fs::remove_file(to.join("gate.key"));
     Ok(Made {
@@ -297,6 +328,9 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
         keyed_set_aside: keyed_set_aside(to),
         set_aside,
         held_ms,
+        took_ms,
+        pruned_bytes: 0,
+        pruned_ms: 0,
     })
 }
 
@@ -511,12 +545,69 @@ const KEEP_SET_ASIDE: usize = 2;
 /// Removes the backups put aside in `to` but the newest
 /// [`KEEP_SET_ASIDE`]: each restart of the database begins a new one, and
 /// the old ones are complete copies.
-fn prune_set_aside(to: &Path) {
+fn prune_set_aside(to: &Path) -> u64 {
     let mut old = set_aside_backups(to);
     old.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    for (_, path) in old.into_iter().skip(KEEP_SET_ASIDE) {
-        let _ = std::fs::remove_dir_all(path);
+    old.into_iter()
+        .skip(KEEP_SET_ASIDE)
+        .map(|(_, path)| remove_dir_paced(&path))
+        .sum()
+}
+
+/// When old set-aside backups may be deleted: not before this (set when
+/// the site starts; never set, as in a one-off command, means any time).
+static PRUNE_NOT_BEFORE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn prune_allowed() -> bool {
+    PRUNE_NOT_BEFORE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_none_or(|at| std::time::Instant::now() >= at)
+}
+
+/// Files deleted between pauses when removing a backup folder.
+const PRUNE_BATCH_FILES: usize = 16;
+/// Bytes deleted between pauses when removing a backup folder.
+const PRUNE_BATCH_BYTES: u64 = 16 << 20;
+/// The pause: the disk serves the database's commits meanwhile.
+const PRUNE_PAUSE: Duration = Duration::from_millis(25);
+
+/// Removes the folder `path` a few files at a time, pausing between
+/// batches, so deleting gigabytes never holds the disk long enough to slow
+/// a commit. The bytes removed.
+fn remove_dir_paced(path: &Path) -> u64 {
+    let (mut bytes, mut batch_files, mut batch_bytes) = (0u64, 0usize, 0u64);
+    let mut dirs = vec![path.to_path_buf()];
+    let mut walked = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
+                dirs.push(p);
+                continue;
+            }
+            if std::fs::remove_file(&p).is_ok() {
+                bytes += meta.len();
+                batch_files += 1;
+                batch_bytes += meta.len();
+            }
+            if batch_files >= PRUNE_BATCH_FILES || batch_bytes >= PRUNE_BATCH_BYTES {
+                std::thread::sleep(PRUNE_PAUSE);
+                (batch_files, batch_bytes) = (0, 0);
+            }
+        }
+        walked.push(dir);
     }
+    for dir in walked.iter().rev() {
+        let _ = std::fs::remove_dir(dir);
+    }
+    bytes
 }
 
 /// The backups put aside in `to` (`nex.<time>.old`), with their time.
@@ -1043,7 +1134,10 @@ impl Backups {
                     when = when,
                     path = shown.as_str(),
                     incremental = made.incremental,
-                    ms = made.held_ms
+                    ms = made.took_ms,
+                    held_ms = made.held_ms,
+                    pruned_bytes = made.pruned_bytes,
+                    pruned_ms = made.pruned_ms
                 );
                 if let Some(why) = before_change_warning(to) {
                     log::warn!(
@@ -1091,6 +1185,10 @@ impl Subsystem for Backups {
 
     fn start(&mut self, link: &Link) -> Result<(), Failure> {
         self.link = Some(link.clone());
+        *PRUNE_NOT_BEFORE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(std::time::Instant::now() + self.settings.prune_after_start);
         let originals = self.originals.clone();
         let (db, to, audit, blobs, every, stop, link) = (
             self.db.clone(),
@@ -1295,6 +1393,9 @@ mod tests {
             .expect("read")
             .expect("on");
         assert_eq!(s.every, Duration::from_secs(3600));
+        assert_eq!(s.prune_after_start, Duration::from_secs(2 * 3600));
+        assert!(read("[backup]\npath = \"x\"\nprune_after_start = \"0s\"\n").is_ok());
+        assert!(read("[backup]\npath = \"x\"\nprune_after_start = \"2d\"\n").is_err());
         assert!(read("[backup]\npath = \"x\"\nevery = \"10s\"\n").is_err());
         assert!(read("[backup]\npath = \"x\"\nevery = \"30d\"\n").is_err());
     }
@@ -1470,6 +1571,27 @@ mod tests {
         assert_eq!(to_restore(&aside), Some(noted));
         std::fs::write(aside.join(RESTORE), "none\n").expect("write");
         assert_eq!(to_restore(&aside), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pruning_removes_a_whole_folder_a_few_files_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("wasp-backup-paced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for at in [100, 200, 300] {
+            let d = dir.join(format!("nex.{at}.old/stores/a"));
+            std::fs::create_dir_all(&d).expect("dir");
+            for n in 0..(PRUNE_BATCH_FILES + 3) {
+                std::fs::write(d.join(format!("f{n}")), vec![0u8; 1000]).expect("file");
+            }
+        }
+        let began = std::time::Instant::now();
+        let bytes = prune_set_aside(&dir);
+        assert_eq!(bytes, (PRUNE_BATCH_FILES as u64 + 3) * 1000);
+        assert!(began.elapsed() >= PRUNE_PAUSE, "it paused between batches");
+        assert!(!dir.join("nex.100.old").exists());
+        assert!(dir.join("nex.200.old/stores/a/f0").exists());
+        assert_eq!(prune_set_aside(&dir), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
