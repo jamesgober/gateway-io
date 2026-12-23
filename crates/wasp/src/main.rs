@@ -295,7 +295,14 @@ fn main() -> ExitCode {
                     "no files are held".to_owned()
                 } else {
                     held.iter()
-                        .map(|(store, count, why)| format!("{store}: {count} files held ({why})"))
+                        .map(|h| {
+                            let can = if h.named == 0 {
+                                "; nothing to confirm: it stays held until the site's files can be listed and their records read"
+                            } else {
+                                ""
+                            };
+                            format!("{}: {} files held ({}){can}", h.store, h.files, h.why)
+                        })
                         .collect::<Vec<_>>()
                         .join("\n")
                 }

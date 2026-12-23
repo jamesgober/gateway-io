@@ -1004,13 +1004,30 @@ const BULK_FILES: usize = 20;
 const BULK_SHARE: usize = 10;
 /// The folder in the backup folder where each store's files gone from the
 /// site are noted (`<store>`: name and when first found gone), with
-/// `<store>.held` while a store is held and `<store>.confirmed` once a
-/// person confirms.
+/// `<store>.held` while a store is held (the held files' names),
+/// `<store>.confirmed` once a person confirms them (the same names), and
+/// `<store>.renamed` after the master secret is rotated.
 pub const GONE_DIR: &str = "blobs-gone";
 /// The ending of a held store's note in [`GONE_DIR`].
 const HELD: &str = ".held";
 /// The ending of a person's confirmation in [`GONE_DIR`].
 const CONFIRMED: &str = ".confirmed";
+/// The ending of the note a master-secret rotation leaves in [`GONE_DIR`].
+const RENAMED: &str = ".renamed";
+
+/// What a store's records say about which of its files are named.
+#[derive(Clone, Copy, Debug)]
+enum Named<'a> {
+    /// The store keeps no records: no file is named.
+    NoRecords,
+    /// The names its records hold.
+    Names(&'a std::collections::HashSet<crate::blob::Name>),
+    /// Its records can't be read: the store is held.
+    Unreadable(&'a str),
+    /// It keeps records this pass doesn't have (not registered yet, or
+    /// turned off): nothing is deleted from it, and it isn't held.
+    Unknown,
+}
 
 /// What copying one store's files into the backup did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1085,14 +1102,16 @@ fn remove_noted(path: &Path) {
 
 /// Copies store `store`'s files from the site (`from`) into
 /// `<to>/blobs/<store>`, at `now` (Unix seconds). New files are copied.
-/// A file the copy has that the site no longer lists is kept while
-/// `named` (the names records hold, when the store has records) names it,
-/// and otherwise deleted only once [`GONE_KEEP`] has passed since a backup
-/// first found it gone. A store that can't be listed, whose records can't
-/// be read (`named` is `Err`), that lists none while files are newly gone,
-/// or that has more than [`BULK_FILES`] files and a tenth of its copy newly
-/// gone is held: nothing is deleted from it until a person confirms
-/// ([`confirm_gone`]).
+/// A file the copy has that the site no longer lists is kept while its
+/// records name it (`named`), and otherwise deleted only once
+/// [`GONE_KEEP`] has passed since a backup first found it gone. A store
+/// that can't be listed, whose records can't be read, that lists none while
+/// files are newly gone, or that has more than [`BULK_FILES`] files and a
+/// tenth of its copy newly gone is held: nothing is deleted from it. Of
+/// the newly gone, only the names a person confirmed ([`confirm_gone`])
+/// are taken onto the clock without the hold rules, and all of them after
+/// a rotation of the master secret ([`expect_renamed`]) while the site
+/// still lists at least as many files as are newly gone.
 ///
 /// # Errors
 ///
@@ -1101,31 +1120,33 @@ fn copy_files(
     from: &dyn crate::blob::Objects,
     to: &Path,
     store: &str,
-    named: Result<&std::collections::HashSet<crate::blob::Name>, &str>,
+    named: Named<'_>,
     now: u64,
 ) -> Result<CopiedFiles, String> {
-    use crate::blob::Objects as _;
+    use crate::blob::{Name, Objects as _};
     use std::collections::HashSet;
     let e = |e: crate::blob::BlobError| e.to_string();
     let local = crate::blob::LocalFiles::open(&to.join("blobs").join(store)).map_err(e)?;
-    let there: HashSet<crate::blob::Name> = local.list().map_err(e)?.into_iter().collect();
+    let there: HashSet<Name> = local.list().map_err(e)?.into_iter().collect();
     let gone_dir = to.join(GONE_DIR);
     let book_path = gone_dir.join(store);
     let held_path = gone_dir.join(format!("{store}{HELD}"));
     let confirmed_path = gone_dir.join(format!("{store}{CONFIRMED}"));
+    let renamed_path = gone_dir.join(format!("{store}{RENAMED}"));
     let mut done = CopiedFiles::default();
-    let hold = |mut done: CopiedFiles, why: String, count: usize| {
-        write_whole(&held_path, &format!("{count}\n{why}\n"))?;
+    let hold = |mut done: CopiedFiles, why: String, count: usize, names: &[Name]| {
+        write_whole(&held_path, &held_text(count, &why, names))?;
         done.held = Some((why, count));
         Ok::<_, String>(done)
     };
-    let have: HashSet<crate::blob::Name> = match from.list() {
+    let have: HashSet<Name> = match from.list() {
         Ok(have) => have.into_iter().collect(),
         Err(why) => {
             return hold(
                 done,
                 format!("the site's files can't be listed: {why}"),
                 there.len(),
+                &[],
             );
         }
     };
@@ -1141,23 +1162,42 @@ fn copy_files(
         into.keep(name).map_err(e)?;
         done.copied += 1;
     }
-    let missing: Vec<crate::blob::Name> = there.difference(&have).copied().collect();
+    let sync_mark = |local: &crate::blob::LocalFiles| -> Result<(), String> {
+        // The copy takes the site's mark, except from a store that lists
+        // none of the copy's files: a folder emptied by accident has lost
+        // its mark too.
+        let sealed = from.sealed().map_err(e)?;
+        if (!have.is_empty() || there.is_empty()) && local.sealed().map_err(e)? != sealed {
+            local.set_sealed(sealed).map_err(e)?;
+        }
+        Ok(())
+    };
+    let missing: Vec<Name> = there.difference(&have).copied().collect();
+    let none = HashSet::new();
     let named = match named {
-        Ok(named) => named,
-        Err(why) => {
+        Named::NoRecords => &none,
+        Named::Names(names) => names,
+        Named::Unreadable(why) => {
             return hold(
                 done,
                 format!("its records can't be read: {why}"),
                 missing.len(),
+                &[],
             );
+        }
+        Named::Unknown => {
+            // Which files its records name isn't known: nothing goes, and
+            // the book waits for a pass that knows.
+            sync_mark(&local)?;
+            return Ok(done);
         }
     };
     let mut book = match read_gone(&book_path) {
         Ok(book) => book,
-        Err(why) => return hold(done, why, missing.len()),
+        Err(why) => return hold(done, why, missing.len(), &[]),
     };
     let before = book.clone();
-    let unnamed: HashSet<crate::blob::Name> = missing
+    let unnamed: HashSet<Name> = missing
         .iter()
         .filter(|n| !named.contains(n))
         .copied()
@@ -1165,33 +1205,52 @@ fn copy_files(
     done.named = missing.len() - unnamed.len();
     // A file back on the site, or named by a record again, leaves the book.
     book.retain(|n, _| unnamed.contains(n));
-    let newly: Vec<crate::blob::Name> = unnamed
+    let mut newly: Vec<Name> = unnamed
         .iter()
         .filter(|n| !book.contains_key(n))
         .copied()
         .collect();
-    let bulk = newly.len() > BULK_FILES && newly.len() * BULK_SHARE > there.len();
-    let emptied = have.is_empty() && !newly.is_empty();
-    if (bulk || emptied) && !confirmed_path.exists() {
+    newly.sort();
+    // A rotation renamed every file: taken while the site still lists at
+    // least as many as went.
+    let renamed = renamed_path.exists() && !have.is_empty() && have.len() >= newly.len();
+    // Only the names a person confirmed; anything else newly gone is
+    // judged as if there were no confirmation.
+    let confirmed = read_names(&confirmed_path);
+    let (accepted, rest): (Vec<Name>, Vec<Name>) = newly
+        .into_iter()
+        .partition(|n| renamed || confirmed.contains(n));
+    for name in &accepted {
+        book.insert(*name, now);
+    }
+    let bulk = rest.len() > BULK_FILES && rest.len() * BULK_SHARE > there.len();
+    let emptied = have.is_empty() && !rest.is_empty();
+    if renamed {
+        remove_noted(&renamed_path);
+    }
+    if bulk || emptied {
         if book != before {
             write_whole(&book_path, &book_text(&book))?;
         }
+        // The confirmed names are on the clock now: the confirmation is
+        // used.
+        remove_noted(&confirmed_path);
         let why = if emptied {
             "the site lists none of its files".to_owned()
         } else {
             format!(
                 "{} of the {} files in the copy are gone",
-                newly.len(),
+                rest.len(),
                 there.len()
             )
         };
         done.waiting = book.len();
-        return hold(done, why, newly.len());
+        return hold(done, why, rest.len(), &rest);
     }
-    for name in newly {
+    for name in rest {
         book.insert(name, now);
     }
-    let due: Vec<crate::blob::Name> = book
+    let due: Vec<Name> = book
         .iter()
         .filter(|(_, at)| now.saturating_sub(**at) >= GONE_KEEP.as_secs())
         .map(|(n, _)| *n)
@@ -1211,14 +1270,32 @@ fn copy_files(
     }
     remove_noted(&held_path);
     remove_noted(&confirmed_path);
-    // The copy takes the site's mark, except from a store that lists none
-    // of the copy's files: a folder emptied by accident has lost its mark
-    // too.
-    let sealed = from.sealed().map_err(e)?;
-    if (!have.is_empty() || there.is_empty()) && local.sealed().map_err(e)? != sealed {
-        local.set_sealed(sealed).map_err(e)?;
+    if there.is_empty() {
+        // Nothing in the copy for a rotation to rename.
+        remove_noted(&renamed_path);
     }
+    sync_mark(&local)?;
     Ok(done)
+}
+
+/// A held store's note: how many files, why, then the held names, one a
+/// line (none when the store couldn't be listed or its records read).
+fn held_text(count: usize, why: &str, names: &[crate::blob::Name]) -> String {
+    let mut text = format!("{count}\n{why}\n");
+    for n in names {
+        text.push_str(&format!("{n}\n"));
+    }
+    text
+}
+
+/// The names in a note, one a line after any lines that aren't names:
+/// empty when there is none.
+fn read_names(path: &Path) -> std::collections::HashSet<crate::blob::Name> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect()
 }
 
 /// A book of files gone, as written: one `<name> <unix secs>` a line.
@@ -1226,13 +1303,27 @@ fn book_text(book: &GoneBook) -> String {
     book.iter().map(|(n, at)| format!("{n} {at}\n")).collect()
 }
 
-/// The stores held in backup folder `backup`, with how many files each
-/// holds and why.
+/// A store a backup holds, as its note in the backup folder says.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HeldStore {
+    /// The store's name (its folder under `blobs/`).
+    pub store: String,
+    /// How many files are held.
+    pub files: usize,
+    /// Why.
+    pub why: String,
+    /// How many of them are named, and so can be confirmed: none when the
+    /// store couldn't be listed or its records read, which stays held until
+    /// they can.
+    pub named: usize,
+}
+
+/// The stores held in backup folder `backup`.
 ///
 /// # Errors
 ///
 /// When the folder can't be read.
-pub fn held_stores(backup: &Path) -> Result<Vec<(String, usize, String)>, String> {
+pub fn held_stores(backup: &Path) -> Result<Vec<HeldStore>, String> {
     let dir = backup.join(GONE_DIR);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -1247,15 +1338,20 @@ pub fn held_stores(backup: &Path) -> Result<Vec<(String, usize, String)>, String
         };
         let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
         let mut lines = text.lines();
-        let count = lines
+        let files = lines
             .next()
             .and_then(|c| c.trim().parse().ok())
             .unwrap_or(0);
-        held.push((
-            store.to_owned(),
-            count,
-            lines.next().unwrap_or_default().to_owned(),
-        ));
+        let why = lines.next().unwrap_or_default().to_owned();
+        let named = lines
+            .filter(|l| l.trim().parse::<crate::blob::Name>().is_ok())
+            .count();
+        held.push(HeldStore {
+            store: store.to_owned(),
+            files,
+            why,
+            named,
+        });
     }
     held.sort();
     Ok(held)
@@ -1263,32 +1359,35 @@ pub fn held_stores(backup: &Path) -> Result<Vec<(String, usize, String)>, String
 
 /// Confirms that the files held in backup folder `backup` for `which`
 /// (store names, or realm names for all of a realm's stores; empty for
-/// every held store) are meant to be gone: the next backup notes them
-/// gone, and they leave the copy a week after it, never at once. Works
-/// with the site running or stopped. What was confirmed.
+/// every held store) are meant to be gone: the next backup puts the held
+/// names that are still gone on their week, never deletes them at once,
+/// and judges anything else gone by the usual rules. A store held because
+/// it couldn't be listed or its records read names no files, so confirming
+/// it confirms nothing: it stays held until it can be listed. Works with
+/// the site running or stopped. What was confirmed.
 ///
 /// # Errors
 ///
-/// When nothing is held, a name matches no held store, or the
-/// confirmation can't be written.
+/// When nothing is held, a name matches no held store, nothing named is
+/// held among the ones chosen, or the confirmation can't be written.
 pub fn confirm_gone(backup: &Path, which: &[&str]) -> Result<String, String> {
     let held = held_stores(backup)?;
     if held.is_empty() {
         return Err(format!("no files are held in {}", backup.display()));
     }
-    let mut chosen = Vec::new();
+    let mut chosen: Vec<&HeldStore> = Vec::new();
     if which.is_empty() {
         chosen.extend(held.iter());
     } else {
         for w in which {
-            let matched: Vec<_> = held
+            let matched: Vec<&HeldStore> = held
                 .iter()
-                .filter(|(store, _, _)| {
-                    store == w || store.strip_prefix(w).is_some_and(|r| r.starts_with('.'))
+                .filter(|h| {
+                    h.store == *w || h.store.strip_prefix(w).is_some_and(|r| r.starts_with('.'))
                 })
                 .collect();
             if matched.is_empty() {
-                let names: Vec<&str> = held.iter().map(|(s, _, _)| s.as_str()).collect();
+                let names: Vec<&str> = held.iter().map(|h| h.store.as_str()).collect();
                 return Err(format!(
                     "no files are held for `{w}`; held: {}",
                     names.join(", ")
@@ -1300,24 +1399,46 @@ pub fn confirm_gone(backup: &Path, which: &[&str]) -> Result<String, String> {
     chosen.sort();
     chosen.dedup();
     let mut said = Vec::new();
-    for (store, count, _) in chosen {
-        write_whole(
-            &backup.join(GONE_DIR).join(format!("{store}{CONFIRMED}")),
-            &format!("{}\n", now_secs()),
-        )?;
-        said.push(format!("{store} ({count} files)"));
+    let mut unnamed = Vec::new();
+    for h in chosen {
+        if h.named == 0 {
+            unnamed.push(format!("{} ({})", h.store, h.why));
+            continue;
+        }
+        let dir = backup.join(GONE_DIR);
+        let names = read_names(&dir.join(format!("{}{HELD}", h.store)));
+        let mut text = format!("{}\n", now_secs());
+        let mut sorted: Vec<_> = names.into_iter().collect();
+        sorted.sort();
+        for n in &sorted {
+            text.push_str(&format!("{n}\n"));
+        }
+        write_whole(&dir.join(format!("{}{CONFIRMED}", h.store)), &text)?;
+        said.push(format!("{} ({} files)", h.store, sorted.len()));
+    }
+    let still = if unnamed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Not confirmed, as no files are named: {}. These stay held until the site's files can be listed and their records read.",
+            unnamed.join(", ")
+        )
+    };
+    if said.is_empty() {
+        return Err(format!("nothing to confirm.{still}"));
     }
     Ok(format!(
-        "confirmed: {}. The next backup notes them gone, and they leave the backup {} days after it.",
+        "confirmed: {}. The next backup puts those files that are still gone on their {} days, and holds again if more are gone.{still}",
         said.join(", "),
         GONE_KEEP.as_secs() / 86_400
     ))
 }
 
 /// Tells the next backup into `backup` that every file of `stores` takes
-/// a new name (the master secret is rotated): it notes the copies under the
+/// a new name (the master secret is rotated): while the site still lists
+/// at least as many files as are newly gone, it notes the copies under the
 /// old names gone without holding them, and they leave the copy a week
-/// later. A backup that finds nothing gone just clears the note.
+/// later. Otherwise the note waits and the usual rules apply.
 ///
 /// # Errors
 ///
@@ -1326,7 +1447,7 @@ pub fn expect_renamed(backup: &Path, stores: &[String]) -> Result<(), String> {
     for store in stores {
         if backup.join("blobs").join(store).is_dir() {
             write_whole(
-                &backup.join(GONE_DIR).join(format!("{store}{CONFIRMED}")),
+                &backup.join(GONE_DIR).join(format!("{store}{RENAMED}")),
                 &format!("{}\n", now_secs()),
             )?;
         }
@@ -1481,7 +1602,6 @@ impl Backups {
                 )
             })
             .collect();
-        let none = std::collections::HashSet::new();
         // Blobs after the database: every blob its backup names is there
         // still (the sweep waits an hour), so it is copied too.
         let mut failed = Vec::new();
@@ -1489,9 +1609,11 @@ impl Backups {
         let mut kept = Vec::new();
         for (store, files) in blobs {
             let names = match named.iter().find(|(s, _)| s == store) {
-                Some((_, Ok(names))) => Ok(names),
-                Some((_, Err(why))) => Err(why.as_str()),
-                None => Ok(&none),
+                Some((_, Ok(names))) => Named::Names(names),
+                Some((_, Err(why))) => Named::Unreadable(why.as_str()),
+                // An originals store whose records this pass doesn't have.
+                None if store.ends_with(".originals") => Named::Unknown,
+                None => Named::NoRecords,
             };
             match copy_files(files.as_ref(), to, store, names, now) {
                 Ok(done) => {
@@ -2437,14 +2559,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wasp-backup-mount-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let to = dir.join("backup");
-        let none = std::collections::HashSet::new();
         let (live, _) = live_files(&dir.join("data/blobs/wmount"), 3);
-        let done = copy_files(live.as_ref(), &to, "wmount", Ok(&none), T0).expect("copy");
+        let done = copy_files(live.as_ref(), &to, "wmount", Named::NoRecords, T0).expect("copy");
         assert_eq!(done.copied, 3);
         // The mount is not there when the pass begins.
         std::fs::remove_dir_all(dir.join("data")).expect("unmounted");
-        let done = copy_files(live.as_ref(), &to, "wmount", Ok(&none), T0 + 10 * DAY)
-            .expect("held, not an error");
+        let done = copy_files(
+            live.as_ref(),
+            &to,
+            "wmount",
+            Named::NoRecords,
+            T0 + 10 * DAY,
+        )
+        .expect("held, not an error");
         let (why, count) = done.held.expect("held");
         assert!(why.contains("can't be listed"), "{why}");
         assert_eq!(count, 3);
@@ -2455,12 +2582,22 @@ mod tests {
             live.as_ref(),
             &to,
             "wmount",
-            Err("no database"),
+            Named::Unreadable("no database"),
             T0 + 11 * DAY,
         )
         .expect("held");
         assert!(done.held.expect("held").0.contains("records can't be read"));
         assert_eq!(copied(&to, "wmount"), 3, "nothing deleted");
+        // It names no files, so there is nothing to confirm.
+        let held = held_stores(&to).expect("held");
+        assert_eq!((held[0].files, held[0].named), (3, 0));
+        let why = confirm_gone(&to, &["wmount"]).expect_err("nothing named");
+        assert!(why.contains("stay held until"), "{why}");
+        assert!(
+            !to.join(GONE_DIR)
+                .join(format!("wmount{CONFIRMED}"))
+                .exists()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2470,9 +2607,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wasp-backup-week-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let to = dir.join("backup");
-        let none = std::collections::HashSet::new();
         let (live, ids) = live_files(&dir.join("data/blobs/wweek"), 3);
-        let copy = |at: u64| copy_files(live.as_ref(), &to, "wweek", Ok(&none), at).expect("copy");
+        let copy =
+            |at: u64| copy_files(live.as_ref(), &to, "wweek", Named::NoRecords, at).expect("copy");
         assert_eq!(copy(T0).copied, 3);
         remove(&live, &ids[..1]);
         let gone_at = T0 + 3600;
@@ -2507,9 +2644,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wasp-backup-bulk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let to = dir.join("backup");
-        let none = std::collections::HashSet::new();
         let (live, ids) = live_files(&dir.join("data/blobs/wbulk"), 30);
-        let copy = |at: u64| copy_files(live.as_ref(), &to, "wbulk", Ok(&none), at).expect("copy");
+        let copy =
+            |at: u64| copy_files(live.as_ref(), &to, "wbulk", Named::NoRecords, at).expect("copy");
         assert_eq!(copy(T0).copied, 30);
         assert!(confirm_gone(&to, &[]).is_err(), "nothing held");
         // Twenty gone of thirty is not many (more than twenty is).
@@ -2531,7 +2668,8 @@ mod tests {
         // Many at once.
         let store = "wbulk.pictures";
         let (live, ids) = live_files(&dir.join("data/blobs").join(store), 30);
-        let copy = |at: u64| copy_files(live.as_ref(), &to, store, Ok(&none), at).expect("copy");
+        let copy =
+            |at: u64| copy_files(live.as_ref(), &to, store, Named::NoRecords, at).expect("copy");
         assert_eq!(copy(T0 + 9 * DAY).copied, 30);
         remove(&live, &ids[..25]);
         for at in [T0 + 10 * DAY, T0 + 20 * DAY] {
@@ -2542,7 +2680,10 @@ mod tests {
         }
         let held = held_stores(&to).expect("held");
         assert_eq!(held.len(), 2);
-        assert_eq!((held[1].0.as_str(), held[1].1), (store, 25));
+        assert_eq!(
+            (held[1].store.as_str(), held[1].files, held[1].named),
+            (store, 25, 25)
+        );
         let why = confirm_gone(&to, &["other"]).expect_err("not held");
         assert!(why.contains(store), "{why}");
         // Confirmed by store name: its week starts at the next backup.
@@ -2563,7 +2704,8 @@ mod tests {
         let said = confirm_gone(&to, &["wbulk"]).expect("confirmed");
         assert!(said.contains("wbulk (1 files)"), "{said}");
         let (live, _) = live_files(&dir.join("data/blobs/wbulk"), 0);
-        let done = copy_files(live.as_ref(), &to, "wbulk", Ok(&none), T0 + 40 * DAY).expect("copy");
+        let done =
+            copy_files(live.as_ref(), &to, "wbulk", Named::NoRecords, T0 + 40 * DAY).expect("copy");
         assert_eq!((done.held, done.deleted, done.waiting), (None, 0, 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2574,7 +2716,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wasp-backup-rename-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let to = dir.join("backup");
-        let none = std::collections::HashSet::new();
         let live = Arc::new(LocalFiles::open(&dir.join("data/blobs/wrename")).expect("live"));
         live.set_sealed(true).expect("mark");
         let old = BlobKeys::from_master(&[1; 32]).expect("old");
@@ -2589,11 +2730,12 @@ mod tests {
                 .put(&mut format!("file {i}").as_bytes(), 1000)
                 .expect("put");
         }
-        let copy =
-            |at: u64| copy_files(live.as_ref(), &to, "wrename", Ok(&none), at).expect("copy");
+        let copy = |at: u64| {
+            copy_files(live.as_ref(), &to, "wrename", Named::NoRecords, at).expect("copy")
+        };
         assert_eq!(copy(T0).copied, 30);
         expect_renamed(&to, &["wrename".to_owned(), "wnone".to_owned()]).expect("noted");
-        assert!(!to.join(GONE_DIR).join(format!("wnone{CONFIRMED}")).exists());
+        assert!(!to.join(GONE_DIR).join(format!("wnone{RENAMED}")).exists());
         assert_eq!(
             crate::blob::convert(live.as_ref(), Some(&old), &new, false)
                 .expect("resealed")
@@ -2609,18 +2751,164 @@ mod tests {
     }
 
     #[test]
+    fn more_files_lost_after_a_confirmation_hold_the_store_again() {
+        let dir = std::env::temp_dir().join(format!("wasp-backup-more-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let to = dir.join("backup");
+        let (live, ids) = live_files(&dir.join("data/blobs/wmore"), 100);
+        let copy =
+            |at: u64| copy_files(live.as_ref(), &to, "wmore", Named::NoRecords, at).expect("copy");
+        assert_eq!(copy(T0).copied, 100);
+        remove(&live, &ids[..25]);
+        assert_eq!(copy(T0 + 60).held.expect("held").1, 25);
+        confirm_gone(&to, &["wmore"]).expect("confirmed");
+        // Thirty more go before the next backup: only the 25 confirmed
+        // go on their week, and the store is held again for the 30.
+        remove(&live, &ids[25..55]);
+        let done = copy(T0 + DAY);
+        let (why, count) = done.held.expect("held again");
+        assert_eq!(count, 30);
+        assert!(why.contains("30 of the 100"), "{why}");
+        assert_eq!(done.waiting, 25);
+        let book = read_gone(&to.join(GONE_DIR).join("wmore")).expect("book");
+        assert_eq!(book.len(), 25);
+        assert!(book.values().all(|at| *at == T0 + DAY));
+        let held = held_stores(&to).expect("held");
+        assert_eq!((held[0].files, held[0].named), (30, 30));
+        // Then the whole folder: still held, and nothing deleted, not
+        // even the 25 once their week is up.
+        remove(&live, &ids[55..]);
+        let done = copy(T0 + 9 * DAY);
+        let (why, count) = done.held.expect("held");
+        assert_eq!(
+            (why.as_str(), count),
+            ("the site lists none of its files", 75)
+        );
+        assert_eq!((done.deleted, done.waiting), (0, 25));
+        assert_eq!(copied(&to, "wmore"), 100);
+        // Confirmed again, by name: all of them on their week from now.
+        confirm_gone(&to, &[]).expect("confirmed");
+        let done = copy(T0 + 10 * DAY);
+        assert_eq!((done.held, done.deleted, done.waiting), (None, 25, 75));
+        assert_eq!(copied(&to, "wmore"), 75);
+        assert_eq!(copy(T0 + 17 * DAY).deleted, 75);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_lost_after_a_rotation_is_held_with_nothing_on_the_clock() {
+        let dir = std::env::temp_dir().join(format!("wasp-backup-rotlost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let to = dir.join("backup");
+        let live_dir = dir.join("data/blobs/wrotlost");
+        let (live, _) = live_files(&live_dir, 30);
+        let copy = |at: u64| {
+            copy_files(live.as_ref(), &to, "wrotlost", Named::NoRecords, at).expect("copy")
+        };
+        assert_eq!(copy(T0).copied, 30);
+        expect_renamed(&to, &["wrotlost".to_owned()]).expect("noted");
+        // The folder is lost instead of renamed.
+        std::fs::remove_dir_all(&live_dir).expect("lost");
+        std::fs::create_dir_all(live_dir.join("tmp")).expect("empty again");
+        for at in [T0 + 60, T0 + 8 * DAY] {
+            let done = copy(at);
+            let (why, count) = done.held.expect("held");
+            assert_eq!(
+                (why.as_str(), count),
+                ("the site lists none of its files", 30)
+            );
+            assert_eq!((done.waiting, done.deleted), (0, 0), "nothing on the clock");
+            assert_eq!(copied(&to, "wrotlost"), 30);
+            assert!(
+                to.join(GONE_DIR)
+                    .join(format!("wrotlost{RENAMED}"))
+                    .exists()
+            );
+        }
+        // A few gone while most are still listed is no rename either: the
+        // note waits, and the usual rules apply.
+        let (live, ids) = live_files(&dir.join("data/blobs/wrotfew"), 30);
+        let copy = |at: u64| {
+            copy_files(live.as_ref(), &to, "wrotfew", Named::NoRecords, at).expect("copy")
+        };
+        assert_eq!(copy(T0).copied, 30);
+        expect_renamed(&to, &["wrotfew".to_owned()]).expect("noted");
+        remove(&live, &ids[..25]);
+        assert_eq!(copy(T0 + 60).held.expect("held").1, 25);
+        assert!(to.join(GONE_DIR).join(format!("wrotfew{RENAMED}")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_originals_store_without_its_records_deletes_nothing_and_is_not_held() {
+        use crate::blob::Objects as _;
+        let _one = PASSES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("wasp-backup-norec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let to = dir.join("backup");
+        let store = "wnorec.originals";
+        let (live, ids) = live_files(&dir.join("data/blobs").join(store), 3);
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        crate::nex::NexAuth::new(db.clone())
+            .add_account(
+                "one@example.com",
+                "One",
+                "member",
+                Some("a long password here"),
+            )
+            .expect("account");
+        let blobs: Blobs = vec![(store.to_owned(), live.clone())];
+        // No originals registered for the realm.
+        let stores = crate::originals::OriginalStores::default();
+        let pass = Backups::pass(&db, &to, None, &blobs, &stores, T0);
+        assert!(pass.result.is_ok(), "{:?}", pass.result);
+        assert_eq!(copied(&to, store), 3);
+        remove(&live, &ids[..2]);
+        for at in [T0 + 60, T0 + 30 * DAY] {
+            let pass = Backups::pass(&db, &to, None, &blobs, &stores, at);
+            assert!(pass.result.is_ok(), "not a failure: {:?}", pass.result);
+            assert!(pass.held.is_empty());
+            assert_eq!(copied(&to, store), 3, "nothing deleted");
+            assert!(
+                !to.join(GONE_DIR).join(store).exists(),
+                "the book untouched"
+            );
+            assert!(!to.join(GONE_DIR).join(format!("{store}{HELD}")).exists());
+        }
+        // A book from before is left as it is.
+        let left = live.list().expect("list");
+        assert_eq!(left.len(), 1);
+        std::fs::create_dir_all(to.join(GONE_DIR)).expect("dir");
+        std::fs::write(
+            to.join(GONE_DIR).join(store),
+            format!("{} {}\n", left[0], T0),
+        )
+        .expect("book");
+        let done =
+            copy_files(live.as_ref(), &to, store, Named::Unknown, T0 + 40 * DAY).expect("copy");
+        assert_eq!(done, CopiedFiles::default());
+        assert_eq!(
+            std::fs::read_to_string(to.join(GONE_DIR).join(store)).expect("book"),
+            format!("{} {}\n", left[0], T0)
+        );
+        db.close(Duration::from_secs(5)).expect("closed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn when_a_file_went_is_kept_across_a_restart() {
         use crate::blob::Objects as _;
         let dir = std::env::temp_dir().join(format!("wasp-backup-restart-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let to = dir.join("backup");
-        let none = std::collections::HashSet::new();
         let live_dir = dir.join("data/blobs/wrestart");
         {
             let (live, ids) = live_files(&live_dir, 4);
-            copy_files(live.as_ref(), &to, "wrestart", Ok(&none), T0).expect("copy");
+            copy_files(live.as_ref(), &to, "wrestart", Named::NoRecords, T0).expect("copy");
             remove(&live, &ids[..2]);
-            copy_files(live.as_ref(), &to, "wrestart", Ok(&none), T0 + 60).expect("copy");
+            copy_files(live.as_ref(), &to, "wrestart", Named::NoRecords, T0 + 60).expect("copy");
         }
         // The site stops and starts: everything is read from disk again.
         let book = read_gone(&to.join(GONE_DIR).join("wrestart")).expect("book");
@@ -2633,11 +2921,13 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0);
         let live = crate::blob::LocalFiles::open(&live_dir).expect("live again");
-        let done = copy_files(&live, &to, "wrestart", Ok(&none), T0 + 3 * DAY).expect("copy");
+        let done =
+            copy_files(&live, &to, "wrestart", Named::NoRecords, T0 + 3 * DAY).expect("copy");
         assert_eq!((done.deleted, done.waiting), (0, 2));
         let book = read_gone(&to.join(GONE_DIR).join("wrestart")).expect("book");
         assert!(book.values().all(|at| *at == T0 + 60), "first seen kept");
-        let done = copy_files(&live, &to, "wrestart", Ok(&none), T0 + 60 + 7 * DAY).expect("copy");
+        let done =
+            copy_files(&live, &to, "wrestart", Named::NoRecords, T0 + 60 + 7 * DAY).expect("copy");
         assert_eq!(done.deleted, 2);
         // A book that can't be read deletes nothing.
         std::fs::create_dir_all(to.join(GONE_DIR)).expect("dir");
@@ -2645,7 +2935,8 @@ mod tests {
         let left = live.list().expect("list");
         assert_eq!(left.len(), 2);
         live.delete(&left[0]).expect("delete");
-        let done = copy_files(&live, &to, "wrestart", Ok(&none), T0 + 30 * DAY).expect("held");
+        let done =
+            copy_files(&live, &to, "wrestart", Named::NoRecords, T0 + 30 * DAY).expect("held");
         assert!(done.held.is_some());
         assert_eq!(copied(&to, "wrestart"), 2);
         let _ = std::fs::remove_dir_all(&dir);
