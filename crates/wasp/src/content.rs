@@ -2858,9 +2858,11 @@ impl Content {
             if let Some(result) = lane.done.remove(&ticket) {
                 return result;
             }
-            // Someone is committing, or nothing waits (this save is in a
-            // batch committed and on its way live): wait for a turn.
-            if lane.leading || lane.waiting.is_empty() {
+            // Someone is committing, or this save is no longer waiting (its
+            // batch is committed and on its way live): wait. Only a save
+            // still waiting leads, so a stored one is never held back by
+            // the next batch; each waiting save has a thread of its own.
+            if lane.leading || !lane.waiting.iter().any(|j| j.ticket == ticket) {
                 lane = self
                     .lane_turn
                     .wait(lane)
@@ -2889,6 +2891,10 @@ impl Content {
             }
             lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
             lane.done.extend(results);
+            // Answered under the same lock: a save may pick its answer up
+            // the moment the lock goes, and the lead's drop must not then
+            // answer it again with one nobody collects.
+            lead.tickets.clear();
             drop(lane);
             drop(lead);
             lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
@@ -5083,5 +5089,67 @@ mod tests {
                 (threads * 60) as f64 / e.as_secs_f64()
             );
         }
+    }
+
+    #[test]
+    fn no_save_in_a_batch_answers_before_the_batch_is_live() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gated = Arc::new(Gated::new("none"));
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let go = Arc::new(AtomicBool::new(false));
+        let g = go.clone();
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"))
+            .on_publish(move |next, _| {
+                if next.find_any("a").is_some() {
+                    until("the test lets it go live", || g.load(Ordering::SeqCst));
+                }
+            });
+        let early = std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || content.save(&listing("first", "Hull", "x"), None));
+            until("the first save leads", || {
+                content.lane.lock().expect("lane").leading
+            });
+            let rest: Vec<_> = ["a", "b", "c"]
+                .into_iter()
+                .map(|slug| scope.spawn(move || content.save(&listing(slug, "Hull", "x"), None)))
+                .collect();
+            queued(content, 3);
+            gated.open();
+            until("the batch's commit", || gated.writes().len() >= 2);
+            std::thread::sleep(Duration::from_millis(100));
+            let early = rest.iter().filter(|h| h.is_finished()).count();
+            // Let go before anything can fail, so no thread is left stuck.
+            go.store(true, Ordering::SeqCst);
+            first.join().expect("first").expect("first saved");
+            for h in rest {
+                h.join().expect("save").expect("saved");
+            }
+            early
+        });
+        assert_eq!(gated.writes(), [1, 3], "a, b and c in one commit");
+        assert_eq!(early, 0, "answered before it was live");
+        agree(&content, store);
+    }
+
+    #[test]
+    fn no_answer_is_left_in_the_lane_once_every_save_returned() {
+        let (store, _) = counting(Duration::ZERO);
+        let content = Content::new(Manifest::open(store, "", false).expect("open"));
+        std::thread::scope(|scope| {
+            let content = &content;
+            for n in 0..16 {
+                scope.spawn(move || {
+                    for i in 0..200 {
+                        let slug = format!("s{n}-{i}");
+                        content
+                            .save(&listing(&slug, "Hull", "x"), None)
+                            .expect("saved");
+                    }
+                });
+            }
+        });
+        let left = content.lane.lock().expect("lane").done.len();
+        assert_eq!(left, 0, "answers left behind after 3,200 saves");
     }
 }
