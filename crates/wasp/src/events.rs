@@ -264,7 +264,10 @@ pub fn connect(foundation: &Foundation) {
     let _ = std::thread::Builder::new()
         .name("wasp-events".into())
         .spawn(move || {
-            let handle = |line: Line| {
+            // `pre`: what writing an audit line under the batch's lock gave.
+            let handle = |line: Line, pre: Option<Result<Option<String>, String>>| {
+                #[cfg(not(feature = "store-nex"))]
+                let _ = &pre;
                 match line {
                     Line::Site {
                         kind,
@@ -336,9 +339,10 @@ pub fn connect(foundation: &Foundation) {
                         // the record, the log line a copy for whoever reads
                         // the log. A line the request synced is not written
                         // again.
-                        let written = match kept {
-                            Some(rotated) => Ok(rotated),
-                            None => write_later(
+                        let written = match (kept, pre) {
+                            (Some(rotated), _) => Ok(rotated),
+                            (None, Some(written)) => written,
+                            (None, None) => write_later(
                                 AUDIT_OUT.get(),
                                 &realm,
                                 &by,
@@ -399,19 +403,41 @@ pub fn connect(foundation: &Foundation) {
                     }
                 }
             };
-            while let Ok(line) = rx.recv() {
-                handle(line);
+            // The lines waiting, up to a batch: their audit lines written
+            // under one hold of the writer's lock, so a request's synced
+            // line waits for one batch at most, never for a lock taken
+            // again for each line.
+            let run = |batch: Vec<Line>| {
+                #[cfg(feature = "store-nex")]
+                let pre = write_batch(AUDIT_OUT.get(), &batch);
+                #[cfg(not(feature = "store-nex"))]
+                let pre = vec![None; batch.len()];
+                for (line, pre) in batch.into_iter().zip(pre) {
+                    handle(line, pre);
+                }
+            };
+            while let Ok(first) = rx.recv() {
+                let mut batch = vec![first];
+                while batch.len() < EVENTS_BATCH
+                    && let Ok(line) = rx.try_recv()
+                {
+                    batch.push(line);
+                }
+                run(batch);
                 // What waited in the overflow while the queue was full, then
                 // a count of what even that had no room for.
                 #[cfg(feature = "store-nex")]
                 {
-                    for line in AUDIT_SPILL.take() {
-                        handle(line);
+                    let mut rest = AUDIT_SPILL.take();
+                    while !rest.is_empty() {
+                        let after = rest.split_off(rest.len().min(EVENTS_BATCH));
+                        run(rest);
+                        rest = after;
                     }
                     let lost = AUDIT_SPILL.take_lost();
                     if lost > 0 {
                         log::warn!(f.log(), "audit lines lost", count = lost);
-                        handle(Line::Audit {
+                        run(vec![Line::Audit {
                             realm: String::new(),
                             by: "wasp".to_owned(),
                             action: "audit_lines_lost",
@@ -420,12 +446,92 @@ pub fn connect(foundation: &Foundation) {
                             from: String::new(),
                             kept: None,
                             rewrite: false,
-                        });
+                        }]);
                     }
                 }
             }
         });
 }
+
+/// Lines the events thread handles at most under one hold of the audit
+/// writer's lock.
+const EVENTS_BATCH: usize = 256;
+
+/// Writes the audit lines in `lines` the request didn't write, under one
+/// hold of the writer's lock, in appends of at most [`BATCH_BYTES`] with the
+/// rotate size checked before each, so a batch takes the file past that
+/// size by one append at most. For each line, what writing it gave (a
+/// rotation is said by the first line it came before), or `None` for a line
+/// with nothing to write (or no writer set up, which the line's own write
+/// then says). An append that fails is the answer for each of its lines and
+/// every line after: some may have reached the file, and none is written
+/// twice.
+#[cfg(feature = "store-nex")]
+fn write_batch(
+    out: Option<&std::sync::Mutex<AuditOut>>,
+    lines: &[Line],
+) -> Vec<Option<Result<Option<String>, String>>> {
+    let todo = |l: &Line| matches!(l, Line::Audit { kept: None, .. });
+    let Some(out) = out.filter(|_| lines.iter().any(todo)) else {
+        return vec![None; lines.len()];
+    };
+    // The appends: their text, and the lines each holds.
+    let mut appends: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if let Line::Audit {
+            realm,
+            by,
+            action,
+            account,
+            detail,
+            from,
+            kept: None,
+            ..
+        } = l
+        {
+            let line = crate::audit::line_from(realm, by, action, account, detail, from);
+            match appends.last_mut() {
+                Some((text, held)) if text.len() + line.len() <= BATCH_BYTES => {
+                    text.push_str(&line);
+                    held.push(i);
+                }
+                _ => appends.push((line, vec![i])),
+            }
+        }
+    }
+    let mut answers: Vec<Option<Result<Option<String>, String>>> = vec![None; lines.len()];
+    let held = out
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut failed: Option<String> = None;
+    for (text, those) in &appends {
+        let written = match &failed {
+            Some(why) => Err(why.clone()),
+            None => held.write_text(text).map_err(String::from),
+        };
+        if let Err(why) = &written {
+            failed = Some(why.clone());
+        }
+        let mut rotated = written.as_ref().ok().cloned().flatten();
+        for &i in those {
+            answers[i] = Some(match &written {
+                Ok(_) => Ok(rotated.take()),
+                Err(why) => Err(why.clone()),
+            });
+        }
+    }
+    drop(held);
+    for (l, answer) in lines.iter().zip(&answers) {
+        if let (Line::Audit { rewrite: true, .. }, Some(Err(_))) = (l, answer) {
+            AUDIT_REWRITE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    answers
+}
+
+/// The most bytes of audit lines the events thread adds in one append.
+#[cfg(feature = "store-nex")]
+const BATCH_BYTES: usize = 64 * 1024;
 
 /// Where the events thread writes audit lines.
 #[cfg(feature = "store-nex")]
@@ -457,6 +563,15 @@ impl AuditOut {
             &crate::audit::line_from(realm, by, action, account, detail, from),
             sync,
         )?;
+        Ok(rotated)
+    }
+
+    /// As [`write`](Self::write), for whole lines already made, added in
+    /// one write and not synced.
+    fn write_text(&self, text: &str) -> Result<Option<String>, crate::audit::NotKept> {
+        let rotated = crate::audit::rotate(&self.data, self.settings, self.backup.as_deref())
+            .unwrap_or_else(|why| Some(format!("not set aside: {why}")));
+        crate::audit::append(&self.data.join(crate::audit::FILE), text, false)?;
         Ok(rotated)
     }
 }
@@ -921,6 +1036,248 @@ mod tests {
         ] {
             assert!(!super::audit_synced(action), "{action}");
         }
+    }
+
+    #[test]
+    fn queued_audit_lines_are_written_in_one_hold_of_the_lock() {
+        let dir = std::env::temp_dir().join(format!("wasp-events-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let out = std::sync::Mutex::new(super::AuditOut {
+            data: dir.clone(),
+            settings: crate::audit::AuditSettings::default(),
+            backup: None,
+        });
+        let line = |action: &'static str, kept: Option<Option<String>>| super::Line::Audit {
+            realm: String::new(),
+            by: "a".to_owned(),
+            action,
+            account: String::new(),
+            detail: String::new(),
+            from: String::new(),
+            kept,
+            rewrite: false,
+        };
+        let batch = vec![
+            line("signed_in", None),
+            line("signed_out", Some(None)),
+            super::Line::Warn("w".to_owned()),
+            line("sign_in_failed", None),
+        ];
+        let written = super::write_batch(Some(&out), &batch);
+        assert!(matches!(written[0], Some(Ok(_))));
+        assert!(written[1].is_none() && written[2].is_none());
+        assert!(matches!(written[3], Some(Ok(_))));
+        let file = std::fs::read_to_string(dir.join(crate::audit::FILE)).expect("file");
+        assert_eq!(file.lines().count(), 2, "{file}");
+        assert!(file.contains("signed_in") && file.contains("sign_in_failed"));
+        // Nothing to write: the lock isn't taken.
+        let held = out.lock().expect("held");
+        assert!(
+            super::write_batch(Some(&out), &batch[1..3])
+                .iter()
+                .all(Option::is_none)
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn queued(action: &'static str, detail: String) -> super::Line {
+        super::Line::Audit {
+            realm: String::new(),
+            by: "a".to_owned(),
+            action,
+            account: String::new(),
+            detail,
+            from: String::new(),
+            kept: None,
+            // Not a second try: the lost-line count is shared with other tests.
+            rewrite: false,
+        }
+    }
+
+    #[test]
+    fn a_batch_whose_append_fails_says_so_for_every_line() {
+        let dir = std::env::temp_dir().join(format!("wasp-events-fails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        // The audit folder is a file: nothing can be added to it.
+        let data = dir.join("not-a-folder");
+        std::fs::write(&data, b"x").expect("file");
+        let out = std::sync::Mutex::new(super::AuditOut {
+            data,
+            settings: crate::audit::AuditSettings::default(),
+            backup: None,
+        });
+        let batch: Vec<super::Line> = (0..5)
+            .map(|_| queued("sign_in_failed", String::new()))
+            .collect();
+        let written = super::write_batch(Some(&out), &batch);
+        assert!(
+            written.iter().all(|w| matches!(w, Some(Err(_)))),
+            "{written:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_batch_after_a_line_cut_short_starts_on_its_own_line() {
+        let dir = std::env::temp_dir().join(format!("wasp-events-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        // A stop partway through an earlier batch left half a line.
+        std::fs::write(
+            dir.join(crate::audit::FILE),
+            b"{\"at\":1,\"by\":\"a\",\"act",
+        )
+        .expect("torn");
+        let out = std::sync::Mutex::new(super::AuditOut {
+            data: dir.clone(),
+            settings: crate::audit::AuditSettings::default(),
+            backup: None,
+        });
+        let batch = vec![
+            queued("signed_in", String::new()),
+            queued("signed_out", String::new()),
+        ];
+        let written = super::write_batch(Some(&out), &batch);
+        assert!(
+            written.iter().all(|w| matches!(w, Some(Ok(_)))),
+            "{written:?}"
+        );
+        let file = std::fs::read_to_string(dir.join(crate::audit::FILE)).expect("file");
+        let lines: Vec<&str> = file.lines().collect();
+        assert_eq!(lines.len(), 3, "{file}");
+        assert!(
+            lines[1].starts_with('{') && lines[1].contains("signed_in"),
+            "{file}"
+        );
+        assert!(
+            lines[2].starts_with('{') && lines[2].contains("signed_out"),
+            "{file}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_batch_never_takes_the_file_far_past_its_rotate_size() {
+        let dir = std::env::temp_dir().join(format!("wasp-events-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let max = 32 * 1024;
+        let out = std::sync::Mutex::new(super::AuditOut {
+            data: dir.clone(),
+            settings: crate::audit::AuditSettings {
+                max_size: max,
+                ..crate::audit::AuditSettings::default()
+            },
+            backup: None,
+        });
+        // A full batch of long lines: about 512 KiB in all.
+        let batch: Vec<super::Line> = (0..super::EVENTS_BATCH)
+            .map(|_| queued("form_received", "d".repeat(2000)))
+            .collect();
+        let written = super::write_batch(Some(&out), &batch);
+        assert!(
+            written.iter().all(|w| matches!(w, Some(Ok(_)))),
+            "{written:?}"
+        );
+        let rotations = written
+            .iter()
+            .filter(|w| matches!(w, Some(Ok(Some(_)))))
+            .count();
+        assert!(
+            rotations > 1,
+            "the file was set aside as it filled: {rotations}"
+        );
+        let line = 2100;
+        let mut total = 0;
+        for entry in std::fs::read_dir(&dir).expect("dir").flatten() {
+            let size = entry.metadata().expect("meta").len();
+            total += size;
+            assert!(
+                size <= max + (super::BATCH_BYTES + line) as u64,
+                "{:?} is {size} bytes",
+                entry.file_name()
+            );
+        }
+        assert!(
+            total >= (super::EVENTS_BATCH * 2000) as u64,
+            "every line kept: {total}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sign_in_line_is_written_while_refusals_flood_the_writer() {
+        let dir = std::env::temp_dir().join(format!("wasp-events-flood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let out = std::sync::Mutex::new(super::AuditOut {
+            data: dir.clone(),
+            settings: crate::audit::AuditSettings::default(),
+            backup: None,
+        });
+        let refusal = || super::Line::Audit {
+            realm: String::new(),
+            by: "-".to_owned(),
+            action: "admin_open_refused",
+            account: String::new(),
+            detail: String::new(),
+            from: String::new(),
+            kept: None,
+            rewrite: false,
+        };
+        // No flood; refusals written a line per hold of the lock; and as
+        // the events thread writes them, a batch per hold.
+        for flood in ["none", "per line", "batched"] {
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|s| {
+                if flood != "none" {
+                    s.spawn(|| {
+                        let mut n = 0usize;
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            if flood == "per line" {
+                                let _ = super::write_later(
+                                    Some(&out),
+                                    "",
+                                    "-",
+                                    "admin_open_refused",
+                                    "",
+                                    "",
+                                    "",
+                                    false,
+                                );
+                                n += 1;
+                            } else {
+                                let batch: Vec<super::Line> =
+                                    (0..super::EVENTS_BATCH).map(|_| refusal()).collect();
+                                n += super::write_batch(Some(&out), &batch).len();
+                            }
+                        }
+                        println!("{flood}: refusals written meanwhile: {n}");
+                    });
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let mut waits: Vec<u128> = (0..200)
+                    .map(|_| {
+                        let at = Instant::now();
+                        let wrote = super::write_now(Some(&out), "", "a", "signed_in", "a", "", "");
+                        let waited = at.elapsed().as_micros();
+                        assert!(wrote.is_some(), "the sign-in's line was written");
+                        std::thread::sleep(Duration::from_millis(2));
+                        waited
+                    })
+                    .collect();
+                waits.sort_unstable();
+                println!(
+                    "{flood}: a sign-in's line waits p50 {} us, p99 {} us, most {} us",
+                    waits[100], waits[197], waits[199]
+                );
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

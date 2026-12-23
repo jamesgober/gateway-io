@@ -531,10 +531,25 @@ impl LocalFiles {
     ///
     /// When the folder can't be made.
     pub fn open(root: &Path) -> Result<LocalFiles, BlobError> {
+        // The folders this makes, deepest first: each one's entry in the
+        // folder above goes to disk before the store is used.
+        let mut made = Vec::new();
+        let mut at = Some(root);
+        while let Some(p) = at
+            && !p.exists()
+        {
+            made.push(p.to_path_buf());
+            at = p.parent();
+        }
         let tmp = root.join("tmp");
         fs::create_dir_all(&tmp).map_err(|e| fail(&tmp, &e))?;
         private_dir(root);
         private_dir(&tmp);
+        for dir in made.iter().rev() {
+            if let Some(above) = dir.parent() {
+                crate::durable::sync_dir(above).map_err(|e| fail(above, &e))?;
+            }
+        }
         // A put cut short by a crash leaves a temporary file; nothing points
         // at one, so they go.
         if let Ok(left) = fs::read_dir(&tmp) {
@@ -643,11 +658,16 @@ impl Pending for LocalPending {
         let dir = to.parent().unwrap_or(&self.root);
         let mid = dir.parent().unwrap_or(&self.root);
         let kept = to.exists();
+        // A folder made by this put is new on disk, whatever this process
+        // synced under that name before (someone may have removed it).
+        let (mut dir_new, mut mid_new) = (false, false);
         if kept {
             // Kept already: the same blob put again now. Its folder is
             // synced again, in case the put that renamed it failed after.
             let _ = touch_file(&to);
         } else {
+            mid_new = !mid.exists();
+            dir_new = mid_new || !dir.exists();
             fs::create_dir_all(dir).map_err(|e| fail(dir, &e))?;
             private_dir(mid);
             private_dir(dir);
@@ -665,7 +685,7 @@ impl Pending for LocalPending {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(f)
         };
-        let (dir_known, mid_known) = (known(dir), known(mid));
+        let (dir_known, mid_known) = (!dir_new && known(dir), !mid_new && known(mid));
         if !dir_known {
             crate::durable::sync_dir(mid).map_err(|e| fail(mid, &e))?;
         }
@@ -1753,6 +1773,39 @@ mod tests {
         let _ = crate::durable::test::synced();
         third.put(&mut &b"one"[..], 64).expect("after");
         assert_eq!(crate::durable::test::synced().len(), 3, "synced again");
+    }
+
+    #[test]
+    fn a_folder_removed_while_the_store_is_open_is_synced_when_made_again() {
+        let dir = temp("synced-removed");
+        let (s, files) = plain(&dir);
+        let id = s.put(&mut &b"one"[..], 64).expect("put").id;
+        let leaf = plain_path(&files, &id)
+            .parent()
+            .expect("leaf")
+            .to_path_buf();
+        std::fs::remove_dir_all(&leaf).expect("rm");
+        let _ = crate::durable::test::synced();
+        s.put(&mut &b"one"[..], 64).expect("again");
+        let synced = crate::durable::test::synced();
+        assert!(
+            synced.contains(&leaf.parent().expect("mid").to_path_buf()),
+            "the folder's own entry: {synced:?}"
+        );
+    }
+
+    #[test]
+    fn a_new_stores_own_folder_is_synced_in_the_one_above() {
+        let dir = temp("synced-root");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let _ = crate::durable::test::synced();
+        let _store = LocalFiles::open(&dir.join("blobs/newrealm")).expect("open");
+        let synced = crate::durable::test::synced();
+        assert!(synced.contains(&dir.join("blobs")), "{synced:?}");
+        assert!(synced.contains(&dir), "{synced:?}");
+        // Open again: nothing new, nothing synced.
+        let _again = LocalFiles::open(&dir.join("blobs/newrealm")).expect("open");
+        assert!(crate::durable::test::synced().is_empty());
     }
 
     #[test]
