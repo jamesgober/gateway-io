@@ -234,6 +234,22 @@ impl NexAuth {
         scopes: Scopes,
         days: u32,
     ) -> Result<Result<NewKey, String>, StoreError> {
+        self.create_api_key_after(user, label, scopes, days, None)
+    }
+
+    /// As [`create_api_key`](Self::create_api_key), for a password checked
+    /// after the account's secrets mark read `seen`
+    /// ([`secrets_changed_ms`](Self::secrets_changed_ms)): the key is
+    /// revoked again, and the form refused, when the password changed or the
+    /// devices were forgotten since then.
+    pub fn create_api_key_after(
+        &self,
+        user: UserId,
+        label: &str,
+        scopes: Scopes,
+        days: u32,
+        seen: Option<u64>,
+    ) -> Result<Result<NewKey, String>, StoreError> {
         let label = match checked_label(label) {
             Ok(l) => l,
             Err(why) => return Ok(Err(why)),
@@ -265,6 +281,15 @@ impl NexAuth {
             // A key the list cannot show must not work.
             let _ = self.auth()?.revoke_api_key(id);
             return Err(nex(e));
+        }
+        if let Some(seen) = seen
+            && self.secrets_moved(user, super::PasswordChecked(seen))?
+        {
+            self.drop_key(account, id)?;
+            return Ok(Err(
+                "The password changed while the key was being made. Sign in again, then make it."
+                    .to_owned(),
+            ));
         }
         Ok(Ok(NewKey {
             row: KeyRow {

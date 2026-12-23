@@ -35,6 +35,13 @@ use crate::policy::{MfaMode, Policy, PolicyCell, Rules};
 
 mod accounts;
 
+/// The time now, in Unix milliseconds: read before a password is checked,
+/// for [`NexAuth::open_session_since`] and the like.
+#[must_use]
+pub fn now_ms() -> u64 {
+    accounts::now_ms()
+}
+
 /// Saves `patch` as entity `rid`'s draft and publishes it, inside the
 /// commit `tx`.
 fn update_in(
@@ -157,7 +164,8 @@ pub fn preview_log_cut(dir: &Path, scratch: &Path) -> Result<LogCutPreview, Stri
 /// open refuses until a person copies the folder and removes it.
 const SYNC_FAILED: &str = "SYNC_FAILED";
 pub use accounts::{
-    AccountRow, Added, CodeCheck, EmailChange, LEVELS, SessionRow, SignInFrom, level_of,
+    AccountRow, Added, CodeCheck, EmailChange, LEVELS, PasswordChecked, SessionRow, SignInFrom,
+    level_of,
 };
 pub use contact::{CONTACT_MAX, ContactMessage};
 pub use keys::{
@@ -2116,6 +2124,39 @@ impl NexAuth {
         }
     }
 
+    /// As [`check_password`](Self::check_password), with the account's
+    /// secrets mark as it stood for the check, for
+    /// [`open_session_since`](Self::open_session_since). The mark is read
+    /// after the check; when it moved too close to the check's start to
+    /// tell which came first, the mark is read again and the password
+    /// checked once more against what is there now.
+    pub fn check_password_seen(
+        &self,
+        identifier: &str,
+        password: &str,
+    ) -> Result<(PasswordStep, PasswordChecked), StoreError> {
+        let started = accounts::now_ms();
+        let step = self.check_password(identifier, password)?;
+        let user = match step {
+            PasswordStep::Done(u) | PasswordStep::Code(u) | PasswordStep::Setup(u) => u,
+            PasswordStep::Refused => return Ok((step, PasswordChecked(0))),
+        };
+        let seen = self.secrets_changed_ms(user)?;
+        if seen < started.saturating_sub(accounts::SECRETS_SLACK_MS) {
+            return Ok((step, PasswordChecked(seen)));
+        }
+        let seen = self.secrets_changed_ms(user)?;
+        let again = self.check_password(identifier, password)?;
+        let same = match again {
+            PasswordStep::Done(u) | PasswordStep::Code(u) | PasswordStep::Setup(u) => u == user,
+            PasswordStep::Refused => false,
+        };
+        if !same {
+            return Ok((PasswordStep::Refused, PasswordChecked(seen)));
+        }
+        Ok((again, PasswordChecked(seen)))
+    }
+
     /// Opens a session for `user` (its password, and its code when it needs
     /// one, already checked), signed in `from` a device and address: the
     /// session cookie's value. Past the account's session cap, its oldest
@@ -2158,6 +2199,9 @@ impl NexAuth {
         };
         #[cfg(not(feature = "devices"))]
         let _ = device;
+        if rules.max_sessions > 0 {
+            self.make_room(account, rules.max_sessions);
+        }
         let auth = self.auth()?;
         let token = issue_retrying(|| auth.issue_session(account, spec))?;
         #[cfg(feature = "devices")]
@@ -2170,12 +2214,38 @@ impl NexAuth {
         Ok(session_cookie(token.as_str(), rules.absolute))
     }
 
+    /// As [`open_session_on`](Self::open_session_on), for a password
+    /// `checked` ([`check_password_seen`](Self::check_password_seen)):
+    /// `None`, with the new session ended again, when the password changed
+    /// or the devices were forgotten since then. A request that checked the
+    /// old password never leaves a session the change didn't end.
+    pub fn open_session_since(
+        &self,
+        user: UserId,
+        from: &SignInFrom,
+        device: BoundTo,
+        checked: PasswordChecked,
+    ) -> Result<Option<String>, StoreError> {
+        let cookie = self.open_session_on(user, from, device)?;
+        if !self.secrets_moved(user, checked)? {
+            return Ok(Some(cookie));
+        }
+        let token = cookie
+            .split_once('=')
+            .and_then(|(_, rest)| rest.split(';').next())
+            .unwrap_or_default();
+        let _ = self.auth()?.revoke(token).map_err(nex)?;
+        Ok(None)
+    }
+
     /// Signs `identifier` in with `password`, when no second step is
     /// needed: the session cookie's value. `None` for any refusal, and for
     /// an account that needs a code or two-step set-up first.
     pub fn sign_in(&self, identifier: &str, password: &str) -> Result<Option<String>, StoreError> {
-        match self.check_password(identifier, password)? {
-            PasswordStep::Done(user) => self.open_session(user, &SignInFrom::default()).map(Some),
+        match self.check_password_seen(identifier, password)? {
+            (PasswordStep::Done(user), seen) => {
+                self.open_session_since(user, &SignInFrom::default(), None, seen)
+            }
             _ => Ok(None),
         }
     }
