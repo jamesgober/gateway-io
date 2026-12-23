@@ -524,6 +524,15 @@ const ASIDE: &str = "sweeping";
 /// The file in a store's folder that marks it sealed.
 const SEALED_MARK: &str = "SEALED";
 
+/// The folder that holds `dir`'s entry: `.` for a relative path with one
+/// part, none for the top of a file system.
+fn folder_above(dir: &Path) -> Option<&Path> {
+    match dir.parent() {
+        Some(p) if p.as_os_str().is_empty() => Some(Path::new(".")),
+        above => above,
+    }
+}
+
 impl LocalFiles {
     /// The store in `root`, made (owner-only) when it is not there.
     ///
@@ -531,22 +540,25 @@ impl LocalFiles {
     ///
     /// When the folder can't be made.
     pub fn open(root: &Path) -> Result<LocalFiles, BlobError> {
-        // The folders this makes, deepest first: each one's entry in the
-        // folder above goes to disk before the store is used.
-        let mut made = Vec::new();
-        let mut at = Some(root);
+        // The folders this makes, deepest first, and the store's own folder
+        // every time (a process killed after making it may have left its
+        // entry unsynced): each one's entry in the folder above goes to
+        // disk before the store is used.
+        let mut entries = vec![root.to_path_buf()];
+        let mut at = root.parent();
         while let Some(p) = at
+            && !p.as_os_str().is_empty()
             && !p.exists()
         {
-            made.push(p.to_path_buf());
+            entries.push(p.to_path_buf());
             at = p.parent();
         }
         let tmp = root.join("tmp");
         fs::create_dir_all(&tmp).map_err(|e| fail(&tmp, &e))?;
         private_dir(root);
         private_dir(&tmp);
-        for dir in made.iter().rev() {
-            if let Some(above) = dir.parent() {
+        for dir in entries.iter().rev() {
+            if let Some(above) = folder_above(dir) {
                 crate::durable::sync_dir(above).map_err(|e| fail(above, &e))?;
             }
         }
@@ -1803,9 +1815,33 @@ mod tests {
         let synced = crate::durable::test::synced();
         assert!(synced.contains(&dir.join("blobs")), "{synced:?}");
         assert!(synced.contains(&dir), "{synced:?}");
-        // Open again: nothing new, nothing synced.
+        // Open again: only the store's own folder, in case a process killed
+        // after making it left its entry unsynced.
         let _again = LocalFiles::open(&dir.join("blobs/newrealm")).expect("open");
-        assert!(crate::durable::test::synced().is_empty());
+        assert_eq!(crate::durable::test::synced(), vec![dir.join("blobs")]);
+    }
+
+    #[test]
+    fn a_relative_store_whose_first_folder_is_missing_syncs_the_current_one() {
+        // A path like `backups/blobs/x`: the folder above `backups` is the
+        // current one, synced as `.` (an empty path can't be opened).
+        let top = std::path::PathBuf::from(format!("wasp-rel-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let _ = crate::durable::test::synced();
+        let opened = LocalFiles::open(&top.join("blobs").join("x"));
+        let synced = crate::durable::test::synced();
+        let _ = std::fs::remove_dir_all(&top);
+        opened.expect("open");
+        assert_eq!(
+            synced.first().map(PathBuf::as_path),
+            Some(Path::new(".")),
+            "{synced:?}"
+        );
+        assert!(
+            synced.iter().all(|p| !p.as_os_str().is_empty()),
+            "{synced:?}"
+        );
+        assert!(synced.contains(&top.join("blobs")), "{synced:?}");
     }
 
     #[test]

@@ -151,9 +151,9 @@ impl From<NotKept> for String {
     }
 }
 
-/// Adds `text` to the file at `path`, made owner-only. With `sync`, the
-/// line is on disk when this returns: the file synced, and its folder too
-/// when the file is new.
+/// Adds `text` to the file at `path`, made owner-only. A file this makes
+/// has its folder synced, with `sync` or not. With `sync`, the line is on
+/// disk when this returns.
 ///
 /// # Errors
 ///
@@ -166,7 +166,10 @@ pub fn append(path: &Path, text: &str, sync: bool) -> Result<(), NotKept> {
         }
     };
     let e = failed(false);
-    let new = sync && !path.exists();
+    // A file this write makes has its entry synced in its folder, synced
+    // write or not: a synced line after an unsynced one that made the file
+    // would find it there and not sync the folder.
+    let new = !path.exists();
     let mut options = std::fs::OpenOptions::new();
     options.create(true).read(true).append(true);
     #[cfg(unix)]
@@ -180,9 +183,9 @@ pub fn append(path: &Path, text: &str, sync: bool) -> Result<(), NotKept> {
     file.write_all(text.as_bytes()).map_err(failed(false))?;
     if sync {
         file.sync_data().map_err(failed(true))?;
-        if new && let Some(dir) = path.parent() {
-            crate::durable::sync_dir(dir).map_err(failed(true))?;
-        }
+    }
+    if new && let Some(dir) = path.parent() {
+        crate::durable::sync_dir(dir).map_err(failed(true))?;
     }
     Ok(())
 }
@@ -651,6 +654,13 @@ mod tests {
             std::fs::read_to_string(&file).expect("read"),
             "one\ntwo\nthree\n"
         );
+        // A routine line that makes the file (the first after a rotation)
+        // syncs its folder too, so a synced line after it needn't.
+        let rotated = dir.join("rotated.log");
+        append(&rotated, "five\n", false).expect("routine, new file");
+        assert_eq!(crate::durable::test::synced(), vec![dir.clone()]);
+        append(&rotated, "six\n", true).expect("synced, file there");
+        assert!(crate::durable::test::synced().is_empty());
         // A folder that won't sync fails the line, so the action isn't
         // answered as recorded.
         let fresh = dir.join("fresh.log");
