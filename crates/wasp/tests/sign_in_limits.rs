@@ -1,0 +1,322 @@
+//! Limits on sign-ins and password changes per account: a sign-in counts
+//! once it completes with the right password, a password change counts
+//! each time it is tried, and past either limit the answer is 429 with an
+//! audit line. Its own test binary: audit lines go to one place per
+//! process.
+
+#![cfg(feature = "store-nex")]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use gateway_io::{Door, Settings, WebServices};
+use wasp::nex::{MEMBER_ROLE, NexAuth};
+use wasp_core::suite::config::Config;
+use wasp_core::suite::kernel::UrgentLine;
+
+const EMAIL: &str = "ann@example.com";
+const OTHER: &str = "bob@example.com";
+const PASSWORD: &str = "correct horse battery staple";
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn slash(p: &Path) -> String {
+    p.display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
+fn config(data: &Path) -> Config {
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    // Many attempts from one address: the address limit is not what this
+    // checks. Small account limits, so few sign-ins reach them.
+    Config::from_text(&format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[auth]\nstore = \"nex\"\n\n[auth.lockout]\naddress_attempts = 1000\naccount_sign_ins = 3\npassword_changes = 2\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n",
+        slash(&theme),
+        slash(&data.join("nex"))
+    ))
+    .expect("config")
+}
+
+fn open(conf: &Config) -> (Door, SocketAddr) {
+    let t = Instant::now();
+    let wiring = loop {
+        match wasp::wire(conf) {
+            Ok(w) => break w,
+            Err(e)
+                if e.contains("in use by another process")
+                    && t.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("wiring: {e}"),
+        }
+    };
+    let auth = NexAuth::new(wiring.nex.clone().expect("nex-db"));
+    auth.ensure_account(EMAIL, PASSWORD, &[MEMBER_ROLE])
+        .expect("account");
+    auth.ensure_account(OTHER, PASSWORD, &[MEMBER_ROLE])
+        .expect("account");
+    let mut web = WebServices::new();
+    web.attach(wiring.core.service_tag("web").expect("web"), wiring.site);
+    let settings = Settings {
+        listen: "127.0.0.1:0".into(),
+        workers: 2,
+        passports: 8,
+        exempt: vec![std::net::IpAddr::from([127, 0, 0, 1])],
+        ..Settings::default()
+    };
+    let door = Door::open(wiring.core, &settings, UrgentLine::detached(), web).expect("opens");
+    let addr = door.local_addr().expect("addr");
+    (door, addr)
+}
+
+#[derive(Debug)]
+struct Got {
+    status: u16,
+    fields: Vec<(String, String)>,
+    body: String,
+}
+
+impl Got {
+    fn field(&self, name: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn cookie(&self, name: &str) -> Option<String> {
+        self.fields
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, v)| v.as_str())
+            .rev()
+            .find(|c| c.starts_with(&format!("{name}=")))
+            .map(|c| c.split(';').next().unwrap_or_default().to_owned())
+    }
+
+    fn csrf(&self) -> String {
+        let at = self
+            .body
+            .find("name=\"csrf_token\" value=\"")
+            .expect("csrf field")
+            + 25;
+        let rest = &self.body[at..];
+        rest[..rest.find('"').expect("end")].to_owned()
+    }
+}
+
+fn send(addr: SocketAddr, request: &str) -> Got {
+    let mut s = TcpStream::connect(addr).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    s.write_all(request.as_bytes()).expect("write");
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.get(9..12))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let fields = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.trim().to_owned(), v.trim().to_owned()))
+        .collect();
+    Got {
+        status,
+        fields,
+        body: body.to_owned(),
+    }
+}
+
+fn get(addr: SocketAddr, target: &str, cookies: &[&str]) -> Got {
+    send(
+        addr,
+        &format!(
+            "GET {target} HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nConnection: close\r\n\r\n",
+            cookies.join("; ")
+        ),
+    )
+}
+
+fn post(addr: SocketAddr, target: &str, cookies: &[&str], body: &str) -> Got {
+    send(
+        addr,
+        &format!(
+            "POST {target} HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            cookies.join("; "),
+            body.len()
+        ),
+    )
+}
+
+fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// Signs in as `email` with `password`, the browser sending `extra`
+/// cookies: the answer.
+fn sign_in(addr: SocketAddr, email: &str, password: &str, extra: &[&str]) -> Got {
+    let first = get(addr, "/sign-in", &[]);
+    let pre = first.cookie("__Host-nexpre").expect("pre-session cookie");
+    let page = get(addr, "/sign-in", &[&pre]);
+    let mut cookies = vec![pre.as_str()];
+    cookies.extend_from_slice(extra);
+    post(
+        addr,
+        "/sign-in",
+        &cookies,
+        &format!(
+            "email={}&password={}&csrf_token={}",
+            encode(email),
+            encode(password),
+            encode(&page.csrf())
+        ),
+    )
+}
+
+/// The audit lines written since the last call (they arrive a moment
+/// after the request).
+fn lines(rx: &Receiver<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(l) = rx.recv_timeout(Duration::from_millis(300)) {
+        out.push(l);
+    }
+    out
+}
+
+fn with<'a>(lines: &'a [String], action: &str) -> Vec<&'a String> {
+    let key = format!("\"action\":\"{action}\"");
+    lines.iter().filter(|l| l.contains(&key)).collect()
+}
+
+#[test]
+fn sign_ins_and_password_changes_are_limited_per_account() {
+    let rx = wasp::events::capture_audit().expect("the only audit in this binary");
+    let dir = std::env::temp_dir().join(format!("wasp-sign-in-limits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let data = TempDir(dir);
+    let conf = config(&data.0);
+    let (door, addr) = open(&conf);
+    let _ = lines(&rx);
+
+    // Wrong passwords don't use up the account's three.
+    for _ in 0..4 {
+        assert_eq!(sign_in(addr, EMAIL, "not it", &[]).status, 401);
+    }
+    // Three sign-ins with the right password, from other browsers.
+    let mut sessions = Vec::new();
+    for n in 0..3 {
+        let done = sign_in(addr, EMAIL, PASSWORD, &[]);
+        assert_eq!(done.status, 303, "sign-in {}: {done:?}", n + 1);
+        sessions.push(done.cookie("__Host-nex").expect("session"));
+    }
+    let _ = lines(&rx);
+
+    // The owner signs in with the right password and is refused until the
+    // window ends: that is the limit, whoever used the three.
+    let refused = sign_in(addr, EMAIL, PASSWORD, &[]);
+    assert_eq!(refused.status, 429, "{refused:?}");
+    assert!(refused.cookie("__Host-nex").is_none(), "no session");
+    let wait: u64 = refused
+        .field("retry-after")
+        .and_then(|w| w.parse().ok())
+        .expect("retry-after");
+    assert!((1..=3600).contains(&wait), "{wait}");
+    assert!(
+        refused
+            .body
+            .contains("Too many sign-ins for this account. Please wait a while, then try again."),
+        "{}",
+        refused.body
+    );
+    let got = lines(&rx);
+    let line = with(&got, "sign_in_refused");
+    assert_eq!(line.len(), 1, "{got:#?}");
+    assert!(
+        line[0].contains(&format!("\"by\":\"{EMAIL}\""))
+            && line[0].contains("too many sign-ins for this account")
+            && line[0].contains("\"from\":\"127.0.0.1\""),
+        "{line:?}"
+    );
+    assert!(with(&got, "signed_in").is_empty(), "{got:#?}");
+
+    // Another account from the same address has its own count.
+    let other = sign_in(addr, OTHER, PASSWORD, &[]);
+    assert_eq!(other.status, 303, "{other:?}");
+
+    // Two password changes an hour for the account, the third refused.
+    let mut session = sessions.pop().expect("a session");
+    let mut current = PASSWORD.to_owned();
+    for n in 0..2 {
+        let new = format!("a new long password {n}");
+        let changed = change(addr, &session, &current, &new);
+        assert_eq!(changed.status, 200, "change {}: {changed:?}", n + 1);
+        session = changed.cookie("__Host-nex").expect("a new session");
+        current = new;
+    }
+    let _ = lines(&rx);
+    let refused = change(addr, &session, &current, "a third long password");
+    assert_eq!(refused.status, 429, "{refused:?}");
+    assert!(refused.field("retry-after").is_some(), "{refused:?}");
+    assert!(
+        refused
+            .body
+            .contains("Too many password changes for this account."),
+        "{}",
+        refused.body
+    );
+    assert_eq!(
+        get(addr, "/account", &[&session]).status,
+        200,
+        "still signed in"
+    );
+    let got = lines(&rx);
+    let line = with(&got, "password_change_refused");
+    assert_eq!(line.len(), 1, "{got:#?}");
+    assert!(
+        line[0].contains("too many password changes for this account"),
+        "{line:?}"
+    );
+    assert!(with(&got, "password_changed").is_empty(), "{got:#?}");
+    let _ = door.close(Duration::from_secs(2));
+}
+
+/// Changes the password from the security page of `session`.
+fn change(addr: SocketAddr, session: &str, current: &str, new: &str) -> Got {
+    let page = get(addr, "/account/security", &[session]);
+    assert_eq!(page.status, 200, "{page:?}");
+    post(
+        addr,
+        "/account/password",
+        &[session],
+        &format!(
+            "current={}&new={}&again={}&csrf_token={}",
+            encode(current),
+            encode(new),
+            encode(new),
+            encode(&page.csrf())
+        ),
+    )
+}

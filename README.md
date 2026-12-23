@@ -665,16 +665,23 @@ Every key here is read again on a reload. A value under its floor stops the boot
 | `auth.mfa.recovery_codes` | 10 | recovery codes shown when two-step sign-in is turned on (0 to 10) |
 | `auth.session.idle` | `7d` | a session ends after this long unused; `0` for no idle limit (else at least `1m`) |
 | `auth.session.absolute` | `30d` | a session ends this long after sign-in (`1m` to `400d`) |
-| `auth.session.max_concurrent` | 0 | the most sessions an account holds; a new sign-in past it ends the oldest (0: no cap) |
+| `auth.session.max_concurrent` | 50 | the most sessions an account holds; a new sign-in past it ends the oldest (0: no cap) |
 | `auth.session.recheck` | `1m` | how often a session's roles and standing are read again (`1s` to `1h`) |
+| `auth.session.page_sessions` | 100 | the most sessions the security page lists, newest first, then how many more there are (1 to 1000) |
+| `auth.session.page_keys` | 100 | the most API keys the security page lists, then how many more there are (1 to 1000) |
 | `auth.hash_memory` | 268435456 (256 MiB) | the memory password checks may hold at once, in bytes (one check's worth to 16 GiB). Each check (Argon2id) holds its memory cost and a little more, about 20 MiB, so this and `gateway.cpu_threads` together set how many run at once: the pool's threads less a quarter kept for saves, and no more than this holds. A sign-in past the limit is answered 503 at once, and a `warn` line says how many were, once a minute while it lasts |
 | `auth.lockout.attempts` | 10 | wrong passwords or codes for one account within `window` that lock it (1 to 20; never off) |
 | `auth.lockout.window` | `15m` | the window `attempts` are counted in (at least `1m`) |
 | `auth.lockout.duration` | `15m` | how long a lockout lasts (at least `1m`) |
-| `auth.lockout.address_attempts` | 10 | sign-in attempts one address may make within `address_window` |
+| `auth.lockout.address_attempts` | 10 | sign-in attempts (and password changes) one address may make within `address_window`; an IPv6 address counts by its /64 |
 | `auth.lockout.address_window` | `10m` | the window `address_attempts` are counted in |
+| `auth.lockout.account_sign_ins` | 30 | sign-ins one account may complete within `account_window` (1 to 100000). Only a sign-in with the right password (and the right code, with two-step sign-in) counts; past it, the answer is 429 until the window ends |
+| `auth.lockout.account_window` | `1h` | the window `account_sign_ins` are counted in (`1m` to `1d`) |
+| `auth.lockout.password_changes` | 5 | password changes one account may try within `password_window` (1 to 1000); each one counts toward `address_attempts` too |
+| `auth.lockout.password_window` | `1h` | the window `password_changes` are counted in (`1m` to `1d`) |
+| `auth.lockout.security_loads` | 20 | loads of the security page (which lists the sessions and API keys) one account may make a minute (1 to 10000); past it, a load is answered 429 |
 
-A role can have its own password, two-step and session keys (all but `recheck`) in `[auth.role.<role>]`, for `member`, `editor` and `admin`. An account with several roles gets the strictest value of each:
+A role can have its own password, two-step and session keys (all but `recheck`, `page_sessions` and `page_keys`) in `[auth.role.<role>]`, for `member`, `editor` and `admin`. An account with several roles gets the strictest value of each:
 
 ```toml
 [auth.mfa]

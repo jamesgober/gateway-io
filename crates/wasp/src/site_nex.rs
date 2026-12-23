@@ -764,7 +764,8 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
     [list, new_entry, edit, save, delete]
 }
 
-/// Client addresses tracked at once; past it the stalest entries go.
+/// Client addresses (or accounts) tracked at once; past it the stalest
+/// entries go.
 const TRACKED: usize = 10_000;
 
 /// The memory password hashing may hold at once by default
@@ -789,20 +790,27 @@ pub fn hash_memory_range() -> (u64, u64) {
 /// How often a note says sign-ins were answered busy.
 const BUSY_NOTE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Sign-in attempts per client address (`auth.lockout.address_attempts`
-/// per `address_window`): past it the address waits, before any password is
-/// hashed.
-#[derive(Debug, Default)]
-pub(crate) struct Attempts(
-    std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>,
+/// Attempts per key in a window, a client address by default: sign-in
+/// attempts per address (`auth.lockout.address_attempts` per
+/// `address_window`, past it the address waits before any password is
+/// hashed), or sign-ins and password changes per account.
+#[derive(Debug)]
+pub(crate) struct Attempts<K = std::net::IpAddr>(
+    std::sync::Mutex<std::collections::HashMap<K, (std::time::Instant, u32)>>,
 );
 
-impl Attempts {
+impl<K> Default for Attempts<K> {
+    fn default() -> Attempts<K> {
+        Attempts(std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash> Attempts<K> {
     /// Counts one attempt from `client`: `false` when it is over `limit`
     /// within `window`.
     pub(crate) fn admit(
         &self,
-        client: std::net::IpAddr,
+        client: K,
         now: std::time::Instant,
         limit: u32,
         window: std::time::Duration,
@@ -831,10 +839,45 @@ impl Attempts {
         entry.1 <= limit
     }
 
+    /// Whether `client` has used all of `limit` within `window`, counting
+    /// nothing.
+    pub(crate) fn spent(
+        &self,
+        client: K,
+        now: std::time::Instant,
+        limit: u32,
+        window: std::time::Duration,
+    ) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&client)
+            .is_some_and(|(since, n)| now.duration_since(*since) < window && *n >= limit)
+    }
+
+    /// Takes back one attempt [`admit`](Self::admit) counted for `client`
+    /// in this window (one that did not go through after all).
+    pub(crate) fn give_back(
+        &self,
+        client: K,
+        now: std::time::Instant,
+        window: std::time::Duration,
+    ) {
+        let mut map = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((since, n)) = map.get_mut(&client)
+            && now.duration_since(*since) < window
+        {
+            *n = n.saturating_sub(1);
+        }
+    }
+
     /// How long until `client`'s count starts again, for `Retry-After`.
     pub(crate) fn wait(
         &self,
-        client: std::net::IpAddr,
+        client: K,
         now: std::time::Instant,
         window: std::time::Duration,
     ) -> std::time::Duration {
@@ -1172,7 +1215,7 @@ pub fn build(
         auth: auth.clone(),
         pages: pages.clone(),
         keys: keys.cookies,
-        attempts: Arc::new(Attempts::default()),
+        limits: Arc::default(),
         failures: Arc::default(),
         hashing,
         boot,

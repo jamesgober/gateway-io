@@ -460,6 +460,122 @@ fn sign_ins_of_one_account_at_once_keep_the_cap_and_never_read_as_a_wrong_passwo
     drop(door);
 }
 
+/// A password change from `session`, with the page's token `csrf`.
+fn change_password(addr: SocketAddr, session: &str, csrf: &str, current: &str, new: &str) -> Got {
+    post(
+        addr,
+        "/account/password",
+        &[session],
+        &format!(
+            "current={}&new={}&again={}&csrf_token={}",
+            encode(current),
+            encode(new),
+            encode(new),
+            encode(csrf)
+        ),
+    )
+}
+
+#[test]
+fn many_loads_of_the_security_page_leave_password_changes_resets_and_signing_out_working() {
+    let data = temp_dir("many-loads");
+    let conf = config(
+        &data.0,
+        "[auth.lockout]\naddress_attempts = 1000\n[auth.session]\nmax_concurrent = 0\n",
+    );
+    let (door, addr, auth) = open_with_auth(&conf);
+    let policy = wasp::policy::Policy::from_config(&conf, true).expect("policy");
+    let auth = auth.with_policy(wasp::policy::PolicyCell::new(policy));
+    let user = match auth.check_password(MEMBER, PASSWORD).expect("check") {
+        wasp::nex::PasswordStep::Done(user) => user,
+        other => panic!("{other:?}"),
+    };
+    for _ in 0..100 {
+        auth.open_session(user, &wasp::nex::SignInFrom::default())
+            .expect("session");
+    }
+    let session = sign_in(addr, MEMBER, PASSWORD);
+
+    // A load shows the newest 100 sessions, and says how many more.
+    let page = get(addr, "/account/security", &[&session]);
+    assert_eq!(page.status, 200, "{page:?}");
+    assert!(page.body.contains("And 1 more."), "{}", page.body);
+    let csrf = page.csrf();
+    // Twenty loads a minute; past them, 429 and no lists.
+    let mut refused = 0;
+    for n in 2..=25 {
+        let page = get(addr, "/account/security", &[&session]);
+        if n <= 20 {
+            assert_eq!(page.status, 200, "load {n}: {page:?}");
+        } else {
+            assert_eq!(page.status, 429, "load {n}: {page:?}");
+            assert!(page.field("retry-after").is_some(), "{page:?}");
+            assert!(
+                page.body
+                    .contains("This page was loaded many times in the last minute"),
+                "{}",
+                page.body
+            );
+            assert!(!page.body.contains("name=\"session\""), "{}", page.body);
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 5);
+    // Many more listings than nex-db's own default allows a minute (10,000
+    // items): the site opens its realms without that limit.
+    for _ in 0..110 {
+        let (rows, more) = auth
+            .session_rows(user, wasp_core::SessionId(0), 1)
+            .expect("listed");
+        assert_eq!((rows.len(), more), (1, 100));
+    }
+
+    // A password change, a reset and signing out everywhere still work,
+    // for this account and for another one.
+    let changed = change_password(addr, &session, &csrf, PASSWORD, "a new long password");
+    assert_eq!(changed.status, 200, "{changed:?}");
+    assert!(
+        changed.body.contains("Your password is changed."),
+        "{}",
+        changed.body
+    );
+    let fresh = changed.cookie("__Host-nex").expect("a new session");
+    assert!(signed_in(addr, &fresh));
+    auth.reset_password(MEMBER, "a reset long password")
+        .expect("store")
+        .expect("reset");
+    assert!(!signed_in(addr, &fresh), "the reset ends every session");
+    let again = sign_in(addr, MEMBER, "a reset long password");
+    let page = get(addr, "/account/security", &[&again]);
+    assert_eq!(page.status, 429, "still past the loads this minute");
+    let out = post(
+        addr,
+        "/account/sign-out-everywhere",
+        &[&again],
+        &format!("csrf_token={}", encode(&page.csrf())),
+    );
+    assert_eq!(out.status, 303, "{out:?}");
+    assert!(!signed_in(addr, &again));
+
+    let admin = sign_in(addr, ADMIN, PASSWORD);
+    let csrf = token(addr, &admin);
+    let changed = change_password(addr, &admin, &csrf, PASSWORD, "the admin's new password");
+    assert_eq!(changed.status, 200, "{changed:?}");
+    auth.reset_password(ADMIN, "the admin's reset password")
+        .expect("store")
+        .expect("reset");
+    let admin = sign_in(addr, ADMIN, "the admin's reset password");
+    let out = post(
+        addr,
+        "/account/sign-out-everywhere",
+        &[&admin],
+        &format!("csrf_token={}", encode(&token(addr, &admin))),
+    );
+    assert_eq!(out.status, 303, "{out:?}");
+    assert!(!signed_in(addr, &admin));
+    drop(door);
+}
+
 /// The session ids a session's page offers to sign out (every one but its
 /// own).
 fn other_ids(addr: SocketAddr, session: &str) -> Vec<String> {
@@ -530,7 +646,10 @@ fn sessions_are_listed_and_signed_out_one_by_one() {
 #[test]
 fn sign_ins_at_the_same_moment_each_get_their_own_session_record() {
     let data = temp_dir("session-race");
-    let conf = config(&data.0, "[auth.lockout]\naddress_attempts = 1000\n");
+    let conf = config(
+        &data.0,
+        "[auth.lockout]\naddress_attempts = 1000\nsecurity_loads = 1000\n",
+    );
     let (door, addr) = open(&conf);
     let mut sessions = Vec::new();
     // Two at a time: as many passwords as are hashed at once.

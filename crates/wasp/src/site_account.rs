@@ -26,6 +26,21 @@
 //! its nonce, and the set-up step refuses an account that already has
 //! two-step sign-in on or may not sign in. "Remember this device" sets `__Host-nexdev`: the account and when
 //! it was set, sealed with another derived key.
+//!
+//! Each sign-in attempt and each password change counts toward its client
+//! address (`auth.lockout.address_attempts`, an IPv6 address by its /64).
+//! A sign-in counts toward its account once it completes
+//! (`auth.lockout.account_sign_ins`): with the right password, and the right
+//! code when the account has two-step sign-in on. Past either limit the
+//! answer is 429 with `Retry-After`. Each password change counts toward its
+//! account too (`auth.lockout.password_changes`).
+//!
+//! The security page lists the account's sessions and API keys, a bounded
+//! number of each (`auth.session.page_sessions`, `page_keys`), and one
+//! account loads it at most `auth.lockout.security_loads` times a minute:
+//! past it a load is answered 429 with `Retry-After`, and a form's answer
+//! leaves the lists out until the minute ends. The other pages here list
+//! neither.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -39,8 +54,8 @@ use crate::nex::{
     Added, CodeCheck, EmailChange, LEVELS, NexAuth, PRE_COOKIE, PasswordStep, SESSION,
     SESSION_COOKIE, SignInFrom, cookie, level_of,
 };
-use crate::policy::MfaMode;
-use crate::site::{Pages, query_value};
+use crate::policy::{Lockout, MfaMode};
+use crate::site::{Pages, address_key, query_value};
 use crate::site_nex::{ADMIN, Attempts, EDITOR, NexCx, NexRoute, hash_slot};
 use crate::theme::{ADMIN_CSP, AccountView, Choice, KeyView, ScopeView, Security, SessionView};
 
@@ -478,8 +493,9 @@ pub(crate) struct Accounts {
     pub(crate) pages: Pages,
     /// The sealed cookies' keys.
     pub(crate) keys: CookieKeys,
-    /// Sign-in attempts per client address.
-    pub(crate) attempts: Arc<Attempts>,
+    /// Sign-in attempts per client address, and sign-ins and password
+    /// changes per account.
+    pub(crate) limits: Arc<Limits>,
     /// Failed sign-ins' audit lines per client address.
     pub(crate) failures: Arc<FailLines>,
     /// Passwords being hashed now.
@@ -526,7 +542,9 @@ pub(crate) struct Accounts {
 }
 
 impl Accounts {
-    /// The account security view, with every address filled in.
+    /// The account security view, with every address filled in, and
+    /// without the sessions and API keys (only the security page lists
+    /// them: [`listed_view`](Self::listed_view)).
     pub(crate) fn view(
         &self,
         cx: &mut NexCx<'_>,
@@ -553,66 +571,105 @@ impl Accounts {
             chat: self.chat.is_some(),
             contact: self.contact,
             forms: !self.forms.is_empty(),
-            sessions: Arc::new(
-                a.sessions_of(
-                    user,
-                    cx.identity()
-                        .identity
-                        .session()
-                        .unwrap_or(wasp_core::SessionId(0)),
-                )
-                .map_err(store)?
-                .into_iter()
-                .map(|s| {
-                    Arc::new(SessionView {
-                        id: s.id,
-                        device: if s.device.is_empty() {
-                            "Unknown device".to_owned()
-                        } else {
-                            s.device
-                        },
-                        address: s.address,
-                        signed_in: when(s.signed_in),
-                        last_used: when(s.last_used),
-                        current: s.current,
-                    })
-                })
-                .collect(),
-            ),
             revoke: cx.url("/account/sessions/revoke")?,
             revoke_others: cx.url("/account/sessions/revoke-others")?,
             mail: self.mail.is_some(),
             email_change: cx.url("/account/email")?,
             email_confirm: cx.url("/account/email/confirm")?,
-            ..self.keys_view(cx, user)?
+            ..self.keys_view(cx)?
         })
     }
 
-    /// The API keys part of the view (empty without the API).
-    fn keys_view(&self, cx: &NexCx<'_>, user: UserId) -> Result<Security, web_net::Error> {
+    /// The view with the account's sessions and API keys, at most
+    /// `auth.session.page_sessions` and `page_keys` of them, for the
+    /// security page. Each one counts toward the account's
+    /// `auth.lockout.security_loads`: past it the lists are left out, and a
+    /// load of the page (a `GET`) is answered 429 with `Retry-After`.
+    pub(crate) fn listed_view(
+        &self,
+        cx: &mut NexCx<'_>,
+        user: UserId,
+    ) -> Result<Security, web_net::Error> {
+        let view = self.view(cx, user)?;
+        let policy = self.auth.policy();
+        if let Err(wait) = self
+            .limits
+            .page_load(user, std::time::Instant::now(), &policy.lockout)
+        {
+            if cx.method() == serve_net::Method::Get {
+                cx.status(429);
+                cx.set_header("retry-after", wait.as_secs().max(1).to_string());
+            }
+            return Ok(Security {
+                unlisted: true,
+                ..view
+            });
+        }
+        let this = cx
+            .identity()
+            .identity
+            .session()
+            .unwrap_or(wasp_core::SessionId(0));
+        let (sessions, sessions_more) = self
+            .auth
+            .session_rows(user, this, policy.page_sessions)
+            .map_err(store)?;
+        let sessions = sessions
+            .into_iter()
+            .map(|s| {
+                Arc::new(SessionView {
+                    id: s.id,
+                    device: if s.device.is_empty() {
+                        "Unknown device".to_owned()
+                    } else {
+                        s.device
+                    },
+                    address: s.address,
+                    signed_in: when(s.signed_in),
+                    last_used: when(s.last_used),
+                    current: s.current,
+                })
+            })
+            .collect();
+        let (keys, keys_more) = if self.api {
+            let now = SystemTime::now();
+            let all = self.auth.api_keys(user).map_err(store)?;
+            let more = all.len().saturating_sub(policy.page_keys);
+            let keys = all
+                .into_iter()
+                .take(policy.page_keys)
+                .map(|k| {
+                    Arc::new(KeyView {
+                        id: k.id,
+                        label: k.label,
+                        scopes: k.scopes.join(", "),
+                        created: when(k.created),
+                        expires: when(k.expires),
+                        expired: k.expires <= now,
+                    })
+                })
+                .collect();
+            (keys, more)
+        } else {
+            (Vec::new(), 0)
+        };
+        Ok(Security {
+            sessions: Arc::new(sessions),
+            sessions_more: i64::try_from(sessions_more).unwrap_or(i64::MAX),
+            keys: Arc::new(keys),
+            keys_more: i64::try_from(keys_more).unwrap_or(i64::MAX),
+            ..view
+        })
+    }
+
+    /// The API keys part of the view, but the keys themselves (empty
+    /// without the API).
+    fn keys_view(&self, cx: &NexCx<'_>) -> Result<Security, web_net::Error> {
         if !self.api {
             return Ok(Security::default());
         }
-        let now = SystemTime::now();
         Ok(Security {
             api: true,
-            keys: Arc::new(
-                self.auth
-                    .api_keys(user)
-                    .map_err(store)?
-                    .into_iter()
-                    .map(|k| {
-                        Arc::new(KeyView {
-                            id: k.id,
-                            label: k.label,
-                            scopes: k.scopes.join(", "),
-                            created: when(k.created),
-                            expires: when(k.expires),
-                            expired: k.expires <= now,
-                        })
-                    })
-                    .collect(),
-            ),
             key_create: cx.url("/account/keys")?,
             key_revoke: cx.url("/account/keys/revoke")?,
             scopes: Arc::new(
@@ -653,7 +710,7 @@ impl Accounts {
         let view = Security {
             error: error.to_owned(),
             notice: notice.to_owned(),
-            ..self.view(cx, user)?
+            ..self.listed_view(cx, user)?
         };
         cx.render_named(
             "admin/security",
@@ -675,7 +732,7 @@ impl Accounts {
         let view = Security {
             pending: new.to_owned(),
             token: token.to_owned(),
-            ..self.view(cx, user)?
+            ..self.listed_view(cx, user)?
         };
         cx.render_named(
             "admin/security",
@@ -715,14 +772,33 @@ impl Accounts {
     /// [`FAIL_LINES`] from one address in [`FAIL_WINDOW`]; the rest are
     /// counted, and the next line written says how many were not.
     fn audit_failure(&self, cx: &NexCx<'_>, action: &'static str, identifier: &str, detail: &str) {
-        let from = cx.request().client().addr();
-        let Some(held) = self.failures.admit(from, std::time::Instant::now()) else {
-            return;
-        };
-        let who = match self.auth.known(identifier) {
+        self.audit_held(cx, action, detail, || match self.auth.known(identifier) {
             Ok(Some(user)) => self.who(user),
             _ => "unknown".to_owned(),
+        });
+    }
+
+    /// The audit line of a refusal for `user`, held back as
+    /// [`audit_failure`](Self::audit_failure)'s are.
+    fn audit_refused(&self, cx: &NexCx<'_>, action: &'static str, user: UserId, detail: &str) {
+        self.audit_held(cx, action, detail, || self.who(user));
+    }
+
+    fn audit_held(
+        &self,
+        cx: &NexCx<'_>,
+        action: &'static str,
+        detail: &str,
+        who: impl FnOnce() -> String,
+    ) {
+        let from = cx.request().client().addr();
+        let Some(held) = self
+            .failures
+            .admit(from.map(address_key), std::time::Instant::now())
+        else {
+            return;
         };
+        let who = who();
         let detail = match held {
             0 => detail.to_owned(),
             1 => format!("{detail} (1 more failure from this address was not written)"),
@@ -810,15 +886,170 @@ impl Accounts {
     /// Counts one attempt from the client's address: `false` past the
     /// limit.
     fn admit(&self, cx: &NexCx<'_>) -> bool {
-        let l = self.auth.policy().lockout;
-        cx.request().client().addr().is_none_or(|client| {
-            self.attempts.admit(
-                client,
-                std::time::Instant::now(),
-                l.address_attempts,
-                l.address_window,
-            )
+        self.limits.address(
+            cx.request().client().addr(),
+            std::time::Instant::now(),
+            &self.auth.policy().lockout,
+        )
+    }
+
+    /// Counts one completed sign-in of `user`: `Err` with how long to wait
+    /// past `auth.lockout.account_sign_ins`.
+    fn count_sign_in(&self, user: UserId) -> Result<(), Duration> {
+        self.limits
+            .sign_in(user, std::time::Instant::now(), &self.auth.policy().lockout)
+    }
+
+    /// Takes back a sign-in [`count_sign_in`](Self::count_sign_in) counted
+    /// for `user` that did not complete.
+    fn uncount_sign_in(&self, user: UserId) {
+        self.limits
+            .not_signed_in(user, std::time::Instant::now(), &self.auth.policy().lockout);
+    }
+
+    /// How long until `user` may complete a sign-in again, when it has
+    /// completed all `auth.lockout.account_sign_ins` for now.
+    fn sign_ins_spent(&self, user: UserId) -> Option<Duration> {
+        self.limits
+            .sign_ins_spent(user, std::time::Instant::now(), &self.auth.policy().lockout)
+    }
+
+    /// A sign-in of `user` past its account's limit: the audit line, 429
+    /// and `Retry-After`; the words for the page.
+    fn too_many_sign_ins(&self, cx: &mut NexCx<'_>, user: UserId, wait: Duration) -> &'static str {
+        self.audit_refused(
+            cx,
+            "sign_in_refused",
+            user,
+            "too many sign-ins for this account",
+        );
+        cx.status(429);
+        cx.set_header("retry-after", wait.as_secs().max(1).to_string());
+        "Too many sign-ins for this account. Please wait a while, then try again."
+    }
+}
+
+/// The counts behind the sign-in limits: attempts per client address (an
+/// IPv6 address by its /64), and per account the sign-ins it completed, the
+/// password changes it tried, and its loads of the security page. In
+/// memory, each bounded in size.
+#[derive(Debug, Default)]
+pub(crate) struct Limits {
+    addresses: Attempts,
+    sign_ins: Attempts<UserId>,
+    changes: Attempts<UserId>,
+    pages: Attempts<UserId>,
+}
+
+/// The limit a password change met, and how long until it may go again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Over {
+    /// `auth.lockout.address_attempts`.
+    Address(Duration),
+    /// `auth.lockout.password_changes`.
+    Account(Duration),
+}
+
+impl Limits {
+    /// Counts one attempt from `client`: `false` past
+    /// `address_attempts` within `address_window`.
+    pub(crate) fn address(
+        &self,
+        client: Option<std::net::IpAddr>,
+        now: std::time::Instant,
+        l: &Lockout,
+    ) -> bool {
+        client.is_none_or(|c| {
+            self.addresses
+                .admit(address_key(c), now, l.address_attempts, l.address_window)
         })
+    }
+
+    /// Counts one completed sign-in of `user`: `Err` with how long until
+    /// its count starts again past `account_sign_ins` within
+    /// `account_window`.
+    pub(crate) fn sign_in(
+        &self,
+        user: UserId,
+        now: std::time::Instant,
+        l: &Lockout,
+    ) -> Result<(), Duration> {
+        if self
+            .sign_ins
+            .admit(user, now, l.account_sign_ins, l.account_window)
+        {
+            Ok(())
+        } else {
+            Err(self.sign_ins.wait(user, now, l.account_window))
+        }
+    }
+
+    /// Takes back a sign-in [`sign_in`](Self::sign_in) counted that did not
+    /// complete.
+    pub(crate) fn not_signed_in(&self, user: UserId, now: std::time::Instant, l: &Lockout) {
+        self.sign_ins.give_back(user, now, l.account_window);
+    }
+
+    /// How long until `user` may complete a sign-in again, when it has
+    /// used all of `account_sign_ins` for now; counts nothing.
+    pub(crate) fn sign_ins_spent(
+        &self,
+        user: UserId,
+        now: std::time::Instant,
+        l: &Lockout,
+    ) -> Option<Duration> {
+        self.sign_ins
+            .spent(user, now, l.account_sign_ins, l.account_window)
+            .then(|| self.sign_ins.wait(user, now, l.account_window))
+    }
+
+    /// Counts one load of the security page by `user`: `Err` with how long
+    /// until its count starts again past `security_loads` a minute.
+    pub(crate) fn page_load(
+        &self,
+        user: UserId,
+        now: std::time::Instant,
+        l: &Lockout,
+    ) -> Result<(), Duration> {
+        const MINUTE: Duration = Duration::from_secs(60);
+        if self.pages.admit(user, now, l.security_loads, MINUTE) {
+            Ok(())
+        } else {
+            Err(self.pages.wait(user, now, MINUTE))
+        }
+    }
+
+    /// Counts one password change `user` tries from `client`: toward the
+    /// address's attempts and the account's changes.
+    pub(crate) fn password_change(
+        &self,
+        client: Option<std::net::IpAddr>,
+        user: UserId,
+        now: std::time::Instant,
+        l: &Lockout,
+    ) -> Result<(), Over> {
+        if !self.address(client, now, l) {
+            let wait = client.map_or(Duration::ZERO, |c| {
+                self.addresses.wait(address_key(c), now, l.address_window)
+            });
+            return Err(Over::Address(wait));
+        }
+        if !self
+            .changes
+            .admit(user, now, l.password_changes, l.password_window)
+        {
+            // Nothing is hashed: the address keeps that attempt.
+            if let Some(c) = client {
+                self.addresses
+                    .give_back(address_key(c), now, l.address_window);
+            }
+            return Err(Over::Account(self.changes.wait(
+                user,
+                now,
+                l.password_window,
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -906,6 +1137,10 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
             .map_err(store)?
         {
             PasswordStep::Done(user) => {
+                if let Err(wait) = s.count_sign_in(user) {
+                    let why = s.too_many_sign_ins(cx, user, wait);
+                    return (s.show)(cx, why, &form.email);
+                }
                 let device = s.finish(cx, user, false)?;
                 crate::site_device::go_on(cx, &device, &next)
             }
@@ -915,8 +1150,17 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
                     && who == user
                     && s.auth.remembered(user, at, &rules).map_err(store)?
                 {
+                    if let Err(wait) = s.count_sign_in(user) {
+                        let why = s.too_many_sign_ins(cx, user, wait);
+                        return (s.show)(cx, why, &form.email);
+                    }
                     let device = s.finish(cx, user, false)?;
                     return crate::site_device::go_on(cx, &device, &next);
+                }
+                // No second step for an account that can't complete one.
+                if let Some(wait) = s.sign_ins_spent(user) {
+                    let why = s.too_many_sign_ins(cx, user, wait);
+                    return (s.show)(cx, why, &form.email);
                 }
                 let set = step_cookie(&s.keys, Step::Code, user, &binding)
                     .ok_or_else(|| web_net::Error::internal("sign_in.seal"))?;
@@ -925,6 +1169,10 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
                 cx.redirect(303, &to)
             }
             PasswordStep::Setup(user) => {
+                if let Some(wait) = s.sign_ins_spent(user) {
+                    let why = s.too_many_sign_ins(cx, user, wait);
+                    return (s.show)(cx, why, &form.email);
+                }
                 let set = step_cookie(&s.keys, Step::Setup, user, &binding)
                     .ok_or_else(|| web_net::Error::internal("sign_in.seal"))?;
                 cx.set_header("set-cookie", set);
@@ -999,13 +1247,32 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
                 "Too many attempts from your address. Please wait a few minutes, then try again.",
             );
         }
-        let check = s.auth.check_code(user, &form.code).map_err(store)?;
+        // Counted before the code is read, so a recovery code is never used
+        // up by a sign-in that is then refused; given back when the step
+        // does not complete.
+        if let Err(wait) = s.count_sign_in(user) {
+            let why = s.too_many_sign_ins(cx, user, wait);
+            return code_page(&s, cx, user, why);
+        }
+        let check = match s.auth.check_code(user, &form.code) {
+            Ok(check) => check,
+            Err(e) => {
+                s.uncount_sign_in(user);
+                return Err(store(e));
+            }
+        };
+        if !matches!(check, CodeCheck::Code | CodeCheck::Recovery) {
+            s.uncount_sign_in(user);
+        }
         if matches!(
             check,
             CodeCheck::Code | CodeCheck::Recovery | CodeCheck::Blocked
         ) && !s.spent.spend(nonce)
         {
             // Spent by another request at the same moment.
+            if check != CodeCheck::Blocked {
+                s.uncount_sign_in(user);
+            }
             return cx.redirect(303, "/sign-in");
         }
         match check {
@@ -1127,9 +1394,21 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
                 "Too many attempts from your address. Please wait a few minutes, then try again.",
             );
         }
-        match s.auth.confirm_totp(user, &form.code).map_err(store)? {
+        if let Err(wait) = s.count_sign_in(user) {
+            let why = s.too_many_sign_ins(cx, user, wait);
+            return setup_page(&s, cx, user, false, why);
+        }
+        let confirmed = match s.auth.confirm_totp(user, &form.code) {
+            Ok(c) => c,
+            Err(e) => {
+                s.uncount_sign_in(user);
+                return Err(store(e));
+            }
+        };
+        match confirmed {
             Some(codes) => {
                 if !s.spent.spend(nonce) {
+                    s.uncount_sign_in(user);
                     return cx.redirect(303, "/sign-in");
                 }
                 s.finish(cx, user, false)?;
@@ -1149,6 +1428,7 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
                 )
             }
             None => {
+                s.uncount_sign_in(user);
                 cx.status(422);
                 setup_page(
                     &s,
@@ -1195,6 +1475,30 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
         if form.new.expose() != form.again.expose() {
             cx.status(422);
             return s.security_page(cx, user, "The two new passwords are not the same.", "");
+        }
+        let counted = s.limits.password_change(
+            cx.request().client().addr(),
+            user,
+            std::time::Instant::now(),
+            &s.auth.policy().lockout,
+        );
+        if let Err(over) = counted {
+            let (wait, detail, why) = match over {
+                Over::Address(wait) => (
+                    wait,
+                    "too many attempts from this address",
+                    "Too many attempts from your address. Please wait a few minutes, then try again.",
+                ),
+                Over::Account(wait) => (
+                    wait,
+                    "too many password changes for this account",
+                    "Too many password changes for this account. Please wait a while, then try again.",
+                ),
+            };
+            s.audit_refused(cx, "password_change_refused", user, detail);
+            cx.status(429);
+            cx.set_header("retry-after", wait.as_secs().max(1).to_string());
+            return s.security_page(cx, user, why, "");
         }
         let Some(_slot) = hash_slot(&s.hashing) else {
             cx.set_header("retry-after", "2");
@@ -1376,7 +1680,7 @@ fn key_routes(acc: &Accounts) -> Vec<NexRoute> {
                         when(new.row.expires)
                     ),
                     new_key: new.text.clone(),
-                    ..s.view(cx, user)?
+                    ..s.listed_view(cx, user)?
                 };
                 cx.render_named("admin/security", &s.pages.security_page("Security", view))
             }
@@ -2020,4 +2324,222 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
     all.extend(own_routes(acc));
     all.extend(admin_routes(acc));
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+    use std::time::Instant;
+
+    fn ip(text: &str) -> Option<IpAddr> {
+        Some(text.parse().expect("ip"))
+    }
+
+    #[test]
+    fn an_account_completes_thirty_sign_ins_an_hour_and_no_more() {
+        let limits = Limits::default();
+        let l = Lockout::default();
+        assert_eq!(l.account_sign_ins, 30);
+        assert_eq!(l.account_window, Duration::from_secs(3600));
+        let user = UserId(7);
+        let t = Instant::now();
+        for n in 0..30 {
+            assert_eq!(limits.sign_in(user, t, &l), Ok(()), "sign-in {}", n + 1);
+        }
+        assert_eq!(
+            limits.sign_ins_spent(user, t, &l),
+            Some(l.account_window),
+            "all thirty used"
+        );
+        assert_eq!(
+            limits.sign_in(user, t + Duration::from_secs(60), &l),
+            Err(Duration::from_secs(3540)),
+            "the 31st waits for the window's end"
+        );
+        let later = t + l.account_window;
+        assert_eq!(limits.sign_ins_spent(user, later, &l), None);
+        assert_eq!(limits.sign_in(user, later, &l), Ok(()), "a new window");
+    }
+
+    #[test]
+    fn a_sign_in_that_does_not_complete_is_given_back() {
+        let limits = Limits::default();
+        let l = Lockout::default();
+        let user = UserId(7);
+        let t = Instant::now();
+        for _ in 0..29 {
+            limits.sign_in(user, t, &l).expect("in");
+        }
+        // The 30th is counted at the code, and the code is wrong.
+        limits.sign_in(user, t, &l).expect("counted");
+        limits.not_signed_in(user, t, &l);
+        assert_eq!(limits.sign_ins_spent(user, t, &l), None);
+        assert_eq!(limits.sign_in(user, t, &l), Ok(()), "the 30th");
+        assert!(limits.sign_in(user, t, &l).is_err(), "the 31st");
+    }
+
+    #[test]
+    fn two_addresses_for_one_account_share_its_count() {
+        let limits = Limits::default();
+        let l = Lockout {
+            account_sign_ins: 4,
+            ..Lockout::default()
+        };
+        let user = UserId(7);
+        let t = Instant::now();
+        for n in 0..4 {
+            let from = if n % 2 == 0 {
+                "198.51.100.7"
+            } else {
+                "203.0.113.9"
+            };
+            assert!(limits.address(ip(from), t, &l));
+            assert_eq!(limits.sign_in(user, t, &l), Ok(()));
+        }
+        assert!(limits.address(ip("192.0.2.44"), t, &l), "a third address");
+        assert!(
+            limits.sign_in(user, t, &l).is_err(),
+            "the account's count is the same from every address"
+        );
+    }
+
+    #[test]
+    fn two_accounts_from_one_address_have_their_own_counts_and_share_its_count() {
+        let limits = Limits::default();
+        let l = Lockout {
+            address_attempts: 10,
+            account_sign_ins: 5,
+            ..Lockout::default()
+        };
+        let (ann, bob) = (UserId(1), UserId(2));
+        let from = ip("198.51.100.7");
+        let t = Instant::now();
+        for user in [ann, bob] {
+            for _ in 0..5 {
+                assert!(limits.address(from, t, &l));
+                assert_eq!(limits.sign_in(user, t, &l), Ok(()));
+            }
+        }
+        assert!(
+            limits.sign_in(ann, t, &l).is_err(),
+            "ann's own five are used"
+        );
+        assert!(limits.sign_in(bob, t, &l).is_err(), "and bob's");
+        assert!(
+            !limits.address(from, t, &l),
+            "the ten from the address count for both accounts"
+        );
+        assert!(limits.address(ip("198.51.100.8"), t, &l));
+    }
+
+    #[test]
+    fn ipv6_addresses_count_by_their_64() {
+        let limits = Limits::default();
+        let l = Lockout {
+            address_attempts: 2,
+            ..Lockout::default()
+        };
+        let t = Instant::now();
+        assert!(limits.address(ip("2001:db8:1:2::1"), t, &l));
+        assert!(limits.address(ip("2001:db8:1:2:ffff:ffff:ffff:9"), t, &l));
+        assert!(
+            !limits.address(ip("2001:db8:1:2::77"), t, &l),
+            "the same /64"
+        );
+        assert!(
+            limits.address(ip("2001:db8:1:3::1"), t, &l),
+            "another /64 has its own"
+        );
+        // IPv4 by the whole address.
+        assert!(limits.address(ip("198.51.100.7"), t, &l));
+        assert!(limits.address(ip("198.51.100.7"), t, &l));
+        assert!(!limits.address(ip("198.51.100.7"), t, &l));
+        assert!(limits.address(ip("198.51.100.8"), t, &l));
+        // A password change keys the address the same way.
+        assert_eq!(
+            limits.password_change(ip("2001:db8:1:2::99"), UserId(3), t, &l),
+            Err(Over::Address(l.address_window))
+        );
+    }
+
+    #[test]
+    fn an_account_tries_five_password_changes_an_hour_each_counted_for_its_address() {
+        let limits = Limits::default();
+        let l = Lockout::default();
+        assert_eq!(l.password_changes, 5);
+        assert_eq!(l.password_window, Duration::from_secs(3600));
+        let user = UserId(7);
+        let from = ip("198.51.100.7");
+        let t = Instant::now();
+        for n in 0..5 {
+            assert_eq!(
+                limits.password_change(from, user, t, &l),
+                Ok(()),
+                "change {}",
+                n + 1
+            );
+        }
+        assert_eq!(
+            limits.password_change(from, user, t, &l),
+            Err(Over::Account(l.password_window)),
+            "the 6th"
+        );
+        // Five of the address's ten went to the changes (the refused one
+        // hashed nothing and is given back).
+        for _ in 0..5 {
+            assert!(limits.address(from, t, &l));
+        }
+        assert!(!limits.address(from, t, &l));
+        let later = t + l.password_window;
+        assert_eq!(
+            limits.password_change(from, user, later, &l),
+            Ok(()),
+            "a new window"
+        );
+    }
+
+    #[test]
+    fn a_password_change_past_the_address_count_leaves_the_account_count() {
+        let limits = Limits::default();
+        let l = Lockout::default();
+        let user = UserId(7);
+        let from = ip("198.51.100.7");
+        let t = Instant::now();
+        for _ in 0..l.address_attempts {
+            assert!(limits.address(from, t, &l));
+        }
+        assert_eq!(
+            limits.password_change(from, user, t, &l),
+            Err(Over::Address(l.address_window))
+        );
+        let later = t + l.address_window;
+        for _ in 0..5 {
+            assert_eq!(limits.password_change(from, user, later, &l), Ok(()));
+        }
+    }
+
+    #[test]
+    fn the_security_page_loads_twenty_times_a_minute_per_account() {
+        let limits = Limits::default();
+        let l = Lockout::default();
+        assert_eq!(l.security_loads, 20);
+        let t = Instant::now();
+        for _ in 0..20 {
+            assert_eq!(limits.page_load(UserId(1), t, &l), Ok(()));
+        }
+        assert_eq!(
+            limits.page_load(UserId(1), t + Duration::from_secs(15), &l),
+            Err(Duration::from_secs(45))
+        );
+        assert_eq!(
+            limits.page_load(UserId(2), t, &l),
+            Ok(()),
+            "another account has its own"
+        );
+        assert_eq!(
+            limits.page_load(UserId(1), t + Duration::from_secs(60), &l),
+            Ok(())
+        );
+    }
 }
