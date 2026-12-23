@@ -35,11 +35,34 @@ wasp-backups/
 ├─ before-file-sealing/  the backup's copies of the files from before they were sealed (never pruned)
 ├─ files-sealed-at   when the files sent in chat and the pictures were sealed
 ├─ blobs/            the files sent in chat, the pictures and the originals, by realm, sealed as they are kept
+├─ blobs-gone/       per store, the files the site no longer has and when a backup first found each gone
 ├─ originals-verified/  per realm, the originals whose copy here was read back and matched its SHA-256
 └─ audit/            the audit files, owner-only
 ```
 
 Each new original (a photo or video kept byte for byte) is read back from `blobs/` after it is copied and checked against the SHA-256 its record holds. A missing or damaged copy fails that backup, with `backup failed` in the log naming the original.
+
+### Files the site no longer has
+
+Each backup copies the files that are new in each store (a realm's chat files, its pictures, its originals). A file the backup has that the site no longer lists is not deleted at once:
+
+- An original's copy stays as long as its record is there, whatever the site's folder holds. A record is removed 30 days after the original is deleted, and the copy then goes like any other file. If records name files the site no longer lists, the log says `files gone from the site kept in the backup: records still name them`.
+- Any other file stays for 7 days from the first backup that found it gone, then the next backup deletes it. When that was is kept in `blobs-gone/<store>`, written so a stop at any point leaves it whole, so a restart doesn't start the week again. A file that comes back on the site is crossed off.
+
+So a file deleted on the site, a deleted account's files included, leaves the backup within 7 days of the next backup. A deleted original leaves it 7 days after its record goes, which is 30 days after the delete.
+
+Some losses are held instead: nothing is deleted from that store until a person looks. A store is held when its folder can't be listed (a missing mount, say), when its records can't be read, when it lists none of its files while the backup still has some, or when one backup finds more than 20 files gone from it at once that are also more than a tenth of its copy. A held store fails every backup, `backup failed` in the log with the stores and why, and `files held in the backup` for each. The status shows `backup_failures` rising, `backup_files_held` with how many files, and `backup_held_stores` naming each store and its count. The files are still copied in as they come.
+
+If the site lost the files by mistake, put them back: the next backup finds them and stops holding. If they were meant to go (a large account deleted, many files cleared at once), confirm it:
+
+```bash
+wasp backup held                       # what is held, and why
+wasp backup confirm-gone users         # every held store of realm users
+wasp backup confirm-gone users.pictures
+wasp backup confirm-gone --all
+```
+
+This works with the site running or stopped: it leaves a note in `blobs-gone/` that the next backup reads. The confirmed files then wait their 7 days like any other, and are never deleted at once. `wasp secret rotate` gives every sealed file a new name, so it leaves the same note itself; the copies under the old names leave the backup 7 days later.
 
 This release keeps adding to an existing backup in the format it was begun in, so the release before it can still restore every point in it. A new base it begins (the first backup into an empty folder, or one begun again) is in a newer format that releases before it can't read: restore those with this release or a later one. A copy of the backup folder taken before the upgrade stays a restore point for the release before. A rolled-back release that meets a new-format base sets it aside whole as `nex.<time>.unreadable` and begins its own (see above).
 
