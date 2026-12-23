@@ -271,9 +271,13 @@ pub fn seed(
         };
         write().map_err(|e| format!("{}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, marker).map_err(|e| format!("{}: {e}", marker.display()))?;
+        // The rename on disk too: a sync that fails fails the seed, which
+        // runs again at the next start.
         #[cfg(unix)]
         if let Some(parent) = marker.parent() {
-            let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+            std::fs::File::open(parent)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| format!("{}: {e}", parent.display()))?;
         }
     }
     Ok(report)

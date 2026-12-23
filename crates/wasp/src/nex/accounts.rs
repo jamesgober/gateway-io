@@ -188,6 +188,13 @@ pub fn device_of(ua: &str) -> String {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Run by a password change once it has listed the keys, before its
+    /// commit (tests).
+    static LISTED: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 mod stop_tests {
     use super::super::{NexAuth, NexDb, stop_at};
     use super::Added;
@@ -201,6 +208,33 @@ mod stop_tests {
             panic!("not made");
         };
         (auth, user)
+    }
+
+    #[test]
+    fn a_key_made_while_a_password_reset_runs_is_revoked_with_the_rest() {
+        let (auth, user) = auth_with("one@example.com", "the first long password");
+        let scopes = crate::nex::Scopes::parse(["account:read"]).expect("scopes");
+        auth.create_api_key(user, "before", scopes, 30)
+            .expect("key")
+            .expect("made");
+        let during = auth.clone();
+        super::LISTED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                during
+                    .create_api_key(user, "during", scopes, 30)
+                    .expect("key")
+                    .expect("made");
+            }));
+        });
+        let reset = auth.reset_password("one@example.com", "the second long password");
+        super::LISTED.with(|hook| *hook.borrow_mut() = None);
+        reset.expect("reset").expect("done");
+        assert!(auth.api_keys(user).expect("keys").is_empty(), "none left");
+        // One made after the change is the account's new key.
+        auth.create_api_key(user, "after", scopes, 30)
+            .expect("key")
+            .expect("made");
+        assert_eq!(auth.api_keys(user).expect("keys").len(), 1);
     }
 
     #[test]
@@ -636,7 +670,12 @@ impl NexAuth {
                 auth.standing(account).map_err(nex)?,
                 Some(nex_db::Standing::LockedOut { .. })
             );
-        let now = now_ms().to_string();
+        #[cfg(test)]
+        LISTED.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
         let ended = self
             .db
             .db()
@@ -656,12 +695,31 @@ impl NexAuth {
                     ended
                 };
                 super::stop_point("secrets: password set, devices not yet")?;
+                // Read here, in the commit: a device remembered while the
+                // keys were listed is from before it too.
+                let now = now_ms().to_string();
                 let mut content = tx.content();
                 content.save_draft(rid, Patch::new().set("devices_after", now.as_str()))?;
                 content.publish(rid)?;
                 Ok(ended)
             })
             .map_err(nex)?;
+        // A key made between the listing above and the commit was missed by
+        // it: it goes too. One made after the commit is the new owner's.
+        let cut = std::time::SystemTime::now();
+        let late: Vec<nex_db::ApiKeyId> = self
+            .auth()?
+            .api_keys(account)
+            .map_err(nex)?
+            .iter()
+            .filter(|k| {
+                k.revoked_at().is_none() && k.created_at() <= cut && !keys.contains(&k.id())
+            })
+            .map(nex_db::ApiKeyInfo::id)
+            .collect();
+        for &kid in &late {
+            self.drop_key(account, kid)?;
+        }
         // After the commit, what the keys and sessions had open ends, and
         // the revoked keys leave the account's list (a row left by a stop
         // names a revoked key, and goes with the next revoke).

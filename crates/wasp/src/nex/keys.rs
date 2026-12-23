@@ -320,7 +320,7 @@ impl NexAuth {
 
     /// Revokes `account`'s key `kid`, ends what it opened and drops it from
     /// the list; its label.
-    fn drop_key(
+    pub(super) fn drop_key(
         &self,
         account: nex_db::AccountId,
         kid: nex_db::ApiKeyId,
