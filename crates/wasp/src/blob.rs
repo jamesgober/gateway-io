@@ -1061,7 +1061,7 @@ impl BlobKeys {
     }
 
     /// The name blob `id` is kept under.
-    fn name(&self, id: &BlobId) -> Name {
+    pub(crate) fn name(&self, id: &BlobId) -> Name {
         Name(crypt_io::mac::blake3_keyed(&self.names, &id.0))
     }
 
