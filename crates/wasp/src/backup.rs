@@ -127,29 +127,60 @@ pub struct Made {
 /// finished ([`GOOD`]).
 pub const RUNNING: &str = "BACKUP-RUNNING";
 
-/// In a backup folder: the position of the last commit of the last backup
-/// that finished, with every file its records name.
+/// In the database's backup (`nex`): the position of the last commit of
+/// the last backup that finished, with every file its records name. Kept
+/// inside it, so it moves with the backup when that is put aside, and a
+/// new base (made only in an empty folder) never finds one from before.
 pub const GOOD: &str = "nex.good";
 
+/// Where the marks of the backup folder `to` are: in its database's backup.
+fn marks(to: &Path) -> PathBuf {
+    to.join("nex")
+}
+
 /// Marks `to` as holding a backup being made, on disk before it starts.
+/// The first time, in a folder a release before marks made, the last
+/// commit its backup holds is noted as finished first: that release
+/// copied every file before it ended, and without it a first pass cut
+/// short would leave nothing to restore.
 fn mark_running(to: &Path) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| format!("backup.path {}: {e}", to.display()))?;
+    if !to.join(RUNNING).exists() {
+        note_unmarked(to);
+    }
     write_synced(&to.join(RUNNING), &format!("{}\n", now_secs()))
 }
 
-/// In a backup folder when the last backup ran through every step but some
-/// files could not be copied or checked: the position of its last commit on
-/// the first line, then each missing file as `<store>/<name>`. A restore then
-/// goes to that commit and names them. Removed by the next backup that
-/// finishes whole.
+/// Notes the last commit of an unmarked backup in `to` as finished, when
+/// it can be read: restored into a folder beside it, read, and removed.
+fn note_unmarked(to: &Path) {
+    let nex = marks(to);
+    if !nex.join("BACKUP").exists() || nex.join(GOOD).exists() || nex.join(ENDED).exists() {
+        return;
+    }
+    let scratch = Scratch(to.join("nex.reading"));
+    let _ = std::fs::remove_dir_all(&scratch.0);
+    if let Ok(position) = crate::nex::restore_at(&nex, &scratch.0, None) {
+        let _ = write_synced(&nex.join(GOOD), &format!("{position}\n"));
+    }
+}
+
+/// In the database's backup (`nex`) when the last backup ran through every
+/// step but some files could not be copied or checked: the position of its
+/// last commit on the first line, then each missing file as
+/// `<store>/<name>`, or `<store>/*` when none of a store's files could be
+/// listed. A restore then goes to that commit and names them. Removed by
+/// the next backup that finishes whole.
 pub const ENDED: &str = "nex.ended";
 
 /// Notes that the backup at `position` in `to` finished, then unmarks it.
 fn mark_finished(to: &Path, position: u64) -> Result<(), String> {
-    write_synced(&to.join(GOOD), &format!("{position}\n"))?;
-    let ended = to.join(ENDED);
+    let at = marks(to);
+    write_synced(&at.join(GOOD), &format!("{position}\n"))?;
+    let ended = at.join(ENDED);
     if ended.exists() {
         std::fs::remove_file(&ended).map_err(|e| format!("{}: {e}", ended.display()))?;
+        sync_dir(&at);
     }
     let running = to.join(RUNNING);
     std::fs::remove_file(&running).map_err(|e| format!("{}: {e}", running.display()))?;
@@ -166,7 +197,7 @@ fn mark_ended(to: &Path, position: u64, missing: &[String]) -> Result<(), String
         text.push_str(name);
         text.push('\n');
     }
-    write_synced(&to.join(ENDED), &text)?;
+    write_synced(&marks(to).join(ENDED), &text)?;
     let running = to.join(RUNNING);
     std::fs::remove_file(&running).map_err(|e| format!("{}: {e}", running.display()))?;
     sync_dir(to);
@@ -313,10 +344,11 @@ fn written_at(path: &Path) -> Option<u64> {
 ///
 /// When the newest backup was cut short and none before it ran to its end.
 pub fn restore_point(backup: &Path) -> Result<RestorePoint, String> {
+    let at = marks(backup);
     marks_point(
         backup,
-        &backup.join(GOOD),
-        &backup.join(ENDED),
+        &at.join(GOOD),
+        &at.join(ENDED),
         backup.join(RUNNING).exists(),
     )
 }
@@ -344,8 +376,10 @@ fn marks_point(
             made_at,
         });
     }
+    // A finish removes `ended`, so with both there `ended` is the newer:
+    // on the same commit too, where it names the files that one lacks.
     let newest = match (good, ended) {
-        (Some(g), Some(e)) if e.0 > g.0 => Some(e),
+        (Some(g), Some(e)) if e.0 >= g.0 => Some(e),
         (Some(g), _) => Some((g.0, Vec::new(), g.2)),
         (None, Some(e)) => Some(e),
         (None, None) => None,
@@ -365,11 +399,11 @@ fn marks_point(
 }
 
 /// Where a restore of a backup put aside as `nex.<time>.old` goes up to:
-/// the point its marks name (`nex.<time>.old.good`, `.old.ended`), else
-/// its last commit.
+/// the point its marks name ([`GOOD`], [`ENDED`] inside it), else its last
+/// commit.
 fn set_aside_point(old: &Path) -> RestorePoint {
-    let good = old.with_extension("old.good");
-    let ended = old.with_extension("old.ended");
+    let good = old.join(GOOD);
+    let ended = old.join(ENDED);
     let marked = good.exists() || ended.exists();
     marks_point(old, &good, &ended, marked).map_or_else(
         |_| RestorePoint {
@@ -412,16 +446,20 @@ fn make_at(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Result
 }
 
 /// Deletes the old set-aside backups in `to` when that is allowed now, into
-/// `m`'s pruned fields. Only after a backup finished whole: until then the
-/// ones set aside may be the only finished copy.
-fn prune_after(to: &Path, m: &mut Made) {
+/// `m`'s pruned fields. Only after a pass that ran to its end (whole, or
+/// with the files it lacks named): until then the ones set aside may be
+/// the only copy that did.
+fn prune_after(to: &Path, m: Option<&mut Made>) {
     if !prune_allowed() {
         return;
     }
     let began = std::time::Instant::now();
-    m.pruned_bytes = prune_set_aside(to);
-    if m.pruned_bytes > 0 {
-        m.pruned_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let bytes = prune_set_aside(to);
+    if let Some(m) = m {
+        m.pruned_bytes = bytes;
+        if bytes > 0 {
+            m.pruned_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
     }
 }
 
@@ -557,17 +595,9 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
             let old = set_aside_name(to, at);
+            // Its marks are in it, and go with it.
             std::fs::rename(&into, &old)
                 .map_err(|e| format!("backup.path: setting {} aside: {e}", into.display()))?;
-            // The last finished point belongs to the one put aside.
-            let good = to.join(GOOD);
-            if good.exists() {
-                let _ = std::fs::rename(&good, old.with_extension("old.good"));
-            }
-            let ended = to.join(ENDED);
-            if ended.exists() {
-                let _ = std::fs::rename(&ended, old.with_extension("old.ended"));
-            }
             set_aside = Some(old);
             db.backup_at(&into).map_err(|e| e.to_string())?
         }
@@ -590,19 +620,11 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
                 Ok(done) => {
                     let at = now_secs();
                     let old = to.join(format!("nex.{at}.unreadable"));
+                    // Its marks are in it, and go with it: the new base has
+                    // none until its pass ends.
                     std::fs::rename(&into, &old).map_err(|why| {
                         format!("backup.path: setting {} aside: {why}", into.display())
                     })?;
-                    // The last finished point belongs to the one put aside:
-                    // the new base has none until its pass finishes.
-                    let good = to.join(GOOD);
-                    if good.exists() {
-                        let _ = std::fs::rename(&good, old.with_extension("unreadable.good"));
-                    }
-                    let ended = to.join(ENDED);
-                    if ended.exists() {
-                        let _ = std::fs::rename(&ended, old.with_extension("unreadable.ended"));
-                    }
                     std::fs::rename(&fresh, &into).map_err(|why| {
                         format!(
                             "backup.path: {} to {}: {why}",
@@ -852,25 +874,22 @@ const KEEP_SET_ASIDE: usize = 2;
 /// Removes the backups put aside in `to` but the newest
 /// [`KEEP_SET_ASIDE`]: each restart of the database begins a new one, and
 /// the old ones are complete copies. The newest one with a finished point
-/// of its own (`nex.<time>.old.good`) always stays, however old: it may be
-/// the last backup that ran to its end. A folder's marks go with it.
+/// of its own ([`GOOD`] inside it) and the newest with an ended one
+/// ([`ENDED`]) always stay, however old: one may be the last backup that
+/// ran to its end.
 fn prune_set_aside(to: &Path) -> u64 {
     let mut old = set_aside_backups(to);
     old.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    let finished = old
-        .iter()
-        .find(|(_, path)| path.with_extension("old.good").exists())
-        .map(|(at, _)| *at);
+    let newest_with = |mark: &str| {
+        old.iter()
+            .find(|(_, path)| path.join(mark).exists())
+            .map(|(at, _)| *at)
+    };
+    let keep = [newest_with(GOOD), newest_with(ENDED)];
     old.into_iter()
         .skip(KEEP_SET_ASIDE)
-        .filter(|(at, _)| Some(*at) != finished)
-        .map(|(_, path)| {
-            let bytes = remove_dir_paced(&path);
-            for mark in ["old.good", "old.ended"] {
-                let _ = std::fs::remove_file(path.with_extension(mark));
-            }
-            bytes
-        })
+        .filter(|(at, _)| !keep.contains(&Some(*at)))
+        .map(|(_, path)| remove_dir_paced(&path))
         .sum()
 }
 
@@ -1198,8 +1217,13 @@ pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
             .account_rows()
             .map_err(|e| format!("realm {realm}: {e}"))?;
         found.push(format!("{realm} {} account(s)", accounts.len()));
-        let originals = originals_with_files(backup, secret, realm, &auth)?;
-        if originals > 0 {
+        let (originals, named) =
+            originals_with_files(backup, secret, realm, &auth, &point.missing)?;
+        if named > 0 {
+            found.push(format!(
+                "{realm} {originals} original(s), each with its file but the {named} named missing below"
+            ));
+        } else if originals > 0 {
             found.push(format!(
                 "{realm} {originals} original(s), each with its file"
             ));
@@ -1228,14 +1252,17 @@ pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
 }
 
 /// How many of `realm`'s originals (not deleted) the restored database
-/// names, after checking each has its file in the backup's copy: a record
-/// whose file the copy lacks fails the check, whatever left it so.
+/// names, and how many of them lack their file in the backup's copy and
+/// are among the files the restore point names as missing (`missing`, as
+/// `<store>/<key>` or `<store>/*`). Any other record whose file the copy
+/// lacks fails the check, whatever left it so.
 fn originals_with_files(
     backup: &Path,
     secret: Option<&Path>,
     realm: &str,
     records: &dyn crate::originals::OriginalRecords,
-) -> Result<usize, String> {
+    missing: &[String],
+) -> Result<(usize, usize), String> {
     let live: Vec<_> = records
         .originals()
         .map_err(|e| format!("realm {realm}: originals: {e}"))?
@@ -1243,8 +1270,14 @@ fn originals_with_files(
         .filter(|o| o.deleted_ms.is_none())
         .collect();
     if live.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
+    let store_name = format!("{realm}.originals");
+    let all = format!("{store_name}/*");
+    let named = |o: &crate::originals::Original| {
+        let one = format!("{store_name}/{}", o.key);
+        missing.iter().any(|m| *m == one || *m == all)
+    };
     // A folder put aside takes its files from beside it.
     let (_, kind) = database_in(backup)?;
     let beside = beside(backup, kind);
@@ -1253,8 +1286,11 @@ fn originals_with_files(
     } else {
         beside
     };
-    let dir = base.join("blobs").join(format!("{realm}.originals"));
+    let dir = base.join("blobs").join(&store_name);
     if !dir.is_dir() {
+        if live.iter().all(named) {
+            return Ok((live.len(), live.len()));
+        }
         return Err(format!(
             "realm {realm}: the backup names {} original(s) and holds none of their files ({} is missing)",
             live.len(),
@@ -1270,22 +1306,26 @@ fn originals_with_files(
     let files: Arc<dyn crate::blob::Objects> =
         Arc::new(crate::blob::LocalFiles::open(&dir).map_err(|e| e.to_string())?);
     let store = crate::blob::over(files, keys.as_ref()).map_err(|e| e.to_string())?;
-    let mut missing = 0;
+    let (mut unnamed, mut known) = (0, 0);
     for o in &live {
         if !store
             .exists(&o.blob)
             .map_err(|e| format!("realm {realm}: {e}"))?
         {
-            missing += 1;
+            if named(o) {
+                known += 1;
+            } else {
+                unnamed += 1;
+            }
         }
     }
-    if missing > 0 {
+    if unnamed > 0 {
         return Err(format!(
-            "realm {realm}: {missing} of {} original(s) the backup names have no file in it",
+            "realm {realm}: {unnamed} of {} original(s) the backup names have no file in it, and its marks don't name them as missing",
             live.len()
         ));
     }
-    Ok(live.len())
+    Ok((live.len(), known))
 }
 
 /// What one backup pass did: the database's backup (an error when any
@@ -1350,58 +1390,63 @@ pub fn back_up_once(
         .map(|(_, o)| (o.clone(), o.records()))
         .collect();
     // Files after the database: every file its backup names is there still
-    // (records go before their files), so it is copied too.
-    let mut failed: Vec<(String, String)> = blobs
+    // (records go before their files), so it is copied too. Each file that
+    // can't be copied is named, and the rest are copied all the same; a
+    // store that can't be listed or written is named whole, `<store>/*`.
+    // The originals' stores are named by the check below, by key.
+    let checked_by_key: Vec<String> = originals
         .iter()
-        .filter_map(|(realm, store)| {
-            let into = to.join("blobs").join(realm);
-            crate::blob::LocalFiles::open(&into)
-                .and_then(|local| crate::blob::copy_new_files(store.as_ref(), &local))
-                .err()
-                .map(|e| (realm.clone(), e.to_string()))
-        })
+        .map(|(o, _)| format!("{}.originals", o.realm()))
         .collect();
-    // The files known missing from the copy, and whether that list is
-    // exact: a store that can't be listed leaves it unknown.
+    let mut failed: Vec<(String, String)> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
-    let mut exact = true;
     for (realm, store) in blobs {
-        if !failed.iter().any(|(r, _)| r == realm) {
-            continue;
+        let into = to.join("blobs").join(realm);
+        match crate::blob::LocalFiles::open(&into)
+            .and_then(|local| crate::blob::copy_new_files(store.as_ref(), &local))
+        {
+            Ok(copied) if copied.failed.is_empty() => {}
+            Ok(copied) => {
+                failed.push((
+                    realm.clone(),
+                    format!(
+                        "{} file(s) not copied, the first: {}",
+                        copied.failed.len(),
+                        copied.failed[0].1
+                    ),
+                ));
+                if !checked_by_key.contains(realm) {
+                    missing.extend(copied.failed.iter().map(|(n, _)| format!("{realm}/{n}")));
+                }
+            }
+            Err(e) => {
+                failed.push((realm.clone(), e.to_string()));
+                missing.push(format!("{realm}/*"));
+            }
         }
-        let Ok(have) = crate::blob::names(store.as_ref()) else {
-            exact = false;
-            continue;
-        };
-        let there = crate::blob::LocalFiles::open(&to.join("blobs").join(realm))
-            .and_then(|local| crate::blob::names(&local))
-            .unwrap_or_default();
-        let mut lacking: Vec<String> = have
-            .difference(&there)
-            .map(|n| format!("{realm}/{n}"))
-            .collect();
-        lacking.sort();
-        missing.extend(lacking);
     }
     for (o, records) in originals {
         let before = missing.len();
+        let dir = format!("{}.originals", o.realm());
         let checked = match records {
             Ok(records) => verify_originals(to, &o, &records, &mut missing),
             Err(why) => Err(why),
         };
         // A check that failed without naming a file failed before it
-        // could look at them all.
+        // could look at them: none of that store's files are vouched for.
         if checked.is_err() && missing.len() == before {
-            exact = false;
+            missing.push(format!("{dir}/*"));
         }
         if let (Err(why), Ok(_)) = (checked, &made) {
             made = Err(format!("originals of realm `{}`: {why}", o.realm()));
         }
     }
+    missing.sort();
+    missing.dedup();
     // Finished only with the database, every file and the originals' check
-    // in: else the mark stays and a restore goes back to the last backup
-    // that did run to its end. One that ran to its end with the files it
-    // lacks known exactly is marked so, and restores to its last commit.
+    // in. One that ran to its end with files it lacks names them, and
+    // restores to its last commit; only one cut short leaves the running
+    // mark, and a restore goes back to the last backup that ran to its end.
     let whole = made.is_ok() && failed.is_empty();
     let finished = match (position, whole) {
         (Some(p), true) => match mark_finished(to, p) {
@@ -1413,7 +1458,7 @@ pub fn back_up_once(
                 false
             }
         },
-        (Some(p), false) if exact => {
+        (Some(p), false) => {
             if let Err(why) = mark_ended(to, p, &missing) {
                 made = Err(match &made {
                     Ok(_) => {
@@ -1424,16 +1469,16 @@ pub fn back_up_once(
             }
             false
         }
-        _ => false,
+        (None, _) => false,
     };
+    let ended = !finished && position.is_some() && !to.join(RUNNING).exists();
     if finished {
         FAILURES.store(0, Ordering::Relaxed);
     } else {
         FAILURES.fetch_add(1, Ordering::Relaxed);
     }
     // Only now the files the site no longer held before the database's
-    // backup: no finished backup names them any more. And only now the old
-    // set-aside backups: one of them may have been the only finished copy.
+    // backup: no finished backup names them any more.
     if finished {
         for ((realm, store), before) in blobs.iter().zip(&held_before) {
             let Some(before) = before else { continue };
@@ -1444,9 +1489,12 @@ pub fn back_up_once(
                 failed.push((realm.clone(), format!("tidying the copy: {e}")));
             }
         }
-        if let Ok(m) = made.as_mut() {
-            prune_after(to, m);
-        }
+    }
+    // Only now the old set-aside backups, after a pass that ran to its end:
+    // until then one of them may be the only copy that did. One file that
+    // stays bad must not keep every copy forever.
+    if finished || ended {
+        prune_after(to, made.as_mut().ok());
     }
     let point = restore_point(to);
     *POINT
@@ -2269,7 +2317,7 @@ mod tests {
             .expect("account");
         assert!(!make_at(&db, &to, &ROOMY).expect("first").incremental);
         // The last pass there finished.
-        std::fs::write(to.join(GOOD), b"7\n").expect("good");
+        std::fs::write(to.join("nex").join(GOOD), b"7\n").expect("good");
         // A manifest this build can't read: damaged, or a newer format.
         std::fs::write(to.join("nex/BACKUP"), b"not a manifest this build knows").expect("damage");
         let made = make_at(&db, &to, &ROOMY).expect("a new base beside it");
@@ -2277,11 +2325,8 @@ mod tests {
         let old = made.set_aside.expect("put aside");
         // Its finished point goes with it: the new base has none until its
         // own pass finishes, so a restore never takes the old one's.
-        assert!(!to.join(GOOD).exists());
-        assert_eq!(
-            std::fs::read(old.with_extension("unreadable.good")).expect("moved"),
-            b"7\n"
-        );
+        assert!(!to.join("nex").join(GOOD).exists());
+        assert_eq!(std::fs::read(old.join(GOOD)).expect("moved"), b"7\n");
         assert_eq!(
             std::fs::read(old.join("BACKUP")).expect("kept whole"),
             b"not a manifest this build knows"
@@ -2467,7 +2512,9 @@ mod tests {
         assert!(pass.blobs.is_empty(), "{:?}", pass.blobs);
         assert!(!to.join(RUNNING).exists());
         assert_eq!(
-            std::fs::read_to_string(to.join(GOOD)).expect("good").trim(),
+            std::fs::read_to_string(to.join("nex").join(GOOD))
+                .expect("good")
+                .trim(),
             made.position.to_string()
         );
         let said = verify(&to, None).expect("verified");
@@ -2506,7 +2553,7 @@ mod tests {
         o.put(&mut jpeg(70_000).as_slice(), None).expect("a");
         let copy = LocalFiles::open(&to.join("blobs/users.originals")).expect("copy");
         crate::blob::mirror_files(live.as_ref(), &copy).expect("mirror");
-        o.put(&mut jpeg(80_000).as_slice(), None).expect("b");
+        let b = o.put(&mut jpeg(80_000).as_slice(), None).expect("b");
         // The database's backup names both; the copy holds the first only.
         db.backup(&to.join("nex")).expect("backup");
         let said = verify(&to, None).expect_err("a file missing");
@@ -2514,6 +2561,25 @@ mod tests {
             said.contains("1 of 2 original(s) the backup names have no file"),
             "{said}"
         );
+        // A pass that ended naming another file doesn't cover it...
+        let ended = to.join("nex").join(ENDED);
+        std::fs::write(&ended, "1\nusers.originals/00ff\nw/ab\n").expect("ended");
+        assert!(verify(&to, None).is_err());
+        // ...one naming it does, by key or the whole store, and says so.
+        for named in [
+            format!("users.originals/{}", b.original.key),
+            "users.originals/*".to_owned(),
+        ] {
+            std::fs::write(&ended, format!("1\n{named}\n")).expect("ended");
+            let said = verify(&to, None).expect("an ended backup verifies");
+            assert!(
+                said.contains(
+                    "users 2 original(s), each with its file but the 1 named missing below"
+                ) && said.contains(&named),
+                "{said}"
+            );
+        }
+        std::fs::remove_file(&ended).expect("rm");
         crate::blob::mirror_files(live.as_ref(), &copy).expect("mirror");
         let said = verify(&to, None).expect("verified");
         assert!(
@@ -2665,21 +2731,22 @@ mod tests {
             pass_add(&auth, who);
             let pass = back_up_once(&db, &to, None, &blobs, &none);
             assert!(!pass.finished && !pass.blobs.is_empty());
-            assert!(to.join(ENDED).exists() && !to.join(RUNNING).exists());
+            assert!(to.join("nex").join(ENDED).exists() && !to.join(RUNNING).exists());
         }
         assert_eq!(field("backup_failures"), Some(3), "three in a row");
-        assert_eq!(field("backup_files_missing"), Some(2));
+        // The copy's folder can't be opened: the whole store is named.
+        assert_eq!(field("backup_files_missing"), Some(1));
         assert_eq!(field("backup_restore_cut_short"), Some(0));
         assert!(field("backup_restore_age_s").is_some());
         let said = verify(&to, None).expect("verify");
         assert!(
             said.contains("A restore goes to the last commit")
-                && said.contains("without 2 file(s)"),
+                && said.contains("without 1 file(s) that backup could not copy (w/*)"),
             "{said}"
         );
         std::fs::remove_file(to.join("blobs/w")).expect("rm");
         let restored = restore(&to, &dir.join("restored"), None).expect("restore");
-        assert!(restored.contains("without 2 file(s)"), "{restored}");
+        assert!(restored.contains("(w/*)"), "{restored}");
         let back = NexDb::open_keyed(&dir.join("restored/nex"), Duration::ZERO, None).expect("o");
         assert_eq!(
             crate::nex::NexAuth::new(back.clone())
@@ -2693,7 +2760,7 @@ mod tests {
         // The next pass that copies everything is whole again.
         let pass = back_up_once(&db, &to, None, &blobs, &none);
         assert!(pass.finished, "{:?}", pass.blobs);
-        assert!(!to.join(ENDED).exists() && to.join(GOOD).exists());
+        assert!(!to.join("nex").join(ENDED).exists() && to.join("nex").join(GOOD).exists());
         assert_eq!(field("backup_failures"), Some(0));
         assert_eq!(field("backup_files_missing"), Some(0));
         drop(db);
@@ -2724,37 +2791,49 @@ mod tests {
     }
 
     #[test]
-    fn an_unfinished_backup_never_prunes_and_the_newest_finished_copy_always_stays() {
+    fn only_a_pass_that_ran_to_its_end_prunes_and_the_newest_marked_copies_always_stay() {
         let _one = VERIFYING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (dir, db, _auth) = pass_db("prune");
         let to = dir.join("backup");
-        for at in [50, 100, 200, 300] {
+        let all = [50, 100, 150, 200, 300];
+        for at in all {
             std::fs::create_dir_all(to.join(format!("nex.{at}.old"))).expect("dir");
         }
         for at in [50, 100] {
-            std::fs::write(to.join(format!("nex.{at}.old.good")), "7\n").expect("good");
+            std::fs::write(to.join(format!("nex.{at}.old")).join(GOOD), "7\n").expect("good");
         }
+        std::fs::write(to.join("nex.150.old").join(ENDED), "8\nw/*\n").expect("ended");
+        let kept = || -> Vec<u64> {
+            let mut at: Vec<u64> = set_aside_backups(&to).into_iter().map(|(t, _)| t).collect();
+            at.sort_unstable();
+            at
+        };
+        // A pass that never got through (here its mark can't be written).
+        std::fs::create_dir_all(to.join(RUNNING).join("x")).expect("in the way");
+        let none = crate::originals::OriginalStores::default();
+        assert!(
+            back_up_once(&db, &to, None, &Vec::new(), &none)
+                .made
+                .is_err()
+        );
+        assert_eq!(kept(), all, "none pruned");
+        std::fs::remove_dir_all(to.join(RUNNING)).expect("rm");
+        // One that ran to its end with a store it couldn't copy: the two
+        // newest stay, and the newest with each mark, however old.
         std::fs::create_dir_all(to.join("blobs")).expect("dir");
         std::fs::write(to.join("blobs/w"), b"x").expect("in the way");
         let live = Arc::new(crate::blob::LocalFiles::open(&dir.join("data/blobs/w")).expect("l"));
         let blobs: Blobs = vec![("w".to_owned(), live)];
-        let none = crate::originals::OriginalStores::default();
         let pass = back_up_once(&db, &to, None, &blobs, &none);
-        assert!(!pass.finished);
-        for at in [50, 100, 200, 300] {
-            assert!(to.join(format!("nex.{at}.old")).exists(), "none pruned");
-        }
-        // Once one finishes: the two newest stay, and the newest with a
-        // finished point of its own, however old; the rest go, marks too.
-        std::fs::remove_file(to.join("blobs/w")).expect("rm");
-        assert!(back_up_once(&db, &to, None, &blobs, &none).finished);
-        for at in [100, 200, 300] {
-            assert!(to.join(format!("nex.{at}.old")).exists(), "{at} kept");
-        }
-        assert!(to.join("nex.100.old.good").exists());
-        assert!(!to.join("nex.50.old").exists() && !to.join("nex.50.old.good").exists());
+        assert!(
+            !pass.finished && !to.join(RUNNING).exists(),
+            "{:?}",
+            pass.made
+        );
+        assert_eq!(kept(), vec![100, 150, 200, 300]);
+        assert!(to.join("nex.100.old").join(GOOD).exists());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2811,9 +2890,10 @@ mod tests {
     fn a_backup_cut_short_after_one_with_files_missing_restores_to_the_newer_of_the_two() {
         let dir = std::env::temp_dir().join(format!("wasp-pass-points-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
-        std::fs::write(dir.join(GOOD), "3\n").expect("good");
-        std::fs::write(dir.join(ENDED), "5\nw/ab\n").expect("ended");
+        let nex = dir.join("nex");
+        std::fs::create_dir_all(&nex).expect("dir");
+        std::fs::write(nex.join(GOOD), "3\n").expect("good");
+        std::fs::write(nex.join(ENDED), "5\nw/ab\n").expect("ended");
         std::fs::write(dir.join(RUNNING), "1\n").expect("running");
         let point = restore_point(&dir).expect("point");
         assert_eq!(point.upto, Some(5));
@@ -2824,12 +2904,355 @@ mod tests {
                 .describe()
                 .contains("without 1 file(s) that backup could not copy (w/ab)")
         );
-        std::fs::write(dir.join(GOOD), "9\n").expect("good");
+        // On the same commit, the files the ended pass lacks are named.
+        std::fs::write(nex.join(GOOD), "5\n").expect("good");
+        let point = restore_point(&dir).expect("point");
+        assert_eq!(point.upto, Some(5));
+        assert_eq!(point.missing, vec!["w/ab".to_owned()]);
+        std::fs::write(nex.join(GOOD), "9\n").expect("good");
         let point = restore_point(&dir).expect("point");
         assert_eq!(point.upto, Some(9));
         assert!(point.missing.is_empty());
         std::fs::remove_file(dir.join(RUNNING)).expect("rm");
         assert_eq!(restore_point(&dir).expect("point").upto, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store with one file that can never be read.
+    struct BadFile(Arc<crate::blob::LocalFiles>, crate::blob::Name);
+
+    impl crate::blob::Objects for BadFile {
+        fn create(&self) -> Result<Box<dyn crate::blob::Pending>, crate::blob::BlobError> {
+            self.0.create()
+        }
+        fn open(
+            &self,
+            n: &crate::blob::Name,
+        ) -> Result<Option<Box<dyn crate::blob::ReadSeek>>, crate::blob::BlobError> {
+            if *n == self.1 {
+                return Err(crate::blob::BlobError::Store("bad sector".into()));
+            }
+            self.0.open(n)
+        }
+        fn size(&self, n: &crate::blob::Name) -> Result<Option<u64>, crate::blob::BlobError> {
+            self.0.size(n)
+        }
+        fn touched(
+            &self,
+            n: &crate::blob::Name,
+        ) -> Result<Option<std::time::SystemTime>, crate::blob::BlobError> {
+            self.0.touched(n)
+        }
+        fn touch(&self, n: &crate::blob::Name) -> Result<bool, crate::blob::BlobError> {
+            self.0.touch(n)
+        }
+        fn delete(&self, n: &crate::blob::Name) -> Result<(), crate::blob::BlobError> {
+            self.0.delete(n)
+        }
+        fn remove_untouched(
+            &self,
+            n: &crate::blob::Name,
+            cutoff: std::time::SystemTime,
+        ) -> Result<bool, crate::blob::BlobError> {
+            self.0.remove_untouched(n, cutoff)
+        }
+        fn list(&self) -> Result<Vec<crate::blob::Name>, crate::blob::BlobError> {
+            self.0.list()
+        }
+        fn usage(&self) -> Result<crate::blob::BlobUsage, crate::blob::BlobError> {
+            self.0.usage()
+        }
+        fn sealed(&self) -> Result<bool, crate::blob::BlobError> {
+            self.0.sealed()
+        }
+        fn set_sealed(&self, s: bool) -> Result<(), crate::blob::BlobError> {
+            self.0.set_sealed(s)
+        }
+    }
+
+    fn bad_file(live: &Arc<crate::blob::LocalFiles>, byte: u8) -> Arc<dyn crate::blob::Objects> {
+        Arc::new(BadFile(live.clone(), crate::blob::Name([byte; 32])))
+    }
+
+    #[test]
+    fn one_bad_file_never_keeps_the_good_ones_beside_it_out() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, _auth) = pass_db("badone");
+        let to = dir.join("backup");
+        let live = Arc::new(crate::blob::LocalFiles::open(&dir.join("data/blobs/w")).expect("l"));
+        for i in 1..=40 {
+            put_file(&live, i);
+        }
+        let blobs: Blobs = vec![("w".into(), bad_file(&live, 7))];
+        let none = crate::originals::OriginalStores::default();
+        for _ in 0..3 {
+            let p = back_up_once(&db, &to, None, &blobs, &none);
+            let point = p.point.expect("point");
+            assert_eq!(
+                point.missing,
+                vec![format!("w/{}", crate::blob::Name([7; 32]))]
+            );
+        }
+        let copy = crate::blob::LocalFiles::open(&to.join("blobs/w")).expect("copy");
+        assert_eq!(crate::blob::names(&copy).expect("names").len(), 39);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_aside_copies_stay_few_while_one_file_stays_bad() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Two databases in turn: each pass finds a backup it can't add to,
+        // and begins a new base.
+        let (dir, db, _a) = pass_db("fewa");
+        let (dir2, db2, _b) = pass_db("fewb");
+        let to = dir.join("backup");
+        let live = Arc::new(crate::blob::LocalFiles::open(&dir.join("data/blobs/w")).expect("l"));
+        put_file(&live, 7);
+        let blobs: Blobs = vec![("w".into(), bad_file(&live, 7))];
+        let none = crate::originals::OriginalStores::default();
+        for r in 0..8 {
+            let p = back_up_once(
+                if r % 2 == 0 { &db } else { &db2 },
+                &to,
+                None,
+                &blobs,
+                &none,
+            );
+            assert!(p.made.is_ok() && !p.finished, "{:?}", p.made);
+            assert!(set_aside_backups(&to).len() <= KEEP_SET_ASIDE + 1);
+        }
+        drop(db);
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn the_first_pass_after_the_upgrade_cut_short_restores_what_was_there() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("first");
+        let to = dir.join("backup");
+        pass_add(&auth, "a@example.com");
+        // A whole one by the release before, which wrote no marks.
+        let before = make(&db, &to).expect("made").position;
+        pass_add(&auth, "b@example.com");
+        mark_running(&to).expect("mark");
+        make(&db, &to).expect("made");
+        assert_eq!(restore_point(&to).expect("point").upto, Some(before));
+        restore(&to, &dir.join("r1"), None).expect("restores");
+        let back = NexDb::open_keyed(&dir.join("r1/nex"), Duration::ZERO, None).expect("o");
+        assert_eq!(
+            crate::nex::NexAuth::new(back.clone())
+                .accounts()
+                .expect("accounts")
+                .len(),
+            1
+        );
+        back.close(Duration::from_secs(5)).expect("closed");
+        assert!(!to.join("nex.reading").exists());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_base_made_by_the_release_before_restores_after_rolling_forward() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("roll");
+        let to = dir.join("backup");
+        let none = crate::originals::OriginalStores::default();
+        assert!(back_up_once(&db, &to, None, &Vec::new(), &none).finished);
+        pass_add(&auth, "a@example.com");
+        // The release before begins a new base: its marks go with the old.
+        std::fs::rename(to.join("nex"), to.join("nex.100.old")).expect("mv");
+        db.backup_at(&to.join("nex")).expect("old release's base");
+        // This release again: its first pass is cut short.
+        mark_running(&to).expect("mark");
+        restore(&to, &dir.join("r1"), None).expect("restores");
+        // And the whole copy put aside restores to its own marks.
+        restore(&to.join("nex.100.old"), &dir.join("r2"), None).expect("restores");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn copy_all(a: &Path, b: &Path) {
+        std::fs::create_dir_all(b).expect("dir");
+        for e in std::fs::read_dir(a).expect("read").flatten() {
+            let t = b.join(e.file_name());
+            if e.path().is_dir() {
+                copy_all(&e.path(), &t);
+            } else {
+                let _ = std::fs::copy(e.path(), &t);
+            }
+        }
+    }
+
+    /// Whether the restore of `from` holds what it says: every file of an
+    /// account it brings back is there or named. Accounts are 1..=n, each
+    /// made after its file.
+    fn honest(from: &Path, scratch: &Path) -> Result<(usize, bool), String> {
+        let _ = std::fs::remove_dir_all(scratch);
+        let said = restore(from, scratch, None)?;
+        let back = NexDb::open_keyed(&scratch.join("nex"), Duration::ZERO, None)
+            .map_err(|e| e.to_string())?;
+        let n = crate::nex::NexAuth::new(back.clone())
+            .accounts()
+            .map_err(|e| e.to_string())?
+            .len();
+        back.close(Duration::from_secs(5)).expect("closed");
+        let have = crate::blob::names(
+            &crate::blob::LocalFiles::open(&scratch.join("blobs/w")).expect("w"),
+        )
+        .expect("names");
+        let whole = (1..=n).all(|i| {
+            let name = crate::blob::Name([u8::try_from(i).expect("few"); 32]);
+            have.contains(&name) || said.contains(&format!("w/{name}"))
+        });
+        Ok((n, whole))
+    }
+
+    #[test]
+    fn every_stop_between_two_writes_restores_something_that_names_what_it_lacks() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let none = crate::originals::OriginalStores::default();
+        let mut bad = Vec::new();
+        // Passes before: 'g' whole, 'e' ended with a file missing. Then a
+        // pass that adds to the backup or puts it aside and begins a new
+        // base, whole or with its file missing, stopped after each write.
+        for before in ["", "g", "e", "ge", "eg"] {
+            for aside in [false, true] {
+                if before.is_empty() && aside {
+                    continue;
+                }
+                for whole in [true, false] {
+                    let (dir, db, auth) = pass_db("walk");
+                    let to = dir.join("backup");
+                    let live = Arc::new(
+                        crate::blob::LocalFiles::open(&dir.join("data/blobs/w")).expect("l"),
+                    );
+                    let mut n = 0u8;
+                    let mut add = || {
+                        n += 1;
+                        put_file(&live, n);
+                        pass_add(&auth, &format!("n{n}@example.com"));
+                        n
+                    };
+                    for k in before.chars() {
+                        let i = add();
+                        let b: Blobs = vec![(
+                            "w".into(),
+                            if k == 'e' {
+                                bad_file(&live, i)
+                            } else {
+                                live.clone()
+                            },
+                        )];
+                        let p = back_up_once(&db, &to, None, &b, &none);
+                        assert_eq!(p.finished, k == 'g', "{:?}", p.made);
+                    }
+                    let i = add();
+                    let mut snaps: Vec<(String, PathBuf)> = Vec::new();
+                    let mut snap = |s: &str| {
+                        let d = dir.join(format!("snap{}", snaps.len()));
+                        copy_all(&to, &d);
+                        snaps.push((s.into(), d));
+                    };
+                    mark_running(&to).expect("running");
+                    snap("running");
+                    let into = to.join("nex");
+                    if aside {
+                        std::fs::rename(&into, to.join("nex.500.old")).expect("aside");
+                        snap("nex moved");
+                        std::fs::create_dir_all(into.join("base")).expect("part");
+                        snap("part of a base");
+                        std::fs::remove_dir_all(&into).expect("rm");
+                    }
+                    let (_, _, pos) = db.backup_at(&into).expect("database");
+                    snap("database");
+                    let copy = crate::blob::LocalFiles::open(&to.join("blobs/w")).expect("w");
+                    let have = crate::blob::names(&copy).expect("names");
+                    let lacking: Vec<crate::blob::Name> = (1..=i)
+                        .map(|f| crate::blob::Name([f; 32]))
+                        .filter(|name| !have.contains(name))
+                        .collect();
+                    if whole {
+                        for name in &lacking {
+                            put_file(&copy, name.0[0]);
+                        }
+                        snap("files");
+                        mark_finished(&to, pos).expect("good");
+                    } else {
+                        let named: Vec<String> = lacking.iter().map(|n| format!("w/{n}")).collect();
+                        mark_ended(&to, pos, &named).expect("ended");
+                    }
+                    snap("done");
+                    let ran = before.len();
+                    add();
+                    for (s, d) in &snaps {
+                        // The state as it is, then after another pass cut
+                        // once the database is in.
+                        for cut in [false, true] {
+                            if cut && mark_running(d).and_then(|()| make(&db, d)).is_err() {
+                                bad.push(format!("{before}/{aside}/{whole} {s}: pass failed"));
+                                continue;
+                            }
+                            let tag = format!(
+                                "before={before} aside={aside} whole={whole} stop after `{s}` cut={cut}"
+                            );
+                            let mut any = false;
+                            let mut from = vec![d.clone()];
+                            from.extend(
+                                set_aside_backups(d)
+                                    .into_iter()
+                                    .map(|x| x.1)
+                                    .filter(|p| p.join("BACKUP").exists()),
+                            );
+                            for f in from {
+                                match honest(&f, &dir.join("out")) {
+                                    Ok((_, true)) => any = true,
+                                    Ok((_, false)) => {
+                                        bad.push(format!(
+                                            "{tag}: {} lacks files it doesn't name",
+                                            f.display()
+                                        ));
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            if ran > 0 && !any {
+                                bad.push(format!("{tag}: nothing restores"));
+                            }
+                        }
+                        // The pass after that, whole: everything is there.
+                        let b: Blobs = vec![("w".into(), live.clone())];
+                        let p = back_up_once(&db, d, None, &b, &none);
+                        let healed = matches!(
+                            honest(d, &dir.join("out")),
+                            Ok((x, true)) if x == usize::from(i) + 1
+                        );
+                        if !p.finished || !healed {
+                            bad.push(format!(
+                                "{before}/{aside}/{whole} {s}: not healed: {:?}",
+                                p.made
+                            ));
+                        }
+                    }
+                    drop(auth);
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }

@@ -1052,11 +1052,12 @@ impl NexDb {
 ///
 /// When `into` is not empty or the backup fails nex-db's checks.
 pub fn restore(backup: &std::path::Path, into: &std::path::Path) -> Result<(), StoreError> {
-    restore_at(backup, into, None)
+    restore_at(backup, into, None).map(|_| ())
 }
 
 /// As [`restore`], up to and including the commit at `position` when one
-/// is given (a position [`NexDb::backup_at`] gave), else the last.
+/// is given (a position [`NexDb::backup_at`] gave), else the last: the
+/// position of the last commit restored.
 ///
 /// # Errors
 ///
@@ -1065,11 +1066,11 @@ pub fn restore_at(
     backup: &std::path::Path,
     into: &std::path::Path,
     position: Option<u64>,
-) -> Result<(), StoreError> {
+) -> Result<u64, StoreError> {
     let point = position.map_or(nex_db::RestorePoint::Latest, |p| {
         nex_db::RestorePoint::Position(nex_db::Position::from_u64(p))
     });
-    nex_db::restore(backup, into, point).map_err(nex)?;
+    let at = nex_db::restore(backup, into, point).map_err(nex)?;
     // A finished restore is a whole database, not one left by a crash: once
     // it is all on disk, its first open has nothing to copy.
     unclean::record_restored(into).map_err(|e| {
@@ -1077,7 +1078,8 @@ pub fn restore_at(
             "the database was restored into {}, but it could not be written to disk: {e}",
             into.display()
         ))
-    })
+    })?;
+    Ok(at.get())
 }
 
 impl std::fmt::Debug for NexDb {
