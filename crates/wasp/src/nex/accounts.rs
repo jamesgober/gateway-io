@@ -1235,10 +1235,11 @@ impl NexAuth {
     /// a member whose account is gone as absent wherever it reads a group.
     ///
     /// A realm opened with the wrong auth store, or an empty one, shows
-    /// every account as gone. So it does not clear when that would delete
-    /// more than [`CLEANUP_FEW`] directory entries that are also more than a
-    /// tenth of the realm's, unless `many` says they are right
-    /// ([`Cleanup::refused`]).
+    /// every account as gone. So it does not clear when no directory entry
+    /// has an account (a real realm always has its boot account), nor when
+    /// that would delete more than [`CLEANUP_FEW`] directory entries that
+    /// are also more than a tenth of the realm's, unless `many` says they
+    /// are right ([`Cleanup::refusal`]).
     ///
     /// # Errors
     ///
@@ -1311,7 +1312,7 @@ impl NexAuth {
         if let Some(err) = failed {
             return Err(err);
         }
-        if clear && !many && out.too_many() {
+        if clear && !many && out.refusal().is_some() {
             out.refused = true;
             out.more = false;
             return Ok(out);
@@ -1412,9 +1413,8 @@ pub struct Cleanup {
     pub directory: usize,
     /// Whether it was asked to clear them.
     pub clear: bool,
-    /// Whether it was asked to clear and did not: more than
-    /// [`CLEANUP_FEW`] directory entries, and more than a tenth of the
-    /// realm's, look gone.
+    /// Whether it was asked to clear and did not, for the
+    /// [`refusal`](Self::refusal).
     pub refused: bool,
     /// How many were cleared.
     pub cleared: usize,
@@ -1436,6 +1436,26 @@ impl Cleanup {
         self.entries > CLEANUP_FEW && self.entries.saturating_mul(10) > self.directory
     }
 
+    /// Whether something was found and no directory entry has an account.
+    #[must_use]
+    pub fn none_here(&self) -> bool {
+        self.found() > 0 && self.entries == self.directory
+    }
+
+    /// Why clearing what was found needs `many`, if it does: no directory
+    /// entry has an account ([`none_here`](Self::none_here)), or too many
+    /// look gone ([`too_many`](Self::too_many)).
+    #[must_use]
+    pub fn refusal(&self) -> Option<&'static str> {
+        if self.none_here() {
+            Some("no directory entry has an account")
+        } else if self.too_many() {
+            Some("more than a tenth of the directory looks gone")
+        } else {
+            None
+        }
+    }
+
     /// What it did, in words for the operator.
     #[must_use]
     pub fn words(&self) -> String {
@@ -1449,9 +1469,10 @@ impl Cleanup {
             self.pictures,
         );
         if self.refused {
-            s.push_str(
-                "; cleared none: that is more than a tenth of the directory, as when the realm is opened with the wrong auth store; add --many if they are right",
-            );
+            s.push_str(&format!(
+                "; cleared none: {}, as when the realm is opened with the wrong or an empty auth store; refused without --many",
+                self.refusal().unwrap_or_default()
+            ));
         } else if !self.clear {
             if self.found() > 0 {
                 s.push_str("; add --clear to clear them");
@@ -1778,13 +1799,7 @@ mod removal_tests {
         let bob = busy(&auth, "bob@example.com", 5);
         // Thirty entries whose accounts this auth store does not hold, as a
         // realm opened with the wrong or an empty auth store sees them.
-        for n in 1..=30u128 {
-            auth.record(
-                &format!("p{n}@example.com"),
-                account_of(UserId((n << 64) | n)),
-            )
-            .expect("entry");
-        }
+        missing_entries(&auth, 30);
         let found = Cleanup {
             entries: 30,
             directory: 31,
@@ -1803,7 +1818,7 @@ mod removal_tests {
         );
         assert_eq!(
             refused.words(),
-            "found 30 records of removed accounts (30 of 31 directory entries, 0 sessions, 0 keys, 0 pictures); cleared none: that is more than a tenth of the directory, as when the realm is opened with the wrong auth store; add --many if they are right"
+            "found 30 records of removed accounts (30 of 31 directory entries, 0 sessions, 0 keys, 0 pictures); cleared none: more than a tenth of the directory looks gone, as when the realm is opened with the wrong or an empty auth store; refused without --many"
         );
         assert_eq!(auth.cleanup(false, false).expect("found"), found, "kept");
 
@@ -1838,6 +1853,87 @@ mod removal_tests {
         assert!(many(21, 209));
         assert!(!many(21, 210));
         assert!(!many(21, 10_000));
+    }
+
+    /// `n` directory entries whose accounts this auth store does not hold.
+    fn missing_entries(auth: &NexAuth, n: u128) {
+        for n in 1..=n {
+            auth.record(
+                &format!("p{n}@example.com"),
+                account_of(UserId((n << 64) | n)),
+            )
+            .expect("entry");
+        }
+    }
+
+    #[test]
+    fn cleanup_keeps_a_small_directory_where_no_entry_has_an_account() {
+        // Five entries and not one account: the wrong or an empty auth
+        // store.
+        let (auth, _store) = realm();
+        missing_entries(&auth, 5);
+        let found = Cleanup {
+            entries: 5,
+            directory: 5,
+            ..Cleanup::default()
+        };
+        assert_eq!(auth.cleanup(false, false).expect("found"), found);
+
+        let refused = auth.cleanup(true, false).expect("refused");
+        assert_eq!(
+            refused,
+            Cleanup {
+                clear: true,
+                refused: true,
+                ..found
+            }
+        );
+        assert_eq!(refused.refusal(), Some("no directory entry has an account"));
+        assert_eq!(
+            refused.words(),
+            "found 5 records of removed accounts (5 of 5 directory entries, 0 sessions, 0 keys, 0 pictures); cleared none: no directory entry has an account, as when the realm is opened with the wrong or an empty auth store; refused without --many"
+        );
+        assert_eq!(auth.cleanup(false, false).expect("found"), found, "kept");
+
+        assert_eq!(
+            auth.cleanup(true, true).expect("cleared"),
+            Cleanup {
+                clear: true,
+                cleared: 5,
+                ..found
+            }
+        );
+        assert_eq!(
+            auth.cleanup(false, false).expect("found"),
+            Cleanup::default()
+        );
+    }
+
+    #[test]
+    fn cleanup_clears_a_small_directory_with_one_account_left() {
+        let (auth, _store) = realm();
+        let bob = busy(&auth, "bob@example.com", 5);
+        missing_entries(&auth, 4);
+        let done = auth.cleanup(true, false).expect("cleared");
+        assert_eq!(
+            done,
+            Cleanup {
+                entries: 4,
+                directory: 5,
+                clear: true,
+                cleared: 4,
+                ..Cleanup::default()
+            }
+        );
+        assert_eq!(done.refusal(), None);
+        assert_eq!(
+            auth.cleanup(false, false).expect("found"),
+            Cleanup {
+                directory: 1,
+                ..Cleanup::default()
+            }
+        );
+        assert_eq!(left(&auth, bob), (2, 1, true, true));
     }
 
     #[cfg(feature = "devices")]

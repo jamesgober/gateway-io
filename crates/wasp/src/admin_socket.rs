@@ -19,7 +19,7 @@
 //! | `account_list` | `match`?, `realm`? | the realm's account emails, one a line (those holding `match` when given) |
 //! | `account_held` | `realm`? | the accounts waiting to be confirmed before they may post, one a line |
 //! | `account_approve` | `account`, `realm`? | lets a waiting account post, as **Approve** on the admin page does |
-//! | `account_cleanup` | `clear`?, `many`?, `realm`? | counts the records of accounts that no longer exist (`wasp account cleanup`); with `clear` (`true`) clears them too, but not more than 20 directory entries that are also more than a tenth of the realm's unless `many` (`true`) |
+//! | `account_cleanup` | `clear`?, `many`?, `realm`? | counts the records of accounts that no longer exist (`wasp account cleanup`); with `clear` (`true`) clears them too, but not when no directory entry has an account, nor more than 20 directory entries that are also more than a tenth of the realm's, unless `many` (`true`) |
 //! | `pictures_sweep` | `realm`? | removes the realm's pictures no entry shows that have gone unshown for a day (`wasp pictures sweep`), and says what it did |
 //! | `originals_add` | `path`, `realm`? | keeps the file at `path` (read by the site's own account) as an original, byte for byte (`wasp originals add`) |
 //! | `originals_list` | `realm`? | every original, the newest first: key, type, bytes, when added, and when deleted |
@@ -421,8 +421,9 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
                 if done.clear {
                     let detail = if done.refused {
                         format!(
-                            "{} found, refused: {} of {} directory entries",
+                            "{} found, refused without --many: {} ({} of {} directory entries)",
                             done.found(),
+                            done.refusal().unwrap_or_default(),
                             done.entries,
                             done.directory
                         )
@@ -1317,7 +1318,7 @@ mod tests {
     fn cleanup_counts_and_clears_only_when_asked() {
         use crate::nex::{MEMBER_ROLE, NexDb};
         let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
-        for who in ["ann@example.com", "bob@example.com"] {
+        for who in ["ann@example.com", "bob@example.com", "cara@example.com"] {
             auth.ensure_account(who, "correct horse battery staple", &[MEMBER_ROLE])
                 .expect("account");
         }
@@ -1335,7 +1336,7 @@ mod tests {
         let (ok, said) = ask(&cleanup_request(None, false, false));
         assert!(ok, "{said}");
         assert!(
-            said.starts_with("found 1 records of removed accounts (1 of 1 directory entries")
+            said.starts_with("found 1 records of removed accounts (1 of 2 directory entries")
                 && said.ends_with("add --clear to clear them"),
             "{said}"
         );
@@ -1343,6 +1344,21 @@ mod tests {
         assert!(ok && said.ends_with("cleared 1"), "{said}");
         let (ok, said) = ask(&cleanup_request(None, true, false));
         assert!(ok && said.starts_with("found 0 records"), "{said}");
+        // Cara's account as the wrong or an empty auth store shows it: not
+        // one entry has an account.
+        let cara = auth
+            .known("cara@example.com")
+            .expect("known")
+            .expect("cara");
+        auth.erase_only(cara);
+        let (ok, said) = ask(&cleanup_request(None, true, false));
+        assert!(
+            !ok && said.contains("no directory entry has an account")
+                && said.ends_with("refused without --many"),
+            "{said}"
+        );
+        let (ok, said) = ask(&cleanup_request(None, true, true));
+        assert!(ok && said.ends_with("cleared 1"), "{said}");
         let (ok, said) = ask(&cleanup_request(Some("elsewhere"), true, true));
         assert!(!ok && said.contains("no realm"), "{said}");
         assert_eq!(
