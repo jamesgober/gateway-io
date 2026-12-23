@@ -2492,6 +2492,9 @@ struct Lane {
     done: std::collections::HashMap<u64, Result<(), SaveError>>,
 }
 
+/// A save's ticket and its result.
+type Answer = (u64, Result<(), SaveError>);
+
 /// One save in the lane.
 struct Job {
     ticket: u64,
@@ -2898,7 +2901,7 @@ impl Content {
     /// the commit fails, the saves are stored again one at a time, so a
     /// save the store refuses fails alone. The caller gives a result only
     /// once its save is live.
-    fn store_batch(&self, batch: Vec<Job>) -> (Vec<(u64, Result<(), SaveError>)>, u64) {
+    fn store_batch(&self, batch: Vec<Job>) -> (Vec<Answer>, u64) {
         let mut out = Vec::with_capacity(batch.len());
         let n = {
             let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
