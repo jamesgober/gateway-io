@@ -83,12 +83,15 @@ if (mode === 'wasp') {
   server.listen(process.argv[3]);
   process.on('SIGTERM', () => server.close(() => process.exit(0)));
 } else {
-  main().then(
-    (code) => process.exit(code),
-    (e) => {
-      console.error(`shim-ws: ${e.message}`);
-      process.exit(1);
-    },
+  // After the whole file has run, so the case list below exists.
+  setImmediate(() =>
+    main().then(
+      (code) => process.exit(code),
+      (e) => {
+        console.error(`shim-ws: ${e.message}`);
+        process.exit(1);
+      },
+    ),
   );
 }
 
