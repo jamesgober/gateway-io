@@ -1320,3 +1320,239 @@ fn a_device_is_bound_only_once_the_database_was_made_ready_for_it() {
     wasp::backup::restore(&aside, &since, Some(&data.0.join("gate.key"))).expect("restore");
     assert!(!devices_ready(&since.join("nex")));
 }
+
+#[test]
+fn several_saves_are_stored_in_one_commit_or_none_is() {
+    use wasp::content::{Meta, Publish, StoreChange};
+    let tmp = temp_dir("batch");
+    let dir = tmp.0.join("nex");
+    let entry = |slug: &str, title: &str| Stored {
+        kind: "post".to_owned(),
+        slug: slug.to_owned(),
+        title: title.to_owned(),
+        summary: String::new(),
+        body: "Body.".to_owned(),
+        date: "2026-12-22".to_owned(),
+        meta: Meta::default(),
+        fields: Vec::new(),
+        publish: Publish::default(),
+    };
+    {
+        let db = open_db(&dir).expect("open");
+        let store = NexStore::new(db.clone());
+        store.put(&entry("old", "Old")).expect("old");
+        store.put(&entry("gone", "Gone")).expect("gone");
+        let (a, b, edited) = (entry("a", "A"), entry("b", "B"), entry("old", "Old edited"));
+        store
+            .apply_all(&[
+                StoreChange::Put(&a),
+                StoreChange::Put(&b),
+                StoreChange::Put(&edited),
+                StoreChange::Remove("gone"),
+            ])
+            .expect("nex-db stores a batch")
+            .expect("stored");
+        // One change nex-db refuses: none of the batch is stored.
+        let d = entry("d", "D");
+        let mut bad = entry("c", "C");
+        bad.fields.push(("bad name!".to_owned(), "x".to_owned()));
+        let refused = store
+            .apply_all(&[
+                StoreChange::Put(&d),
+                StoreChange::Remove("a"),
+                StoreChange::Put(&bad),
+            ])
+            .expect("nex-db stores a batch");
+        assert!(refused.is_err(), "the bad field name is refused");
+        drop(store);
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let store = NexStore::new(reopen(&dir));
+    let mut held: Vec<(String, String)> = store
+        .load()
+        .expect("load")
+        .into_iter()
+        .map(|s| (s.slug, s.title))
+        .collect();
+    held.sort();
+    assert_eq!(
+        held,
+        [
+            ("a".to_owned(), "A".to_owned()),
+            ("b".to_owned(), "B".to_owned()),
+            ("old".to_owned(), "Old edited".to_owned()),
+        ],
+        "the first batch whole, nothing of the refused one"
+    );
+}
+
+/// The child of [`a_kill_mid_batch_leaves_each_save_whole_or_absent`]:
+/// saves from eight threads until it is killed, printing each save once
+/// it is acked. Does nothing unless the parent started it.
+#[test]
+fn kill_mid_batch_child() {
+    use std::io::Write as _;
+    use wasp::content::{Content, Draft, Kind, Manifest, Meta, Publish};
+    let Some(dir) = std::env::var_os("WASP_KILL_CHILD_DIR") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let db = open_db(&dir).expect("open");
+    let store: Arc<dyn ContentStore> = Arc::new(NexStore::new(db.clone()));
+    let content = Content::new(Manifest::open(store, "", false).expect("manifest"));
+    let out = std::sync::Mutex::new(std::io::stdout());
+    let acked = |line: String| {
+        let mut out = out.lock().expect("stdout");
+        writeln!(out, "{line}").expect("write");
+        out.flush().expect("flush");
+    };
+    let draft = |slug: &str, title: &str, body: &str| -> Draft<'static> {
+        Draft {
+            kind: Kind::Post,
+            slug: Box::leak(slug.to_owned().into_boxed_str()),
+            title: Box::leak(title.to_owned().into_boxed_str()),
+            summary: "",
+            body: Box::leak(body.to_owned().into_boxed_str()),
+            date: "2026-12-22",
+            meta: Meta::default(),
+            fields: Vec::new(),
+            publish: Publish::default(),
+        }
+    };
+    std::thread::scope(|scope| {
+        for t in 0..8 {
+            let (content, acked, draft) = (&content, &acked, &draft);
+            scope.spawn(move || {
+                for k in 0..100_000 {
+                    let slug = format!("c{t}-{k}");
+                    let one = draft(&slug, &format!("One {slug}"), &format!("Body one {slug}"));
+                    content.save(&one, None).expect("save one");
+                    acked(format!("acked 1 {slug}"));
+                    if k % 2 == 0 {
+                        let two = draft(&slug, &format!("Two {slug}"), &format!("Body two {slug}"));
+                        content.save(&two, Some(&slug)).expect("save two");
+                        acked(format!("acked 2 {slug}"));
+                    }
+                    // A rename: the new slug and the old one's removal.
+                    if k % 3 == 1 {
+                        let new = format!("r{t}-{k}");
+                        let moved =
+                            draft(&new, &format!("Moved {new}"), &format!("Body moved {new}"));
+                        content.save(&moved, Some(&slug)).expect("rename");
+                        acked(format!("acked 3 {slug} {new}"));
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_kill_mid_batch_leaves_each_save_whole_or_absent() {
+    use std::collections::HashMap;
+    use std::io::BufRead as _;
+    for (round, kill_after) in [(0, 150), (1, 600), (2, 1500)] {
+        let tmp = temp_dir(&format!("kill-{round}"));
+        let dir = tmp.0.join("nex");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .args([
+                "kill_mid_batch_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("WASP_KILL_CHILD_DIR", &dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("child");
+        let stdout = child.stdout.take().expect("stdout");
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let reader = {
+            let lines = lines.clone();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if line.starts_with("acked ") {
+                        lines.lock().expect("lines").push(line);
+                    }
+                }
+            })
+        };
+        let until = Instant::now() + Duration::from_secs(120);
+        while lines.lock().expect("lines").len() < kill_after {
+            assert!(
+                Instant::now() < until,
+                "round {round}: the child never got going"
+            );
+            assert!(
+                child.try_wait().expect("child").is_none(),
+                "round {round}: the child ended"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Killed outright, saves in flight: no close, no flush.
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        reader.join().expect("reader");
+        let acked = lines.lock().expect("lines").clone();
+
+        let store = NexStore::new(reopen(&dir));
+        let held: HashMap<String, (String, String)> = store
+            .load()
+            .expect("load")
+            .into_iter()
+            .map(|s| (s.slug, (s.title, s.body)))
+            .collect();
+        // Everything stored is one save whole, never a mix.
+        for (slug, (title, body)) in &held {
+            let whole = (title == &format!("One {slug}") && body == &format!("Body one {slug}"))
+                || (title == &format!("Two {slug}") && body == &format!("Body two {slug}"))
+                || (title == &format!("Moved {slug}") && body == &format!("Body moved {slug}"));
+            assert!(
+                whole,
+                "round {round}: `{slug}` is part of a save: {title:?} {body:?}"
+            );
+        }
+        // A rename is whole too: never the new slug and the old one both.
+        for slug in held.keys().filter(|s| s.starts_with('r')) {
+            let old = format!("c{}", &slug[1..]);
+            assert!(
+                !held.contains_key(&old),
+                "round {round}: `{slug}` and its old slug `{old}` are both stored"
+            );
+        }
+        // Every acked save is stored, under its new slug once renamed (the
+        // rename may be stored and not yet acked).
+        for line in &acked {
+            let mut parts = line.split(' ').skip(1);
+            let (which, slug) = (parts.next().expect("which"), parts.next().expect("slug"));
+            if which == "3" {
+                let new = parts.next().expect("new slug");
+                assert!(
+                    held.contains_key(new),
+                    "round {round}: acked rename `{new}` lost"
+                );
+                assert!(
+                    !held.contains_key(slug),
+                    "round {round}: `{slug}` kept after its rename"
+                );
+                continue;
+            }
+            if held.contains_key(&format!("r{}", &slug[1..])) {
+                continue;
+            }
+            let (title, _) = held
+                .get(slug)
+                .unwrap_or_else(|| panic!("round {round}: acked `{slug}` is not stored"));
+            if which == "2" {
+                assert_eq!(
+                    title,
+                    &format!("Two {slug}"),
+                    "round {round}: acked edit lost"
+                );
+            }
+        }
+        assert!(held.len() >= acked.iter().filter(|l| l.starts_with("acked 1")).count());
+    }
+}

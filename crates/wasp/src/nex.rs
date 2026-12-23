@@ -29,7 +29,7 @@ use wasp_core::{
 };
 
 use crate::content::{
-    ContentStore, FIELD_PREFIX, Meta, Publish, StoreError, StoreErrorKind, Stored,
+    ContentStore, FIELD_PREFIX, Meta, Publish, StoreChange, StoreError, StoreErrorKind, Stored,
 };
 use crate::policy::{MfaMode, Policy, PolicyCell, Rules};
 
@@ -1232,6 +1232,44 @@ impl ContentStore for NexStore {
     }
 
     fn put(&self, entry: &Stored) -> Result<(), StoreError> {
+        let mut steps = Vec::new();
+        self.plan_put(entry, &mut steps)?;
+        self.commit(&steps)
+    }
+
+    fn remove(&self, slug: &str) -> Result<bool, StoreError> {
+        let mut steps = Vec::new();
+        let any = self.plan_remove(slug, &mut steps)?;
+        self.commit(&steps)?;
+        Ok(any)
+    }
+
+    /// Every change in one nex-db commit: all are stored, or none is.
+    fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
+        let mut steps = Vec::new();
+        let planned = changes.iter().try_for_each(|change| match change {
+            StoreChange::Put(entry) => self.plan_put(entry, &mut steps),
+            StoreChange::Remove(slug) => self.plan_remove(slug, &mut steps).map(|_| ()),
+        });
+        Some(planned.and_then(|()| self.commit(&steps)))
+    }
+}
+
+/// One step of a content commit. Routes are found before the commit: a
+/// batch never holds one slug twice, and only the writer changes content,
+/// so what they point at can't change before it.
+enum Step {
+    /// Change an entry's draft and take it live.
+    Update(nex_db::EntityId, Patch),
+    /// Make an entry and take it live.
+    Create(Entity),
+    /// Remove an entry.
+    Delete(nex_db::EntityId),
+}
+
+impl NexStore {
+    /// The steps that store `entry`, replacing the one with its slug.
+    fn plan_put(&self, entry: &Stored, steps: &mut Vec<Step>) -> Result<(), StoreError> {
         let content = self.db.db().content();
         let path = path_of(&entry.kind, &entry.slug);
         let mut fields: Vec<(&str, &str)> = vec![
@@ -1258,8 +1296,7 @@ impl ContentStore for NexStore {
         match content.resolve(&self.site, &path).map_err(nex)? {
             Some(route) => {
                 let patch = fields.iter().fold(Patch::new(), |p, (k, v)| p.set(*k, *v));
-                content.save_draft(route.entity(), patch).map_err(nex)?;
-                content.publish(route.entity()).map_err(nex)?;
+                steps.push(Step::Update(route.entity(), patch));
             }
             None => {
                 let entity = fields
@@ -1269,7 +1306,7 @@ impl ContentStore for NexStore {
                     })
                     .site(self.site.as_ref())
                     .path(path);
-                content.put(entity).map_err(nex)?;
+                steps.push(Step::Create(entity));
             }
         }
         // A slug is one entry: when its kind changed, the other kinds'
@@ -1279,13 +1316,15 @@ impl ContentStore for NexStore {
                 .resolve(&self.site, &path_of(other, &entry.slug))
                 .map_err(nex)?
             {
-                content.delete(route.entity()).map_err(nex)?;
+                steps.push(Step::Delete(route.entity()));
             }
         }
         Ok(())
     }
 
-    fn remove(&self, slug: &str) -> Result<bool, StoreError> {
+    /// The steps that remove the entry with this slug; `false` when there
+    /// is none.
+    fn plan_remove(&self, slug: &str, steps: &mut Vec<Step>) -> Result<bool, StoreError> {
         let content = self.db.db().content();
         let mut any = false;
         for kind in self.every_kind() {
@@ -1293,11 +1332,37 @@ impl ContentStore for NexStore {
                 .resolve(&self.site, &path_of(kind, slug))
                 .map_err(nex)?
             {
-                content.delete(route.entity()).map_err(nex)?;
+                steps.push(Step::Delete(route.entity()));
                 any = true;
             }
         }
         Ok(any)
+    }
+
+    /// Makes the steps in one commit.
+    fn commit(&self, steps: &[Step]) -> Result<(), StoreError> {
+        if steps.is_empty() {
+            return Ok(());
+        }
+        self.db
+            .db()
+            .commit(|tx| {
+                let mut content = tx.content();
+                for step in steps {
+                    match step {
+                        Step::Update(id, patch) => {
+                            content.save_draft(*id, patch.clone())?;
+                            content.publish(*id)?;
+                        }
+                        Step::Create(entity) => {
+                            content.put(entity.clone())?;
+                        }
+                        Step::Delete(id) => content.delete(*id)?,
+                    }
+                }
+                Ok(())
+            })
+            .map_err(nex)
     }
 }
 

@@ -391,8 +391,10 @@ mod tests {
         );
         // A frame as big as a WebSocket message allows, all keys: refused
         // after a few dozen, not checked pair by pair.
+        // The input is built first: only the parse is timed.
+        let big = object(20_000);
         let t = std::time::Instant::now();
-        assert!(parse(&object(20_000)).is_err());
+        assert!(parse(&big).is_err());
         assert!(t.elapsed() < std::time::Duration::from_millis(50));
         let items = |n: usize| format!("[{}]", vec!["1"; n].join(","));
         assert!(parse(&items(MAX_ITEMS)).is_ok());
