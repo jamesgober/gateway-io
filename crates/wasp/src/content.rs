@@ -4205,18 +4205,22 @@ mod tests {
             content.snapshot().find("soon").is_some(),
             "live at its time"
         );
-        assert!(
+        // The index and the changed hooks follow the swap on the schedule
+        // thread: wait for each, with a time limit, instead of looking once.
+        let searchable = || {
             !content
                 .search_index()
                 .search(&["soon".to_owned()])
                 .0
-                .is_empty(),
-            "searchable"
-        );
-        assert!(
-            changes.load(Ordering::SeqCst) > before.0,
-            "cached pages dropped"
-        );
+                .is_empty()
+        };
+        let dropped = || changes.load(Ordering::SeqCst) > before.0;
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !(searchable() && dropped()) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(searchable(), "searchable");
+        assert!(dropped(), "cached pages dropped");
         assert!(built.load(Ordering::SeqCst) > before.1, "feeds made again");
         assert_eq!(content.snapshot().next_due(), None);
     }
