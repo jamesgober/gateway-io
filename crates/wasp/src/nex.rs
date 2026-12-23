@@ -2204,6 +2204,92 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    #[ignore = "needs nex-db 0.9.53"]
+    fn a_restore_to_before_an_account_was_removed_brings_back_none_of_its_access() {
+        use super::{Added, NexAuth, account_of};
+        let dir = std::env::temp_dir().join(format!("wasp-nex-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        let auth = NexAuth::new(db.clone());
+        let (email, password) = ("gone@example.com", "a long password here");
+        let Added::Made(user) = auth
+            .add_account(email, "Gone", "member", Some(password))
+            .expect("add")
+        else {
+            panic!("not made");
+        };
+        let cookie = auth.sign_in(email, password).expect("sign in").expect("in");
+        let token = cookie
+            .split_once('=')
+            .and_then(|(_, rest)| rest.split(';').next())
+            .expect("token")
+            .to_owned();
+        let scopes = super::Scopes::parse(["account:read"]).expect("scopes");
+        let key = auth
+            .create_api_key(user, "key", scopes, 30)
+            .expect("key")
+            .expect("made")
+            .text
+            .clone();
+        let device = nex_db::DeviceKey::ed25519(&[
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
+            0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68,
+            0xf7, 0x07, 0x51, 0x1a,
+        ])
+        .expect("device key");
+        auth.auth()
+            .expect("auth")
+            .bind_device(account_of(user), &device)
+            .expect("bound");
+        // A backup that finishes, then the account goes, then a backup is
+        // cut short: a restore goes back to the one from before.
+        let to = dir.join("backup");
+        let none = crate::originals::OriginalStores::default();
+        assert!(crate::backup::back_up_once(&db, &to, None, &Vec::new(), &none).finished);
+        auth.remove(user).expect("removed");
+        crate::backup::make(&db, &to).expect("made");
+        std::fs::write(to.join(crate::backup::RUNNING), "1\n").expect("cut short");
+        let said = crate::backup::restore(&to, &dir.join("restored"), None).expect("restored");
+        assert!(said.contains("cut short"), "{said}");
+        let back =
+            NexDb::open_keyed(&dir.join("restored/nex"), Duration::ZERO, None).expect("reopen");
+        let restored = NexAuth::new(back.clone());
+        {
+            let a = restored.auth().expect("auth");
+            assert!(
+                !matches!(a.validate(&token), Ok(nex_db::Validation::Valid(_))),
+                "its session is gone"
+            );
+            assert!(
+                !matches!(
+                    a.validate_api_key(&key),
+                    Ok(nex_db::ApiKeyCheck::Valid { .. })
+                ),
+                "its key is gone"
+            );
+            assert!(
+                a.devices(account_of(user)).map_or(true, |d| d.is_empty()),
+                "its device is gone"
+            );
+        }
+        assert!(
+            restored.known(email).expect("known").is_none(),
+            "email free"
+        );
+        assert!(matches!(
+            restored
+                .add_account(email, "New", "member", Some(password))
+                .expect("add"),
+            Added::Made(_)
+        ));
+        drop(restored);
+        drop(back);
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_damaged_store_is_refused_with_copy_first_steps() {
         let dir = std::env::temp_dir().join(format!("wasp-nex-damaged-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
