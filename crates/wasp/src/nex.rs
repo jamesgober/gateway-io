@@ -113,7 +113,8 @@ pub fn preview_log_cut(dir: &Path, scratch: &Path) -> Result<LogCutPreview, Stri
 /// open refuses until a person copies the folder and removes it.
 const SYNC_FAILED: &str = "SYNC_FAILED";
 pub use accounts::{
-    AccountRow, Added, CodeCheck, EmailChange, LEVELS, SessionRow, SignInFrom, level_of,
+    AccountRow, Added, CodeCheck, EmailChange, LEVELS, REPAIR_MAX, Repaired, SessionRow,
+    SignInFrom, level_of,
 };
 pub use contact::{CONTACT_MAX, ContactMessage};
 pub use keys::{
@@ -1333,6 +1334,9 @@ pub struct NexAuth {
     profile: Arc<crate::profile::ProfileFields>,
     /// The realm's picture store, once the site has given it one.
     picture_files: pictures::PictureFiles,
+    /// Accounts removed in this process, every realm counted: the
+    /// messenger reads its groups again when it changes.
+    removals: Arc<std::sync::atomic::AtomicU64>,
     /// Whose bound sessions are open, by token, for the audit line of a
     /// failed proof (nex-db doesn't say whose a token is before it is
     /// proved).
@@ -1420,6 +1424,7 @@ impl NexAuth {
             revoker: gateway_io::Revoker::new(),
             profile: Arc::default(),
             picture_files: pictures::PictureFiles::default(),
+            removals: Arc::default(),
             #[cfg(feature = "devices")]
             owners: Arc::default(),
         }
@@ -1451,6 +1456,12 @@ impl NexAuth {
     #[must_use]
     pub fn realm(&self) -> &str {
         &self.realm
+    }
+
+    /// How many accounts were removed in this process, in any realm.
+    #[must_use]
+    pub fn removals(&self) -> u64 {
+        self.removals.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// What the whole database (every realm) holds in memory now.

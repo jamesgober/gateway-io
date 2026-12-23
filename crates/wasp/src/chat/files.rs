@@ -643,6 +643,12 @@ impl Chat {
     /// Deletes the files message `m` sent (its author's own), giving their
     /// room back.
     pub(super) fn drop_files(&self, m: &Message) {
+        self.let_go_files(m);
+        self.sweep_blobs();
+    }
+
+    /// [`drop_files`](Self::drop_files), without the sweep after.
+    pub(super) fn let_go_files(&self, m: &Message) {
         for f in files_in(&m.body) {
             let Ok(Some(file)) = self.store.file(f) else {
                 continue;
@@ -652,7 +658,6 @@ impl Chat {
             }
             self.drop_file(&file);
         }
-        self.sweep_blobs();
     }
 
     /// Deletes `file`'s record, giving its owner the room back and letting

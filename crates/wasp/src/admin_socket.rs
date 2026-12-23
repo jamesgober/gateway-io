@@ -19,6 +19,7 @@
 //! | `account_list` | `match`?, `realm`? | the realm's account emails, one a line (those holding `match` when given) |
 //! | `account_held` | `realm`? | the accounts waiting to be confirmed before they may post, one a line |
 //! | `account_approve` | `account`, `realm`? | lets a waiting account post, as **Approve** on the admin page does |
+//! | `account_repair` | `realm`? | clears what accounts removed by an older wasp left behind (`wasp account repair`), and says how many records it found and cleared |
 //! | `pictures_sweep` | `realm`? | removes the realm's pictures no entry shows that have gone unshown for a day (`wasp pictures sweep`), and says what it did |
 //! | `originals_add` | `path`, `realm`? | keeps the file at `path` (read by the site's own account) as an original, byte for byte (`wasp originals add`) |
 //! | `originals_list` | `realm`? | every original, the newest first: key, type, bytes, when added, and when deleted |
@@ -381,6 +382,7 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
             | "account_list"
             | "account_held"
             | "account_approve"
+            | "account_repair"
             | "open_admin"
             | "device_bind"
             | "device_list"
@@ -408,6 +410,21 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
         return match held(auth) {
             Ok(said) => (true, said),
             Err(why) => (false, why),
+        };
+    }
+    if op == "account_repair" {
+        return match auth.repair() {
+            Ok(done) => {
+                crate::events::audit_with(
+                    auth.realm(),
+                    BY,
+                    "accounts_repaired",
+                    "",
+                    &format!("{} found, {} cleared", done.found(), done.cleaned),
+                );
+                (true, done.words())
+            }
+            Err(why) => (false, why.to_string()),
         };
     }
     let Some(account) = text("account") else {
@@ -580,9 +597,8 @@ fn add(
     }
 }
 
-/// Removes `email`'s account in `auth`'s realm, as the admin page does:
-/// the account, its sessions and its directory entry. The boot account
-/// stays.
+/// Removes `email`'s account in `auth`'s realm, as the admin page does
+/// ([`NexAuth::remove`]). The boot account stays.
 fn remove(auth: &NexAuth, email: &str) -> Result<String, String> {
     let e = |e: crate::content::StoreError| e.to_string();
     let email = email.trim();
@@ -1025,6 +1041,16 @@ pub fn held_request(realm: Option<&str>) -> String {
     }
 }
 
+/// The request that clears what removed accounts left behind.
+#[must_use]
+pub fn repair_request(realm: Option<&str>) -> String {
+    let o = Obj::new().str("op", "account_repair");
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
 /// The request that removes `account`.
 #[must_use]
 pub fn remove_request(account: &str, realm: Option<&str>) -> String {
@@ -1244,6 +1270,27 @@ mod tests {
         let (ok, said) = ask(&approve_request("nobody@example.com", None));
         assert!(!ok && said.contains("no account"), "{said}");
         let (ok, said) = ask(&held_request(Some("elsewhere")));
+        assert!(!ok && said.contains("no realm"), "{said}");
+    }
+
+    #[test]
+    fn repair_says_what_it_found_and_cleared() {
+        use crate::nex::{MEMBER_ROLE, NexDb};
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        for who in ["ann@example.com", "bob@example.com"] {
+            auth.ensure_account(who, "correct horse battery staple", &[MEMBER_ROLE])
+                .expect("account");
+        }
+        let realms = [auth.clone()];
+        let ask = |r: &str| answer(&realms, None, &json::parse(r).expect("json"));
+        let (ok, said) = ask(&repair_request(None));
+        assert!(ok, "{said}");
+        assert!(said.starts_with("found 0 records"), "{said}");
+        let (ok, said) = ask(&remove_request("bob@example.com", None));
+        assert!(ok, "{said}");
+        let (ok, said) = ask(&repair_request(None));
+        assert!(ok && said.starts_with("found 0 records"), "{said}");
+        let (ok, said) = ask(&repair_request(Some("elsewhere")));
         assert!(!ok && said.contains("no realm"), "{said}");
     }
 

@@ -1085,14 +1085,444 @@ impl NexAuth {
         Ok(self.field(user, "boot")?.is_some_and(|b| !b.is_empty()))
     }
 
-    /// Removes `user`: the account, its sessions and secrets, and its
-    /// directory entry.
+    /// Removes `user`, in one commit: the account with its sessions,
+    /// secrets, API keys and devices (nex-db erases those), and what wasp
+    /// kept beside it: its directory entry, the records of where its
+    /// sessions signed in, its keys' labels, and its picture's record (the
+    /// picture's file goes at the store's next sweep after its grace). What
+    /// it wrote stays. Everything it had open ends after the commit. The
+    /// messenger treats it as gone from every group from then on.
+    ///
+    /// The admin page and the admin socket both remove an account through
+    /// this.
     pub fn remove(&self, user: UserId) -> Result<(), StoreError> {
-        self.auth()?.erase_account(account_of(user)).map_err(nex)?;
+        let account = account_of(user);
+        let records = self.left_by(account)?;
+        let realm = self.realm.clone();
+        self.db
+            .db()
+            .commit(|tx| {
+                {
+                    let mut auth = if &*realm == DEFAULT_REALM {
+                        tx.auth()
+                    } else {
+                        tx.auth_realm(&realm)?
+                    };
+                    auth.erase_account(account)?;
+                }
+                let mut content = tx.content();
+                for &rid in &records {
+                    // One the account page pruned meanwhile is gone already.
+                    gone_or(content.delete(rid))?;
+                }
+                Ok(())
+            })
+            .map_err(nex)?;
         self.revoker.account(user.0);
-        if let Some((rid, _)) = self.entry(user)? {
-            self.db.db().content().delete(rid).map_err(nex)?;
-        }
+        self.removals
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The records wasp keeps beside `account`: its directory entry, its
+    /// session and key records, and its picture's record.
+    fn left_by(&self, account: nex_db::AccountId) -> Result<Vec<nex_db::EntityId>, StoreError> {
+        let content = self.db.db().content();
+        let hex = hex_of(account);
+        let mut out = Vec::new();
+        for (site, path) in [
+            (self.directory.to_string(), format!("/{hex}")),
+            (self.pictures_site(), format!("/{hex}")),
+        ] {
+            if let Some(route) = content.resolve(&site, &path).map_err(nex)? {
+                out.push(route.entity());
+            }
+        }
+        let prefix = format!("/{hex}/");
+        for kind in [SESSION_KIND, super::keys::KEY_KIND] {
+            self.each_record(&self.directory, kind, |e, path| {
+                if path.starts_with(&prefix) {
+                    out.push(e.id());
+                }
+            })?;
+        }
+        Ok(out)
+    }
+
+    /// Calls `f` with every published record of `kind` on content site
+    /// `site`, and its path there.
+    pub(super) fn each_record(
+        &self,
+        site: &str,
+        kind: &str,
+        mut f: impl FnMut(&nex_db::Entry, &str),
+    ) -> Result<(), StoreError> {
+        let content = self.db.db().content();
+        let mut page = content
+            .list(&nex_db::Listing::latest(kind).site(site).limit(1000))
+            .map_err(nex)?;
+        loop {
+            for e in page.items() {
+                if let Some((_, path)) = e.route() {
+                    f(e, path);
+                }
+            }
+            match page.next() {
+                Some(c) => page = content.next_page(c).map_err(nex)?,
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// Clears what accounts removed by an older wasp left behind: the
+    /// directory entries, session and key records, and picture records of
+    /// accounts that no longer exist (`wasp account repair`). At most
+    /// [`REPAIR_MAX`] records go in one run, in commits of a few hundred;
+    /// [`Repaired::more`] says when another run has more to do. Group
+    /// memberships need nothing here: the messenger treats a member whose
+    /// account is gone as absent wherever it reads a group.
+    ///
+    /// # Errors
+    ///
+    /// The database's. What went before the error stays gone.
+    pub fn repair(&self) -> Result<Repaired, StoreError> {
+        let auth = self.auth()?;
+        let mut here: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut gone = |path: &str| -> Result<bool, StoreError> {
+            let hex = path
+                .trim_start_matches('/')
+                .split('/')
+                .next()
+                .unwrap_or_default();
+            // Not an account's record: left alone.
+            let Some(account) = super::account_of_hex(hex) else {
+                return Ok(false);
+            };
+            if let Some(&exists) = here.get(hex) {
+                return Ok(!exists);
+            }
+            if here.len() >= super::MAX_ENTRIES {
+                here.clear();
+            }
+            let exists = auth.account(account).map_err(nex)?.is_some();
+            here.insert(hex.to_owned(), exists);
+            Ok(!exists)
+        };
+        let mut out = Repaired::default();
+        let mut doomed = Vec::new();
+        let mut failed = None;
+        let pictures = self.pictures_site();
+        for (site, kind, count) in [
+            (&*self.directory, super::DIRECTORY_KIND, 0),
+            (&*self.directory, SESSION_KIND, 1),
+            (&*self.directory, super::keys::KEY_KIND, 2),
+            (pictures.as_str(), super::pictures::PICTURE_KIND, 3),
+        ] {
+            self.each_record(site, kind, |e, path| {
+                if failed.is_some() {
+                    return;
+                }
+                match gone(path) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let n = match count {
+                            0 => &mut out.entries,
+                            1 => &mut out.sessions,
+                            2 => &mut out.keys,
+                            _ => &mut out.pictures,
+                        };
+                        *n += 1;
+                        if doomed.len() < REPAIR_MAX {
+                            doomed.push(e.id());
+                        } else {
+                            out.more = true;
+                        }
+                    }
+                    Err(err) => failed = Some(err),
+                }
+            })?;
+        }
+        if let Some(err) = failed {
+            return Err(err);
+        }
+        for batch in doomed.chunks(REPAIR_BATCH) {
+            self.db
+                .db()
+                .commit(|tx| {
+                    let mut content = tx.content();
+                    for &rid in batch {
+                        gone_or(content.delete(rid))?;
+                    }
+                    Ok(())
+                })
+                .map_err(nex)?;
+            out.cleaned += batch.len();
+        }
+        Ok(out)
+    }
+}
+
+/// A delete's result, where an entity that is not there is gone already.
+fn gone_or(deleted: nex_db::Result<()>) -> nex_db::Result<()> {
+    match deleted {
+        Err(nex_db::Error::Invalid {
+            field: "entity",
+            reason: "no such entity",
+        }) => Ok(()),
+        other => other,
+    }
+}
+
+/// The most records [`NexAuth::repair`] clears in one run.
+pub const REPAIR_MAX: usize = 10_000;
+
+/// Records cleared in one commit by [`NexAuth::repair`].
+const REPAIR_BATCH: usize = 256;
+
+/// What [`NexAuth::repair`] found and cleared: counts only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Repaired {
+    /// Directory entries of accounts that no longer exist.
+    pub entries: usize,
+    /// Session records of such accounts.
+    pub sessions: usize,
+    /// Key records of such accounts.
+    pub keys: usize,
+    /// Picture records of such accounts.
+    pub pictures: usize,
+    /// How many of those were cleared.
+    pub cleaned: usize,
+    /// Whether more were found than one run clears.
+    pub more: bool,
+}
+
+impl Repaired {
+    /// Every record found.
+    #[must_use]
+    pub fn found(&self) -> usize {
+        self.entries + self.sessions + self.keys + self.pictures
+    }
+
+    /// What it did, in words for the operator.
+    #[must_use]
+    pub fn words(&self) -> String {
+        let mut s = format!(
+            "found {} records of removed accounts ({} directory entries, {} sessions, {} keys, {} pictures), cleared {}",
+            self.found(),
+            self.entries,
+            self.sessions,
+            self.keys,
+            self.pictures,
+            self.cleaned
+        );
+        if self.more {
+            s.push_str("; run it again for the rest");
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use std::sync::Arc;
+
+    use super::super::{MEMBER_ROLE, NexDb, keys::Scopes};
+    use super::*;
+    use crate::blob::{BlobStore, MemoryObjects, PlainBlobs};
+
+    const PASSWORD: &str = "correct horse battery staple";
+
+    fn png(n: u8) -> Vec<u8> {
+        let mut p = b"\x89PNG\r\n\x1a\n".to_vec();
+        p.extend((0..500u32).map(|i| (i as u8).wrapping_mul(n)));
+        p
+    }
+
+    /// A realm with a picture store in memory.
+    fn realm() -> (NexAuth, Arc<dyn BlobStore>) {
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        let store: Arc<dyn BlobStore> =
+            Arc::new(PlainBlobs::new(Arc::new(MemoryObjects::default())));
+        let _ = auth.use_picture_files(store.clone());
+        (auth, store)
+    }
+
+    /// An account with two sessions, an API key and a picture.
+    fn busy(auth: &NexAuth, email: &str, picture: u8) -> UserId {
+        let user = auth
+            .ensure_account(email, PASSWORD, &[MEMBER_ROLE])
+            .expect("account")
+            .expect("new");
+        for _ in 0..2 {
+            auth.open_session(user, &SignInFrom::new(Some("curl/8"), None))
+                .expect("session");
+        }
+        auth.create_api_key(user, "bot", Scopes::parse(["chat"]).expect("scope"), 30)
+            .expect("store")
+            .expect("key");
+        auth.set_picture(user, &png(picture))
+            .expect("store")
+            .expect("kept");
+        user
+    }
+
+    /// The records wasp keeps beside `user`, by kind.
+    fn left(auth: &NexAuth, user: UserId) -> (usize, usize, bool, bool) {
+        let prefix = format!("/{}/", hex_of(account_of(user)));
+        let count = |kind: &str| {
+            let mut n = 0;
+            auth.each_record(&auth.directory, kind, |_, p| {
+                if p.starts_with(&prefix) {
+                    n += 1;
+                }
+            })
+            .expect("listed");
+            n
+        };
+        let sessions = count(SESSION_KIND);
+        let keys = count(super::super::keys::KEY_KIND);
+        let content = auth.db.db().content();
+        let path = format!("/{}", hex_of(account_of(user)));
+        // A deleted record leaves its path gone: the route stays, the record
+        // doesn't.
+        let picture = content
+            .resolve(&auth.pictures_site(), &path)
+            .expect("resolve")
+            .is_some_and(|r| content.get(r.entity()).expect("get").is_some());
+        let entry = auth.entry(user).expect("entry").is_some();
+        (sessions, keys, picture, entry)
+    }
+
+    #[test]
+    fn a_removal_leaves_no_session_key_picture_or_directory_record() {
+        let (auth, _store) = realm();
+        let ann = busy(&auth, "ann@example.com", 3);
+        let bob = busy(&auth, "bob@example.com", 5);
+        assert_eq!(left(&auth, ann), (2, 1, true, true));
+        let before = auth.removals();
+
+        auth.remove(ann).expect("removed");
+        assert_eq!(left(&auth, ann), (0, 0, false, false));
+        assert!(!auth.exists(ann).expect("exists"));
+        assert!(auth.picture(ann.0).expect("store").is_none());
+        assert_eq!(auth.removals(), before + 1);
+        assert!(crate::chat::Directory::gone(&auth, ann.0));
+        // Another account keeps everything.
+        assert_eq!(left(&auth, bob), (2, 1, true, true));
+        assert!(auth.picture(bob.0).expect("store").is_some());
+    }
+
+    #[test]
+    fn a_removal_is_one_commit() {
+        let (auth, _store) = realm();
+        let ann = busy(&auth, "ann@example.com", 3);
+        let records = auth.left_by(account_of(ann)).expect("records");
+        // The directory entry, the picture record, two session records and
+        // a key record.
+        assert_eq!(records.len(), 5);
+        let db = auth.db.db();
+        let from = db.position();
+        auth.remove(ann).expect("removed");
+        let mut feed = db.feed(from).expect("feed");
+        let mut changes = Vec::new();
+        while let Some(c) = feed.try_next().expect("feed") {
+            changes.push(c);
+        }
+        let at: std::collections::HashSet<_> = changes.iter().map(|(p, _)| *p).collect();
+        assert_eq!(at.len(), 1, "one commit: {changes:?}");
+        assert!(
+            changes
+                .iter()
+                .any(|(_, c)| matches!(c, nex_db::Change::AccountErased { .. })),
+            "{changes:?}"
+        );
+        // Every record went in it.
+        for rid in records {
+            assert!(
+                changes.iter().any(
+                    |(_, c)| matches!(c, nex_db::Change::EntityChanged { entity, .. } if *entity == rid)
+                ),
+                "{changes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn records_of_accounts_removed_the_old_way_are_repaired() {
+        let (auth, _store) = realm();
+        let ann = busy(&auth, "ann@example.com", 3);
+        let bob = busy(&auth, "bob@example.com", 5);
+        let cara = busy(&auth, "cara@example.com", 7);
+        // As removals before this one left them: the account erased, and
+        // for Cara the directory entry deleted after it.
+        for user in [ann, cara] {
+            auth.auth()
+                .expect("auth")
+                .erase_account(account_of(user))
+                .expect("erased");
+        }
+        let (rid, _) = auth.entry(cara).expect("entry").expect("there");
+        auth.db.db().content().delete(rid).expect("deleted");
+        assert_eq!(left(&auth, ann), (2, 1, true, true));
+        // A removed account's picture is not served before the repair.
+        assert!(auth.picture(ann.0).expect("store").is_none());
+
+        let done = auth.repair().expect("repaired");
+        assert_eq!(
+            done,
+            Repaired {
+                entries: 1,
+                sessions: 4,
+                keys: 2,
+                pictures: 2,
+                cleaned: 9,
+                more: false,
+            }
+        );
+        assert_eq!(
+            done.words(),
+            "found 9 records of removed accounts (1 directory entries, 4 sessions, 2 keys, 2 pictures), cleared 9"
+        );
+        for user in [ann, cara] {
+            assert_eq!(left(&auth, user), (0, 0, false, false));
+        }
+        assert_eq!(left(&auth, bob), (2, 1, true, true));
+        // Nothing left to do.
+        assert_eq!(auth.repair().expect("again"), Repaired::default());
+    }
+
+    #[cfg(feature = "devices")]
+    #[test]
+    fn a_removal_leaves_no_device() {
+        // An Ed25519 public key (RFC 8032, test 1).
+        const KEY: [u8; 32] = [
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
+            0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68,
+            0xf7, 0x07, 0x51, 0x1a,
+        ];
+        let (auth, _store) = realm();
+        let ann = busy(&auth, "ann@example.com", 3);
+        let account = account_of(ann);
+        let key = nex_db::DeviceKey::ed25519(&KEY).expect("key");
+        auth.auth()
+            .expect("auth")
+            .bind_device(account, &key)
+            .expect("bound");
+        assert_eq!(
+            auth.auth()
+                .expect("auth")
+                .devices(account)
+                .expect("devices")
+                .len(),
+            1
+        );
+        auth.remove(ann).expect("removed");
+        assert!(
+            auth.auth()
+                .expect("auth")
+                .devices(account)
+                .expect("devices")
+                .is_empty()
+        );
     }
 }

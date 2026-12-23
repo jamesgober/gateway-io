@@ -114,7 +114,7 @@ pub const MAX_KEYS: usize = 20;
 pub const MAX_LABEL: usize = 64;
 
 /// The directory's key records.
-const KEY_KIND: &str = "api_key";
+pub(super) const KEY_KIND: &str = "api_key";
 
 /// One key of an account, for its page.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -544,16 +544,25 @@ fn main() -> ExitCode {
     }
 
     // `wasp account add <email> [name] [realm] [level]`, `wasp account
-    // remove <email> [realm]`, `wasp account held [realm]` and `wasp account
-    // approve <email> [realm]`: on a running site, through its admin socket.
-    // The password is read as `wasp password` reads it.
+    // remove <email> [realm]`, `wasp account held [realm]`, `wasp account
+    // approve <email> [realm]` and `wasp account repair [realm]`: on a
+    // running site, through its admin socket. The password is read as
+    // `wasp password` reads it.
     #[cfg(all(unix, feature = "store-nex"))]
     if args.first().map(String::as_str) == Some("account")
         && matches!(
             args.get(1).map(String::as_str),
-            Some("add" | "remove" | "list" | "held" | "approve")
+            Some("add" | "remove" | "list" | "held" | "approve" | "repair")
         )
     {
+        if args.get(1).map(String::as_str) == Some("repair") {
+            let request = wasp::admin_socket::repair_request(args.get(2).map(String::as_str));
+            if let Some(done) = ask_running(&boot.foundation().config(), &request, "not repaired") {
+                return done;
+            }
+            wasp::errln!("not repaired: no running site answered on its admin socket");
+            return ExitCode::from(REFUSED);
+        }
         if args.get(1).map(String::as_str) == Some("held") {
             let request = wasp::admin_socket::held_request(args.get(2).map(String::as_str));
             if let Some(done) = ask_running(&boot.foundation().config(), &request, "no list") {
@@ -576,7 +585,7 @@ fn main() -> ExitCode {
         let approving = args.get(1).map(String::as_str) == Some("approve");
         let Some(account) = args.get(2) else {
             wasp::errln!(
-                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], wasp account approve <email> [realm], wasp account held [realm], or wasp account list <text> [realm]"
+                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], wasp account approve <email> [realm], wasp account held [realm], wasp account repair [realm], or wasp account list <text> [realm]"
             );
             return ExitCode::from(64);
         };
