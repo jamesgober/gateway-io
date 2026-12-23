@@ -99,14 +99,21 @@ function sleep(ms) {
   return new Promise((done) => setTimeout(done, ms));
 }
 
-function freePort() {
-  return new Promise((resolve) => {
-    const s = net.createServer();
-    s.listen(0, '127.0.0.1', () => {
-      const { port } = s.address();
-      s.close(() => resolve(port));
+// A port for a shim, checked the way the shim listens (every address). It
+// is picked below 32768, under the range Linux and macOS give outgoing
+// connections, so a connection made in the meantime can't take it before
+// the shim listens.
+async function freePort() {
+  for (let i = 0; i < 200; i++) {
+    const port = 20000 + Math.floor(Math.random() * 12768);
+    const free = await new Promise((resolve) => {
+      const s = net.createServer();
+      s.once('error', () => resolve(false));
+      s.listen(port, () => s.close(() => resolve(true)));
     });
-  });
+    if (free) return port;
+  }
+  throw new Error('no free port found in 200 tries');
 }
 
 // A GET through the shim's own port: the status, x-wasp-ws, and which wasp
@@ -282,7 +289,16 @@ async function startShim(t, who, env = {}) {
       WHO: who,
       ...env,
     },
-    stdio: ['pipe', 'inherit', 'inherit'],
+    stdio: ['pipe', 'inherit', 'pipe'],
+  });
+  // The shim's errors still go to the output. One that says its own port
+  // was taken means another program got there first: the case runs again.
+  let tail = '';
+  const taken = new RegExp(`EADDRINUSE.*:${port}(?![0-9])`);
+  proc.stderr.on('data', (d) => {
+    process.stderr.write(d);
+    tail = (tail + d).slice(-4096);
+    if (!t.portTaken && taken.test(tail)) t.portTaken = `${who}'s port ${port}`;
   });
   t.procs.push(proc);
   return { who, port, proc };
@@ -458,6 +474,33 @@ const cases = [
   ],
 ];
 
+// One run of a case in a folder of its own. Its checks are printed as they
+// are made; the answer is whether all passed, and which shim's port another
+// program took first, if one did.
+async function runCase(root, app, id, run) {
+  const t = { dir: fs.mkdtempSync(path.join(root, `${id}-`)), procs: [], portTaken: null };
+  let ok = true;
+  const check = (what, got, want) => {
+    const good = JSON.stringify(got) === JSON.stringify(want);
+    console.log(`${good ? 'ok' : 'FAILED'}: ${id}: ${what}: ${JSON.stringify(got)}`);
+    if (!good) ok = false;
+  };
+  try {
+    appFolder(t, app);
+    await run(t, check);
+  } catch (e) {
+    check('ran to the end', e.message, null);
+  } finally {
+    for (const proc of t.procs) await stop(proc);
+    try {
+      fs.chmodSync(t.runWs, 0o700);
+    } catch (_) {
+      // Never made.
+    }
+  }
+  return { ok, portTaken: t.portTaken };
+}
+
 async function main() {
   if (process.platform === 'win32') {
     console.log('shim-ws: skipped: it needs Unix sockets, and Node on Windows has named pipes instead');
@@ -470,28 +513,19 @@ async function main() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sw-'));
   const failed = [];
   for (const [id, name, run] of cases) {
-    console.log(`-- ${id}: ${name}`);
-    const t = { dir: fs.mkdtempSync(path.join(root, `${id}-`)), procs: [] };
-    let ok = true;
-    const check = (what, got, want) => {
-      const good = JSON.stringify(got) === JSON.stringify(want);
-      console.log(`${good ? 'ok' : 'FAILED'}: ${id}: ${what}: ${JSON.stringify(got)}`);
-      if (!good) ok = false;
-    };
-    try {
-      appFolder(t, app);
-      await run(t, check);
-    } catch (e) {
-      check('ran to the end', e.message, null);
-    } finally {
-      for (const proc of t.procs) await stop(proc);
-      try {
-        fs.chmodSync(t.runWs, 0o700);
-      } catch (_) {
-        // Never made.
-      }
+    // A shim whose port was taken never came up, so its case says nothing
+    // about the shim: it runs again on new ports, at most three times.
+    let r;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      console.log(attempt === 1 ? `-- ${id}: ${name}` : `-- ${id}: ${name} (attempt ${attempt})`);
+      r = await runCase(root, app, id, run);
+      if (!r.portTaken) break;
+      console.log(
+        `shim-ws: ${id}: ${r.portTaken} was taken by another program before the shim listened (EADDRINUSE)` +
+          (attempt < 3 ? '; running the case again on new ports' : '; giving up after 3 attempts'),
+      );
     }
-    if (!ok) failed.push(id);
+    if (!r.ok || r.portTaken) failed.push(id);
   }
   fs.rmSync(root, { recursive: true, force: true });
   console.log(failed.length ? `shim-ws: cases failed: ${failed.join(', ')}` : 'shim-ws: every case passed');
