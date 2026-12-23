@@ -126,6 +126,8 @@ Each backup that doesn't finish whole goes to the log as `backup failed` or `bac
 
 A revocation the backup holds after the point a restore goes to (a sign-out everywhere, a ban, a password change, a revoked key) is applied again when the restored database first opens. What was done after the backup was made, the backup doesn't hold, and a restore brings it back: accounts removed since come back, and so does access taken away since (bans, password changes, sign-outs, revoked keys). The older the backup, the more that is. A restore of a copy set aside (`nex.<time>.old`, or a change's folder) says when the copy was made. After a restore, remove those accounts and take that access away again.
 
+Restore a live site only to its newest point. If you ever have to go back further (a restore that goes to an earlier backup because the last one was cut short, a `nex.<time>.old`, or a change's folder), keep the site closed to visitors and check these by hand first, for every account changed since that point: the roles it holds, its passkeys, its bound devices, and which of its recovery codes are used up. Set each back to how it was before the restore, then open the site.
+
 ## Checking a restore
 
 On the restored site:
