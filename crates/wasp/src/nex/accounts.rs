@@ -187,13 +187,6 @@ pub fn device_of(ua: &str) -> String {
     }
 }
 
-/// How old a session with no record must be before a sign-in at the cap
-/// ends it: its record is written as soon as it is issued.
-#[cfg(not(test))]
-const UNRECORDED_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
-#[cfg(test)]
-const UNRECORDED_AFTER: std::time::Duration = std::time::Duration::ZERO;
-
 /// An account's secrets mark ([`NexAuth::secrets_changed_ms`]) as a
 /// request saw it with its password checked, for
 /// [`NexAuth::secrets_moved`]: any other value later means a password
@@ -202,15 +195,34 @@ const UNRECORDED_AFTER: std::time::Duration = std::time::Duration::ZERO;
 pub struct PasswordChecked(pub u64);
 
 /// How close to the start of a password check a change's time may be and
-/// still count as overlapping it: the change's time is read inside its
-/// commit, a little before it lands.
-pub(super) const SECRETS_SLACK_MS: u64 = 2000;
+/// still count as overlapping it. The change's time is read inside its
+/// commit, and the commit lands after its sync, which a slow disk or a held
+/// backup can delay well past a second.
+pub(super) const SECRETS_SLACK_MS: u64 = 60_000;
+
+/// Whether two-step sign-in was turned on, by
+/// [`NexAuth::confirm_totp_at`].
+#[cfg(feature = "mfa")]
+#[derive(Debug)]
+pub enum TotpOn {
+    /// It is on: the recovery codes to show once, and the secrets mark it
+    /// wrote.
+    On(Vec<String>, u64),
+    /// The code was wrong; nothing changed.
+    WrongCode,
+    /// The password changed, or the devices were forgotten, since the
+    /// password was checked; nothing changed.
+    Moved,
+}
 
 #[cfg(test)]
 thread_local! {
     /// Run by a password change once it has listed the keys, before its
     /// commit (tests).
     static LISTED: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    /// Run once by two-step set-up inside its commit, after it read the
+    /// secrets mark (tests).
+    static MARK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -295,33 +307,35 @@ mod stop_tests {
     }
 
     #[test]
-    fn a_sign_in_at_the_cap_ends_sessions_whose_record_was_never_written() {
+    fn a_change_whose_time_was_read_seconds_before_a_check_still_ends_its_session() {
         let (auth, user) = auth_with("one@example.com", "the first long password");
-        let account = super::super::account_of(user);
-        auth.sign_in("one@example.com", "the first long password")
-            .expect("sign in")
-            .expect("in");
-        // Two sign-ins stopped after nex-db issued their session.
-        for _ in 0..2 {
-            let spec =
-                nex_db::SessionSpec::new(std::time::Duration::from_secs(3600)).expect("spec");
-            auth.auth()
-                .expect("auth")
-                .issue_session(account, spec)
-                .expect("issued");
-        }
-        let count = || {
-            auth.auth()
-                .expect("auth")
-                .sessions(account)
-                .expect("s")
-                .len()
-        };
-        assert_eq!(count(), 3);
-        auth.make_room(account, 5);
-        assert_eq!(count(), 3, "below the cap, nothing ends");
-        auth.make_room(account, 3);
-        assert_eq!(count(), 1, "only the recorded one stays");
+        // The change read its time 5 s before the sign-in's check started,
+        // then sat behind a slow sync and landed during the check.
+        let other = auth.clone();
+        super::super::PASSWORD_CHECKED.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                other
+                    .reset_password("one@example.com", "the second long password")
+                    .expect("reset")
+                    .expect("done");
+                let early = crate::nex::now_ms() - 5_000;
+                other
+                    .set_field(user, "devices_after", &early.to_string())
+                    .expect("set");
+            }));
+        });
+        let opened = auth
+            .sign_in("one@example.com", "the first long password")
+            .expect("sign in");
+        super::super::PASSWORD_CHECKED.with(|h| *h.borrow_mut() = None);
+        assert!(opened.is_none());
+        let sessions = auth
+            .auth()
+            .expect("auth")
+            .sessions(super::super::account_of(user))
+            .expect("sessions")
+            .len();
+        assert_eq!(sessions, 0);
     }
 
     #[test]
@@ -459,10 +473,12 @@ mod stop_tests {
         let (auth, user) = auth_with("seven@example.com", pw);
         let seen = super::PasswordChecked(auth.secrets_changed_ms(user).expect("mark"));
         let (secret, _) = auth.start_totp(user, "test").expect("start");
-        let (_, wrote) = auth
-            .confirm_totp_at(user, &code_now(&secret))
+        let super::TotpOn::On(_, wrote) = auth
+            .confirm_totp_at(user, &code_now(&secret), Some(seen))
             .expect("confirm")
-            .expect("right code");
+        else {
+            panic!("not on");
+        };
         // Its own write moved the mark the password step saw...
         assert!(auth.secrets_moved(user, seen).expect("moved"));
         // ...so the setup step goes on from the mark it wrote itself.
@@ -479,6 +495,55 @@ mod stop_tests {
             auth.open_session_since(user, &from, None, ok)
                 .expect("open")
                 .is_none()
+        );
+    }
+
+    #[cfg(feature = "mfa")]
+    #[test]
+    fn a_reset_landing_while_two_step_is_turned_on_at_sign_in_keeps_it_off() {
+        let pw = "the first long password";
+        let (auth, user) = auth_with("eight@example.com", pw);
+        let seen = super::PasswordChecked(auth.secrets_changed_ms(user).expect("mark"));
+        let (secret, _) = auth.start_totp(user, "test").expect("start");
+        // The reset lands after the set-up read the mark, before its commit.
+        let other = auth.clone();
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&ran);
+        super::MARK_READ.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    other
+                        .reset_password("eight@example.com", "the second long password")
+                        .expect("reset")
+                        .expect("done");
+                })
+                .join()
+                .expect("join");
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+        });
+        let got = auth
+            .confirm_totp_at(user, &code_now(&secret), Some(seen))
+            .expect("confirm");
+        super::MARK_READ.with(|h| *h.borrow_mut() = None);
+        assert!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            "the reset ran"
+        );
+        assert!(matches!(got, super::TotpOn::Moved), "{got:?}");
+        assert!(!auth.totp_on(user).expect("on"), "two-step still off");
+        let sessions = auth
+            .auth()
+            .expect("auth")
+            .sessions(super::super::account_of(user))
+            .expect("sessions")
+            .len();
+        assert_eq!(sessions, 0);
+        assert!(
+            auth.sign_in("eight@example.com", "the second long password")
+                .expect("sign in")
+                .is_some(),
+            "the new password works"
         );
     }
 
@@ -1251,36 +1316,6 @@ impl NexAuth {
         Ok(rows)
     }
 
-    /// Before a session is issued to an account at its cap of `cap`: ends
-    /// its sessions that have no record and are older than
-    /// [`UNRECORDED_AFTER`]. Such a session's sign-in stopped between
-    /// nex-db issuing it and its record being written, so its token never
-    /// left the server; it must not take a place a real one needs. At best
-    /// effort: a sign-in never fails on it.
-    pub(super) fn make_room(&self, account: nex_db::AccountId, cap: u32) {
-        let Ok(auth) = self.auth() else { return };
-        let Ok(live) = auth.sessions(account) else {
-            return;
-        };
-        if live.len() < cap as usize {
-            return;
-        }
-        let content = self.db.db().content();
-        let prefix = format!("/{}/s/", hex_of(account));
-        let before = SystemTime::now()
-            .checked_sub(UNRECORDED_AFTER)
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        for s in &live {
-            if s.created_at() > before {
-                continue;
-            }
-            let path = format!("{prefix}{}", s.id());
-            if matches!(content.resolve(&self.directory, &path), Ok(None)) {
-                let _ = auth.revoke_session(account, s.id());
-            }
-        }
-    }
-
     /// Ends `user`'s session `id` (32 hex digits): `false` when it has no
     /// such session.
     pub fn revoke_session(&self, user: UserId, id: &str) -> Result<bool, StoreError> {
@@ -1349,20 +1384,27 @@ impl NexAuth {
         user: UserId,
         code: &str,
     ) -> Result<Option<Vec<String>>, StoreError> {
-        Ok(self.confirm_totp_at(user, code)?.map(|(codes, _)| codes))
+        Ok(match self.confirm_totp_at(user, code, None)? {
+            TotpOn::On(codes, _) => Some(codes),
+            TotpOn::WrongCode | TotpOn::Moved => None,
+        })
     }
 
-    /// As [`confirm_totp`](Self::confirm_totp), with the time it wrote as
-    /// the account's devices' cut-off, for [`PasswordChecked`].
+    /// As [`confirm_totp`](Self::confirm_totp), for a password `checked`
+    /// at sign-in: the account's secrets mark is compared with it inside the
+    /// same commit, so a change that lands first leaves two-step off and
+    /// the sign-in refused. On, it gives the mark it wrote, for
+    /// [`PasswordChecked`].
     #[cfg(feature = "mfa")]
     pub fn confirm_totp_at(
         &self,
         user: UserId,
         code: &str,
-    ) -> Result<Option<(Vec<String>, u64)>, StoreError> {
+        checked: Option<PasswordChecked>,
+    ) -> Result<TotpOn, StoreError> {
         let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         if !app_code(&code) {
-            return Ok(None);
+            return Ok(TotpOn::WrongCode);
         }
         let Some((rid, _)) = self.entry(user)? else {
             return Err(StoreError::new(
@@ -1377,13 +1419,33 @@ impl NexAuth {
         // One commit: the recovery codes, remembered devices forgotten, and
         // two-step turned on in nex-db and in the directory together. Until
         // it lands, the secret is only pending and nothing asks for codes.
+        // It reads the secrets mark, so a password change or reset that
+        // lands meanwhile makes it run again and see the new mark.
         self.db
             .db()
-            .commit(|tx| {
+            .commit_serializable(|tx| {
+                if let Some(checked) = checked {
+                    let mark = tx
+                        .content()
+                        .draft(rid)?
+                        .and_then(|e| {
+                            e.field("devices_after")
+                                .and_then(nex_db::Value::as_text)
+                                .and_then(|t| t.parse::<u64>().ok())
+                        })
+                        .unwrap_or(0);
+                    #[cfg(test)]
+                    if let Some(hook) = MARK_READ.with(|h| h.borrow_mut().take()) {
+                        hook();
+                    }
+                    if mark != checked.0 {
+                        return Ok(TotpOn::Moved);
+                    }
+                }
                 let codes = {
                     let mut auth = self.auth_in(tx)?;
                     if !auth.confirm_totp(account, &code)? {
-                        return Ok(None);
+                        return Ok(TotpOn::WrongCode);
                     }
                     auth.new_recovery_codes(account)?
                 };
@@ -1396,10 +1458,10 @@ impl NexAuth {
                         .set("devices_after", now.as_str()),
                 )?;
                 content.publish(rid)?;
-                Ok(Some((
+                Ok(TotpOn::On(
                     codes.codes().take(show).map(str::to_owned).collect(),
                     wrote,
-                )))
+                ))
             })
             .map_err(nex)
     }

@@ -1160,16 +1160,13 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
                 "Too many attempts from your address. Please wait a few minutes, then try again.",
             );
         }
-        // The password changed since it was checked: sign in again.
-        if s.auth
-            .secrets_moved(user, seen)
-            .map_err(store)?
-        {
-            cx.set_header("set-cookie", clear(STEP_COOKIE));
-            return cx.redirect(303, "/sign-in");
-        }
-        match s.auth.confirm_totp_at(user, &form.code).map_err(store)? {
-            Some((codes, wrote)) => {
+        match s.auth.confirm_totp_at(user, &form.code, Some(seen)).map_err(store)? {
+            // The password changed since it was checked: sign in again.
+            crate::nex::TotpOn::Moved => {
+                cx.set_header("set-cookie", clear(STEP_COOKIE));
+                cx.redirect(303, "/sign-in")
+            }
+            crate::nex::TotpOn::On(codes, wrote) => {
                 if !s.spent.spend(nonce) {
                     return cx.redirect(303, "/sign-in");
                 }
@@ -1195,7 +1192,7 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
                     &s.pages.security_page("Your recovery codes", view),
                 )
             }
-            None => {
+            crate::nex::TotpOn::WrongCode => {
                 cx.status(422);
                 setup_page(
                     &s,

@@ -60,6 +60,13 @@ fn update_now(db: &nex_db::Database, rid: nex_db::EntityId, patch: &Patch) -> ne
     db.commit(|tx| update_in(tx, rid, patch.clone()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once by [`NexAuth::check_password_seen`] after its first password
+    /// check, before it reads the secrets mark (tests).
+    static PASSWORD_CHECKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// A point inside a commit where a test can make the commit fail, as a stop
 /// there would: nothing in the commit lands. Nothing happens outside tests.
 fn stop_point(at: &'static str) -> nex_db::Result<()> {
@@ -163,6 +170,8 @@ pub fn preview_log_cut(dir: &Path, scratch: &Path) -> Result<LogCutPreview, Stri
 /// What nex-db leaves in `<database>/core` when a sync to disk failed: every
 /// open refuses until a person copies the folder and removes it.
 const SYNC_FAILED: &str = "SYNC_FAILED";
+#[cfg(feature = "mfa")]
+pub use accounts::TotpOn;
 pub use accounts::{
     AccountRow, Added, CodeCheck, EmailChange, LEVELS, PasswordChecked, SessionRow, SignInFrom,
     level_of,
@@ -2137,6 +2146,10 @@ impl NexAuth {
     ) -> Result<(PasswordStep, PasswordChecked), StoreError> {
         let started = accounts::now_ms();
         let step = self.check_password(identifier, password)?;
+        #[cfg(test)]
+        if let Some(hook) = PASSWORD_CHECKED.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
         let user = match step {
             PasswordStep::Done(u) | PasswordStep::Code(u) | PasswordStep::Setup(u) => u,
             PasswordStep::Refused => return Ok((step, PasswordChecked(0))),
@@ -2199,9 +2212,6 @@ impl NexAuth {
         };
         #[cfg(not(feature = "devices"))]
         let _ = device;
-        if rules.max_sessions > 0 {
-            self.make_room(account, rules.max_sessions);
-        }
         let auth = self.auth()?;
         let token = issue_retrying(|| auth.issue_session(account, spec))?;
         #[cfg(feature = "devices")]
