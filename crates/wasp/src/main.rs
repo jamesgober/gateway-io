@@ -850,6 +850,11 @@ fn main() -> ExitCode {
     // Parked until a stop signal; then the shutdown order runs in reverse of
     // the start order: gateway, core, members, kernel.
     let code = system.run();
+    // Where saves waited, for a capacity run's log (the admin socket that
+    // reads it while running is Unix only).
+    if let Some(line) = wasp::status::saves_line() {
+        eprintln!("wasp: saves since the start: {line}");
+    }
     // The stop is clean only once the database has closed: a process killed
     // while closing it says so at the next start.
     #[cfg(feature = "store-nex")]

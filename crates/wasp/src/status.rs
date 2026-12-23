@@ -112,6 +112,30 @@ pub fn stopped() {
     }
 }
 
+/// Where saves spent their time since the start, as `name=value` pairs on
+/// one line (the status reading's save and publish numbers), or `None`
+/// when nothing was saved.
+#[must_use]
+pub fn saves_line() -> Option<String> {
+    let fields = crate::save_stats::fields();
+    if fields.iter().all(|(k, v)| *k != "saves" || *v == 0) {
+        return None;
+    }
+    let mut line = String::new();
+    for (k, v) in fields {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&format!("{k}={v}"));
+    }
+    let slow = crate::save_stats::slow_stores();
+    if !slow.is_empty() {
+        line.push_str(" slow_stores=");
+        line.push_str(&slow);
+    }
+    Some(line)
+}
+
 /// Reads the gateway's request count every ten seconds from now on, on a
 /// thread of its own.
 pub fn watch(time: gateway_io::ServerTimeHandle) {

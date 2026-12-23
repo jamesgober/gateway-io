@@ -46,6 +46,63 @@ impl Timer {
 
 /// Waiting for the writer's lock, per save.
 pub(crate) static LOCK_WAIT: Timer = Timer::new();
+/// The writer's lock held, per save (its store write and what follows).
+pub(crate) static SAVE_HELD: Timer = Timer::new();
+/// Saves waiting for the writer's lock right now.
+pub(crate) static WAITING: AtomicU64 = AtomicU64::new(0);
+/// The most saves seen waiting for the writer's lock at once.
+pub(crate) static WAITING_MAX: AtomicU64 = AtomicU64::new(0);
+/// Saves that waited over 100 ms for the writer's lock.
+pub(crate) static LONG_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// The saves whose store write took over half a second: when each ended
+/// (ms since 1970) and how long it took (ms), the first 50.
+static SLOW_STORES: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes a store write that took `took`, when it is a slow one.
+pub(crate) fn store_took(took: Duration) {
+    STORE.add(took);
+    if took > Duration::from_millis(500) {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let mut slow = SLOW_STORES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slow.len() < 50 {
+            slow.push((at, u64::try_from(took.as_millis()).unwrap_or(u64::MAX)));
+        }
+    }
+}
+
+/// The slow store writes as `at_ms:took_ms` pairs, space apart.
+pub(crate) fn slow_stores() -> String {
+    let slow = SLOW_STORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slow.iter()
+        .map(|(at, took)| format!("{at}:{took}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Counts a save waiting for the writer's lock until the guard drops.
+pub(crate) struct Waiting;
+
+impl Waiting {
+    pub(crate) fn begin() -> Waiting {
+        let now = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
+        WAITING_MAX.fetch_max(now, Ordering::Relaxed);
+        Waiting
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// The store's write (the database commit), per save.
 pub(crate) static STORE: Timer = Timer::new();
 /// From the store's write until the save is live, per save.
@@ -76,20 +133,28 @@ pub(crate) static PUBLISHED_SAVES: AtomicU64 = AtomicU64::new(0);
 /// and the microseconds each part took, all together (a mean is a total
 /// over its count).
 #[cfg_attr(not(all(unix, feature = "store-nex")), allow(dead_code))]
-pub(crate) fn fields() -> [(&'static str, u64); 18] {
+pub(crate) fn fields() -> [(&'static str, u64); 26] {
     [
         ("saves", LOCK_WAIT.count()),
         ("save_lock_wait_us", LOCK_WAIT.total_us()),
+        ("save_lock_wait_us_max", LOCK_WAIT.max_us()),
         ("save_store_us", STORE.total_us()),
+        ("save_store_us_max", STORE.max_us()),
+        ("save_held_us_max", SAVE_HELD.max_us()),
+        ("save_waiters_max", WAITING_MAX.load(Ordering::Relaxed)),
+        ("save_waits_over_100ms", LONG_WAITS.load(Ordering::Relaxed)),
         ("save_live_us", LIVE.total_us()),
         ("save_live_us_max", LIVE.max_us()),
         ("publishes", PUBLISH.count()),
         ("publish_us", PUBLISH.total_us()),
         ("publish_built_us", BUILT.total_us()),
+        ("publish_built_us_max", BUILT.max_us()),
         ("publish_saves", PUBLISHED_SAVES.load(Ordering::Relaxed)),
         ("publish_writer_us", PUB_WRITER.total_us()),
         ("publish_copy_us", PUB_COPY.total_us()),
+        ("publish_copy_us_max", PUB_COPY.max_us()),
         ("publish_index_us", PUB_INDEX.total_us()),
+        ("publish_index_us_max", PUB_INDEX.max_us()),
         (
             "publish_index_whole",
             PUB_INDEX_WHOLE.load(Ordering::Relaxed),
