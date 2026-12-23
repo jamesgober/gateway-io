@@ -1774,8 +1774,9 @@ fn back_up_once_at(
     // Only now each store's copy is tidied, after a pass that ran to its
     // end (whole, or ended with files it lacks named): a file the site no
     // longer held before the database's backup waits a week and then goes,
-    // and a sudden loss is held. Never a store this pass couldn't list,
-    // and the copy takes the site's mark only then, when not held.
+    // and a sudden loss is held. Never a store this pass couldn't list. A
+    // copy that held files before takes the site's mark only then, when
+    // not held; an empty one took it before its first file went in.
     let mut held: Vec<(String, String, usize)> = Vec::new();
     let mut kept: Vec<(String, usize)> = Vec::new();
     if finished || ended {
@@ -4769,6 +4770,102 @@ mod tests {
             assert!(copy().sealed().expect("mark"), "still sealed");
         }
         assert_eq!(copied(&to, "wmark"), 41);
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pass's copy step for `store`: its new files, before the tidy.
+    fn copy_step(from: &dyn crate::blob::Objects, to: &Path, store: &str) {
+        let local = crate::blob::LocalFiles::open(&to.join("blobs").join(store)).expect("copy");
+        crate::blob::copy_new_files_unmarked(from, &local).expect("copied");
+    }
+
+    /// A sealed store on the site with one file: the store, its keys, the
+    /// file's id.
+    fn sealed_live(
+        dir: &Path,
+    ) -> (
+        Arc<crate::blob::LocalFiles>,
+        Arc<crate::blob::BlobKeys>,
+        crate::blob::BlobId,
+    ) {
+        use crate::blob::{BlobKeys, BlobStore as _, LocalFiles, Objects as _, SealedBlobs};
+        let keys = Arc::new(BlobKeys::from_master(&[5; 32]).expect("keys"));
+        let live = Arc::new(LocalFiles::open(dir).expect("live"));
+        live.set_sealed(true).expect("mark");
+        let one = SealedBlobs::new(live.clone(), keys.clone())
+            .expect("store")
+            .put(&mut &b"a sealed file"[..], 1000)
+            .expect("put");
+        (live, keys, one.id)
+    }
+
+    /// The restored store in `dir` is marked sealed and opens file `id`.
+    fn opens_sealed(dir: &Path, keys: &Arc<crate::blob::BlobKeys>, id: &crate::blob::BlobId) {
+        use crate::blob::{BlobStore as _, LocalFiles, Objects as _, SealedBlobs};
+        use std::io::Read as _;
+        let files = Arc::new(LocalFiles::open(dir).expect("restored"));
+        assert!(files.sealed().expect("mark"), "restored sealed");
+        let mut got = Vec::new();
+        SealedBlobs::new(files, keys.clone())
+            .expect("store")
+            .open(id)
+            .expect("open")
+            .expect("there")
+            .read_to_end(&mut got)
+            .expect("read");
+        assert_eq!(got, b"a sealed file");
+    }
+
+    #[test]
+    fn a_first_pass_stopped_after_its_files_leaves_them_marked_sealed() {
+        use crate::blob::Objects as _;
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("first-mark");
+        let to = dir.join("backup");
+        pass_add(&auth, "a@example.com");
+        let (live, keys, id) = sealed_live(&dir.join("data/blobs/wfirst"));
+        // The first pass into an empty folder: the database, the files,
+        // then a stop before the tidy.
+        mark_running(&to).expect("mark");
+        make(&db, &to).expect("made");
+        copy_step(live.as_ref(), &to, "wfirst");
+        let copy = crate::blob::LocalFiles::open(&to.join("blobs/wfirst")).expect("copy");
+        assert!(copy.sealed().expect("mark"), "marked with its files");
+        // The next pass sets that backup aside, as one cut short.
+        mark_unsure(&to, &to.join("nex")).expect("unsure");
+        std::fs::rename(to.join("nex"), to.join("nex.100.old")).expect("aside");
+        restore(&to.join("nex.100.old"), &dir.join("r1"), None).expect("restores");
+        opens_sealed(&dir.join("r1/blobs/wfirst"), &keys, &id);
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_store_new_to_a_backup_stopped_after_its_files_is_marked_sealed() {
+        use crate::blob::Objects as _;
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("new-mark");
+        let to = dir.join("backup");
+        pass_add(&auth, "a@example.com");
+        let none = crate::originals::OriginalStores::default();
+        assert!(back_up_once(&db, &to, None, &Vec::new(), &none).finished);
+        // A store the backup hasn't seen; its first pass stops before the
+        // tidy.
+        let (live, keys, id) = sealed_live(&dir.join("data/blobs/wnew"));
+        mark_running(&to).expect("mark");
+        make(&db, &to).expect("made");
+        copy_step(live.as_ref(), &to, "wnew");
+        let copy = crate::blob::LocalFiles::open(&to.join("blobs/wnew")).expect("copy");
+        assert!(copy.sealed().expect("mark"), "marked with its files");
+        restore(&to, &dir.join("r1"), None).expect("restores");
+        opens_sealed(&dir.join("r1/blobs/wnew"), &keys, &id);
         drop(auth);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

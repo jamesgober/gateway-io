@@ -461,7 +461,7 @@ pub struct Copied {
 ///
 /// When either store can't be listed, or `to` can't be marked.
 pub fn copy_new_files(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, BlobError> {
-    let (done, have, there) = copy_files_in(from, to)?;
+    let (done, have, there) = copy_files_in(from, to, false)?;
     // The copy takes the site's mark, except from a store that lists none
     // of the copy's files: a folder emptied by accident has lost its mark
     // too.
@@ -471,24 +471,31 @@ pub fn copy_new_files(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, Bl
     Ok(done)
 }
 
-/// As [`copy_new_files`], leaving `to`'s mark as it is (a backup sets it
-/// with [`copy_mark`] once it has judged what the site lists).
+/// As [`copy_new_files`], except that a copy holding files already keeps
+/// its mark (a backup sets it with [`copy_mark`] once it has judged what
+/// the site lists). An empty copy takes `from`'s mark before the first
+/// file goes in, so no file is ever in it without its mark.
 ///
 /// # Errors
 ///
-/// When either store can't be listed.
+/// When either store can't be listed, or an empty `to` can't be marked.
 pub fn copy_new_files_unmarked(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, BlobError> {
-    copy_files_in(from, to).map(|(done, _, _)| done)
+    copy_files_in(from, to, true).map(|(done, _, _)| done)
 }
 
-/// Copies into `to` each file of `from` it lacks: what it did, what `from`
-/// listed and what `to` held before.
+/// Copies into `to` each file of `from` it lacks, first giving `to` the
+/// mark of `from` when `mark_empty` and `to` holds nothing: what it did,
+/// what `from` listed and what `to` held before.
 fn copy_files_in(
     from: &dyn Objects,
     to: &dyn Objects,
+    mark_empty: bool,
 ) -> Result<(Copied, HashSet<Name>, HashSet<Name>), BlobError> {
     let have: HashSet<Name> = from.list()?.into_iter().collect();
     let there: HashSet<Name> = to.list()?.into_iter().collect();
+    if mark_empty && there.is_empty() {
+        copy_mark(from, to)?;
+    }
     let mut done = Copied::default();
     for name in &have {
         if there.contains(name) {
