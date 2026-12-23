@@ -2561,11 +2561,32 @@ fn refused_data(e: &StoreError) -> bool {
     matches!(e.kind(), StoreErrorKind::Invalid | StoreErrorKind::Conflict)
 }
 
-/// Clears the lead when a batch ends, however it ends: a save whose batch
-/// panicked gets an error, never a wait without end.
+/// A batch in hand: the lead while it commits, then its saves until they
+/// are live. However it ends, the lead is handed on and every save in the
+/// batch gets a result: a save whose batch panicked gets an error, never a
+/// wait without end.
 struct Leading<'a> {
     content: &'a Content,
     tickets: Vec<u64>,
+    /// Still holds the lead (until its commit is done).
+    holds: bool,
+}
+
+impl Leading<'_> {
+    /// Hands the lead on once the batch is committed, so the next batch
+    /// commits while this one is made live.
+    fn hand_on(&mut self) {
+        if std::mem::take(&mut self.holds) {
+            let mut lane = self
+                .content
+                .lane
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            lane.leading = false;
+            drop(lane);
+            self.content.lane_turn.notify_all();
+        }
+    }
 }
 
 impl Drop for Leading<'_> {
@@ -2585,7 +2606,9 @@ impl Drop for Leading<'_> {
                 );
             }
         }
-        lane.leading = false;
+        if self.holds {
+            lane.leading = false;
+        }
         drop(lane);
         self.content.lane_turn.notify_all();
     }
@@ -2832,23 +2855,35 @@ impl Content {
             if let Some(result) = lane.done.remove(&ticket) {
                 return result;
             }
-            if lane.leading {
+            // Someone is committing, or nothing waits (this save is in a
+            // batch committed and on its way live): wait for a turn.
+            if lane.leading || lane.waiting.is_empty() {
                 lane = self
                     .lane_turn
                     .wait(lane)
                     .unwrap_or_else(PoisonError::into_inner);
                 continue;
             }
-            // No one is storing: this save stores every save waiting, its
-            // own among them or ahead of it.
+            // No one is committing: this save commits every save waiting,
+            // its own among them or ahead of it.
             lane.leading = true;
             let batch = lane.take();
             drop(lane);
-            let lead = Leading {
+            let mut lead = Leading {
                 content: self,
                 tickets: batch.iter().map(|j| j.ticket).collect(),
+                holds: true,
             };
-            let results = self.store_batch(batch);
+            let (results, n) = self.store_batch(batch);
+            // Committed: the next batch may commit while this one goes
+            // live. No result is given before it is live.
+            lead.hand_on();
+            let live = std::time::Instant::now();
+            self.publish_through(Some(n));
+            let took = live.elapsed();
+            for _ in 0..results.len() {
+                crate::save_stats::LIVE.add(took);
+            }
             lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
             lane.done.extend(results);
             drop(lane);
@@ -2858,11 +2893,12 @@ impl Content {
     }
 
     /// Stores a batch of saves, in one commit when the store can, and
-    /// makes them live. Each save gets its own result: when the commit
-    /// fails, the saves are stored again one at a time, so a save the
-    /// store refuses fails alone. A result is given only once its save is
-    /// stored and live.
-    fn store_batch(&self, batch: Vec<Job>) -> Vec<(u64, Result<(), SaveError>)> {
+    /// returns each save's result with how many saves the writer then
+    /// holds (to make live through). Each save gets its own result: when
+    /// the commit fails, the saves are stored again one at a time, so a
+    /// save the store refuses fails alone. The caller gives a result only
+    /// once its save is live.
+    fn store_batch(&self, batch: Vec<Job>) -> (Vec<(u64, Result<(), SaveError>)>, u64) {
         let mut out = Vec::with_capacity(batch.len());
         let n = {
             let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2978,13 +3014,7 @@ impl Content {
             w.saves += applied;
             w.saves
         };
-        let live = std::time::Instant::now();
-        self.publish_through(Some(n));
-        let took = live.elapsed();
-        for _ in 0..out.len() {
-            crate::save_stats::LIVE.add(took);
-        }
-        out
+        (out, n)
     }
 
     /// Removes the entry with this slug; `false` when there was none.
@@ -4869,5 +4899,186 @@ mod tests {
         let live = content.snapshot();
         assert!(live.find("first").is_some() && live.find("second").is_some());
         agree(&content, store);
+    }
+
+    /// A store that counts its commits, each taking `pause`.
+    struct Counting {
+        inner: MemoryStore,
+        commits: Arc<std::sync::atomic::AtomicUsize>,
+        pause: Duration,
+    }
+
+    impl Provider for Counting {
+        fn name(&self) -> &str {
+            "content-counting"
+        }
+        fn flush(&self) -> Result<(), wasp_core::ProviderError> {
+            Ok(())
+        }
+    }
+
+    impl ContentStore for Counting {
+        fn load(&self) -> Result<Vec<Stored>, StoreError> {
+            self.inner.load()
+        }
+        fn put(&self, entry: &Stored) -> Result<(), StoreError> {
+            std::thread::sleep(self.pause);
+            self.inner.put(entry)?;
+            self.commits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn remove(&self, slug: &str) -> Result<bool, StoreError> {
+            self.inner.remove(slug)
+        }
+        fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
+            std::thread::sleep(self.pause);
+            let done = self.inner.apply_all(changes);
+            if matches!(done, Some(Ok(()))) {
+                self.commits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            done
+        }
+    }
+
+    fn counting(pause: Duration) -> (Arc<dyn ContentStore>, Arc<std::sync::atomic::AtomicUsize>) {
+        let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = Arc::new(Counting {
+            inner: MemoryStore::new(),
+            commits: commits.clone(),
+            pause,
+        });
+        (store, commits)
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn the_next_batch_commits_while_one_goes_live_and_none_answers_before_it_is_live() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (store, commits) = counting(Duration::ZERO);
+        let first_publish = Arc::new(AtomicBool::new(true));
+        let overlapped = Arc::new(AtomicBool::new(false));
+        let (c, f, o) = (commits.clone(), first_publish.clone(), overlapped.clone());
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"))
+            .on_publish(move |_, _| {
+                // The first publish waits for a second commit: one only
+                // comes while this publish runs if the lead was handed on.
+                if f.swap(false, Ordering::SeqCst) {
+                    let end = std::time::Instant::now() + Duration::from_secs(10);
+                    while c.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    o.store(c.load(Ordering::SeqCst) >= 2, Ordering::SeqCst);
+                }
+            });
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first =
+                scope.spawn(move || content.save(&listing("boat", "Hull first", "x"), None));
+            until("the first commit", || commits.load(Ordering::SeqCst) >= 1);
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(
+                !first.is_finished(),
+                "stored, but no answer before it is live"
+            );
+            // The same entry again: it commits while the first goes live,
+            // and lands after it.
+            let second = scope
+                .spawn(move || content.save(&listing("boat", "Hull second", "y"), Some("boat")));
+            first.join().expect("first").expect("first saved");
+            second.join().expect("second").expect("second saved");
+        });
+        assert!(
+            overlapped.load(Ordering::SeqCst),
+            "the second commit waited for the first publish"
+        );
+        assert_eq!(
+            content.snapshot().find("boat").map(|e| e.title.clone()),
+            Some("Hull second".to_owned()),
+            "the later save of an entry is the one live"
+        );
+        agree(&content, store);
+    }
+
+    #[test]
+    fn a_publish_that_panics_after_the_lead_is_handed_on_leaves_no_save_waiting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (store, commits) = counting(Duration::ZERO);
+        let trip = Arc::new(AtomicBool::new(true));
+        let (c, t) = (commits.clone(), trip.clone());
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"))
+            .on_publish(move |_, _| {
+                if t.swap(false, Ordering::SeqCst) {
+                    // Let a second save commit, then fail part way.
+                    let end = std::time::Instant::now() + Duration::from_secs(10);
+                    while c.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    panic!("the first publish fails part way");
+                }
+            });
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    content.save(&listing("first", "Hull first", "x"), None)
+                }))
+            });
+            until("the first commit", || commits.load(Ordering::SeqCst) >= 1);
+            let second =
+                scope.spawn(move || content.save(&listing("second", "Hull second", "y"), None));
+            assert!(
+                first.join().expect("first").is_err(),
+                "its publish panicked"
+            );
+            second
+                .join()
+                .expect("second")
+                .expect("second saved and live");
+        });
+        let live = content.snapshot();
+        assert!(live.find("first").is_some() && live.find("second").is_some());
+        agree(&content, store);
+    }
+
+    /// Saves per second from 1, 2, 4 and 16 threads when a commit and a
+    /// publish each take 5 ms. A measurement, run by hand:
+    /// `cargo test -p wasp --lib saves_from_a_few_threads -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing table, run by hand"]
+    fn saves_from_a_few_threads() {
+        for threads in [1usize, 2, 4, 16] {
+            let (store, _) = counting(Duration::from_millis(5));
+            let content = Content::new(Manifest::open(store, "", false).expect("open"))
+                .on_publish(|_, _| std::thread::sleep(Duration::from_millis(5)));
+            let content = &content;
+            let t = std::time::Instant::now();
+            std::thread::scope(|s| {
+                for n in 0..threads {
+                    s.spawn(move || {
+                        for i in 0..60 {
+                            let slug = format!("s{n}-{i}");
+                            content
+                                .save(&listing(&slug, "Hull", "x"), None)
+                                .expect("saved");
+                        }
+                    });
+                }
+            });
+            let e = t.elapsed();
+            println!(
+                "threads={threads} {:.1} ms a save (each thread), {:.0} saves/s",
+                e.as_secs_f64() * 1000.0 / 60.0,
+                (threads * 60) as f64 / e.as_secs_f64()
+            );
+        }
     }
 }
