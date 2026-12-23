@@ -2206,7 +2206,9 @@ mod tests {
     #[test]
     #[ignore = "needs nex-db 0.9.53"]
     fn a_restore_to_before_an_account_was_removed_brings_back_none_of_its_access() {
-        use super::{Added, NexAuth, account_of};
+        #[cfg(feature = "devices")]
+        use super::account_of;
+        use super::{Added, NexAuth};
         let dir = std::env::temp_dir().join(format!("wasp-nex-gone-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
@@ -2231,12 +2233,14 @@ mod tests {
             .expect("made")
             .text
             .clone();
+        #[cfg(feature = "devices")]
         let device = nex_db::DeviceKey::ed25519(&[
             0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
             0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68,
             0xf7, 0x07, 0x51, 0x1a,
         ])
         .expect("device key");
+        #[cfg(feature = "devices")]
         auth.auth()
             .expect("auth")
             .bind_device(account_of(user), &device)
@@ -2267,6 +2271,7 @@ mod tests {
                 ),
                 "its key is gone"
             );
+            #[cfg(feature = "devices")]
             assert!(
                 a.devices(account_of(user)).map_or(true, |d| d.is_empty()),
                 "its device is gone"
