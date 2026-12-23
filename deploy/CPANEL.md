@@ -153,6 +153,10 @@ It needs root (WHM's **Terminal**, or SSH as root), and changes only your accoun
 
    When that folder exists, the shim also listens on `run-ws/ws.sock`, for WebSocket upgrades only, and makes it `0660`. The folder's access list lets only your account and nginx open it. Restart the application so the shim makes the socket.
 
+   How a restart keeps chat up: Passenger often starts the new application process before the old one has stopped. Each shim listens on a socket of its own, `run-ws/ws.<pid>.sock`, and once it listens, swaps a second name for it into `ws.sock` in one step. New chats go to the new process at once; the old one keeps the chats it carries until it stops, and when it stops it removes only its own name. Every quarter second each shim checks that `ws.sock` is still there and answering, and puts its own back if not. Names left by processes that are gone are cleared at the next start. Don't remove `ws.sock` or the `ws.*.sock` files by hand while the application runs.
+
+   If the shim can't serve `ws.sock` for 30 seconds (`WASP_SHIM_WS_TIMEOUT`), for example because `run-ws` isn't writable, pages keep working but chat doesn't. Then every answer the shim passes on carries the field `x-wasp-ws: down`, and the application log says why; the shim keeps trying and drops the field once chat works again. Check for it with `curl -sI https://<domain>/health | grep -i x-wasp-ws`: nothing means chat's socket is served.
+
 2. Put this in `/etc/nginx/conf.d/users/<account>/<domain>/wasp-ws.conf`, with your cPanel account name and the site's domain in the path, mode `644`, owned by root:
 
    ```nginx
