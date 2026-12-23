@@ -168,11 +168,16 @@ pub fn append(path: &Path, text: &str, sync: bool) -> Result<(), NotKept> {
     let e = failed(false);
     let new = sync && !path.exists();
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true).read(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(path).map_err(e)?;
-    file.write_all(text.as_bytes()).map_err(e)?;
+    // A write cut short (a full disk) leaves part of a line at the end. The
+    // next line starts on a line of its own, so both aren't spoiled.
+    if torn(&mut file) {
+        file.write_all(b"\n").map_err(failed(false))?;
+    }
+    file.write_all(text.as_bytes()).map_err(failed(false))?;
     if sync {
         file.sync_data().map_err(failed(true))?;
         if new && let Some(dir) = path.parent() {
@@ -180,6 +185,14 @@ pub fn append(path: &Path, text: &str, sync: bool) -> Result<(), NotKept> {
         }
     }
     Ok(())
+}
+
+/// Whether `file` ends partway through a line: not empty, and its last
+/// byte not a newline.
+fn torn(file: &mut std::fs::File) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut last = [0u8; 1];
+    file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] != b'\n'
 }
 
 /// The files set aside in `data`, oldest first.
@@ -598,6 +611,25 @@ fn read_back_within(folder: &Path, q: &Query, budget: u64) -> Result<Found, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_after_one_cut_short_starts_on_its_own_line() {
+        let dir = std::env::temp_dir().join(format!("wasp-audit-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join(FILE);
+        // A disk that filled partway through a line left this behind.
+        std::fs::write(&file, "{\"by\":\"a\"}\n{\"by\":\"cut").expect("torn");
+        append(&file, &line("", "b", "signed_in", "b", ""), true).expect("retry");
+        append(&file, &line("", "c", "signed_in", "c", ""), false).expect("next");
+        let text = std::fs::read_to_string(&file).expect("read");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert_eq!(lines[1], "{\"by\":\"cut");
+        assert!(lines[2].contains("\"by\":\"b\"") && lines[3].contains("\"by\":\"c\""));
+        assert!(text.ends_with('\n') && !text.contains("\n\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_synced_line_is_on_disk_with_its_new_file_and_a_routine_one_waits() {

@@ -160,21 +160,21 @@ pub fn security_warns(event: &str) -> bool {
 /// and a device's proof that did not hold. Routine ones (a device bound at
 /// sign-in, a sign-in without a device key) stay at info.
 /// The audit actions whose line is written and synced to disk before
-/// the request that did them answers: sign-ins, what lets someone in, roles
-/// and access, deletions and restores. Routine lines (refusals, forms,
-/// profile changes) go through the events thread, written soon after.
+/// the request that did them answers: whatever grants or changes access
+/// (sign-ins, what lets someone in, roles and access), deletions and
+/// restores. Refusals go through the events thread like routine lines
+/// (forms, profile changes), written soon after: a refusal opens nothing,
+/// and a flood of bad requests never waits on the disk.
 #[cfg(feature = "store-nex")]
 #[must_use]
 pub fn audit_synced(action: &str) -> bool {
     matches!(
         action,
-        // Sign-ins, and the admin pages opened.
+        // Sign-ins, and the admin pages opened. Their refusals are not
+        // here: they go through the queue.
         "signed_in"
-            | "sign_in_failed"
-            | "sign_in_refused"
             | "admin_opened"
             | "admin_open_token"
-            | "admin_open_refused"
             // What lets someone in: passwords, two-step, keys, devices,
             // sessions.
             | "password_changed"
@@ -677,6 +677,31 @@ pub fn audit_with(realm: &str, by: &str, action: &'static str, account: &str, de
     audit_from(realm, by, action, account, detail, None);
 }
 
+/// The request's own part of an audit line: a security action's line is
+/// written and synced through `out` before the request answers; any other
+/// line, refusals included, is left to the queue and never takes the lock.
+/// Says what was kept, and whether the events thread is to write it again
+/// (the synced write failed before the line was written).
+#[cfg(feature = "store-nex")]
+fn keep_first(
+    out: Option<&std::sync::Mutex<AuditOut>>,
+    realm: &str,
+    by: &str,
+    action: &str,
+    account: &str,
+    detail: &str,
+    from: &str,
+) -> (Option<Option<String>>, bool) {
+    if !audit_synced(action) || out.is_none() {
+        return (None, false);
+    }
+    // If the synced write fails, the events thread tries it again and logs
+    // why it failed if it fails there too.
+    let kept = write_now(out, realm, by, action, account, detail, from);
+    let rewrite = kept.is_none();
+    (kept, rewrite)
+}
+
 /// [`audit_with`], with the address of the client that did it.
 #[cfg(feature = "store-nex")]
 pub fn audit_from(
@@ -688,15 +713,7 @@ pub fn audit_from(
     from: Option<std::net::IpAddr>,
 ) {
     let from = from.map(|a| a.to_string()).unwrap_or_default();
-    // A security action's line is on disk before the request answers. If
-    // that write fails, the events thread tries it again and logs why it
-    // failed if it fails there too.
-    let synced = audit_synced(action) && AUDIT_OUT.get().is_some();
-    let kept = if synced {
-        write_now(AUDIT_OUT.get(), realm, by, action, account, detail, &from)
-    } else {
-        None
-    };
+    let (kept, rewrite) = keep_first(AUDIT_OUT.get(), realm, by, action, account, detail, &from);
     // An audit line is a record: it waits a moment for room, then goes to
     // the overflow, and is counted if even that is full. Never dropped
     // silently, and the caller is never held for long.
@@ -711,7 +728,7 @@ pub fn audit_from(
                 account: account.to_owned(),
                 detail: detail.to_owned(),
                 from,
-                rewrite: synced && kept.is_none(),
+                rewrite,
                 kept,
             },
             AUDIT_WAIT,
@@ -883,7 +900,7 @@ mod tests {
     fn security_actions_are_synced_and_routine_ones_are_not() {
         for action in [
             "signed_in",
-            "sign_in_failed",
+            "admin_opened",
             "level_changed",
             "chat.room_role",
             "account_removed",
@@ -904,6 +921,56 @@ mod tests {
         ] {
             assert!(!super::audit_synced(action), "{action}");
         }
+    }
+
+    #[test]
+    fn a_refusal_never_waits_on_a_sync() {
+        // A refused admin token or sign-in opens nothing: its line goes
+        // through the queue, so a flood of them never holds a request on
+        // the disk or on the lock the security lines share.
+        for action in ["admin_open_refused", "sign_in_failed", "sign_in_refused"] {
+            assert!(!super::audit_synced(action), "{action}");
+        }
+        // With the shared writer held by another line, a refusal returns
+        // at once, and writes nothing on the request's thread...
+        let dir = std::env::temp_dir().join(format!("wasp-events-refusal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let out = std::sync::Mutex::new(super::AuditOut {
+            data: dir.clone(),
+            settings: crate::audit::AuditSettings::default(),
+            backup: None,
+        });
+        let held = out.lock().expect("held");
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            let out = &out;
+            let tx2 = tx.clone();
+            s.spawn(move || {
+                let kept = super::keep_first(Some(out), "", "-", "admin_open_refused", "", "", "");
+                let _ = tx2.send(("refused", kept));
+            });
+            let (what, kept) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("never waited");
+            assert_eq!((what, kept), ("refused", (None, false)));
+            // ...while a sign-in that lets someone in waits for its sync.
+            s.spawn(move || {
+                let kept = super::keep_first(Some(out), "", "-", "signed_in", "", "", "");
+                let _ = tx.send(("signed_in", kept));
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "waits its turn"
+            );
+            drop(held);
+            let (what, (kept, rewrite)) = rx.recv_timeout(Duration::from_secs(5)).expect("written");
+            assert_eq!(what, "signed_in");
+            assert!(kept.is_some() && !rewrite);
+        });
+        let file = std::fs::read_to_string(dir.join(crate::audit::FILE)).expect("file");
+        assert!(file.contains("signed_in") && !file.contains("admin_open_refused"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

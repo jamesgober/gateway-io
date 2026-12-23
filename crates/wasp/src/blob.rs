@@ -494,11 +494,17 @@ pub fn drop_files_gone(
 /// Objects as files under one folder on this machine.
 pub struct LocalFiles {
     root: PathBuf,
+    /// The folders whose own entry is known to be on disk in the folder
+    /// above, synced by this process.
+    known: Known,
     /// Called with the file set aside, between setting it aside and reading
     /// its time again (for tests).
     #[cfg(test)]
     aside: std::sync::Mutex<Option<AsideHook>>,
 }
+
+/// Folders whose entry in the one above this process has synced.
+type Known = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>;
 
 /// What a test runs while a file is set aside.
 #[cfg(test)]
@@ -538,6 +544,7 @@ impl LocalFiles {
         }
         let store = LocalFiles {
             root: root.to_path_buf(),
+            known: Known::default(),
             #[cfg(test)]
             aside: std::sync::Mutex::new(None),
         };
@@ -606,6 +613,7 @@ struct LocalPending {
     file: Option<File>,
     tmp: PathBuf,
     root: PathBuf,
+    known: Known,
 }
 
 impl Write for LocalPending {
@@ -633,31 +641,46 @@ impl Pending for LocalPending {
         drop(file);
         let to = object_path(&self.root, name);
         let dir = to.parent().unwrap_or(&self.root);
-        if to.exists() {
+        let mid = dir.parent().unwrap_or(&self.root);
+        let kept = to.exists();
+        if kept {
             // Kept already: the same blob put again now. Its folder is
             // synced again, in case the put that renamed it failed after.
             let _ = touch_file(&to);
-            crate::durable::sync_dir(dir).map_err(|e| fail(dir, &e))?;
-            return Ok(false);
+        } else {
+            fs::create_dir_all(dir).map_err(|e| fail(dir, &e))?;
+            private_dir(mid);
+            private_dir(dir);
+            fs::rename(&self.tmp, &to).map_err(|e| fail(&to, &e))?;
         }
-        let mid = dir.parent().unwrap_or(&self.root);
-        let new_mid = !mid.exists();
-        let new_dir = new_mid || !dir.exists();
-        fs::create_dir_all(dir).map_err(|e| fail(dir, &e))?;
-        private_dir(mid);
-        private_dir(dir);
-        fs::rename(&self.tmp, &to).map_err(|e| fail(&to, &e))?;
-        // The file's name in its folder, then each folder made for it in
-        // the one above: all on disk before the save is answered, or the
-        // save fails.
+        // The file's name in its folder, then each folder's own name in the
+        // one above, unless this process has synced that already: all on
+        // disk before the save is answered, or the save fails. A folder
+        // another put just made is synced here too, so neither answers
+        // before it is on disk.
         crate::durable::sync_dir(dir).map_err(|e| fail(dir, &e))?;
-        if new_dir {
+        let known = |f: &Path| {
+            self.known
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(f)
+        };
+        let (dir_known, mid_known) = (known(dir), known(mid));
+        if !dir_known {
             crate::durable::sync_dir(mid).map_err(|e| fail(mid, &e))?;
         }
-        if new_mid {
+        if !mid_known {
             crate::durable::sync_dir(&self.root).map_err(|e| fail(&self.root, &e))?;
         }
-        Ok(true)
+        if !(dir_known && mid_known) {
+            let mut set = self
+                .known
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            set.insert(dir.to_path_buf());
+            set.insert(mid.to_path_buf());
+        }
+        Ok(!kept)
     }
 }
 
@@ -685,6 +708,7 @@ impl Objects for LocalFiles {
             file: Some(file),
             tmp,
             root: self.root.clone(),
+            known: self.known.clone(),
         }))
     }
 
@@ -1696,6 +1720,39 @@ mod tests {
         );
         s.put(&mut &b"first"[..], 64).expect("again");
         assert_eq!(crate::durable::test::synced(), vec![leaf], "kept already");
+    }
+
+    #[test]
+    fn a_folder_another_put_made_is_synced_before_this_one_answers() {
+        let dir = temp("synced-shared");
+        let (s, files) = plain(&dir);
+        let id = s.put(&mut &b"one"[..], 64).expect("put").id;
+        let leaf = plain_path(&files, &id)
+            .parent()
+            .expect("leaf")
+            .to_path_buf();
+        let mid = leaf.parent().expect("mid").to_path_buf();
+        let root = mid.parent().expect("root").to_path_buf();
+        // The same store opened again stands for a put whose folders were
+        // made by another, not yet known synced: it syncs them itself.
+        let (again, _) = plain(&dir);
+        let _ = crate::durable::test::synced();
+        again.put(&mut &b"one"[..], 64).expect("again");
+        assert_eq!(
+            crate::durable::test::synced(),
+            vec![leaf.clone(), mid.clone(), root],
+            "not known synced: every folder up to the store's"
+        );
+        again.put(&mut &b"one"[..], 64).expect("known now");
+        assert_eq!(crate::durable::test::synced(), vec![leaf.clone()]);
+        // A sync that failed is never taken as done.
+        let (third, _) = plain(&dir);
+        crate::durable::test::fail(true);
+        assert!(third.put(&mut &b"one"[..], 64).is_err());
+        crate::durable::test::fail(false);
+        let _ = crate::durable::test::synced();
+        third.put(&mut &b"one"[..], 64).expect("after");
+        assert_eq!(crate::durable::test::synced().len(), 3, "synced again");
     }
 
     #[test]
