@@ -2206,7 +2206,6 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    #[ignore = "needs nex-db 0.9.53"]
     fn a_restore_to_before_an_account_was_removed_brings_back_none_of_its_access() {
         #[cfg(feature = "devices")]
         use super::account_of;
