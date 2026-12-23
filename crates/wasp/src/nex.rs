@@ -113,8 +113,8 @@ pub fn preview_log_cut(dir: &Path, scratch: &Path) -> Result<LogCutPreview, Stri
 /// open refuses until a person copies the folder and removes it.
 const SYNC_FAILED: &str = "SYNC_FAILED";
 pub use accounts::{
-    AccountRow, Added, CodeCheck, EmailChange, LEVELS, REPAIR_MAX, Repaired, SessionRow,
-    SignInFrom, level_of,
+    AccountRow, Added, CLEANUP_FEW, CLEANUP_MAX, Cleanup, CodeCheck, EmailChange, LEVELS,
+    REMOVAL_BATCH, Removed, SessionRow, SignInFrom, level_of,
 };
 pub use contact::{CONTACT_MAX, ContactMessage};
 pub use keys::{

@@ -15,11 +15,11 @@
 //! | `password` | `account`, `password`, `realm`? | as `wasp password` |
 //! | `email` | `account`, `new`, `realm`? | gives the account a new email |
 //! | `account_add` | `account`, `password`, `name`?, `level`?, `realm`? | makes an account (`member` when no level is given) |
-//! | `account_remove` | `account`, `realm`? | removes an account, as the admin page does |
+//! | `account_remove` | `account`, `realm`? | removes an account, as the admin page does, and says how many of its session records are left for `account_cleanup` when a later commit of the removal failed |
 //! | `account_list` | `match`?, `realm`? | the realm's account emails, one a line (those holding `match` when given) |
 //! | `account_held` | `realm`? | the accounts waiting to be confirmed before they may post, one a line |
 //! | `account_approve` | `account`, `realm`? | lets a waiting account post, as **Approve** on the admin page does |
-//! | `account_repair` | `realm`? | clears what accounts removed by an older wasp left behind (`wasp account repair`), and says how many records it found and cleared |
+//! | `account_cleanup` | `clear`?, `many`?, `realm`? | counts the records of accounts that no longer exist (`wasp account cleanup`); with `clear` (`true`) clears them too, but not more than 20 directory entries that are also more than a tenth of the realm's unless `many` (`true`) |
 //! | `pictures_sweep` | `realm`? | removes the realm's pictures no entry shows that have gone unshown for a day (`wasp pictures sweep`), and says what it did |
 //! | `originals_add` | `path`, `realm`? | keeps the file at `path` (read by the site's own account) as an original, byte for byte (`wasp originals add`) |
 //! | `originals_list` | `realm`? | every original, the newest first: key, type, bytes, when added, and when deleted |
@@ -382,7 +382,7 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
             | "account_list"
             | "account_held"
             | "account_approve"
-            | "account_repair"
+            | "account_cleanup"
             | "open_admin"
             | "device_bind"
             | "device_list"
@@ -412,19 +412,50 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
             Err(why) => (false, why),
         };
     }
-    if op == "account_repair" {
-        return match auth.repair() {
+    if op == "account_cleanup" {
+        let flag = |k: &str| request.get(k).and_then(Value::as_bool).unwrap_or(false);
+        return match auth.cleanup(flag("clear"), flag("many")) {
             Ok(done) => {
-                crate::events::audit_with(
-                    auth.realm(),
-                    BY,
-                    "accounts_repaired",
-                    "",
-                    &format!("{} found, {} cleared", done.found(), done.cleaned),
-                );
-                (true, done.words())
+                // Counting changes nothing; a clear, or one refused, is an
+                // audit line.
+                if done.clear {
+                    let detail = if done.refused {
+                        format!(
+                            "{} found, refused: {} of {} directory entries",
+                            done.found(),
+                            done.entries,
+                            done.directory
+                        )
+                    } else {
+                        format!("{} found, {} cleared", done.found(), done.cleared)
+                    };
+                    crate::events::audit_with(auth.realm(), BY, "accounts_cleaned", "", &detail);
+                }
+                (!done.refused, done.words())
             }
             Err(why) => (false, why.to_string()),
+        };
+    }
+    if op == "account_remove" {
+        let Some(account) = text("account") else {
+            return (false, "no account named".to_owned());
+        };
+        return match remove(auth, account) {
+            Ok((said, removed)) => {
+                if removed.left > 0 {
+                    crate::events::audit_with(
+                        auth.realm(),
+                        BY,
+                        "account_removed",
+                        account,
+                        &format!("{} session records left", removed.left),
+                    );
+                } else {
+                    crate::events::audit(auth.realm(), BY, "account_removed", account);
+                }
+                (true, said)
+            }
+            Err(why) => (false, why),
         };
     }
     let Some(account) = text("account") else {
@@ -459,8 +490,7 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
                 password,
             )
         }
-        "account_approve" => approve(auth, account),
-        _ => remove(auth, account),
+        _ => approve(auth, account),
     };
     match result {
         Ok(done) => {
@@ -478,10 +508,7 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
                 "account_add" => {
                     crate::events::audit_with(auth.realm(), BY, "account_added", account, level);
                 }
-                "account_approve" => {
-                    crate::events::audit(auth.realm(), BY, "account_approved", account);
-                }
-                _ => crate::events::audit(auth.realm(), BY, "account_removed", account),
+                _ => crate::events::audit(auth.realm(), BY, "account_approved", account),
             }
             (true, done)
         }
@@ -598,8 +625,9 @@ fn add(
 }
 
 /// Removes `email`'s account in `auth`'s realm, as the admin page does
-/// ([`NexAuth::remove`]). The boot account stays.
-fn remove(auth: &NexAuth, email: &str) -> Result<String, String> {
+/// ([`NexAuth::remove`]): what to say, and what it left. The boot account
+/// stays.
+fn remove(auth: &NexAuth, email: &str) -> Result<(String, crate::nex::Removed), String> {
     let e = |e: crate::content::StoreError| e.to_string();
     let email = email.trim();
     let Some(user) = auth.known(email).map_err(e)? else {
@@ -608,8 +636,12 @@ fn remove(auth: &NexAuth, email: &str) -> Result<String, String> {
     if auth.is_boot(user).map_err(e)? {
         return Err(format!("{email} is the boot account: it is not removed"));
     }
-    auth.remove(user).map_err(e)?;
-    Ok(format!("{email} is removed"))
+    let removed = auth.remove(user).map_err(e)?;
+    let said = match removed.words() {
+        Some(words) => format!("{email} is removed; {words}"),
+        None => format!("{email} is removed"),
+    };
+    Ok((said, removed))
 }
 
 /// Lets `email`'s account post when it is waiting to be confirmed, as an
@@ -1041,10 +1073,18 @@ pub fn held_request(realm: Option<&str>) -> String {
     }
 }
 
-/// The request that clears what removed accounts left behind.
+/// The request that counts what removed accounts left behind, and with
+/// `clear` clears it (with `many` even when that is a large share of the
+/// directory).
 #[must_use]
-pub fn repair_request(realm: Option<&str>) -> String {
-    let o = Obj::new().str("op", "account_repair");
+pub fn cleanup_request(realm: Option<&str>, clear: bool, many: bool) -> String {
+    let mut o = Obj::new().str("op", "account_cleanup");
+    if clear {
+        o = o.raw("clear", "true");
+    }
+    if many {
+        o = o.raw("many", "true");
+    }
     match realm {
         Some(r) => o.str("realm", r).end(),
         None => o.end(),
@@ -1274,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn repair_says_what_it_found_and_cleared() {
+    fn cleanup_counts_and_clears_only_when_asked() {
         use crate::nex::{MEMBER_ROLE, NexDb};
         let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
         for who in ["ann@example.com", "bob@example.com"] {
@@ -1283,15 +1323,32 @@ mod tests {
         }
         let realms = [auth.clone()];
         let ask = |r: &str| answer(&realms, None, &json::parse(r).expect("json"));
-        let (ok, said) = ask(&repair_request(None));
+        let (ok, said) = ask(&cleanup_request(None, false, false));
         assert!(ok, "{said}");
         assert!(said.starts_with("found 0 records"), "{said}");
         let (ok, said) = ask(&remove_request("bob@example.com", None));
+        assert_eq!((ok, said.as_str()), (true, "bob@example.com is removed"));
+        // Ann's account as an older removal left it: erased, its directory
+        // entry still there.
+        let ann = auth.known("ann@example.com").expect("known").expect("ann");
+        auth.erase_only(ann);
+        let (ok, said) = ask(&cleanup_request(None, false, false));
         assert!(ok, "{said}");
-        let (ok, said) = ask(&repair_request(None));
+        assert!(
+            said.starts_with("found 1 records of removed accounts (1 of 1 directory entries")
+                && said.ends_with("add --clear to clear them"),
+            "{said}"
+        );
+        let (ok, said) = ask(&cleanup_request(None, true, false));
+        assert!(ok && said.ends_with("cleared 1"), "{said}");
+        let (ok, said) = ask(&cleanup_request(None, true, false));
         assert!(ok && said.starts_with("found 0 records"), "{said}");
-        let (ok, said) = ask(&repair_request(Some("elsewhere")));
+        let (ok, said) = ask(&cleanup_request(Some("elsewhere"), true, true));
         assert!(!ok && said.contains("no realm"), "{said}");
+        assert_eq!(
+            cleanup_request(Some("staff"), true, true),
+            r#"{"op":"account_cleanup","clear":true,"many":true,"realm":"staff"}"#
+        );
     }
 
     #[cfg(feature = "devices")]
