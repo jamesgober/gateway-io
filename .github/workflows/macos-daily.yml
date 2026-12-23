@@ -1,0 +1,37 @@
+name: macOS daily
+
+# Once a day, on main, the tests on Apple silicon (macos-latest). Pull
+# requests test macOS on Intel (ci.yml), since Apple silicon runners can
+# queue for hours. A failure here blocks nothing.
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  test:
+    name: Test (macos-latest / ${{ matrix.rust }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: [stable, "1.89"]
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (all features)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo test --locked --workspace --all-features
+      - name: Test (wasp on nex-db only)
+        run: cargo test --locked -p wasp --no-default-features --features store-nex

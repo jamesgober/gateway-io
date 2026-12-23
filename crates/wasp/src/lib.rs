@@ -415,6 +415,16 @@ fn reseal_files(
         return Ok(None);
     }
     let (old, new) = (blob_keys_at(from)?, blob_keys_at(to)?);
+    // Each file takes a new name under the new secret: the next backup is
+    // told first, so it doesn't hold the copies under the old names as
+    // files gone at once. They leave the backup a week after it.
+    if let Some(settings) = backup::BackupSettings::from_config(config)? {
+        let names: Vec<String> = stores
+            .iter()
+            .filter_map(|s| Some(s.root().file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        backup::expect_renamed(&settings.path, &names)?;
+    }
     let mut n = 0;
     for store in &stores {
         n += blob::convert(store, Some(&old), &new, false)

@@ -11,7 +11,7 @@
 //! | `op` | fields | does |
 //! |---|---|---|
 //! | `ping` | | answers that the site runs |
-//! | `status` | | the running process's numbers: a JSON object in the message (`version`, `uptime_s`, `memory`, `peak`, `per_minute`, `total`, `p50_ms`, `p99_ms`, `last_start`; a number the system doesn't give is left out), and what the database holds in memory (`db_routes_cached`, `db_entries_cached`, `db_search_documents`, `db_search_words`, `db_snapshot_keys`, `db_snapshot_bytes`, `db_sessions`, `db_stores`, `db_store_held_bytes`, `db_store_write_buffer_bytes`, `db_store_cache_bytes`, `db_store_index_bytes`, `db_store_compaction_bytes`, `db_store_runs`, `db_store_retired_runs`, `db_ship_buffer_bytes`, `db_feed_commits`, `db_feed_bytes`, `db_budget_bytes`, `db_budget_held_bytes`, `db_entry_cache_bytes`, `db_route_cache_bytes`), and how full the disks are in whole percent (`disk_data_pct`, `disk_files_pct`, `disk_backup_pct`), and the backups that failed in a row and whether the last failure needs a person (`backup_failures`, `backup_needs_person`) |
+//! | `status` | | the running process's numbers: a JSON object in the message (`version`, `uptime_s`, `memory`, `peak`, `per_minute`, `total`, `p50_ms`, `p99_ms`, `last_start`; a number the system doesn't give is left out), and what the database holds in memory (`db_routes_cached`, `db_entries_cached`, `db_search_documents`, `db_search_words`, `db_snapshot_keys`, `db_snapshot_bytes`, `db_sessions`, `db_stores`, `db_store_held_bytes`, `db_store_write_buffer_bytes`, `db_store_cache_bytes`, `db_store_index_bytes`, `db_store_compaction_bytes`, `db_store_runs`, `db_store_retired_runs`, `db_ship_buffer_bytes`, `db_feed_commits`, `db_feed_bytes`, `db_budget_bytes`, `db_budget_held_bytes`, `db_entry_cache_bytes`, `db_route_cache_bytes`), and how full the disks are in whole percent (`disk_data_pct`, `disk_files_pct`, `disk_backup_pct`), and the backups that failed in a row, whether the last failure needs a person, and the files the last backup held from deletion with the stores that hold them (`backup_failures`, `backup_needs_person`, `backup_files_held`, and `backup_held_stores` while any are held) |
 //! | `password` | `account`, `password`, `realm`? | as `wasp password` |
 //! | `email` | `account`, `new`, `realm`? | gives the account a new email |
 //! | `account_add` | `account`, `password`, `name`?, `level`?, `realm`? | makes an account (`member` when no level is given) |
@@ -870,6 +870,9 @@ fn status_line(realms: &[NexAuth]) -> String {
     }
     for (k, v) in crate::backup::status_fields() {
         o = o.num(k, v);
+    }
+    if let Some((k, v)) = crate::backup::status_text() {
+        o = o.str(k, &v);
     }
     if let Some((limit, busy)) = crate::status::hashing_now() {
         o = o

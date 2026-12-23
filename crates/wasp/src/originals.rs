@@ -43,7 +43,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crypt_io::hash::Sha256Hasher;
 
-use crate::blob::{BlobError, BlobId, BlobKeys, BlobStore, Objects};
+use crate::blob::{BlobError, BlobId, BlobKeys, BlobStore, Name, Objects};
 
 /// How long a deleted original can be brought back before the sweep
 /// removes it.
@@ -938,6 +938,22 @@ impl Originals {
     /// The database's.
     pub fn records(&self) -> Result<Vec<Original>, String> {
         self.records.originals()
+    }
+
+    /// The names the files of `records` are kept under in this store and
+    /// in a backup's copy of it: a backup never deletes a copy one of them
+    /// names. A sealed store names both the sealed name and the plain one
+    /// (plain files can still be there until the store is marked sealed).
+    #[must_use]
+    pub fn copy_names(&self, records: &[Original]) -> HashSet<Name> {
+        let mut names = HashSet::with_capacity(records.len() * 2);
+        for o in records {
+            names.insert(Name(o.blob.0));
+            if let Some(keys) = &self.keys {
+                names.insert(keys.name(&o.blob));
+            }
+        }
+        names
     }
 }
 

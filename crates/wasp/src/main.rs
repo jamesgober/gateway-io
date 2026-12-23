@@ -231,7 +231,7 @@ fn main() -> ExitCode {
     if let Some(first) = args.first() {
         let mut commands = vec!["check", "import"];
         if cfg!(feature = "store-nex") {
-            commands.extend(["password", "account", "restore", "db", "secret"]);
+            commands.extend(["password", "account", "restore", "db", "secret", "backup"]);
         }
         if cfg!(all(unix, feature = "store-nex")) {
             commands.extend([
@@ -269,6 +269,66 @@ fn main() -> ExitCode {
             return error.report();
         }
     };
+
+    // `wasp backup confirm-gone [<realm or store>...]`: files a backup held
+    // because many went from the site at once are confirmed gone; they then
+    // leave the backup a week after the next backup. Works with the site
+    // running or stopped: it writes a note the next backup reads.
+    #[cfg(feature = "store-nex")]
+    if args.first().map(String::as_str) == Some("backup") {
+        let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        let config = boot.foundation().config();
+        let settings = match wasp::backup::BackupSettings::from_config(&config) {
+            Ok(Some(settings)) => settings,
+            Ok(None) => {
+                wasp::errln!("backup.path is not set: there are no backups");
+                return ExitCode::from(REFUSED);
+            }
+            Err(why) => {
+                wasp::errln!("backup: {why}");
+                return ExitCode::from(REFUSED);
+            }
+        };
+        let done = match rest.as_slice() {
+            ["held"] => wasp::backup::held_stores(&settings.path).map(|held| {
+                if held.is_empty() {
+                    "no files are held".to_owned()
+                } else {
+                    held.iter()
+                        .map(|h| {
+                            let can = if h.named == 0 {
+                                "; nothing to confirm: it stays held until the site's files can be listed and their records read"
+                            } else {
+                                ""
+                            };
+                            format!("{}: {} files held ({}){can}", h.store, h.files, h.why)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            }),
+            ["confirm-gone", "--all"] => wasp::backup::confirm_gone(&settings.path, &[]),
+            ["confirm-gone", which @ ..] if !which.is_empty() => {
+                wasp::backup::confirm_gone(&settings.path, which)
+            }
+            _ => {
+                wasp::errln!(
+                    "usage: wasp backup held, or wasp backup confirm-gone <realm or store>... | --all"
+                );
+                return ExitCode::from(64);
+            }
+        };
+        return match done {
+            Ok(said) => {
+                wasp::outln!("{said}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                wasp::errln!("backup: {why}");
+                ExitCode::from(REFUSED)
+            }
+        };
+    }
 
     // `wasp db upgrade [--stop]`: the database opened and closed by this
     // build, offline (see `wasp::upgrade_database`); `wasp upgrade` runs it
