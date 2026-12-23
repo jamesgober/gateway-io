@@ -474,8 +474,11 @@ pub fn copy_new_files(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, Bl
             Err(e) => done.failed.push((*name, e.to_string())),
         }
     }
+    // The copy takes the site's mark, except from a store that lists none
+    // of the copy's files: a folder emptied by accident has lost its mark
+    // too.
     let sealed = from.sealed()?;
-    if to.sealed()? != sealed {
+    if (!have.is_empty() || there.is_empty()) && to.sealed()? != sealed {
         to.set_sealed(sealed)?;
     }
     Ok(done)
@@ -1127,7 +1130,7 @@ impl BlobKeys {
     }
 
     /// The name blob `id` is kept under.
-    fn name(&self, id: &BlobId) -> Name {
+    pub(crate) fn name(&self, id: &BlobId) -> Name {
         Name(crypt_io::mac::blake3_keyed(&self.names, &id.0))
     }
 

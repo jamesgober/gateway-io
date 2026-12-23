@@ -35,11 +35,38 @@ wasp-backups/
 ├─ before-file-sealing/  the backup's copies of the files from before they were sealed (never pruned)
 ├─ files-sealed-at   when the files sent in chat and the pictures were sealed
 ├─ blobs/            the files sent in chat, the pictures and the originals, by realm, sealed as they are kept
+├─ blobs-gone/       per store, the files the site no longer has and when a backup first found each gone
 ├─ originals-verified/  per realm, the originals whose copy here was read back and matched its SHA-256
 └─ audit/            the audit files, owner-only
 ```
 
 Each new original (a photo or video kept byte for byte) is read back from `blobs/` after it is copied and checked against the SHA-256 its record holds. A missing or damaged copy fails that backup, with `backup failed` in the log naming the original.
+
+### Files the site no longer has
+
+Each backup copies the files that are new in each store (a realm's chat files, its pictures, its originals). A file the backup has that the site no longer lists is not deleted at once:
+
+- An original's copy stays as long as its record is there, whatever the site's folder holds. A record is removed 30 days after the original is deleted, and the copy then goes like any other file. If records name files the site no longer lists, the log says `files gone from the site kept in the backup: records still name them`. If a backup runs before a realm's originals are known to it (not set up yet, or turned off), nothing is deleted from that realm's originals in that backup, and it isn't held or counted as a failure.
+- Any other file stays for 7 days from the first backup that found it gone, then the next backup deletes it. When that was is kept in `blobs-gone/<store>`, written so a stop at any point leaves it whole, so a restart doesn't start the week again. A file that comes back on the site is crossed off.
+
+So a file the site no longer has leaves the backup 7 days after the first backup that found it gone. An original leaves it 7 days after its record goes, which is 30 days after the original is deleted.
+
+This tidying happens after a backup has run to its end: one that finished whole, or one that ended with the files it couldn't copy named. It is done store by store, and only in a store the backup could list both when it began and at the end. A store it couldn't list is left as it is, nothing deleted and nothing noted, and the backup names it as a whole store it lacks. A file the site dropped after the backup began counts as gone from the next backup on, since the database's backup taken at the start may still name it. A backup cut short tidies nothing.
+
+Some losses are held instead: nothing is deleted from that store until a person looks. A store is held when its folder can't be listed (a missing mount, say), when its records can't be read, when it lists none of its files while the backup still has some, or when one backup finds more than 20 files gone from it at once that are also more than a tenth of its copy. A held store fails every backup, `backup failed` in the log with the stores and why, and `files held in the backup` for each. The status shows `backup_failures` rising, `backup_files_held` with how many files, and `backup_held_stores` naming each store and its count. The files are still copied in as they come.
+
+If the site lost the files by mistake, put them back: the next backup finds them and stops holding. If they were meant to go (many files cleared at once on purpose), confirm it:
+
+```bash
+wasp backup held                       # what is held, and why
+wasp backup confirm-gone users         # every held store of realm users
+wasp backup confirm-gone users.pictures
+wasp backup confirm-gone --all
+```
+
+This works with the site running or stopped: it copies the names of the held files into a note in `blobs-gone/` that the next backup reads. Only those files, if they are still gone, then wait their 7 days like any other, and are never deleted at once. Anything else gone by then is judged as usual, so if more files went after the confirmation the store is held again for them, and a store that lists none of its files is still held. A store held because its folder couldn't be listed or its records read names no files, so there is nothing to confirm: it stays held until the folder can be listed and the records read, and both commands say so.
+
+`wasp secret rotate` gives every sealed file a new name, so it leaves a note of its own. The next backup takes the copies under the old names as gone, without holding, only while the site still lists at least as many files as are newly gone; they leave the backup 7 days later. If the folder was lost instead, the note waits and the store is held as usual.
 
 This release keeps adding to an existing backup in the format it was begun in, so the release before it can still restore every point in it. A new base it begins (the first backup into an empty folder, or one begun again) is in a newer format that releases before it can't read: restore those with this release or a later one. A copy of the backup folder taken before the upgrade stays a restore point for the release before. A rolled-back release that meets a new-format base sets it aside whole as `nex.<time>.unreadable` and begins its own (see above).
 
@@ -70,10 +97,10 @@ A copy can catch a backup being appended. The next copy fixes that, and a restor
 
 A backup is made in steps: the database first, then the files its records name, then a check of the originals in the copy. While that runs the folder holds `BACKUP-RUNNING`, and `nex/nex.good` names the last backup that got through every step with every file. The marks live inside `nex`, so they move with it when it is set aside.
 
-- **Cut short.** If the site stops in between (a power cut, a crash, a restart), the database's backup already names files that were never copied. So `wasp restore` and `wasp backup verify` go back to the last backup that ran to its end, say so, and leave out what came after it. If no backup in the folder ever ran to its end, they refuse, and name the older copies to try: a `nex.<time>.old` beside it restores with `wasp restore <backup.path>/nex.<time>.old`, up to its own marks when it has them. A copy set aside while its first pass was cut short, before it had any marks, holds `nex.unsure`, and a restore of it says it isn't known whether all its files were copied. The same goes for a change's folder (`before-sealing`, `before-keying`): its backup restores up to the marks that went with it.
+- **Cut short.** If the site stops in between (a power cut, a crash, a restart), the database's backup already names files that were never copied. So `wasp restore` and `wasp backup verify` go back to the last backup that ran to its end, say so, and leave out what came after it. If no backup in the folder ever ran to its end, they refuse, and name the older copies to try: a `nex.<time>.old` beside it restores with `wasp restore <backup.path>/nex.<time>.old`, up to its own marks when it has them. A copy set aside while its first pass was cut short, before it had any marks, holds `nex.unsure`, and a restore of it says it isn't known whether all its files were copied. A mark found in `nex` with no backup beside it speaks for nothing: the next backup sets that folder aside and begins a new base, which has no marks until its own pass ends. The same goes for a change's folder (`before-sealing`, `before-keying`): its backup restores up to the marks that went with it.
 - **Files missing.** A backup that ran through every step but couldn't copy or check some files (a permission, a bad sector, a damaged original) copies all the others and knows exactly which ones it lacks. It writes them to `nex/nex.ended`, with its last commit. A line `<store>/*` means none of that store's files could be listed or checked, and a restore names that whole store. A restore then goes to that commit, the newest one, and lists the files it lacks. `wasp backup verify` passes it as long as every original it lacks is on that list; it checks originals only, not the files sent in chat or the pictures.
 
-The next backup that finishes whole copies the missing files, removes `nex/nex.ended` and is trusted whole again. Copy `BACKUP-RUNNING` along with the rest. Going back to an earlier backup never deletes a file: the files copied for the backup that was cut short stay in the folder, and the next backup that finishes names them again. Old set-aside backups are pruned only after a backup that ran to its end, whole or with its missing files named, and the newest one with a finished point of its own and the newest with an ended one always stay. A backup being pruned is renamed `nex.<time>.pruning` first, so one that stops partway is never taken for a backup, and the next prune removes it.
+The next backup that finishes whole copies the missing files, removes `nex/nex.ended` and is trusted whole again. Copy `BACKUP-RUNNING` along with the rest. Going back to an earlier backup never deletes a file: the files copied for the backup that was cut short stay in the folder, and the next backup that finishes names them again. Old set-aside backups are pruned only after a backup that ran to its end, whole or with its missing files named, and the newest one with a finished point of its own and the newest with an ended one always stay, as long as they hold a backup. A backup being pruned is renamed `nex.<time>.pruning` first, so one that stops partway is never taken for a backup, and the next prune removes it.
 
 The first backup after upgrading to this release notes the last commit of the backup already there as finished before it starts, so a first backup cut short still leaves something to restore. To find that commit it restores the backup into `nex.reading` beside it and removes that after, so it needs room for one more copy; without the room, it goes on without the note. It runs while the site opens its door, never holding the start. If the site stops while it reads, the next start removes `nex.reading` and doesn't try again. If that backup can't be restored, it is set aside as `nex.<time>.unreadable`, the backup begins a new base, and the pass counts in `backup_failures` and `backup_needs_person` until the next one: look at the folder, then keep it elsewhere or remove it.
 
