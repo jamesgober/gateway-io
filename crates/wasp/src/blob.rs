@@ -461,6 +461,32 @@ pub struct Copied {
 ///
 /// When either store can't be listed, or `to` can't be marked.
 pub fn copy_new_files(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, BlobError> {
+    let (done, have, there) = copy_files_in(from, to)?;
+    // The copy takes the site's mark, except from a store that lists none
+    // of the copy's files: a folder emptied by accident has lost its mark
+    // too.
+    if !have.is_empty() || there.is_empty() {
+        copy_mark(from, to)?;
+    }
+    Ok(done)
+}
+
+/// As [`copy_new_files`], leaving `to`'s mark as it is (a backup sets it
+/// with [`copy_mark`] once it has judged what the site lists).
+///
+/// # Errors
+///
+/// When either store can't be listed.
+pub fn copy_new_files_unmarked(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, BlobError> {
+    copy_files_in(from, to).map(|(done, _, _)| done)
+}
+
+/// Copies into `to` each file of `from` it lacks: what it did, what `from`
+/// listed and what `to` held before.
+fn copy_files_in(
+    from: &dyn Objects,
+    to: &dyn Objects,
+) -> Result<(Copied, HashSet<Name>, HashSet<Name>), BlobError> {
     let have: HashSet<Name> = from.list()?.into_iter().collect();
     let there: HashSet<Name> = to.list()?.into_iter().collect();
     let mut done = Copied::default();
@@ -474,14 +500,20 @@ pub fn copy_new_files(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, Bl
             Err(e) => done.failed.push((*name, e.to_string())),
         }
     }
-    // The copy takes the site's mark, except from a store that lists none
-    // of the copy's files: a folder emptied by accident has lost its mark
-    // too.
+    Ok((done, have, there))
+}
+
+/// Gives `to` the mark `from` has (sealed or not).
+///
+/// # Errors
+///
+/// When either mark can't be read, or `to`'s written.
+pub fn copy_mark(from: &dyn Objects, to: &dyn Objects) -> Result<(), BlobError> {
     let sealed = from.sealed()?;
-    if (!have.is_empty() || there.is_empty()) && to.sealed()? != sealed {
+    if to.sealed()? != sealed {
         to.set_sealed(sealed)?;
     }
-    Ok(done)
+    Ok(())
 }
 
 /// Copies `name` from `from` into `to`: `false` when `from` no longer has it.

@@ -1067,17 +1067,38 @@ pub fn restore_at(
     into: &std::path::Path,
     position: Option<u64>,
 ) -> Result<u64, StoreError> {
+    restore_or_damage(backup, into, position).map_err(|(e, _)| e)
+}
+
+/// As [`restore_at`], with whether a failure means the backup is damaged,
+/// or in a format this build doesn't know (`true`), as against trouble
+/// reading or writing it, a full disk say, that may pass (`false`).
+pub(crate) fn restore_or_damage(
+    backup: &std::path::Path,
+    into: &std::path::Path,
+    position: Option<u64>,
+) -> Result<u64, (StoreError, bool)> {
     let point = position.map_or(nex_db::RestorePoint::Latest, |p| {
         nex_db::RestorePoint::Position(nex_db::Position::from_u64(p))
     });
-    let at = nex_db::restore(backup, into, point).map_err(nex)?;
+    let at = nex_db::restore(backup, into, point).map_err(|e| {
+        let damaged = matches!(
+            e,
+            nex_db::Error::Corrupt { .. }
+                | nex_db::Error::LogDamaged { .. }
+                | nex_db::Error::StoreDamaged { .. }
+                | nex_db::Error::NewerFormat { .. }
+        );
+        (nex(e), damaged)
+    })?;
     // A finished restore is a whole database, not one left by a crash: once
     // it is all on disk, its first open has nothing to copy.
     unclean::record_restored(into).map_err(|e| {
-        StoreError::other(format!(
+        let e = StoreError::other(format!(
             "the database was restored into {}, but it could not be written to disk: {e}",
             into.display()
-        ))
+        ));
+        (e, false)
     })?;
     Ok(at.get())
 }
