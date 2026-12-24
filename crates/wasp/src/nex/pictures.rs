@@ -190,7 +190,8 @@ impl crate::site_media::Shows for ShownByAccounts {
         let auth = if &*self.realm == super::DEFAULT_REALM {
             db.auth()
         } else {
-            db.auth_realm(&self.realm).map_err(|e| e.to_string())?
+            db.auth_realm(&self.realm)
+                .map_err(|e| super::open_words(&e))?
         };
         let mut ids = HashSet::new();
         let mut failed = None;
@@ -219,7 +220,7 @@ impl crate::site_media::Shows for ShownByAccounts {
                     ids.insert(id);
                 }
                 Ok(false) => {}
-                Err(err) => failed = Some(err.to_string()),
+                Err(err) => failed = Some(super::open_words(&err)),
             }
         })
         .map_err(|e| e.to_string())?;

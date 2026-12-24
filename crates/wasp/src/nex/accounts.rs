@@ -2079,7 +2079,8 @@ impl NexAuth {
             nex_db::Error::Corrupt { .. } => StoreError::new(
                 StoreErrorKind::Invalid,
                 format!(
-                    "this account can't be removed while it can't be read: {e}. Nothing was changed (nex-db's docs/RECOVERY.md)"
+                    "this account can't be removed while it can't be read, and nothing was changed: {}",
+                    super::open_words(&e)
                 ),
             ),
             e => nex(e),
@@ -2997,13 +2998,13 @@ mod removal_tests {
         assert_eq!(left(&auth, ann), (2, 1, true, true));
 
         // Removing it is refused, with nothing done.
-        let refused = auth.remove(bob).expect_err("refused");
+        let refused = auth.remove(bob).expect_err("refused").to_string();
         assert!(
-            refused
-                .to_string()
-                .contains("can't be removed while it can't be read"),
+            refused.contains("can't be removed while it can't be read"),
             "{refused}"
         );
+        assert!(!refused.contains("Restore"), "{refused}");
+        assert!(refused.contains("the site keeps running"), "{refused}");
         assert_eq!(left(&auth, bob), (2, 1, true, true));
         let _ = auth.accounts().expect("listed");
         assert_eq!(auth.damaged_accounts(), ["bob@example.com"]);
