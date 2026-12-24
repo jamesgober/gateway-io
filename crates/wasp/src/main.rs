@@ -603,6 +603,20 @@ fn main() -> ExitCode {
         return ExitCode::from(REFUSED);
     }
 
+    // `wasp content list [site]`: every entry the running site's content
+    // store keeps, read only, through its admin socket.
+    #[cfg(all(unix, feature = "store-nex"))]
+    if args.first().map(String::as_str) == Some("content")
+        && args.get(1).map(String::as_str) == Some("list")
+    {
+        let request = wasp::admin_socket::content_list_request(args.get(2).map(String::as_str));
+        if let Some(done) = ask_running(&boot.foundation().config(), &request, "no list") {
+            return done;
+        }
+        wasp::errln!("no list: no running site answered on its admin socket");
+        return ExitCode::from(REFUSED);
+    }
+
     // `wasp account add <email> [name] [realm] [level]`, `wasp account
     // remove <email> [realm]`, `wasp account held [realm]` and `wasp account
     // approve <email> [realm]`: on a running site, through its admin socket.
@@ -611,7 +625,7 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("account")
         && matches!(
             args.get(1).map(String::as_str),
-            Some("add" | "remove" | "list" | "held" | "approve")
+            Some("add" | "remove" | "list" | "held" | "approve" | "repair")
         )
     {
         if args.get(1).map(String::as_str) == Some("held") {
@@ -634,13 +648,19 @@ fn main() -> ExitCode {
         }
         let adding = args.get(1).map(String::as_str) == Some("add");
         let approving = args.get(1).map(String::as_str) == Some("approve");
+        let repairing = args.get(1).map(String::as_str) == Some("repair");
         let Some(account) = args.get(2) else {
             wasp::errln!(
-                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], wasp account approve <email> [realm], wasp account held [realm], or wasp account list <text> [realm]"
+                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], wasp account approve <email> [realm], wasp account repair <email> [realm], wasp account held [realm], or wasp account list <text> [realm]"
             );
             return ExitCode::from(64);
         };
-        let (refused, request) = if approving {
+        let (refused, request) = if repairing {
+            (
+                "account not repaired",
+                wasp::admin_socket::repair_request(account, args.get(3).map(String::as_str)),
+            )
+        } else if approving {
             (
                 "account not approved",
                 wasp::admin_socket::approve_request(account, args.get(3).map(String::as_str)),

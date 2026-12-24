@@ -34,6 +34,64 @@ use crate::content::{
 use crate::policy::{MfaMode, Policy, PolicyCell, Rules};
 
 mod accounts;
+
+/// The time now, in Unix milliseconds: read before a password is checked,
+/// for [`NexAuth::open_session_since`] and the like.
+#[must_use]
+pub fn now_ms() -> u64 {
+    accounts::now_ms()
+}
+
+/// Saves `patch` as entity `rid`'s draft and publishes it, inside the
+/// commit `tx`.
+fn update_in(
+    tx: &mut nex_db::Transaction<'_>,
+    rid: nex_db::EntityId,
+    patch: Patch,
+) -> nex_db::Result<()> {
+    let mut content = tx.content();
+    content.save_draft(rid, patch)?;
+    content.publish(rid).map(|_| ())
+}
+
+/// [`update_in`] as a commit of its own: a stop never leaves a draft that
+/// the entity's next change would publish.
+fn update_now(db: &nex_db::Database, rid: nex_db::EntityId, patch: &Patch) -> nex_db::Result<()> {
+    db.commit(|tx| update_in(tx, rid, patch.clone()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once by [`NexAuth::check_password_seen`] after its first password
+    /// check, before it reads the secrets mark (tests).
+    static PASSWORD_CHECKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A point inside a commit where a test can make the commit fail, as a stop
+/// there would: nothing in the commit lands. Nothing happens outside tests.
+fn stop_point(at: &'static str) -> nex_db::Result<()> {
+    #[cfg(test)]
+    if STOP_AT.with(std::cell::Cell::get) == Some(at) {
+        return Err(nex_db::Error::Invalid {
+            field: "test",
+            reason: "stopped here",
+        });
+    }
+    let _ = at;
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The stop point this thread's commits fail at, if any.
+    static STOP_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes this thread's commits fail at `at`, or at none.
+#[cfg(test)]
+fn stop_at(at: Option<&'static str>) {
+    STOP_AT.with(|s| s.set(at));
+}
 pub mod chat;
 mod contact;
 #[cfg(feature = "devices")]
@@ -112,8 +170,11 @@ pub fn preview_log_cut(dir: &Path, scratch: &Path) -> Result<LogCutPreview, Stri
 /// What nex-db leaves in `<database>/core` when a sync to disk failed: every
 /// open refuses until a person copies the folder and removes it.
 const SYNC_FAILED: &str = "SYNC_FAILED";
+#[cfg(feature = "mfa")]
+pub use accounts::TotpOn;
 pub use accounts::{
-    AccountRow, Added, CodeCheck, EmailChange, LEVELS, SessionRow, SignInFrom, level_of,
+    AccountRow, Added, CodeCheck, EmailChange, LEVELS, PasswordChecked, SessionRow, SignInFrom,
+    level_of,
 };
 pub use contact::{CONTACT_MAX, ContactMessage};
 pub use keys::{
@@ -1132,6 +1193,117 @@ impl NexStore {
             .into_iter()
             .chain(self.kinds.iter().map(String::as_str))
     }
+
+    /// Every entry kept, read only: for the admin socket's `content_list`,
+    /// to find a post kept under two slugs or a draft never published.
+    pub fn listing(&self) -> Result<Vec<Listed>, StoreError> {
+        let content = self.db.db().content();
+        let mut out = Vec::new();
+        for kind in self.every_kind() {
+            let mut page = content
+                .list(&Listing::latest(kind).site(self.site.as_ref()).limit(1000))
+                .map_err(nex)?;
+            loop {
+                for e in page.items() {
+                    let text = |name: &str| {
+                        e.field(name)
+                            .and_then(nex_db::Value::as_text)
+                            .unwrap_or("")
+                            .to_owned()
+                    };
+                    // A working draft that differs from what is published:
+                    // saved, and never published.
+                    let draft_differs = match content.draft(e.id()).map_err(nex)? {
+                        Some(d) => d.route() != e.route() || d.fields().ne(e.fields()),
+                        None => false,
+                    };
+                    out.push(Listed {
+                        kind: kind.to_owned(),
+                        path: e.route().map(|(_, p)| p.to_owned()).unwrap_or_default(),
+                        slug: text("slug"),
+                        status: text("status"),
+                        title: text("title"),
+                        draft_differs,
+                    });
+                    if out.len() > MAX_ENTRIES {
+                        return Err(StoreError::other(format!(
+                            "more than {MAX_ENTRIES} entries"
+                        )));
+                    }
+                }
+                let next = match page.next() {
+                    Some(cursor) => content.next_page(cursor).map_err(nex)?,
+                    None => break,
+                };
+                page = next;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One entry in [`NexStore::listing`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// Its kind.
+    pub kind: String,
+    /// The path it is published at.
+    pub path: String,
+    /// Its slug field.
+    pub slug: String,
+    /// Its status field (`draft` for one kept unpublished by an editor).
+    pub status: String,
+    /// Its title.
+    pub title: String,
+    /// Whether its working draft differs from what is published.
+    pub draft_differs: bool,
+}
+
+/// The content stores the running site made, by label, for the admin
+/// socket's `content_list`. Held weakly: this list never keeps a database
+/// open, so a site that stops closes its database as before.
+static CONTENT_STORES: std::sync::Mutex<Vec<(String, WeakStore)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A [`NexStore`] that does not keep its database open.
+struct WeakStore {
+    db: std::sync::Weak<Held>,
+    site: Arc<str>,
+    kinds: Arc<[String]>,
+}
+
+/// Keeps `store`, the site's content store labelled `label`, for
+/// [`content_store_named`]; a reload's store replaces the one before.
+pub fn register_content(label: &str, store: &NexStore) {
+    let mut stores = CONTENT_STORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    stores.retain(|(l, s)| l != label && s.db.strong_count() > 0);
+    stores.push((
+        label.to_owned(),
+        WeakStore {
+            db: Arc::downgrade(&store.db.db),
+            site: store.site.clone(),
+            kinds: store.kinds.clone(),
+        },
+    ));
+}
+
+/// The content store labelled `label`, while the site that made it runs.
+#[must_use]
+pub fn content_store_named(label: &str) -> Option<NexStore> {
+    let stores = CONTENT_STORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, s) = stores.iter().find(|(l, _)| l == label)?;
+    Some(NexStore {
+        db: NexDb {
+            db: s.db.upgrade()?,
+            temporary: None,
+        },
+        site: s.site.clone(),
+        kinds: s.kinds.clone(),
+    })
 }
 
 fn path_of(kind: &str, slug: &str) -> String {
@@ -1539,6 +1711,19 @@ impl NexAuth {
         }
     }
 
+    /// This realm's account operations inside the transaction `tx`, for a
+    /// change that must land in one commit with others.
+    fn auth_in<'t, 'db>(
+        &self,
+        tx: &'t mut nex_db::Transaction<'db>,
+    ) -> nex_db::Result<nex_db::AuthTx<'t, 'db>> {
+        if &*self.realm == DEFAULT_REALM {
+            Ok(tx.auth())
+        } else {
+            tx.auth_realm(&self.realm)
+        }
+    }
+
     /// The same authenticator, ending open WebSockets through `revoker` on
     /// account, session and key events.
     #[must_use]
@@ -1731,25 +1916,140 @@ impl NexAuth {
         name: &str,
         password: &str,
     ) -> Result<Registered, StoreError> {
+        self.make_member(identifier, name, password, false)
+    }
+
+    /// [`register`](Self::register), the account held until its email is
+    /// confirmed or an administrator approves it (see
+    /// [`hold_new`](Self::hold_new)). The hold comes before the member
+    /// role, so a stop partway leaves an account that may not post.
+    pub fn register_held(
+        &self,
+        identifier: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<Registered, StoreError> {
+        self.make_member(identifier, name, password, true)
+    }
+
+    fn make_member(
+        &self,
+        identifier: &str,
+        name: &str,
+        password: &str,
+        hold: bool,
+    ) -> Result<Registered, StoreError> {
         let identifier = identifier.trim().to_lowercase();
         if let Some(why) = self.policy().rules_for([MEMBER_ROLE]).refuse(password) {
             return Ok(Registered::Weak(why));
         }
         let ids = self.role_ids(&[MEMBER_ROLE])?;
-        let auth = self.auth()?;
-        let hashed = auth.hash_password(password).map_err(nex)?;
-        if self.known(&identifier)?.is_some() {
+        let hashed = self.auth()?.hash_password(password).map_err(nex)?;
+        if let Some(user) = self.known(&identifier)? {
+            // A sign-up stopped before its role, tried again by the same
+            // person (the same password): finished now, so the email is
+            // never left stuck. Anyone else is told it is taken.
+            let account = account_of(user);
+            if self.auth()?.roles(account).map_err(nex)?.is_empty()
+                && self.password_is(user, password)?
+            {
+                if hold {
+                    self.hold_new(user)?;
+                }
+                self.first_roles(account, &ids)?;
+                return Ok(Registered::Made(user));
+            }
             return Ok(Registered::Taken);
         }
-        match auth.create_account(&identifier, &hashed) {
-            Ok(account) => {
-                auth.assign_roles(account, &ids).map_err(nex)?;
-                self.record_named(&identifier, account, Some(name))?;
-                Ok(Registered::Made(user_of(account)))
-            }
-            Err(nex_db::Error::AlreadyExists { .. }) => Ok(Registered::Taken),
+        let Some(account) = self.create_listed(&identifier, &hashed, Some(name))? else {
+            return Ok(Registered::Taken);
+        };
+        let user = user_of(account);
+        // Never left able to post: an account that can't be held goes
+        // again (it holds no role yet either way).
+        if hold && let Err(e) = self.hold_new(user) {
+            let _ = self.remove(user);
+            return Err(e);
+        }
+        self.first_roles(account, &ids)?;
+        Ok(Registered::Made(user))
+    }
+
+    /// In one commit: an account for `identifier` and its directory entry,
+    /// so an account is never made that the directory (and the admin page)
+    /// does not show. It holds no role yet, so it may not post: roles come
+    /// last, in [`first_roles`](Self::first_roles). `None` when another
+    /// account has `identifier`.
+    fn create_listed(
+        &self,
+        identifier: &str,
+        hashed: &nex_db::HashedPassword,
+        name: Option<&str>,
+    ) -> Result<Option<nex_db::AccountId>, StoreError> {
+        let made = self.db.db().commit(|tx| {
+            let account = self.auth_in(tx)?.create_account(identifier, hashed)?;
+            let entity = Entity::new(DIRECTORY_KIND)
+                .site(self.directory.as_ref())
+                .path(format!("/{}", hex_of(account)))
+                .field("identifier", identifier.to_owned());
+            let entity = match name {
+                Some(n) if !n.is_empty() => entity.field("name", n.to_owned()),
+                _ => entity,
+            };
+            stop_point("account: made, not yet listed")?;
+            tx.content().put(entity)?;
+            Ok(account)
+        });
+        match made {
+            Ok(account) => Ok(Some(account)),
+            Err(nex_db::Error::AlreadyExists { what: "identifier" }) => Ok(None),
             Err(e) => Err(nex(e)),
         }
+    }
+
+    /// Gives the new `account` its roles: the last step of making one, so a
+    /// stop before it leaves an account that may not post.
+    fn first_roles(
+        &self,
+        account: nex_db::AccountId,
+        ids: &[nex_db::RoleId],
+    ) -> Result<(), StoreError> {
+        stop_point("account: listed, no roles yet").map_err(nex)?;
+        self.auth()?.assign_roles(account, ids).map_err(nex)
+    }
+
+    /// Lists in the directory the account `identifier` names when nex-db
+    /// has it and the directory does not: an account made before account
+    /// and entry were one commit, by a run stopped between the two. Once
+    /// listed, the admin page and tool show it, and can remove it or set
+    /// its password. `None` when no account has `identifier`; `Some(false)`
+    /// when it was listed already.
+    pub fn list_unlisted(&self, identifier: &str) -> Result<Option<bool>, StoreError> {
+        let identifier = identifier.trim().to_lowercase();
+        if self.known(&identifier)?.is_some() {
+            return Ok(Some(false));
+        }
+        // A single-use token for the identifier, redeemed at once, names
+        // its account (nex-db keeps only a digest of the identifier).
+        let auth = self.auth()?;
+        let Some(token) = auth
+            .single_use_token_for(
+                &identifier,
+                nex_db::Purpose::Custom(0x7a),
+                Duration::from_secs(60),
+            )
+            .map_err(nex)?
+        else {
+            return Ok(None);
+        };
+        let Some(account) = auth
+            .redeem(&token, nex_db::Purpose::Custom(0x7a))
+            .map_err(nex)?
+        else {
+            return Ok(None);
+        };
+        self.record(&identifier, account)?;
+        Ok(Some(true))
     }
 
     /// Puts `identifier`'s account in the directory, when it is not there.
@@ -1870,6 +2170,13 @@ impl NexAuth {
                 // joins it the first time it signs in.
                 self.record(identifier, account)?;
                 let user = user_of(account);
+                // The directory says two-step is on and nex-db does not
+                // (left by an older version stopped while turning it off):
+                // the stricter side wins, and a code is asked for. A
+                // recovery code still signs in.
+                if self.totp_on(user)? {
+                    return Ok(PasswordStep::Code(user));
+                }
                 if self.rules(user)?.mfa == MfaMode::Required && !self.totp_on(user)? {
                     return Ok(PasswordStep::Setup(user));
                 }
@@ -1877,10 +2184,55 @@ impl NexAuth {
             }
             PasswordCheck::NeedsSecondFactor { account } => {
                 self.record(identifier, account)?;
-                Ok(PasswordStep::Code(user_of(account)))
+                let user = user_of(account);
+                // nex-db asks for a code and the directory says two-step is
+                // off (left by an older version stopped while turning it
+                // on): the stricter side wins, and the directory is set to
+                // match, so the account page and role checks agree.
+                if !self.totp_on(user)? {
+                    self.set_field(user, "totp", "on")?;
+                }
+                Ok(PasswordStep::Code(user))
             }
             _ => Ok(PasswordStep::Refused),
         }
+    }
+
+    /// As [`check_password`](Self::check_password), with the account's
+    /// secrets mark as it stood for the check, for
+    /// [`open_session_since`](Self::open_session_since). The mark is read
+    /// after the check; when it moved too close to the check's start to
+    /// tell which came first, the mark is read again and the password
+    /// checked once more against what is there now.
+    pub fn check_password_seen(
+        &self,
+        identifier: &str,
+        password: &str,
+    ) -> Result<(PasswordStep, PasswordChecked), StoreError> {
+        let started = accounts::now_ms();
+        let step = self.check_password(identifier, password)?;
+        #[cfg(test)]
+        if let Some(hook) = PASSWORD_CHECKED.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+        let user = match step {
+            PasswordStep::Done(u) | PasswordStep::Code(u) | PasswordStep::Setup(u) => u,
+            PasswordStep::Refused => return Ok((step, PasswordChecked(0))),
+        };
+        let seen = self.secrets_changed_ms(user)?;
+        if seen < started.saturating_sub(accounts::SECRETS_SLACK_MS) {
+            return Ok((step, PasswordChecked(seen)));
+        }
+        let seen = self.secrets_changed_ms(user)?;
+        let again = self.check_password(identifier, password)?;
+        let same = match again {
+            PasswordStep::Done(u) | PasswordStep::Code(u) | PasswordStep::Setup(u) => u == user,
+            PasswordStep::Refused => false,
+        };
+        if !same {
+            return Ok((PasswordStep::Refused, PasswordChecked(seen)));
+        }
+        Ok((again, PasswordChecked(seen)))
     }
 
     /// Opens a session for `user` (its password, and its code when it needs
@@ -1937,12 +2289,38 @@ impl NexAuth {
         Ok(session_cookie(token.as_str(), rules.absolute))
     }
 
+    /// As [`open_session_on`](Self::open_session_on), for a password
+    /// `checked` ([`check_password_seen`](Self::check_password_seen)):
+    /// `None`, with the new session ended again, when the password changed
+    /// or the devices were forgotten since then. A request that checked the
+    /// old password never leaves a session the change didn't end.
+    pub fn open_session_since(
+        &self,
+        user: UserId,
+        from: &SignInFrom,
+        device: BoundTo,
+        checked: PasswordChecked,
+    ) -> Result<Option<String>, StoreError> {
+        let cookie = self.open_session_on(user, from, device)?;
+        if !self.secrets_moved(user, checked)? {
+            return Ok(Some(cookie));
+        }
+        let token = cookie
+            .split_once('=')
+            .and_then(|(_, rest)| rest.split(';').next())
+            .unwrap_or_default();
+        let _ = self.auth()?.revoke(token).map_err(nex)?;
+        Ok(None)
+    }
+
     /// Signs `identifier` in with `password`, when no second step is
     /// needed: the session cookie's value. `None` for any refusal, and for
     /// an account that needs a code or two-step set-up first.
     pub fn sign_in(&self, identifier: &str, password: &str) -> Result<Option<String>, StoreError> {
-        match self.check_password(identifier, password)? {
-            PasswordStep::Done(user) => self.open_session(user, &SignInFrom::default()).map(Some),
+        match self.check_password_seen(identifier, password)? {
+            (PasswordStep::Done(user), seen) => {
+                self.open_session_since(user, &SignInFrom::default(), None, seen)
+            }
             _ => Ok(None),
         }
     }
@@ -2249,6 +2627,57 @@ mod tests {
     use super::bearer;
     use super::{NexDb, Upgrading, upgrading};
     use std::time::Duration;
+
+    #[test]
+    fn the_content_listing_finds_a_post_under_two_slugs_and_a_draft_never_published() {
+        let db = NexDb::open_temporary().expect("open");
+        let store = super::NexStore::new(db.clone());
+        let content = db.db().content();
+        for slug in ["old-name", "new-name", "other"] {
+            let title = if slug == "other" { "Other" } else { "Hello" };
+            content
+                .put(
+                    nex_db::Entity::new("post")
+                        .site(super::SITE)
+                        .path(format!("/{slug}"))
+                        .field("slug", slug)
+                        .field("title", title),
+                )
+                .expect("put");
+        }
+        let listed = store.listing().expect("list");
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().all(|e| !e.draft_differs));
+        let rid = content
+            .resolve(super::SITE, "/other")
+            .expect("resolve")
+            .expect("there")
+            .entity();
+        content
+            .save_draft(rid, nex_db::Patch::new().set("title", "Other, edited"))
+            .expect("draft");
+        let listed = store.listing().expect("list");
+        let other = listed.iter().find(|e| e.slug == "other").expect("other");
+        assert!(other.draft_differs, "{other:?}");
+        assert_eq!(other.title, "Other", "what is published");
+        assert_eq!(
+            listed.iter().filter(|e| e.title == "Hello").count(),
+            2,
+            "one post under two slugs"
+        );
+    }
+
+    #[test]
+    fn the_content_list_registry_never_keeps_a_database_open() {
+        let db = NexDb::open_temporary().expect("open");
+        let store = super::NexStore::new(db.clone());
+        super::register_content("registry-test", &store);
+        assert!(super::content_store_named("registry-test").is_some());
+        drop(store);
+        db.close(Duration::from_secs(5))
+            .expect("closes with the store registered");
+        assert!(super::content_store_named("registry-test").is_none());
+    }
 
     #[test]
     fn a_damaged_store_is_refused_with_copy_first_steps() {

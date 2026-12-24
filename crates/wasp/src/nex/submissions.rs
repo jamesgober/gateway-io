@@ -142,11 +142,7 @@ impl NexAuth {
         let Some(rid) = self.submission_entity(form, id)? else {
             return Ok(false);
         };
-        let content = self.db.db().content();
-        content
-            .save_draft(rid, Patch::new().set("status", status))
-            .map_err(nex)?;
-        content.publish(rid).map_err(nex)?;
+        super::update_now(self.db.db(), rid, &Patch::new().set("status", status)).map_err(nex)?;
         Ok(true)
     }
 
@@ -183,10 +179,8 @@ impl NexAuth {
             })
             .collect();
         values.sort();
-        content
-            .save_draft(rid, Patch::new().set("status", STATUSES[0]))
+        super::update_now(self.db.db(), rid, &Patch::new().set("status", STATUSES[0]))
             .map_err(nex)?;
-        content.publish(rid).map_err(nex)?;
         Ok(Some(Submission {
             id,
             at_ms: text("at").parse().unwrap_or(0),
