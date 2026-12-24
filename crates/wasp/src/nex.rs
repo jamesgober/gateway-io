@@ -511,7 +511,27 @@ fn private_folder(dir: &Path) -> std::io::Result<()> {
 }
 
 fn nex(e: nex_db::Error) -> StoreError {
-    StoreError::new(kind_of(&e), format!("nex-db: {e}"))
+    StoreError::new(kind_of(&e), format!("nex-db: {}", open_words(&e)))
+}
+
+/// What the site says after nex-db's error `e`, while the database is
+/// open. For `Corrupt` and `KeyUnavailable` nex-db's own text ends "the
+/// database stays closed. Restore it from a backup", which holds when it
+/// fails to open; read in a running site's log or alert mail, it would
+/// send someone to restore an old backup over a database that works. So
+/// for those, only what failed, and the site's own words.
+pub(crate) fn open_words(e: &nex_db::Error) -> String {
+    const KEEP: &str = "the site keeps running; don't restore a backup or copy the key file \
+                        because of this; see nex-db's docs/RECOVERY.md";
+    match e {
+        nex_db::Error::Corrupt { what, at } => {
+            format!("{}: {what} failed a check at {at}; {KEEP}", e.code())
+        }
+        nex_db::Error::KeyUnavailable => {
+            format!("{}: a database key can't be read; {KEEP}", e.code())
+        }
+        e => e.to_string(),
+    }
 }
 
 /// Issues a session, again after a short wait when another sign-in of the
@@ -1591,9 +1611,21 @@ fn corrupt_sign_in(realm: &str, e: &nex_db::Error) {
     }
     *last = Some(std::time::Instant::now());
     drop(last);
-    crate::events::warn_always(format!(
-        "a sign-in in realm {realm} was refused because nex-db can't read the account: {e}"
-    ));
+    crate::events::warn_always(corrupt_sign_in_line(realm, e));
+}
+
+fn damaged_line(identifier: &str, realm: &str, said: &str) -> String {
+    format!(
+        "account {identifier} in realm {realm} can't be read, so it is left out of account lists \
+         until it is repaired: {said}"
+    )
+}
+
+fn corrupt_sign_in_line(realm: &str, e: &nex_db::Error) -> String {
+    format!(
+        "a sign-in in realm {realm} was refused because nex-db can't read the account: {}",
+        open_words(e)
+    )
 }
 
 /// The identifiers of accounts whose data key slot is damaged: nex-db
@@ -1617,10 +1649,7 @@ impl Damaged {
             if !logged.insert((realm.to_owned(), identifier.clone())) {
                 continue;
             }
-            crate::events::warn_always(format!(
-                "account {identifier} in realm {realm} can't be read: {said}. \
-                 It is left out of account lists until it is repaired (nex-db's docs/RECOVERY.md)"
-            ));
+            crate::events::warn_always(damaged_line(identifier, realm, said));
         }
         drop(logged);
         *self
@@ -2184,7 +2213,7 @@ impl NexAuth {
                     Ok(Some(_)) => out.push((identifier.to_owned(), user_of(account))),
                     Ok(None) => {}
                     Err(e @ nex_db::Error::Corrupt { .. }) => {
-                        damaged.insert(identifier.to_owned(), (user_of(account), e.to_string()));
+                        damaged.insert(identifier.to_owned(), (user_of(account), open_words(&e)));
                     }
                     Err(e) => return Err(nex(e)),
                 }
@@ -2804,6 +2833,43 @@ impl NexAuth {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_running_site_never_says_restore_a_backup_for_a_damaged_key() {
+        let damaged = nex_db::Error::Corrupt {
+            what: "an account record whose data key is missing (the data key file is damaged)",
+            at: 0,
+        };
+        assert!(
+            damaged.to_string().contains("Restore it"),
+            "nex-db's own text"
+        );
+        let lines = [
+            super::open_words(&damaged),
+            super::open_words(&nex_db::Error::KeyUnavailable),
+            super::nex(nex_db::Error::KeyUnavailable).to_string(),
+            super::corrupt_sign_in_line("users", &damaged),
+            super::damaged_line("bob@example.com", "users", &super::open_words(&damaged)),
+            super::nex(damaged).to_string(),
+        ];
+        for line in &lines {
+            assert!(!line.contains("Restore"), "{line}");
+            assert!(!line.contains("stays closed"), "{line}");
+            assert!(
+                line.contains("the site keeps running; don't restore a backup"),
+                "{line}"
+            );
+        }
+        assert!(lines[0].starts_with("NEX-1007: an account record whose data key is missing"));
+        assert!(lines[0].contains("failed a check at 0"));
+        assert!(lines[1].starts_with("NEX-1005: "));
+        // Every other error keeps nex-db's words.
+        let invalid = nex_db::Error::Invalid {
+            field: "f",
+            reason: "r",
+        };
+        assert_eq!(super::open_words(&invalid), invalid.to_string());
+    }
+
     use super::bearer;
     use super::{NexDb, Upgrading, upgrading};
     use std::time::Duration;
