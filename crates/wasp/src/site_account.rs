@@ -222,7 +222,7 @@ fn read_step(
     let (head, rest) = plain.split_at_checked(49)?;
     let user = UserId(u128::from_be_bytes(head.get(1..17)?.try_into().ok()?));
     let until = u64::from_be_bytes(head.get(17..25)?.try_into().ok()?);
-    let seen = PasswordChecked(u64::from_be_bytes(head.get(25..33)?.try_into().ok()?));
+    let seen = PasswordChecked::at(u64::from_be_bytes(head.get(25..33)?.try_into().ok()?));
     let nonce: Nonce = head.get(33..49)?.try_into().ok()?;
     (head[0] == want as u8 && rest == binding && now_secs() < until && !spent.is_spent(&nonce))
         .then_some((user, nonce, seen))
@@ -1172,7 +1172,7 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
                 }
                 // Turning two-step on moved the account's cut-off itself:
                 // only a change after that one refuses the session.
-                if s.finish(cx, user, false, Some(PasswordChecked(wrote)))?
+                if s.finish(cx, user, false, Some(PasswordChecked::at(wrote)))?
                     .is_none()
                 {
                     return cx.redirect(303, "/sign-in");
@@ -1766,6 +1766,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                 String::new()
             },
             account_q: q,
+            account_damaged: s.auth.damaged_accounts(),
             filter,
             mail: s.mail.is_some(),
             ..s.view(cx, user)?
