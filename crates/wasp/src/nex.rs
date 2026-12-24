@@ -511,7 +511,27 @@ fn private_folder(dir: &Path) -> std::io::Result<()> {
 }
 
 fn nex(e: nex_db::Error) -> StoreError {
-    StoreError::new(kind_of(&e), format!("nex-db: {e}"))
+    StoreError::new(kind_of(&e), format!("nex-db: {}", open_words(&e)))
+}
+
+/// What the site says after nex-db's error `e`, while the database is
+/// open. For `Corrupt` and `KeyUnavailable` nex-db's own text ends "the
+/// database stays closed. Restore it from a backup", which holds when it
+/// fails to open; read in a running site's log or alert mail, it would
+/// send someone to restore an old backup over a database that works. So
+/// for those, only what failed, and the site's own words.
+pub(crate) fn open_words(e: &nex_db::Error) -> String {
+    const KEEP: &str = "the site keeps running; don't restore a backup or copy the key file \
+                        because of this; see nex-db's docs/RECOVERY.md";
+    match e {
+        nex_db::Error::Corrupt { what, at } => {
+            format!("{}: {what} failed a check at {at}; {KEEP}", e.code())
+        }
+        nex_db::Error::KeyUnavailable => {
+            format!("{}: a database key can't be read; {KEEP}", e.code())
+        }
+        e => e.to_string(),
+    }
 }
 
 /// Issues a session, again after a short wait when another sign-in of the
@@ -1579,31 +1599,57 @@ pub struct NexAuth {
     damaged: Arc<Damaged>,
 }
 
+/// Logs that a sign-in was refused because nex-db answered `Corrupt`, with
+/// its own words: at most once a minute, however many sign-ins it refuses.
+fn corrupt_sign_in(realm: &str, e: &nex_db::Error) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    drop(last);
+    crate::events::warn_always(corrupt_sign_in_line(realm, e));
+}
+
+fn damaged_line(identifier: &str, realm: &str, said: &str) -> String {
+    format!(
+        "account {identifier} in realm {realm} can't be read, so it is left out of account lists \
+         until it is repaired: {said}"
+    )
+}
+
+fn corrupt_sign_in_line(realm: &str, e: &nex_db::Error) -> String {
+    format!(
+        "a sign-in in realm {realm} was refused because nex-db can't read the account: {}",
+        open_words(e)
+    )
+}
+
 /// The identifiers of accounts whose data key slot is damaged: nex-db
 /// answers `Corrupt` for them, so listings leave them out rather than stop.
 /// Each is logged once per process, and the administrator's account list
 /// names them.
 #[derive(Debug, Default)]
-struct Damaged(std::sync::Mutex<std::collections::BTreeMap<String, UserId>>);
+struct Damaged(std::sync::Mutex<std::collections::BTreeMap<String, (UserId, String)>>);
 
 impl Damaged {
     /// The listing just made found `now`: keeps it, and logs those not
     /// seen before.
-    fn found(&self, realm: &str, now: std::collections::BTreeMap<String, UserId>) {
+    fn found(&self, realm: &str, now: std::collections::BTreeMap<String, (UserId, String)>) {
         // Logged once per process, whichever handle on the realm finds it.
         static LOGGED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
             std::sync::Mutex::new(std::collections::BTreeSet::new());
         let mut logged = LOGGED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for identifier in now.keys() {
+        for (identifier, (_, said)) in &now {
             if !logged.insert((realm.to_owned(), identifier.clone())) {
                 continue;
             }
-            crate::events::warn_always(format!(
-                "account {identifier} in realm {realm} can't be read: the slot of its data key is damaged. \
-                 It is left out of account lists until it is repaired (nex-db's docs/RECOVERY.md)"
-            ));
+            crate::events::warn_always(damaged_line(identifier, realm, said));
         }
         drop(logged);
         *self
@@ -1617,7 +1663,7 @@ impl Damaged {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .map(|(i, u)| (i.clone(), *u))
+            .map(|(i, (u, _))| (i.clone(), *u))
             .collect()
     }
 }
@@ -2166,8 +2212,8 @@ impl NexAuth {
                 match auth.account(account) {
                     Ok(Some(_)) => out.push((identifier.to_owned(), user_of(account))),
                     Ok(None) => {}
-                    Err(nex_db::Error::Corrupt { .. }) => {
-                        damaged.insert(identifier.to_owned(), user_of(account));
+                    Err(e @ nex_db::Error::Corrupt { .. }) => {
+                        damaged.insert(identifier.to_owned(), (user_of(account), open_words(&e)));
                     }
                     Err(e) => return Err(nex(e)),
                 }
@@ -2253,8 +2299,13 @@ impl NexAuth {
         let (check, mark) = match auth.verify_password_marked(identifier, password) {
             Ok(checked) => checked,
             // An account nex-db can't read (a damaged slot in the data key
-            // file) can't sign in: the same answer as a wrong password.
-            Err(nex_db::Error::Corrupt { .. }) => return Ok((PasswordStep::Refused, None)),
+            // file) can't sign in: the same answer as a wrong password. What
+            // nex-db said goes to the log, at most once a minute, so damage
+            // wider than one account is heard of.
+            Err(e @ nex_db::Error::Corrupt { .. }) => {
+                corrupt_sign_in(&self.realm, &e);
+                return Ok((PasswordStep::Refused, None));
+            }
             Err(e) => return Err(nex(e)),
         };
         let step = match check {
@@ -2368,6 +2419,33 @@ impl NexAuth {
         mark: Option<&nex_db::PasswordMark>,
     ) -> Result<Option<String>, StoreError> {
         let account = account_of(user);
+        let (spec, lasts) = self.session_spec(user, device)?;
+        let auth = self.auth()?;
+        let token = match mark {
+            Some(mark) => {
+                let issued = issue_retrying(|| {
+                    self.db
+                        .db()
+                        .commit(|tx| self.auth_in(tx)?.issue_session_marked(mark, spec))
+                })?;
+                let Some(token) = issued else {
+                    return Ok(None);
+                };
+                token
+            }
+            None => issue_retrying(|| auth.issue_session(account, spec))?,
+        };
+        self.issued(user, &token, from, device, lasts).map(Some)
+    }
+
+    /// The session `user` gets, bound to `device` when it names one: its
+    /// spec under the account's roles' rules, and how long it lasts.
+    fn session_spec(
+        &self,
+        user: UserId,
+        device: BoundTo,
+    ) -> Result<(SessionSpec, Duration), StoreError> {
+        let account = account_of(user);
         let policy = self.policy();
         let (perms, names) = self.roles_of(account)?;
         let rules = policy.rules_for(names.iter().map(String::as_str));
@@ -2387,29 +2465,29 @@ impl NexAuth {
         };
         #[cfg(not(feature = "devices"))]
         let _ = device;
-        let auth = self.auth()?;
-        let token = match mark {
-            Some(mark) => {
-                let issued = issue_retrying(|| {
-                    self.db
-                        .db()
-                        .commit(|tx| self.auth_in(tx)?.issue_session_marked(mark, spec))
-                })?;
-                let Some(token) = issued else {
-                    return Ok(None);
-                };
-                token
-            }
-            None => issue_retrying(|| auth.issue_session(account, spec))?,
-        };
+        Ok((spec, rules.absolute))
+    }
+
+    /// What follows a session issued for `user`: its owner kept when it is
+    /// bound, where it signed in from kept, and the session cookie's value.
+    fn issued(
+        &self,
+        user: UserId,
+        token: &nex_db::Token,
+        from: &SignInFrom,
+        device: BoundTo,
+        lasts: Duration,
+    ) -> Result<String, StoreError> {
         #[cfg(feature = "devices")]
         if device.is_some() {
             self.owners.put(session_id(token.as_str()), user);
         }
-        if let Validation::Valid(s) = auth.validate(token.as_str()).map_err(nex)? {
+        #[cfg(not(feature = "devices"))]
+        let _ = device;
+        if let Validation::Valid(s) = self.auth()?.validate(token.as_str()).map_err(nex)? {
             self.record_session(user, s.id(), identity_id(&s, token.as_str()), from)?;
         }
-        Ok(Some(session_cookie(token.as_str(), rules.absolute)))
+        Ok(session_cookie(token.as_str(), lasts))
     }
 
     /// As [`open_session_on`](Self::open_session_on), for a password
@@ -2755,6 +2833,43 @@ impl NexAuth {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_running_site_never_says_restore_a_backup_for_a_damaged_key() {
+        let damaged = nex_db::Error::Corrupt {
+            what: "an account record whose data key is missing (the data key file is damaged)",
+            at: 0,
+        };
+        assert!(
+            damaged.to_string().contains("Restore it"),
+            "nex-db's own text"
+        );
+        let lines = [
+            super::open_words(&damaged),
+            super::open_words(&nex_db::Error::KeyUnavailable),
+            super::nex(nex_db::Error::KeyUnavailable).to_string(),
+            super::corrupt_sign_in_line("users", &damaged),
+            super::damaged_line("bob@example.com", "users", &super::open_words(&damaged)),
+            super::nex(damaged).to_string(),
+        ];
+        for line in &lines {
+            assert!(!line.contains("Restore"), "{line}");
+            assert!(!line.contains("stays closed"), "{line}");
+            assert!(
+                line.contains("the site keeps running; don't restore a backup"),
+                "{line}"
+            );
+        }
+        assert!(lines[0].starts_with("NEX-1007: an account record whose data key is missing"));
+        assert!(lines[0].contains("failed a check at 0"));
+        assert!(lines[1].starts_with("NEX-1005: "));
+        // Every other error keeps nex-db's words.
+        let invalid = nex_db::Error::Invalid {
+            field: "f",
+            reason: "r",
+        };
+        assert_eq!(super::open_words(&invalid), invalid.to_string());
+    }
+
     use super::bearer;
     use super::{NexDb, Upgrading, upgrading};
     use std::time::Duration;

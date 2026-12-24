@@ -233,9 +233,14 @@ thread_local! {
     /// Run by a password change once it has listed the keys, before its
     /// commit (tests).
     static LISTED: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    /// Run once by a password change right after its commit landed
+    /// (tests).
+    static SECRETS_RETIRED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Run once by two-step set-up inside its commit, after it read the
     /// secrets mark (tests).
     static MARK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Set, keeping where a session signed in from fails (tests).
+    static RECORD_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -399,6 +404,117 @@ mod stop_tests {
                 .revoke_all(account)
                 .expect("revoke all");
         });
+    }
+
+    #[test]
+    fn a_second_password_change_right_after_the_first_ends_the_first_ones_session() {
+        let (auth, user) = auth_with("one@example.com", "the first long password");
+        let from = super::super::SignInFrom::default();
+        // The second change lands right after the first one's commit, before
+        // the first one answers.
+        let other = auth.clone();
+        let second = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let theirs = second.clone();
+        super::SECRETS_RETIRED.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let from = super::super::SignInFrom::default();
+                let cookie = other
+                    .change_password(
+                        user,
+                        "the second long password",
+                        "the third long password",
+                        &from,
+                        None,
+                    )
+                    .expect("change")
+                    .expect("changed");
+                *theirs.borrow_mut() = Some(cookie);
+            }));
+        });
+        let first = auth
+            .change_password(
+                user,
+                "the first long password",
+                "the second long password",
+                &from,
+                None,
+            )
+            .expect("change")
+            .expect("changed");
+        super::SECRETS_RETIRED.with(|h| *h.borrow_mut() = None);
+        let second = second.borrow_mut().take().expect("the second change ran");
+        let token = |cookie: &str| {
+            cookie
+                .split_once('=')
+                .and_then(|(_, rest)| rest.split(';').next())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let a = auth.auth().expect("auth");
+        assert!(
+            !matches!(
+                a.validate(token(&first)).expect("validate"),
+                nex_db::Validation::Valid(_)
+            ),
+            "the first change's session ended with the second change"
+        );
+        assert!(matches!(
+            a.validate(token(&second)).expect("validate"),
+            nex_db::Validation::Valid(_)
+        ));
+        assert_eq!(
+            a.sessions(super::super::account_of(user))
+                .expect("sessions")
+                .len(),
+            1
+        );
+        assert!(
+            auth.password_is(user, "the third long password")
+                .expect("is")
+        );
+    }
+
+    #[test]
+    fn a_password_change_whose_session_is_not_recorded_still_answers_as_done() {
+        let (auth, user) = auth_with("rec@example.com", "the first long password");
+        let from = super::super::SignInFrom::default();
+        let before = auth.open_session_on(user, &from, None).expect("signed in");
+        super::RECORD_FAILS.with(|f| f.set(true));
+        let answer = auth.change_password(
+            user,
+            "the first long password",
+            "the second long password",
+            &from,
+            None,
+        );
+        super::RECORD_FAILS.with(|f| f.set(false));
+        let cookie = answer.expect("no error").expect("changed");
+        let token = |cookie: &str| {
+            cookie
+                .split_once('=')
+                .and_then(|(_, rest)| rest.split(';').next())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let a = auth.auth().expect("auth");
+        assert!(matches!(
+            a.validate(token(&cookie)).expect("validate"),
+            nex_db::Validation::Valid(_)
+        ));
+        assert!(!matches!(
+            a.validate(token(&before)).expect("validate"),
+            nex_db::Validation::Valid(_)
+        ));
+        assert!(
+            auth.password_is(user, "the second long password")
+                .expect("is")
+        );
+        // The account's session list still shows it, without where from.
+        let rows = auth
+            .sessions_of(user, wasp_core::SessionId(0))
+            .expect("sessions");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].device.is_empty() && rows[0].address.is_empty());
     }
 
     #[test]
@@ -943,6 +1059,22 @@ impl NexAuth {
         password: Option<&nex_db::HashedPassword>,
         unlock: bool,
     ) -> Result<u32, StoreError> {
+        self.retire_secrets_then(user, password, unlock, None)
+            .map(|(ended, _)| ended)
+    }
+
+    /// [`retire_secrets`](Self::retire_secrets), and with `session`, a new
+    /// session issued in the same commit after every other one ended: the
+    /// session of whoever made the change. A change that lands after this
+    /// one ends it like any other; issued after the commit instead, it
+    /// could outlive a second change that landed in between.
+    fn retire_secrets_then(
+        &self,
+        user: UserId,
+        password: Option<&nex_db::HashedPassword>,
+        unlock: bool,
+        session: Option<nex_db::SessionSpec>,
+    ) -> Result<(u32, Option<nex_db::Token>), StoreError> {
         let Some((rid, _)) = self.entry(user)? else {
             return Err(StoreError::new(
                 StoreErrorKind::Invalid,
@@ -969,11 +1101,9 @@ impl NexAuth {
                 hook();
             }
         });
-        let ended = self
-            .db
-            .db()
-            .commit(|tx| {
-                let ended = {
+        let retire = || {
+            self.db.db().commit(|tx| {
+                let (ended, token) = {
                     let mut auth = self.auth_in(tx)?;
                     for &kid in &keys {
                         auth.revoke_api_key(kid)?;
@@ -985,7 +1115,11 @@ impl NexAuth {
                     if locked {
                         auth.set_standing(account, nex_db::Standing::Active, None)?;
                     }
-                    ended
+                    let token = match session {
+                        Some(spec) => Some(auth.issue_session(account, spec)?),
+                        None => None,
+                    };
+                    (ended, token)
                 };
                 super::stop_point("secrets: password set, devices not yet")?;
                 // Read here, in the commit: a device remembered while the
@@ -994,9 +1128,21 @@ impl NexAuth {
                 let mut content = tx.content();
                 content.save_draft(rid, Patch::new().set("devices_after", now.as_str()))?;
                 content.publish(rid)?;
-                Ok(ended)
+                Ok((ended, token))
             })
-            .map_err(nex)?;
+        };
+        // A sign-in of the same account at the same moment can conflict
+        // with a commit that issues a session (the session cap): tried
+        // again, as a sign-in is.
+        let (ended, token) = if session.is_some() {
+            super::issue_retrying(retire)?
+        } else {
+            retire().map_err(nex)?
+        };
+        #[cfg(test)]
+        if let Some(hook) = SECRETS_RETIRED.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
         // The change has landed: nothing after this turns it into a
         // failure. What the keys and the account's sockets had open ends
         // first, then the revoked keys leave the account's list (a row left
@@ -1024,7 +1170,7 @@ impl NexAuth {
                 let _ = self.drop_key(account, k.id());
             }
         }
-        Ok(ended)
+        Ok((ended, token))
     }
 
     /// The email `user` signs in with, when the directory knows it.
@@ -1236,9 +1382,28 @@ impl NexAuth {
         }
         let hashed = self.auth()?.hash_password(new).map_err(nex)?;
         // A key made by whoever had the old password goes with it, and so
-        // does everything open with the old sessions: one commit.
-        self.retire_secrets(user, Some(&hashed), false)?;
-        self.open_session_on(user, from, device).map(Ok)
+        // does everything open with the old sessions, and this person's new
+        // session is issued: one commit.
+        let (spec, lasts) = self.session_spec(user, device)?;
+        let (_, token) = self.retire_secrets_then(user, Some(&hashed), false, Some(spec))?;
+        let token = token.ok_or_else(|| {
+            StoreError::new(StoreErrorKind::Unavailable, "the session was not issued")
+        })?;
+        // The change has landed and the session is valid: what follows only
+        // keeps where it signed in from. Failing, it is logged and the
+        // change still answers as done. A session without its record is
+        // what a stop between issuing and recording leaves on any sign-in:
+        // it works, and the account's session list shows it without its
+        // device and address.
+        match self.issued(user, &token, from, device, lasts) {
+            Ok(cookie) => Ok(Ok(cookie)),
+            Err(e) => {
+                crate::events::warn_always(format!(
+                    "a password change landed, but its new session was not recorded: {e}"
+                ));
+                Ok(Ok(super::session_cookie(token.as_str(), lasts)))
+            }
+        }
     }
 
     /// Keeps where session `id` of `user` signed in from, when, and the id
@@ -1251,6 +1416,13 @@ impl NexAuth {
         token: SessionId,
         from: &SignInFrom,
     ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if RECORD_FAILS.with(std::cell::Cell::get) {
+            return Err(StoreError::new(
+                StoreErrorKind::Unavailable,
+                "recording sessions fails (test)",
+            ));
+        }
         let content = self.db.db().content();
         let entity = nex_db::Entity::new(SESSION_KIND)
             .site(self.directory.as_ref())
