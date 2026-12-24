@@ -2086,6 +2086,22 @@ impl NexAuth {
             e => nex(e),
         };
         self.auth()?.account(account).map_err(unreadable)?;
+        // Every key is read before anything is changed, so a removal is
+        // refused as a whole.
+        keys_read(self.auth()?.api_keys(account)).map_err(|e| match e {
+            nex_db::Error::Busy { .. } => StoreError::new(
+                StoreErrorKind::Unavailable,
+                "this removal can't be done right now, and nothing was changed; try again in a minute",
+            ),
+            nex_db::Error::Corrupt { .. } => StoreError::new(
+                StoreErrorKind::Invalid,
+                format!(
+                    "this removal can't be done now, and nothing was changed: {}",
+                    super::open_words(&e)
+                ),
+            ),
+            e => nex(e),
+        })?;
         let (first, rest) = self.left_by(account)?;
         self.db
             .db()
@@ -2334,6 +2350,32 @@ thread_local! {
     /// In tests: how many later commits a removal makes on this thread
     /// before it stops, as a process stopped there would leave it.
     static STOP_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// In tests: a removal's read of the account's keys meets one it can't
+    /// read.
+    static KEY_UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A removal's read of the account's keys, or in tests one that meets a
+/// key it can't read.
+#[cfg(test)]
+fn keys_read<T>(read: nex_db::Result<T>) -> nex_db::Result<T> {
+    if KEY_UNREADABLE.with(std::cell::Cell::get) {
+        return Err(nex_db::Error::Corrupt {
+            what: "a sealed account record",
+            at: 0,
+        });
+    }
+    read
+}
+
+/// A removal's read of the account's keys.
+#[cfg(not(test))]
+fn keys_read<T>(read: nex_db::Result<T>) -> nex_db::Result<T> {
+    read
 }
 
 /// Whether a removal stops before its later commit `n` (from 0): only
@@ -3029,6 +3071,69 @@ mod removal_tests {
             Some("boss@example.com")
         );
         drop((auth, store));
+    }
+
+    #[test]
+    fn a_removal_that_meets_a_key_it_cant_read_changes_nothing() {
+        let dir = Kept(std::env::temp_dir().join(format!(
+            "wasp-key-unreadable-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let (auth, store) = open_at(&dir.0);
+        let ann = busy(&auth, "ann@example.com", 1);
+        let bob = busy(&auth, "bob@example.com", 2);
+
+        KEY_UNREADABLE.with(|k| k.set(true));
+        let refused = auth.remove(ann);
+        KEY_UNREADABLE.with(|k| k.set(false));
+        let refused = refused.expect_err("refused");
+        assert_eq!(refused.kind(), StoreErrorKind::Invalid);
+        let said = refused.to_string();
+        assert!(
+            said.contains("this removal can't be done now, and nothing was changed"),
+            "{said}"
+        );
+        assert!(said.contains("the site keeps running"), "{said}");
+        assert!(!said.contains("Restore"), "{said}");
+        assert_eq!(left(&auth, ann), (2, 1, true, true), "nothing went");
+        let keys = |auth: &NexAuth, user| {
+            auth.auth()
+                .expect("auth")
+                .api_keys(account_of(user))
+                .expect("keys")
+                .len()
+        };
+        assert_eq!(keys(&auth, ann), 1);
+
+        // The database still takes writes, and opens again.
+        auth.create_api_key(bob, "more", Scopes::parse(["chat"]).expect("scope"), 30)
+            .expect("store")
+            .expect("key");
+        drop((auth, store));
+        let (auth, store) = open_at(&dir.0);
+        assert_eq!(keys(&auth, bob), 2);
+        assert_eq!(left(&auth, ann), (2, 1, true, true));
+        auth.remove(ann).expect("removed");
+        assert_eq!(left(&auth, ann), (0, 0, false, false));
+        assert_eq!(left(&auth, bob), (2, 2, true, true), "bob's all stay");
+        drop((auth, store));
+    }
+
+    #[test]
+    fn a_removal_with_the_minute_s_listings_used_up_changes_nothing() {
+        let (auth, _store) = realm();
+        let ann = busy(&auth, "ann@example.com", 1);
+        let a = auth.auth().expect("auth");
+        while a.api_keys(account_of(ann)).is_ok() {}
+
+        let refused = auth.remove(ann).expect_err("refused");
+        assert_eq!(refused.kind(), StoreErrorKind::Unavailable);
+        let said = refused.to_string();
+        assert!(said.contains("nothing was changed"), "{said}");
+        assert!(said.contains("try again in a minute"), "{said}");
+        assert_eq!(left(&auth, ann), (2, 1, true, true), "nothing went");
     }
 
     #[cfg(feature = "devices")]
