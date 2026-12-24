@@ -505,7 +505,9 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
             )
         }
         "account_repair" => repair(auth, account),
-        _ => approve(auth, account),
+        "account_approve" => approve(auth, account),
+        // An op added to the list above without an arm here does nothing.
+        _ => return (false, format!("unknown op `{op}`")),
     };
     match result {
         Ok(done) => {
@@ -526,7 +528,10 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
                 "account_repair" => {
                     crate::events::audit(auth.realm(), BY, "account_repaired", account);
                 }
-                _ => crate::events::audit(auth.realm(), BY, "account_approved", account),
+                "account_approve" => {
+                    crate::events::audit(auth.realm(), BY, "account_approved", account);
+                }
+                _ => {}
             }
             (true, done)
         }
