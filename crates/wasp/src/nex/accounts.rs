@@ -191,8 +191,21 @@ pub fn device_of(ua: &str) -> String {
 /// request saw it with its password checked, for
 /// [`NexAuth::secrets_moved`]: any other value later means a password
 /// change, a reset or forgotten devices landed after the check.
+///
+/// Within the request that checked the password it also holds nex-db's
+/// mark of the check, so the session is issued only while the password
+/// and the account's sign-out epoch it read still stand. A half-done
+/// sign-in carried to a later request (the code step) keeps only the time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PasswordChecked(pub u64);
+pub struct PasswordChecked(pub u64, pub(crate) Option<nex_db::PasswordMark>);
+
+impl PasswordChecked {
+    /// The secrets mark `at`, without nex-db's mark of a check.
+    #[must_use]
+    pub const fn at(at: u64) -> PasswordChecked {
+        PasswordChecked(at, None)
+    }
+}
 
 /// How close to the start of a password check a change's time may be and
 /// still count as overlapping it. The change's time is read inside its
@@ -266,7 +279,7 @@ mod stop_tests {
     #[test]
     fn a_sign_in_that_checked_the_old_password_before_a_change_opens_no_session() {
         let (auth, user) = auth_with("one@example.com", "the first long password");
-        let checked = super::PasswordChecked(auth.secrets_changed_ms(user).expect("mark"));
+        let checked = super::PasswordChecked::at(auth.secrets_changed_ms(user).expect("mark"));
         assert!(matches!(
             auth.check_password("one@example.com", "the first long password")
                 .expect("check"),
@@ -336,6 +349,56 @@ mod stop_tests {
             .expect("sessions")
             .len();
         assert_eq!(sessions, 0);
+    }
+
+    /// A password set, or every session ended, straight in nex-db while a
+    /// sign-in checks the password: wasp's own mark doesn't move, so only
+    /// nex-db's mark of the check stands between the old password and a
+    /// session.
+    fn sign_in_while(during: impl FnOnce(&NexAuth, nex_db::AccountId) + 'static) {
+        let (auth, user) = auth_with("one@example.com", "the first long password");
+        let other = auth.clone();
+        let account = super::super::account_of(user);
+        super::super::PASSWORD_CHECKED.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || during(&other, account)));
+        });
+        let opened = auth
+            .sign_in("one@example.com", "the first long password")
+            .expect("sign in");
+        super::super::PASSWORD_CHECKED.with(|h| *h.borrow_mut() = None);
+        assert!(opened.is_none(), "no session for the checked password");
+        let sessions = auth
+            .auth()
+            .expect("auth")
+            .sessions(account)
+            .expect("sessions")
+            .len();
+        assert_eq!(sessions, 0, "none was issued");
+        assert_eq!(
+            auth.secrets_changed_ms(user).expect("mark"),
+            0,
+            "wasp's mark never moved"
+        );
+    }
+
+    #[test]
+    fn a_password_set_in_nex_db_during_a_sign_in_issues_no_session() {
+        sign_in_while(|auth, account| {
+            let a = auth.auth().expect("auth");
+            let hashed = a.hash_password("the second long password").expect("hash");
+            a.set_password(account, &hashed).expect("set");
+        });
+    }
+
+    #[test]
+    fn signing_out_everywhere_in_nex_db_during_a_sign_in_issues_no_session() {
+        sign_in_while(|auth, account| {
+            let _ = auth
+                .auth()
+                .expect("auth")
+                .revoke_all(account)
+                .expect("revoke all");
+        });
     }
 
     #[test]
@@ -471,7 +534,7 @@ mod stop_tests {
     fn turning_two_step_on_at_sign_in_keeps_its_session_and_a_change_after_ends_it() {
         let pw = "the first long password";
         let (auth, user) = auth_with("seven@example.com", pw);
-        let seen = super::PasswordChecked(auth.secrets_changed_ms(user).expect("mark"));
+        let seen = super::PasswordChecked::at(auth.secrets_changed_ms(user).expect("mark"));
         let (secret, _) = auth.start_totp(user, "test").expect("start");
         let super::TotpOn::On(_, wrote) = auth
             .confirm_totp_at(user, &code_now(&secret), Some(seen))
@@ -483,7 +546,7 @@ mod stop_tests {
         assert!(auth.secrets_moved(user, seen).expect("moved"));
         // ...so the setup step goes on from the mark it wrote itself.
         let from = super::super::SignInFrom::default();
-        let ok = super::PasswordChecked(wrote);
+        let ok = super::PasswordChecked::at(wrote);
         assert!(
             auth.open_session_since(user, &from, None, ok)
                 .expect("open")
@@ -503,7 +566,7 @@ mod stop_tests {
     fn a_reset_landing_while_two_step_is_turned_on_at_sign_in_keeps_it_off() {
         let pw = "the first long password";
         let (auth, user) = auth_with("eight@example.com", pw);
-        let seen = super::PasswordChecked(auth.secrets_changed_ms(user).expect("mark"));
+        let seen = super::PasswordChecked::at(auth.secrets_changed_ms(user).expect("mark"));
         let (secret, _) = auth.start_totp(user, "test").expect("start");
         // The reset lands after the set-up read the mark, before its commit.
         let other = auth.clone();
