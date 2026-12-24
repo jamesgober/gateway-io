@@ -1583,25 +1583,42 @@ pub struct NexAuth {
 /// answers `Corrupt` for them, so listings leave them out rather than stop.
 /// Each is logged once per process, and the administrator's account list
 /// names them.
+/// Logs that a sign-in was refused because nex-db answered `Corrupt`, with
+/// its own words: at most once a minute, however many sign-ins it refuses.
+fn corrupt_sign_in(realm: &str, e: &nex_db::Error) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    drop(last);
+    crate::events::warn_always(format!(
+        "a sign-in in realm {realm} was refused because nex-db can't read the account: {e}"
+    ));
+}
+
 #[derive(Debug, Default)]
-struct Damaged(std::sync::Mutex<std::collections::BTreeMap<String, UserId>>);
+struct Damaged(std::sync::Mutex<std::collections::BTreeMap<String, (UserId, String)>>);
 
 impl Damaged {
     /// The listing just made found `now`: keeps it, and logs those not
     /// seen before.
-    fn found(&self, realm: &str, now: std::collections::BTreeMap<String, UserId>) {
+    fn found(&self, realm: &str, now: std::collections::BTreeMap<String, (UserId, String)>) {
         // Logged once per process, whichever handle on the realm finds it.
         static LOGGED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
             std::sync::Mutex::new(std::collections::BTreeSet::new());
         let mut logged = LOGGED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for identifier in now.keys() {
+        for (identifier, (_, said)) in &now {
             if !logged.insert((realm.to_owned(), identifier.clone())) {
                 continue;
             }
             crate::events::warn_always(format!(
-                "account {identifier} in realm {realm} can't be read: the slot of its data key is damaged. \
+                "account {identifier} in realm {realm} can't be read: {said}. \
                  It is left out of account lists until it is repaired (nex-db's docs/RECOVERY.md)"
             ));
         }
@@ -1617,7 +1634,7 @@ impl Damaged {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .map(|(i, u)| (i.clone(), *u))
+            .map(|(i, (u, _))| (i.clone(), *u))
             .collect()
     }
 }
@@ -2166,8 +2183,8 @@ impl NexAuth {
                 match auth.account(account) {
                     Ok(Some(_)) => out.push((identifier.to_owned(), user_of(account))),
                     Ok(None) => {}
-                    Err(nex_db::Error::Corrupt { .. }) => {
-                        damaged.insert(identifier.to_owned(), user_of(account));
+                    Err(e @ nex_db::Error::Corrupt { .. }) => {
+                        damaged.insert(identifier.to_owned(), (user_of(account), e.to_string()));
                     }
                     Err(e) => return Err(nex(e)),
                 }
@@ -2253,8 +2270,13 @@ impl NexAuth {
         let (check, mark) = match auth.verify_password_marked(identifier, password) {
             Ok(checked) => checked,
             // An account nex-db can't read (a damaged slot in the data key
-            // file) can't sign in: the same answer as a wrong password.
-            Err(nex_db::Error::Corrupt { .. }) => return Ok((PasswordStep::Refused, None)),
+            // file) can't sign in: the same answer as a wrong password. What
+            // nex-db said goes to the log, at most once a minute, so damage
+            // wider than one account is heard of.
+            Err(e @ nex_db::Error::Corrupt { .. }) => {
+                corrupt_sign_in(&self.realm, &e);
+                return Ok((PasswordStep::Refused, None));
+            }
             Err(e) => return Err(nex(e)),
         };
         let step = match check {
@@ -2368,6 +2390,33 @@ impl NexAuth {
         mark: Option<&nex_db::PasswordMark>,
     ) -> Result<Option<String>, StoreError> {
         let account = account_of(user);
+        let (spec, lasts) = self.session_spec(user, device)?;
+        let auth = self.auth()?;
+        let token = match mark {
+            Some(mark) => {
+                let issued = issue_retrying(|| {
+                    self.db
+                        .db()
+                        .commit(|tx| self.auth_in(tx)?.issue_session_marked(mark, spec))
+                })?;
+                let Some(token) = issued else {
+                    return Ok(None);
+                };
+                token
+            }
+            None => issue_retrying(|| auth.issue_session(account, spec))?,
+        };
+        self.issued(user, &token, from, device, lasts).map(Some)
+    }
+
+    /// The session `user` gets, bound to `device` when it names one: its
+    /// spec under the account's roles' rules, and how long it lasts.
+    fn session_spec(
+        &self,
+        user: UserId,
+        device: BoundTo,
+    ) -> Result<(SessionSpec, Duration), StoreError> {
+        let account = account_of(user);
         let policy = self.policy();
         let (perms, names) = self.roles_of(account)?;
         let rules = policy.rules_for(names.iter().map(String::as_str));
@@ -2387,29 +2436,29 @@ impl NexAuth {
         };
         #[cfg(not(feature = "devices"))]
         let _ = device;
-        let auth = self.auth()?;
-        let token = match mark {
-            Some(mark) => {
-                let issued = issue_retrying(|| {
-                    self.db
-                        .db()
-                        .commit(|tx| self.auth_in(tx)?.issue_session_marked(mark, spec))
-                })?;
-                let Some(token) = issued else {
-                    return Ok(None);
-                };
-                token
-            }
-            None => issue_retrying(|| auth.issue_session(account, spec))?,
-        };
+        Ok((spec, rules.absolute))
+    }
+
+    /// What follows a session issued for `user`: its owner kept when it is
+    /// bound, where it signed in from kept, and the session cookie's value.
+    fn issued(
+        &self,
+        user: UserId,
+        token: &nex_db::Token,
+        from: &SignInFrom,
+        device: BoundTo,
+        lasts: Duration,
+    ) -> Result<String, StoreError> {
         #[cfg(feature = "devices")]
         if device.is_some() {
             self.owners.put(session_id(token.as_str()), user);
         }
-        if let Validation::Valid(s) = auth.validate(token.as_str()).map_err(nex)? {
+        #[cfg(not(feature = "devices"))]
+        let _ = device;
+        if let Validation::Valid(s) = self.auth()?.validate(token.as_str()).map_err(nex)? {
             self.record_session(user, s.id(), identity_id(&s, token.as_str()), from)?;
         }
-        Ok(Some(session_cookie(token.as_str(), rules.absolute)))
+        Ok(session_cookie(token.as_str(), lasts))
     }
 
     /// As [`open_session_on`](Self::open_session_on), for a password
