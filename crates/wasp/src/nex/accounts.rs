@@ -1902,6 +1902,17 @@ impl NexAuth {
     /// was removed.
     pub fn remove(&self, user: UserId) -> Result<Removed, StoreError> {
         let account = account_of(user);
+        // nex-db can't erase an account it can't read: nothing is done.
+        let unreadable = |e: nex_db::Error| match e {
+            nex_db::Error::Corrupt { .. } => StoreError::new(
+                StoreErrorKind::Invalid,
+                format!(
+                    "this account can't be removed while it can't be read: {e}. Nothing was changed (nex-db's docs/RECOVERY.md)"
+                ),
+            ),
+            e => nex(e),
+        };
+        self.auth()?.account(account).map_err(unreadable)?;
         let (first, rest) = self.left_by(account)?;
         self.db
             .db()
@@ -1914,7 +1925,7 @@ impl NexAuth {
                 }
                 Ok(())
             })
-            .map_err(nex)?;
+            .map_err(unreadable)?;
         self.revoker.account(user.0);
         self.removals
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2032,6 +2043,9 @@ impl NexAuth {
     pub fn cleanup(&self, clear: bool, many: bool) -> Result<Cleanup, StoreError> {
         let auth = self.auth()?;
         let mut here: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        // Accounts nex-db can't read (a damaged slot in the data key file):
+        // they exist, so everything of theirs stays.
+        let mut unreadable = std::collections::HashSet::new();
         let mut gone = |path: &str| -> Result<bool, StoreError> {
             let hex = path
                 .trim_start_matches('/')
@@ -2048,7 +2062,16 @@ impl NexAuth {
             if here.len() >= super::MAX_ENTRIES {
                 here.clear();
             }
-            let exists = auth.account(account).map_err(nex)?.is_some();
+            let exists = match auth.account(account) {
+                Ok(found) => found.is_some(),
+                Err(nex_db::Error::Corrupt { .. }) => {
+                    if unreadable.len() < super::MAX_ENTRIES {
+                        unreadable.insert(hex.to_owned());
+                    }
+                    true
+                }
+                Err(e) => return Err(nex(e)),
+            };
             here.insert(hex.to_owned(), exists);
             Ok(!exists)
         };
@@ -2097,6 +2120,7 @@ impl NexAuth {
         if let Some(err) = failed {
             return Err(err);
         }
+        out.unreadable = unreadable.len();
         if clear && !many && out.refusal().is_some() {
             out.refused = true;
             out.more = false;
@@ -2205,6 +2229,9 @@ pub struct Cleanup {
     pub cleared: usize,
     /// Whether more were found than one run clears.
     pub more: bool,
+    /// Accounts nex-db can't read (a damaged slot in the data key file),
+    /// whose records it left alone: they still exist.
+    pub unreadable: usize,
 }
 
 impl Cleanup {
@@ -2267,6 +2294,12 @@ impl Cleanup {
             if self.more {
                 s.push_str("; run it again for the rest");
             }
+        }
+        if self.unreadable > 0 {
+            s.push_str(&format!(
+                "; left alone the records of {} account(s) that can't be read (a damaged slot in the data key file, see nex-db's docs/RECOVERY.md)",
+                self.unreadable
+            ));
         }
         s
     }
@@ -2719,6 +2752,110 @@ mod removal_tests {
             }
         );
         assert_eq!(left(&auth, bob), (2, 1, true, true));
+    }
+
+    /// A realm in a folder of its own, kept across closing and opening.
+    struct Kept(std::path::PathBuf);
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_at(dir: &std::path::Path) -> (NexAuth, Arc<dyn BlobStore>) {
+        let auth = NexAuth::new(NexDb::open(dir).expect("db"));
+        let store: Arc<dyn BlobStore> =
+            Arc::new(PlainBlobs::new(Arc::new(MemoryObjects::default())));
+        let _ = auth.use_picture_files(store.clone());
+        (auth, store)
+    }
+
+    /// Damages `user`'s slot in the realm's data key file (its account id),
+    /// as a bad disk might: nex-db then answers `Corrupt` for it.
+    fn damage(dir: &std::path::Path, user: UserId) {
+        let path = dir.join("auth").join("account-keys");
+        let mut bytes = std::fs::read(&path).expect("key file");
+        let id = user.0.to_be_bytes();
+        let at = (16..bytes.len())
+            .step_by(96)
+            .find(|&at| bytes.get(at..at + 16) == Some(&id[..]))
+            .expect("its slot");
+        bytes[at] ^= 1;
+        std::fs::write(&path, bytes).expect("write");
+    }
+
+    #[test]
+    fn cleanup_and_removal_leave_an_account_that_cant_be_read_alone() {
+        let dir = Kept(std::env::temp_dir().join(format!(
+            "wasp-unreadable-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let (auth, store) = open_at(&dir.0);
+        let boss = busy(&auth, "boss@example.com", 1);
+        auth.mark_boot(boss, "boss@example.com").expect("boot");
+        let ann = busy(&auth, "ann@example.com", 2);
+        let bob = busy(&auth, "bob@example.com", 3);
+        let carl = busy(&auth, "carl@example.com", 4);
+        // Carl is removed as older versions did: only in nex-db.
+        auth.erase_only(carl);
+        drop((auth, store));
+
+        // Bob's slot is damaged.
+        damage(&dir.0, bob);
+        let (auth, store) = open_at(&dir.0);
+        assert_eq!(left(&auth, bob), (2, 1, true, true));
+        let counted = auth.cleanup(false, false).expect("counted");
+        assert_eq!((counted.entries, counted.unreadable), (1, 1), "{counted:?}");
+        let done = auth.cleanup(true, false).expect("cleared");
+        assert_eq!(done.entries, 1, "only carl's entry: {done:?}");
+        assert_eq!(done.cleared, done.found());
+        assert_eq!(done.unreadable, 1);
+        assert!(
+            done.words()
+                .contains("left alone the records of 1 account(s) that can't be read")
+        );
+        assert_eq!(
+            left(&auth, carl),
+            (0, 0, false, false),
+            "carl's records went"
+        );
+        assert_eq!(left(&auth, bob), (2, 1, true, true), "bob's all stay");
+        assert_eq!(left(&auth, ann), (2, 1, true, true));
+
+        // Removing it is refused, with nothing done.
+        let refused = auth.remove(bob).expect_err("refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("can't be removed while it can't be read"),
+            "{refused}"
+        );
+        assert_eq!(left(&auth, bob), (2, 1, true, true));
+        let _ = auth.accounts().expect("listed");
+        assert_eq!(auth.damaged_accounts(), ["bob@example.com"]);
+        drop((auth, store));
+
+        // Now the boot account too, and ann removed as older versions did:
+        // even with --many, only ann's records go, and the boot account's
+        // entry stays with its mark.
+        damage(&dir.0, boss);
+        let (auth, store) = open_at(&dir.0);
+        auth.erase_only(ann);
+        let done = auth.cleanup(true, true).expect("cleared");
+        assert_eq!((done.entries, done.unreadable), (1, 2), "{done:?}");
+        assert!(!done.refused);
+        assert_eq!(left(&auth, ann), (0, 0, false, false));
+        assert_eq!(left(&auth, boss), (2, 1, true, true));
+        assert_eq!(left(&auth, bob), (2, 1, true, true));
+        // As at the start: listing the accounts finds the damaged ones.
+        let _ = auth.accounts().expect("listed");
+        assert_eq!(
+            auth.damaged_boot().expect("boot").as_deref(),
+            Some("boss@example.com")
+        );
+        drop((auth, store));
     }
 
     #[cfg(feature = "devices")]

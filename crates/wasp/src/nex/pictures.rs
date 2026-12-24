@@ -205,8 +205,13 @@ impl crate::site_media::Shows for ShownByAccounts {
                 .route()
                 .and_then(|(_, p)| super::account_of_hex(p.trim_start_matches('/')));
             // A record that names no account is counted, to be safe.
+            // So is one of an account nex-db can't read (a damaged slot in
+            // the data key file): it still exists.
             let exists = match account {
-                Some(a) => auth.account(a).map(|a| a.is_some()),
+                Some(a) => match auth.account(a) {
+                    Err(nex_db::Error::Corrupt { .. }) => Ok(true),
+                    other => other.map(|a| a.is_some()),
+                },
                 None => Ok(true),
             };
             match exists {
