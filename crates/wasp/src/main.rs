@@ -618,16 +618,35 @@ fn main() -> ExitCode {
     }
 
     // `wasp account add <email> [name] [realm] [level]`, `wasp account
-    // remove <email> [realm]`, `wasp account held [realm]` and `wasp account
-    // approve <email> [realm]`: on a running site, through its admin socket.
-    // The password is read as `wasp password` reads it.
+    // remove <email> [realm]`, `wasp account held [realm]`, `wasp account
+    // approve <email> [realm]` and `wasp account cleanup [realm] [--clear]
+    // [--many]`: on a running site, through its admin socket. The password
+    // is read as `wasp password` reads it.
     #[cfg(all(unix, feature = "store-nex"))]
     if args.first().map(String::as_str) == Some("account")
         && matches!(
             args.get(1).map(String::as_str),
-            Some("add" | "remove" | "list" | "held" | "approve" | "repair")
+            Some("add" | "remove" | "list" | "held" | "approve" | "cleanup" | "repair")
         )
     {
+        if args.get(1).map(String::as_str) == Some("cleanup") {
+            let rest = &args[2..];
+            let clear = rest.iter().any(|a| a == "--clear");
+            let many = rest.iter().any(|a| a == "--many");
+            let mut realms = rest.iter().filter(|a| *a != "--clear" && *a != "--many");
+            let realm = realms.next();
+            if realm.is_some_and(|r| r.starts_with('-')) || realms.next().is_some() {
+                wasp::errln!("usage: wasp account cleanup [realm] [--clear] [--many]");
+                return ExitCode::from(64);
+            }
+            let request =
+                wasp::admin_socket::cleanup_request(realm.map(String::as_str), clear, many);
+            if let Some(done) = ask_running(&boot.foundation().config(), &request, "not cleared") {
+                return done;
+            }
+            wasp::errln!("not cleared: no running site answered on its admin socket");
+            return ExitCode::from(REFUSED);
+        }
         if args.get(1).map(String::as_str) == Some("held") {
             let request = wasp::admin_socket::held_request(args.get(2).map(String::as_str));
             if let Some(done) = ask_running(&boot.foundation().config(), &request, "no list") {
@@ -651,7 +670,7 @@ fn main() -> ExitCode {
         let repairing = args.get(1).map(String::as_str) == Some("repair");
         let Some(account) = args.get(2) else {
             wasp::errln!(
-                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], wasp account approve <email> [realm], wasp account repair <email> [realm], wasp account held [realm], or wasp account list <text> [realm]"
+                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], wasp account approve <email> [realm], wasp account repair <email> [realm], wasp account held [realm], wasp account cleanup [realm] [--clear] [--many], or wasp account list <text> [realm]"
             );
             return ExitCode::from(64);
         };

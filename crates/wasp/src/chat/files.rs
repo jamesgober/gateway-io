@@ -661,7 +661,20 @@ impl Chat {
         for file in files {
             self.drop_file(file);
         }
-        self.sweep_blobs();
+    }
+
+    /// Deletes the files message `m` sent (its author's own), giving their
+    /// room back, without the sweep after: a purge sweeps once at its end.
+    pub(super) fn let_go_files(&self, m: &Message) {
+        for f in files_in(&m.body) {
+            let Ok(Some(file)) = self.store.file(f) else {
+                continue;
+            };
+            if file.owner != m.author || file.conversation != m.conversation {
+                continue;
+            }
+            self.drop_file(&file);
+        }
     }
 
     /// Deletes `file`'s record, giving its owner the room back and letting

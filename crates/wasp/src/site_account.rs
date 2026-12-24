@@ -1824,6 +1824,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                 Ok(t) => t,
                 Err(page) => return page,
             };
+            let mut removed = crate::nex::Removed::default();
             let notice = match what {
                 "disable" => {
                     s.auth.disable(target, user).map_err(store)?;
@@ -1851,10 +1852,28 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                         cx.status(422);
                         return list(&s, cx, user, "Tick the box to confirm the removal.", "");
                     }
-                    s.auth.remove(target).map_err(store)?;
+                    removed = s.auth.remove(target).map_err(store)?;
                     "account_removed"
                 }
             };
+            if let Some(words) = removed.words() {
+                // Said on the page rather than after a redirect: the
+                // administrator sees what is left to clear.
+                crate::events::audit_with(
+                    s.auth.realm(),
+                    &s.who(user),
+                    notice,
+                    &identifier,
+                    &format!("{} session records left", removed.left),
+                );
+                return list(
+                    &s,
+                    cx,
+                    user,
+                    "",
+                    &format!("{identifier} is removed. {words}."),
+                );
+            }
             crate::events::audit(s.auth.realm(), &s.who(user), notice, &identifier);
             cx.redirect(303, "/admin/accounts")
         })

@@ -1882,6 +1882,59 @@ fn a_picture_is_uploaded_checked_by_its_bytes_and_served_to_members_only() {
     drop(door);
 }
 
+#[test]
+fn a_removed_accounts_picture_is_no_longer_served() {
+    let data = temp_dir("picture-removed");
+    let blobs = data.0.join("blobs");
+    let conf = config(
+        &data.0,
+        &format!("{PROFILE}\n[blobs]\npath = \"{}\"\n", slash(&blobs)),
+    );
+    let (door, addr) = open(&conf);
+    let ann = sign_in(addr, MEMBER, PASSWORD);
+    // A PNG of one pixel.
+    let chunk = |kind: &[u8], data: &[u8]| {
+        let mut c = u32::try_from(data.len())
+            .expect("len")
+            .to_be_bytes()
+            .to_vec();
+        c.extend_from_slice(kind);
+        c.extend_from_slice(data);
+        c.extend_from_slice(&[0; 4]);
+        c
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
+    png.extend(chunk(b"IDAT", &[7; 40]));
+    png.extend(chunk(b"IEND", b""));
+    let csrf = get(addr, "/account", &[&ann]).csrf();
+    assert_eq!(upload(addr, &ann, &csrf, &png).status, 303);
+    let src = get(addr, "/account", &[&ann])
+        .between("<img class=\"picture\" src=\"", "\"")
+        .expect("the picture on the page")
+        .replace("&amp;", "&");
+    let root = sign_in(addr, ADMIN, PASSWORD);
+    assert_eq!(get(addr, &src, &[&root]).status, 200);
+
+    // Removed on the admin page: the picture is gone with the account.
+    let list = get(addr, "/admin/accounts", &[&root]);
+    let row = &list.body[list.body.find(&format!("<td>{MEMBER}</td>")).expect("row")..];
+    let at = row.find("name=\"account\" value=\"").expect("buttons") + 22;
+    let ann_id = row[at..at + 32].to_owned();
+    let removed = post(
+        addr,
+        "/admin/accounts/remove",
+        &[&root],
+        &format!(
+            "account={ann_id}&confirm=on&csrf_token={}",
+            encode(&list.csrf())
+        ),
+    );
+    assert_eq!(removed.status, 303, "{removed:?}");
+    assert_eq!(get(addr, &src, &[&root]).status, 404);
+    drop(door);
+}
+
 #[cfg(unix)]
 #[test]
 fn the_hosting_panel_opens_the_admin_with_a_one_time_token() {
