@@ -351,6 +351,56 @@ mod stop_tests {
         assert_eq!(sessions, 0);
     }
 
+    /// A password set, or every session ended, straight in nex-db while a
+    /// sign-in checks the password: wasp's own mark doesn't move, so only
+    /// nex-db's mark of the check stands between the old password and a
+    /// session.
+    fn sign_in_while(during: impl FnOnce(&NexAuth, nex_db::AccountId) + 'static) {
+        let (auth, user) = auth_with("one@example.com", "the first long password");
+        let other = auth.clone();
+        let account = super::super::account_of(user);
+        super::super::PASSWORD_CHECKED.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || during(&other, account)));
+        });
+        let opened = auth
+            .sign_in("one@example.com", "the first long password")
+            .expect("sign in");
+        super::super::PASSWORD_CHECKED.with(|h| *h.borrow_mut() = None);
+        assert!(opened.is_none(), "no session for the checked password");
+        let sessions = auth
+            .auth()
+            .expect("auth")
+            .sessions(account)
+            .expect("sessions")
+            .len();
+        assert_eq!(sessions, 0, "none was issued");
+        assert_eq!(
+            auth.secrets_changed_ms(user).expect("mark"),
+            0,
+            "wasp's mark never moved"
+        );
+    }
+
+    #[test]
+    fn a_password_set_in_nex_db_during_a_sign_in_issues_no_session() {
+        sign_in_while(|auth, account| {
+            let a = auth.auth().expect("auth");
+            let hashed = a.hash_password("the second long password").expect("hash");
+            a.set_password(account, &hashed).expect("set");
+        });
+    }
+
+    #[test]
+    fn signing_out_everywhere_in_nex_db_during_a_sign_in_issues_no_session() {
+        sign_in_while(|auth, account| {
+            let _ = auth
+                .auth()
+                .expect("auth")
+                .revoke_all(account)
+                .expect("revoke all");
+        });
+    }
+
     #[test]
     fn a_password_change_that_landed_is_never_answered_as_failed() {
         let (auth, user) = auth_with("one@example.com", "the first long password");

@@ -1669,6 +1669,20 @@ fn boot_account(
         }
         return auth.grant_roles(user, &roles).map_err(e);
     }
+    // The boot account is there but can't be read (a damaged slot in the
+    // data key file): the site starts without it, and never makes another
+    // in its place unless the setting names a new email with a password.
+    if let Some(damaged) = auth.damaged_boot().map_err(e)?
+        && (damaged == setting || password.is_none())
+    {
+        notices.push(format!(
+            "the boot account {damaged} can't be read: the slot of its data key in the database's key file is damaged, so it can't sign in. \
+             The site starts without it and makes no other account in its place. Keep the site running and taking backups, and don't copy an older \
+             key file over the live one (nex-db's docs/RECOVERY.md). If it was your only admin: set {key} to another email you read mail at, \
+             put a password for it in {env}, and start the site once; that makes a new boot account"
+        ));
+        return Ok(());
+    }
     // The password is needed only to make the account: once it exists, a
     // boot without it starts as usual.
     match password {

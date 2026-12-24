@@ -1584,31 +1584,40 @@ pub struct NexAuth {
 /// Each is logged once per process, and the administrator's account list
 /// names them.
 #[derive(Debug, Default)]
-struct Damaged(std::sync::Mutex<std::collections::BTreeSet<String>>);
+struct Damaged(std::sync::Mutex<std::collections::BTreeMap<String, UserId>>);
 
 impl Damaged {
     /// The listing just made found `now`: keeps it, and logs those not
     /// seen before.
-    fn found(&self, realm: &str, now: std::collections::BTreeSet<String>) {
-        let mut seen = self
-            .0
+    fn found(&self, realm: &str, now: std::collections::BTreeMap<String, UserId>) {
+        // Logged once per process, whichever handle on the realm finds it.
+        static LOGGED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let mut logged = LOGGED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for identifier in now.difference(&seen) {
+        for identifier in now.keys() {
+            if !logged.insert((realm.to_owned(), identifier.clone())) {
+                continue;
+            }
             crate::events::warn_always(format!(
                 "account {identifier} in realm {realm} can't be read: the slot of its data key is damaged. \
                  It is left out of account lists until it is repaired (nex-db's docs/RECOVERY.md)"
             ));
         }
-        *seen = now;
+        drop(logged);
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
     }
 
-    fn list(&self) -> Vec<String> {
+    fn list(&self) -> Vec<(String, UserId)> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .cloned()
+            .map(|(i, u)| (i.clone(), *u))
             .collect()
     }
 }
@@ -2134,7 +2143,7 @@ impl NexAuth {
         let content = self.db.db().content();
         let auth = self.auth()?;
         let mut out = Vec::new();
-        let mut damaged = std::collections::BTreeSet::new();
+        let mut damaged = std::collections::BTreeMap::new();
         let mut page = content
             .list(
                 &Listing::latest(DIRECTORY_KIND)
@@ -2158,7 +2167,7 @@ impl NexAuth {
                     Ok(Some(_)) => out.push((identifier.to_owned(), user_of(account))),
                     Ok(None) => {}
                     Err(nex_db::Error::Corrupt { .. }) => {
-                        damaged.insert(identifier.to_owned());
+                        damaged.insert(identifier.to_owned(), user_of(account));
                     }
                     Err(e) => return Err(nex(e)),
                 }
@@ -2182,7 +2191,19 @@ impl NexAuth {
     /// they can't be read, sorted.
     #[must_use]
     pub fn damaged_accounts(&self) -> Vec<String> {
-        self.damaged.list()
+        self.damaged.list().into_iter().map(|(i, _)| i).collect()
+    }
+
+    /// The identifier of the realm's boot account, when the last listing
+    /// left it out because it can't be read. Its directory entry, which
+    /// holds the boot mark, still reads.
+    pub fn damaged_boot(&self) -> Result<Option<String>, StoreError> {
+        for (identifier, user) in self.damaged.list() {
+            if self.is_boot(user)? {
+                return Ok(Some(identifier));
+            }
+        }
+        Ok(None)
     }
 
     /// The account `identifier` names, when the directory knows it and it
@@ -2229,9 +2250,13 @@ impl NexAuth {
         password: &str,
     ) -> Result<(PasswordStep, Option<nex_db::PasswordMark>), StoreError> {
         let auth = self.auth()?;
-        let (check, mark) = auth
-            .verify_password_marked(identifier, password)
-            .map_err(nex)?;
+        let (check, mark) = match auth.verify_password_marked(identifier, password) {
+            Ok(checked) => checked,
+            // An account nex-db can't read (a damaged slot in the data key
+            // file) can't sign in: the same answer as a wrong password.
+            Err(nex_db::Error::Corrupt { .. }) => return Ok((PasswordStep::Refused, None)),
+            Err(e) => return Err(nex(e)),
+        };
         let step = match check {
             PasswordCheck::Verified(account) => {
                 // An account made before the directory, or by another tool,
