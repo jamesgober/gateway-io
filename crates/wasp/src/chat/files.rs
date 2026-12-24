@@ -640,14 +640,31 @@ impl Chat {
         Ok(())
     }
 
-    /// Deletes the files message `m` sent (its author's own), giving their
-    /// room back.
-    pub(super) fn drop_files(&self, m: &Message) {
-        self.let_go_files(m);
-        self.sweep_blobs();
+    /// The files message `m` sent: its author's own, sent to its
+    /// conversation.
+    pub(super) fn files_of(&self, m: &Message) -> Result<Vec<ChatFile>, String> {
+        let mut out = Vec::new();
+        for f in files_in(&m.body) {
+            match self.store.file(f).map_err(|_| unavailable())? {
+                Some(file) if file.owner == m.author && file.conversation == m.conversation => {
+                    out.push(file);
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
     }
 
-    /// [`drop_files`](Self::drop_files), without the sweep after.
+    /// Lets go of `files`, whose records went with the message that sent
+    /// them: their bytes, and their owners' room back.
+    pub(super) fn drop_files(&self, files: &[ChatFile]) {
+        for file in files {
+            self.drop_file(file);
+        }
+    }
+
+    /// Deletes the files message `m` sent (its author's own), giving their
+    /// room back, without the sweep after: a purge sweeps once at its end.
     pub(super) fn let_go_files(&self, m: &Message) {
         for f in files_in(&m.body) {
             let Ok(Some(file)) = self.store.file(f) else {

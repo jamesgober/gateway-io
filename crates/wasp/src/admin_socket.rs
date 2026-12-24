@@ -11,7 +11,7 @@
 //! | `op` | fields | does |
 //! |---|---|---|
 //! | `ping` | | answers that the site runs |
-//! | `status` | | the running process's numbers: a JSON object in the message (`version`, `uptime_s`, `memory`, `peak`, `per_minute`, `total`, `p50_ms`, `p99_ms`, `last_start`; a number the system doesn't give is left out), and what the database holds in memory (`db_routes_cached`, `db_entries_cached`, `db_search_documents`, `db_search_words`, `db_snapshot_keys`, `db_snapshot_bytes`, `db_sessions`, `db_stores`, `db_store_held_bytes`, `db_store_write_buffer_bytes`, `db_store_cache_bytes`, `db_store_index_bytes`, `db_store_compaction_bytes`, `db_store_runs`, `db_store_retired_runs`, `db_ship_buffer_bytes`, `db_feed_commits`, `db_feed_bytes`, `db_budget_bytes`, `db_budget_held_bytes`, `db_entry_cache_bytes`, `db_route_cache_bytes`), and how full the disks are in whole percent (`disk_data_pct`, `disk_files_pct`, `disk_backup_pct`), and the backups that failed in a row and whether the last failure needs a person (`backup_failures`, `backup_needs_person`) |
+//! | `status` | | the running process's numbers: a JSON object in the message (`version`, `uptime_s`, `memory`, `peak`, `per_minute`, `total`, `p50_ms`, `p99_ms`, `last_start`; a number the system doesn't give is left out), and what the database holds in memory (`db_routes_cached`, `db_entries_cached`, `db_search_documents`, `db_search_words`, `db_snapshot_keys`, `db_snapshot_bytes`, `db_sessions`, `db_stores`, `db_store_held_bytes`, `db_store_write_buffer_bytes`, `db_store_cache_bytes`, `db_store_index_bytes`, `db_store_compaction_bytes`, `db_store_runs`, `db_store_retired_runs`, `db_ship_buffer_bytes`, `db_feed_commits`, `db_feed_bytes`, `db_budget_bytes`, `db_budget_held_bytes`, `db_entry_cache_bytes`, `db_route_cache_bytes`), and how full the disks are in whole percent (`disk_data_pct`, `disk_files_pct`, `disk_backup_pct`), and the backups that failed in a row, whether the last failure needs a person, and the files the last backup held from deletion with the stores that hold them (`backup_failures`, `backup_needs_person`, `backup_files_held`, and `backup_held_stores` while any are held) |
 //! | `password` | `account`, `password`, `realm`? | as `wasp password` |
 //! | `email` | `account`, `new`, `realm`? | gives the account a new email |
 //! | `account_add` | `account`, `password`, `name`?, `level`?, `realm`? | makes an account (`member` when no level is given) |
@@ -20,6 +20,8 @@
 //! | `account_held` | `realm`? | the accounts waiting to be confirmed before they may post, one a line |
 //! | `account_approve` | `account`, `realm`? | lets a waiting account post, as **Approve** on the admin page does |
 //! | `account_cleanup` | `clear`?, `many`?, `realm`? | counts the records of accounts that no longer exist (`wasp account cleanup`); with `clear` (`true`) clears them too, but not when no directory entry has an account, nor more than 20 directory entries that are also more than a tenth of the realm's, unless `many` (`true`) |
+//! | `content_list` | `site`? | every entry the content store keeps, read only: a count line (`entries`, `same_title`, `same_slug`, `drafts_unpublished`), then one line each (kind, path, status, whether a saved draft differs from what is published, title) |
+//! | `account_repair` | `account`, `realm`? | lists an account the admin page can't see because an earlier version stopped while making it, so it can be removed or given a password |
 //! | `pictures_sweep` | `realm`? | removes the realm's pictures no entry shows that have gone unshown for a day (`wasp pictures sweep`), and says what it did |
 //! | `originals_add` | `path`, `realm`? | keeps the file at `path` (read by the site's own account) as an original, byte for byte (`wasp originals add`) |
 //! | `originals_list` | `realm`? | every original, the newest first: key, type, bytes, when added, and when deleted |
@@ -328,6 +330,16 @@ fn answer_any(
     if let Some(what) = op.strip_prefix("originals_") {
         return answer_originals(&kept.originals, what, request);
     }
+    if op == "content_list" {
+        let site = request
+            .get("site")
+            .and_then(Value::as_str)
+            .unwrap_or(crate::DEFAULT_CONTENT);
+        return match content_list(site) {
+            Ok(said) => (true, said),
+            Err(why) => (false, why),
+        };
+    }
     if op != "pictures_sweep" {
         return answer(realms, keys, request);
     }
@@ -383,6 +395,7 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
             | "account_held"
             | "account_approve"
             | "account_cleanup"
+            | "account_repair"
             | "open_admin"
             | "device_bind"
             | "device_list"
@@ -491,6 +504,7 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
                 password,
             )
         }
+        "account_repair" => repair(auth, account),
         _ => approve(auth, account),
     };
     match result {
@@ -508,6 +522,9 @@ fn answer(realms: &[NexAuth], keys: Option<&CookieKeys>, request: &Value) -> (bo
                 ),
                 "account_add" => {
                     crate::events::audit_with(auth.realm(), BY, "account_added", account, level);
+                }
+                "account_repair" => {
+                    crate::events::audit(auth.realm(), BY, "account_repaired", account);
                 }
                 _ => crate::events::audit(auth.realm(), BY, "account_approved", account),
             }
@@ -657,6 +674,73 @@ fn approve(auth: &NexAuth, email: &str) -> Result<String, String> {
         Ok(format!("{email} is approved: it may post now"))
     } else {
         Err(format!("{email} is not waiting to be confirmed"))
+    }
+}
+
+/// Every entry of the content store labelled `site`, read only: a count
+/// line, then one line each.
+fn content_list(site: &str) -> Result<String, String> {
+    let Some(store) = crate::nex::content_store_named(site) else {
+        return Err(format!("this site keeps no content `{site}` in nex-db"));
+    };
+    let entries = store.listing().map_err(|e| e.to_string())?;
+    let mut titles: std::collections::HashMap<(&str, &str), usize> =
+        std::collections::HashMap::new();
+    let mut slugs: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for e in &entries {
+        if !e.title.is_empty() {
+            *titles
+                .entry((e.kind.as_str(), e.title.as_str()))
+                .or_default() += 1;
+        }
+        *slugs.entry(e.slug.as_str()).or_default() += 1;
+    }
+    let same_title: usize = titles.values().filter(|n| **n > 1).sum();
+    let same_slug: usize = slugs.values().filter(|n| **n > 1).sum();
+    let drafts = entries.iter().filter(|e| e.draft_differs).count();
+    let mut out = format!(
+        "entries={} same_title={same_title} same_slug={same_slug} drafts_unpublished={drafts}",
+        entries.len()
+    );
+    for e in &entries {
+        out.push_str(&format!(
+            "\n{}\t{}\t{}\t{}\t{}",
+            e.kind,
+            e.path,
+            if e.status.is_empty() { "-" } else { &e.status },
+            if e.draft_differs {
+                "draft-differs"
+            } else {
+                "-"
+            },
+            e.title
+        ));
+    }
+    Ok(out)
+}
+
+/// The request that lists the content store labelled `site` (the default
+/// one when `None`).
+#[must_use]
+pub fn content_list_request(site: Option<&str>) -> String {
+    let o = Obj::new().str("op", "content_list");
+    match site {
+        Some(s) => o.str("site", s).end(),
+        None => o.end(),
+    }
+}
+
+/// Lists `email`'s account in the directory when nex-db has it and the
+/// directory does not (made by an earlier version that stopped partway),
+/// so the admin page and tool can remove it or set its password.
+fn repair(auth: &NexAuth, email: &str) -> Result<String, String> {
+    let email = email.trim();
+    match auth.list_unlisted(email).map_err(|e| e.to_string())? {
+        Some(true) => Ok(format!(
+            "{email} is listed again: remove it, or give it a password"
+        )),
+        Some(false) => Ok(format!("{email} is listed already: nothing to repair")),
+        None => Err(format!("there is no account `{email}`")),
     }
 }
 
@@ -836,6 +920,9 @@ fn status_line(realms: &[NexAuth]) -> String {
     for (k, v) in crate::backup::status_fields() {
         o = o.num(k, v);
     }
+    if let Some((k, v)) = crate::backup::status_text() {
+        o = o.str(k, &v);
+    }
     if let Some((limit, busy)) = crate::status::hashing_now() {
         o = o
             .num("hash_limit", limit as u64)
@@ -894,6 +981,19 @@ pub fn list_request(matching: &str, realm: Option<&str>) -> String {
 pub fn approve_request(account: &str, realm: Option<&str>) -> String {
     let o = Obj::new()
         .str("op", "account_approve")
+        .str("account", account);
+    match realm {
+        Some(r) => o.str("realm", r).end(),
+        None => o.end(),
+    }
+}
+
+/// The request that lists an account an earlier version left out of the
+/// directory.
+#[must_use]
+pub fn repair_request(account: &str, realm: Option<&str>) -> String {
+    let o = Obj::new()
+        .str("op", "account_repair")
         .str("account", account);
     match realm {
         Some(r) => o.str("realm", r).end(),

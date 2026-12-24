@@ -187,6 +187,567 @@ pub fn device_of(ua: &str) -> String {
     }
 }
 
+/// An account's secrets mark ([`NexAuth::secrets_changed_ms`]) as a
+/// request saw it with its password checked, for
+/// [`NexAuth::secrets_moved`]: any other value later means a password
+/// change, a reset or forgotten devices landed after the check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordChecked(pub u64);
+
+/// How close to the start of a password check a change's time may be and
+/// still count as overlapping it. The change's time is read inside its
+/// commit, and the commit lands after its sync, which a slow disk or a held
+/// backup can delay well past a second.
+pub(super) const SECRETS_SLACK_MS: u64 = 60_000;
+
+/// Whether two-step sign-in was turned on, by
+/// [`NexAuth::confirm_totp_at`].
+#[cfg(feature = "mfa")]
+#[derive(Debug)]
+pub enum TotpOn {
+    /// It is on: the recovery codes to show once, and the secrets mark it
+    /// wrote.
+    On(Vec<String>, u64),
+    /// The code was wrong; nothing changed.
+    WrongCode,
+    /// The password changed, or the devices were forgotten, since the
+    /// password was checked; nothing changed.
+    Moved,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run by a password change once it has listed the keys, before its
+    /// commit (tests).
+    static LISTED: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    /// Run once by two-step set-up inside its commit, after it read the
+    /// secrets mark (tests).
+    static MARK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::super::{NexAuth, NexDb, stop_at};
+    use super::Added;
+
+    fn auth_with(email: &str, password: &str) -> (NexAuth, wasp_core::UserId) {
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        let Added::Made(user) = auth
+            .add_account(email, "One", "member", Some(password))
+            .expect("add")
+        else {
+            panic!("not made");
+        };
+        (auth, user)
+    }
+
+    #[test]
+    fn a_key_asked_for_with_the_old_password_before_a_change_is_refused() {
+        let (auth, user) = auth_with("one@example.com", "the first long password");
+        let scopes = crate::nex::Scopes::parse(["account:read"]).expect("scopes");
+        // The request that makes a key: the mark, then the password...
+        let checked = auth.secrets_changed_ms(user).expect("mark");
+        assert!(
+            auth.password_is(user, "the first long password")
+                .expect("is")
+        );
+        // ...the whole change, from another request...
+        auth.reset_password("one@example.com", "the second long password")
+            .expect("reset")
+            .expect("done");
+        // ...and the key: refused, and nothing left that works.
+        let made = auth
+            .create_api_key_after(user, "late", scopes, 30, Some(checked))
+            .expect("key");
+        assert!(made.is_err(), "refused");
+        assert!(auth.api_keys(user).expect("keys").is_empty());
+    }
+
+    #[test]
+    fn a_sign_in_that_checked_the_old_password_before_a_change_opens_no_session() {
+        let (auth, user) = auth_with("one@example.com", "the first long password");
+        let checked = super::PasswordChecked(auth.secrets_changed_ms(user).expect("mark"));
+        assert!(matches!(
+            auth.check_password("one@example.com", "the first long password")
+                .expect("check"),
+            super::super::PasswordStep::Done(u) if u == user
+        ));
+        auth.reset_password("one@example.com", "the second long password")
+            .expect("reset")
+            .expect("done");
+        let opened = auth
+            .open_session_since(user, &super::super::SignInFrom::default(), None, checked)
+            .expect("open");
+        assert!(opened.is_none());
+        let sessions = auth
+            .auth()
+            .expect("auth")
+            .sessions(super::super::account_of(user))
+            .expect("sessions")
+            .len();
+        assert_eq!(sessions, 0, "the session it opened was ended again");
+    }
+
+    #[test]
+    fn a_sign_in_right_after_a_change_with_the_new_password_opens_its_session() {
+        let (auth, _) = auth_with("one@example.com", "the first long password");
+        auth.reset_password("one@example.com", "the second long password")
+            .expect("reset")
+            .expect("done");
+        assert!(
+            auth.sign_in("one@example.com", "the second long password")
+                .expect("sign in")
+                .is_some()
+        );
+        assert!(
+            auth.sign_in("one@example.com", "the first long password")
+                .expect("sign in")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_change_whose_time_was_read_seconds_before_a_check_still_ends_its_session() {
+        let (auth, user) = auth_with("one@example.com", "the first long password");
+        // The change read its time 5 s before the sign-in's check started,
+        // then sat behind a slow sync and landed during the check.
+        let other = auth.clone();
+        super::super::PASSWORD_CHECKED.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                other
+                    .reset_password("one@example.com", "the second long password")
+                    .expect("reset")
+                    .expect("done");
+                let early = crate::nex::now_ms() - 5_000;
+                other
+                    .set_field(user, "devices_after", &early.to_string())
+                    .expect("set");
+            }));
+        });
+        let opened = auth
+            .sign_in("one@example.com", "the first long password")
+            .expect("sign in");
+        super::super::PASSWORD_CHECKED.with(|h| *h.borrow_mut() = None);
+        assert!(opened.is_none());
+        let sessions = auth
+            .auth()
+            .expect("auth")
+            .sessions(super::super::account_of(user))
+            .expect("sessions")
+            .len();
+        assert_eq!(sessions, 0);
+    }
+
+    #[test]
+    fn a_password_change_that_landed_is_never_answered_as_failed() {
+        let (auth, user) = auth_with("one@example.com", "the first long password");
+        let during = auth.clone();
+        super::LISTED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // Others' listings use up the realm's minute.
+                let a = during.auth().expect("auth");
+                while a.api_keys(super::super::account_of(user)).is_ok() {}
+            }));
+        });
+        let said = auth.reset_password("one@example.com", "the second long password");
+        super::LISTED.with(|hook| *hook.borrow_mut() = None);
+        assert!(matches!(said, Ok(Ok(()))), "{said:?}");
+        assert!(
+            auth.password_is(user, "the second long password")
+                .expect("is")
+        );
+    }
+
+    #[test]
+    fn a_key_made_while_a_password_reset_runs_is_revoked_with_the_rest() {
+        let (auth, user) = auth_with("one@example.com", "the first long password");
+        let scopes = crate::nex::Scopes::parse(["account:read"]).expect("scopes");
+        auth.create_api_key(user, "before", scopes, 30)
+            .expect("key")
+            .expect("made");
+        let during = auth.clone();
+        super::LISTED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                during
+                    .create_api_key(user, "during", scopes, 30)
+                    .expect("key")
+                    .expect("made");
+            }));
+        });
+        let reset = auth.reset_password("one@example.com", "the second long password");
+        super::LISTED.with(|hook| *hook.borrow_mut() = None);
+        reset.expect("reset").expect("done");
+        assert!(auth.api_keys(user).expect("keys").is_empty(), "none left");
+        // One made after the change is the account's new key.
+        auth.create_api_key(user, "after", scopes, 30)
+            .expect("key")
+            .expect("made");
+        assert_eq!(auth.api_keys(user).expect("keys").len(), 1);
+    }
+
+    #[test]
+    fn a_password_reset_stopped_partway_changes_nothing_and_a_whole_one_everything() {
+        let (auth, user) = auth_with("one@example.com", "the first long password");
+        auth.sign_in("one@example.com", "the first long password")
+            .expect("sign in")
+            .expect("signed in");
+        let sessions = || {
+            auth.auth()
+                .expect("auth")
+                .sessions(super::super::account_of(user))
+                .expect("sessions")
+                .len()
+        };
+        assert_eq!(sessions(), 1);
+        let before = auth.secrets_changed_ms(user).expect("before");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        stop_at(Some("secrets: password set, devices not yet"));
+        let stopped = auth.reset_password("one@example.com", "the second long password");
+        stop_at(None);
+        assert!(stopped.is_err(), "the commit stopped");
+        // Nothing landed: the old password, the session, the devices and
+        // the reset links all as they were.
+        assert!(
+            auth.password_is(user, "the first long password")
+                .expect("old")
+        );
+        assert_eq!(auth.secrets_changed_ms(user).expect("same"), before);
+        assert_eq!(sessions(), 1, "the session holds");
+        // Whole: every part at once.
+        auth.reset_password("one@example.com", "the second long password")
+            .expect("reset")
+            .expect("allowed");
+        assert!(
+            auth.password_is(user, "the second long password")
+                .expect("new")
+        );
+        assert!(
+            !auth
+                .password_is(user, "the first long password")
+                .expect("old")
+        );
+        assert!(auth.secrets_changed_ms(user).expect("after") > before);
+        assert_eq!(sessions(), 0, "the session ended");
+    }
+
+    /// The code an authenticator app shows now for the base32 `secret`.
+    #[cfg(feature = "mfa")]
+    fn code_now(secret: &str) -> String {
+        let mut bits = 0u64;
+        let mut n = 0;
+        let mut key = Vec::new();
+        for c in secret.bytes() {
+            let v = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'2'..=b'7' => c - b'2' + 26,
+                _ => continue,
+            };
+            bits = (bits << 5) | u64::from(v);
+            n += 5;
+            if n >= 8 {
+                n -= 8;
+                key.push((bits >> n) as u8);
+            }
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        format!("{:06}", crypt_io::otp::totp(&key, now, 6).expect("totp"))
+    }
+
+    #[cfg(feature = "mfa")]
+    fn step(auth: &NexAuth, email: &str, password: &str) -> &'static str {
+        match auth.check_password(email, password).expect("check") {
+            super::super::PasswordStep::Done(_) => "done",
+            super::super::PasswordStep::Code(_) => "code",
+            super::super::PasswordStep::Setup(_) => "setup",
+            _ => "refused",
+        }
+    }
+
+    #[cfg(feature = "mfa")]
+    #[test]
+    fn turning_two_step_on_at_sign_in_keeps_its_session_and_a_change_after_ends_it() {
+        let pw = "the first long password";
+        let (auth, user) = auth_with("seven@example.com", pw);
+        let seen = super::PasswordChecked(auth.secrets_changed_ms(user).expect("mark"));
+        let (secret, _) = auth.start_totp(user, "test").expect("start");
+        let super::TotpOn::On(_, wrote) = auth
+            .confirm_totp_at(user, &code_now(&secret), Some(seen))
+            .expect("confirm")
+        else {
+            panic!("not on");
+        };
+        // Its own write moved the mark the password step saw...
+        assert!(auth.secrets_moved(user, seen).expect("moved"));
+        // ...so the setup step goes on from the mark it wrote itself.
+        let from = super::super::SignInFrom::default();
+        let ok = super::PasswordChecked(wrote);
+        assert!(
+            auth.open_session_since(user, &from, None, ok)
+                .expect("open")
+                .is_some()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        auth.forget_devices(user).expect("forget");
+        assert!(
+            auth.open_session_since(user, &from, None, ok)
+                .expect("open")
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "mfa")]
+    #[test]
+    fn a_reset_landing_while_two_step_is_turned_on_at_sign_in_keeps_it_off() {
+        let pw = "the first long password";
+        let (auth, user) = auth_with("eight@example.com", pw);
+        let seen = super::PasswordChecked(auth.secrets_changed_ms(user).expect("mark"));
+        let (secret, _) = auth.start_totp(user, "test").expect("start");
+        // The reset lands after the set-up read the mark, before its commit.
+        let other = auth.clone();
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&ran);
+        super::MARK_READ.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::thread::spawn(move || {
+                    other
+                        .reset_password("eight@example.com", "the second long password")
+                        .expect("reset")
+                        .expect("done");
+                })
+                .join()
+                .expect("join");
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+        });
+        let got = auth
+            .confirm_totp_at(user, &code_now(&secret), Some(seen))
+            .expect("confirm");
+        super::MARK_READ.with(|h| *h.borrow_mut() = None);
+        assert!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            "the reset ran"
+        );
+        assert!(matches!(got, super::TotpOn::Moved), "{got:?}");
+        assert!(!auth.totp_on(user).expect("on"), "two-step still off");
+        let sessions = auth
+            .auth()
+            .expect("auth")
+            .sessions(super::super::account_of(user))
+            .expect("sessions")
+            .len();
+        assert_eq!(sessions, 0);
+        assert!(
+            auth.sign_in("eight@example.com", "the second long password")
+                .expect("sign in")
+                .is_some(),
+            "the new password works"
+        );
+    }
+
+    #[cfg(feature = "mfa")]
+    #[test]
+    fn two_step_stopped_while_turning_on_or_off_stays_as_it_was() {
+        let pw = "the first long password";
+        let (auth, user) = auth_with("six@example.com", pw);
+        let (secret, _) = auth.start_totp(user, "test").expect("start");
+        // Stopped while turning on: still off on both sides, nothing asked.
+        stop_at(Some("two-step: confirmed, not yet marked on"));
+        assert!(auth.confirm_totp(user, &code_now(&secret)).is_err());
+        stop_at(None);
+        assert!(!auth.totp_on(user).expect("field"));
+        assert_eq!(step(&auth, "six@example.com", pw), "done");
+        // Whole: on on both sides, with recovery codes.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let codes = auth
+            .confirm_totp(user, &code_now(&secret))
+            .expect("confirm")
+            .expect("right code");
+        assert!(!codes.is_empty());
+        assert!(auth.totp_on(user).expect("field"));
+        assert_eq!(step(&auth, "six@example.com", pw), "code");
+        // Stopped while turning off: still on on both sides.
+        stop_at(Some("two-step off: marked off, not yet removed"));
+        assert!(auth.remove_totp(user).is_err());
+        stop_at(None);
+        assert!(auth.totp_on(user).expect("field"));
+        assert_eq!(step(&auth, "six@example.com", pw), "code");
+        // Whole: off on both sides.
+        auth.remove_totp(user).expect("off");
+        assert!(!auth.totp_on(user).expect("field"));
+        assert_eq!(step(&auth, "six@example.com", pw), "done");
+    }
+
+    #[cfg(feature = "mfa")]
+    #[test]
+    fn when_nex_db_and_the_directory_disagree_on_two_step_the_stricter_side_wins() {
+        let pw = "the first long password";
+        // The directory says on, nex-db says off: a code is asked for.
+        let (auth, user) = auth_with("seven@example.com", pw);
+        auth.set_field(user, "totp", "on").expect("field");
+        assert_eq!(step(&auth, "seven@example.com", pw), "code");
+        // nex-db says on, the directory off: a code is asked for, and the
+        // directory comes to say on.
+        let (secret, _) = auth.start_totp(user, "test").expect("start");
+        auth.set_field(user, "totp", "").expect("field");
+        assert!(
+            auth.auth()
+                .expect("auth")
+                .confirm_totp(super::super::account_of(user), &code_now(&secret))
+                .expect("confirm")
+        );
+        assert!(!auth.totp_on(user).expect("field"));
+        assert_eq!(step(&auth, "seven@example.com", pw), "code");
+        assert!(auth.totp_on(user).expect("now on"));
+    }
+
+    fn roles(auth: &NexAuth, user: wasp_core::UserId) -> usize {
+        auth.auth()
+            .expect("auth")
+            .roles(super::super::account_of(user))
+            .expect("roles")
+            .len()
+    }
+
+    #[test]
+    fn an_account_stopped_while_being_made_is_listed_and_may_not_post() {
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        // Stopped inside the commit: no account, no entry, the email free.
+        stop_at(Some("account: made, not yet listed"));
+        assert!(
+            auth.add_account(
+                "two@example.com",
+                "Two",
+                "member",
+                Some("a long enough password")
+            )
+            .is_err()
+        );
+        stop_at(None);
+        assert_eq!(auth.known("two@example.com").expect("known"), None);
+        // Stopped after it, before the roles: listed, holding none.
+        stop_at(Some("account: listed, no roles yet"));
+        assert!(
+            auth.add_account(
+                "two@example.com",
+                "Two",
+                "member",
+                Some("a long enough password")
+            )
+            .is_err()
+        );
+        stop_at(None);
+        let user = auth
+            .known("two@example.com")
+            .expect("known")
+            .expect("listed");
+        assert_eq!(roles(&auth, user), 0, "no role, so it may not post");
+        // The admin page can remove it, and the email can be used again.
+        auth.remove(user).expect("remove");
+        assert!(matches!(
+            auth.add_account(
+                "two@example.com",
+                "Two",
+                "member",
+                Some("a long enough password")
+            ),
+            Ok(Added::Made(_))
+        ));
+    }
+
+    #[test]
+    fn a_held_sign_up_stopped_before_its_role_is_held_with_none() {
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        stop_at(Some("account: listed, no roles yet"));
+        assert!(
+            auth.register_held("three@example.com", "Three", "a long enough password")
+                .is_err()
+        );
+        stop_at(None);
+        let user = auth
+            .known("three@example.com")
+            .expect("known")
+            .expect("listed");
+        assert!(auth.is_held(user).expect("held"), "held before any role");
+        assert_eq!(roles(&auth, user), 0);
+        // Someone else trying that email is told it is taken; the same
+        // person trying again finishes it.
+        assert!(matches!(
+            auth.register_held("three@example.com", "Three", "a different long password"),
+            Ok(super::super::Registered::Taken)
+        ));
+        assert_eq!(roles(&auth, user), 0);
+        assert!(matches!(
+            auth.register_held("three@example.com", "Three", "a long enough password"),
+            Ok(super::super::Registered::Made(u)) if u == user
+        ));
+        assert!(auth.is_held(user).expect("held"));
+        assert_eq!(roles(&auth, user), 1);
+        // Whole: held, with the member role.
+        let made = auth
+            .register_held("four@example.com", "Four", "a long enough password")
+            .expect("register");
+        let super::super::Registered::Made(four) = made else {
+            panic!("not made");
+        };
+        assert!(auth.is_held(four).expect("held"));
+        assert_eq!(roles(&auth, four), 1);
+    }
+
+    #[test]
+    fn an_account_missing_from_the_directory_is_listed_again_by_repair() {
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        // As an older version left one: in nex-db, not in the directory.
+        let hashed = auth
+            .auth()
+            .expect("auth")
+            .hash_password("a long enough password")
+            .expect("hash");
+        auth.auth()
+            .expect("auth")
+            .create_account("five@example.com", &hashed)
+            .expect("create");
+        assert_eq!(auth.known("five@example.com").expect("known"), None);
+        assert!(matches!(
+            auth.add_account(
+                "five@example.com",
+                "Five",
+                "member",
+                Some("a long enough password")
+            ),
+            Ok(Added::Taken)
+        ));
+        assert_eq!(
+            auth.list_unlisted("five@example.com").expect("repair"),
+            Some(true)
+        );
+        let user = auth
+            .known("five@example.com")
+            .expect("known")
+            .expect("listed");
+        assert_eq!(
+            auth.list_unlisted("five@example.com").expect("again"),
+            Some(false)
+        );
+        assert_eq!(
+            auth.list_unlisted("nobody@example.com").expect("none"),
+            None
+        );
+        auth.remove(user).expect("remove");
+        assert!(matches!(
+            auth.add_account(
+                "five@example.com",
+                "Five",
+                "member",
+                Some("a long enough password")
+            ),
+            Ok(Added::Made(_))
+        ));
+    }
+}
+
 #[cfg(test)]
 mod device_tests {
     use super::device_of;
@@ -257,7 +818,8 @@ pub enum EmailChange {
 /// The suspension reason a disable writes.
 const DISABLED: u32 = 2;
 
-fn now_ms() -> u64 {
+/// The time now, in Unix milliseconds.
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -271,7 +833,10 @@ fn app_code(code: &str) -> bool {
 
 impl NexAuth {
     /// The directory entry of `user`: its entity and published fields.
-    fn entry(&self, user: UserId) -> Result<Option<(nex_db::EntityId, nex_db::Entry)>, StoreError> {
+    pub(super) fn entry(
+        &self,
+        user: UserId,
+    ) -> Result<Option<(nex_db::EntityId, nex_db::Entry)>, StoreError> {
         let content = self.db.db().content();
         let path = format!("/{}", hex_of(account_of(user)));
         let Some(route) = content.resolve(&self.directory, &path).map_err(nex)? else {
@@ -301,12 +866,102 @@ impl NexAuth {
                 "the account is not in the directory",
             ));
         };
-        let content = self.db.db().content();
-        content
-            .save_draft(rid, Patch::new().set(name, value))
+        super::update_now(self.db.db(), rid, &Patch::new().set(name, value)).map_err(nex)
+    }
+
+    /// In one commit: `user`'s API keys revoked, every session ended, the
+    /// devices remembered and the reset links made before now retired, and,
+    /// when given, the new password set and a lockout lifted. All of it
+    /// lands or none does, so a stop never leaves a new password beside old
+    /// keys, sessions or links. How many sessions ended.
+    fn retire_secrets(
+        &self,
+        user: UserId,
+        password: Option<&nex_db::HashedPassword>,
+        unlock: bool,
+    ) -> Result<u32, StoreError> {
+        let Some((rid, _)) = self.entry(user)? else {
+            return Err(StoreError::new(
+                StoreErrorKind::Invalid,
+                "the account is not in the directory",
+            ));
+        };
+        let account = account_of(user);
+        let auth = self.auth()?;
+        let keys: Vec<nex_db::ApiKeyId> = auth
+            .api_keys(account)
+            .map_err(nex)?
+            .iter()
+            .filter(|k| k.revoked_at().is_none())
+            .map(nex_db::ApiKeyInfo::id)
+            .collect();
+        let locked = unlock
+            && matches!(
+                auth.standing(account).map_err(nex)?,
+                Some(nex_db::Standing::LockedOut { .. })
+            );
+        #[cfg(test)]
+        LISTED.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
+        let ended = self
+            .db
+            .db()
+            .commit(|tx| {
+                let ended = {
+                    let mut auth = self.auth_in(tx)?;
+                    for &kid in &keys {
+                        auth.revoke_api_key(kid)?;
+                    }
+                    if let Some(hashed) = password {
+                        auth.set_password(account, hashed)?;
+                    }
+                    let ended = auth.revoke_all(account)?;
+                    if locked {
+                        auth.set_standing(account, nex_db::Standing::Active, None)?;
+                    }
+                    ended
+                };
+                super::stop_point("secrets: password set, devices not yet")?;
+                // Read here, in the commit: a device remembered while the
+                // keys were listed is from before it too.
+                let now = now_ms().to_string();
+                let mut content = tx.content();
+                content.save_draft(rid, Patch::new().set("devices_after", now.as_str()))?;
+                content.publish(rid)?;
+                Ok(ended)
+            })
             .map_err(nex)?;
-        content.publish(rid).map_err(nex)?;
-        Ok(())
+        // The change has landed: nothing after this turns it into a
+        // failure. What the keys and the account's sockets had open ends
+        // first, then the revoked keys leave the account's list (a row left
+        // by a stop names a revoked key, and goes with the next revoke).
+        self.revoker.account_sockets(user.0);
+        for &kid in &keys {
+            self.revoker.session(super::keys::key_session(kid).0);
+            let path = format!("/{}/k/{kid}", hex_of(account));
+            let content = self.db.db().content();
+            if let Ok(Some(route)) = content.resolve(&self.directory, &path) {
+                let _ = content.delete(route.entity());
+            }
+        }
+        // A key saved after the listing above and before the commit, by a
+        // request that checked the old password and read the time before
+        // the commit, slipped past both: it goes too, at best effort. One
+        // made after the commit is the new owner's.
+        let cut = std::time::SystemTime::now();
+        if let Ok(auth) = self.auth()
+            && let Ok(all) = auth.api_keys(account)
+        {
+            for k in all.iter().filter(|k| {
+                k.revoked_at().is_none() && k.created_at() <= cut && !keys.contains(&k.id())
+            }) {
+                let _ = self.drop_key(account, k.id());
+            }
+        }
+        Ok(ended)
     }
 
     /// The email `user` signs in with, when the directory knows it.
@@ -365,6 +1020,17 @@ impl NexAuth {
             .field(user, "devices_after")?
             .and_then(|t| t.parse().ok())
             .unwrap_or(0))
+    }
+
+    /// Whether `user`'s password changed, or its devices were forgotten,
+    /// since its password was `checked`: a session or key made on that
+    /// check then belongs to the old password and must not outlive it.
+    pub fn secrets_moved(
+        &self,
+        user: UserId,
+        checked: PasswordChecked,
+    ) -> Result<bool, StoreError> {
+        Ok(self.secrets_changed_ms(user)? != checked.0)
     }
 
     /// Every device remembered for `user` until now asks for a code again.
@@ -505,18 +1171,10 @@ impl NexAuth {
         if let Some(why) = self.rules(user)?.refuse(new) {
             return Ok(Err(why));
         }
-        let auth = self.auth()?;
-        let hashed = auth.hash_password(new).map_err(nex)?;
-        let account = account_of(user);
+        let hashed = self.auth()?.hash_password(new).map_err(nex)?;
         // A key made by whoever had the old password goes with it, and so
-        // does everything open with the old sessions. The keys go first:
-        // when they cannot be listed now, nothing has changed yet and the
-        // person tries again, never left with a new password and old keys.
-        self.revoke_api_keys(user)?;
-        auth.set_password(account, &hashed).map_err(nex)?;
-        let _ = auth.revoke_all(account).map_err(nex)?;
-        self.forget_devices(user)?;
-        self.revoker.account_sockets(user.0);
+        // does everything open with the old sessions: one commit.
+        self.retire_secrets(user, Some(&hashed), false)?;
         self.open_session_on(user, from, device).map(Ok)
     }
 
@@ -700,12 +1358,7 @@ impl NexAuth {
     /// remembered devices and revokes its API keys; how many sessions
     /// ended.
     pub fn sign_out_everywhere(&self, user: UserId) -> Result<u32, StoreError> {
-        // Keys first, as for a password change.
-        self.revoke_api_keys(user)?;
-        let ended = self.auth()?.revoke_all(account_of(user)).map_err(nex)?;
-        self.forget_devices(user)?;
-        self.revoker.account_sockets(user.0);
-        Ok(ended)
+        self.retire_secrets(user, None, false)
     }
 
     /// Starts two-step sign-in for `user`: the secret to type into an
@@ -731,15 +1384,86 @@ impl NexAuth {
         user: UserId,
         code: &str,
     ) -> Result<Option<Vec<String>>, StoreError> {
+        Ok(match self.confirm_totp_at(user, code, None)? {
+            TotpOn::On(codes, _) => Some(codes),
+            TotpOn::WrongCode | TotpOn::Moved => None,
+        })
+    }
+
+    /// As [`confirm_totp`](Self::confirm_totp), for a password `checked`
+    /// at sign-in: the account's secrets mark is compared with it inside the
+    /// same commit, so a change that lands first leaves two-step off and
+    /// the sign-in refused. On, it gives the mark it wrote, for
+    /// [`PasswordChecked`].
+    #[cfg(feature = "mfa")]
+    pub fn confirm_totp_at(
+        &self,
+        user: UserId,
+        code: &str,
+        checked: Option<PasswordChecked>,
+    ) -> Result<TotpOn, StoreError> {
         let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-        let account = account_of(user);
-        let auth = self.auth()?;
-        if !app_code(&code) || !auth.confirm_totp(account, &code).map_err(nex)? {
-            return Ok(None);
+        if !app_code(&code) {
+            return Ok(TotpOn::WrongCode);
         }
-        self.set_field(user, "totp", "on")?;
-        self.forget_devices(user)?;
-        self.recovery_codes(user).map(Some)
+        let Some((rid, _)) = self.entry(user)? else {
+            return Err(StoreError::new(
+                StoreErrorKind::Invalid,
+                "the account is not in the directory",
+            ));
+        };
+        let account = account_of(user);
+        let show = self.policy().recovery_codes;
+        let wrote = now_ms();
+        let now = wrote.to_string();
+        // One commit: the recovery codes, remembered devices forgotten, and
+        // two-step turned on in nex-db and in the directory together. Until
+        // it lands, the secret is only pending and nothing asks for codes.
+        // It reads the secrets mark, so a password change or reset that
+        // lands meanwhile makes it run again and see the new mark.
+        self.db
+            .db()
+            .commit_serializable(|tx| {
+                if let Some(checked) = checked {
+                    let mark = tx
+                        .content()
+                        .draft(rid)?
+                        .and_then(|e| {
+                            e.field("devices_after")
+                                .and_then(nex_db::Value::as_text)
+                                .and_then(|t| t.parse::<u64>().ok())
+                        })
+                        .unwrap_or(0);
+                    #[cfg(test)]
+                    if let Some(hook) = MARK_READ.with(|h| h.borrow_mut().take()) {
+                        hook();
+                    }
+                    if mark != checked.0 {
+                        return Ok(TotpOn::Moved);
+                    }
+                }
+                let codes = {
+                    let mut auth = self.auth_in(tx)?;
+                    if !auth.confirm_totp(account, &code)? {
+                        return Ok(TotpOn::WrongCode);
+                    }
+                    auth.new_recovery_codes(account)?
+                };
+                super::stop_point("two-step: confirmed, not yet marked on")?;
+                let mut content = tx.content();
+                content.save_draft(
+                    rid,
+                    Patch::new()
+                        .set("totp", "on")
+                        .set("devices_after", now.as_str()),
+                )?;
+                content.publish(rid)?;
+                Ok(TotpOn::On(
+                    codes.codes().take(show).map(str::to_owned).collect(),
+                    wrote,
+                ))
+            })
+            .map_err(nex)
     }
 
     /// New recovery codes for `user`, replacing the old ones: the ones to
@@ -756,9 +1480,33 @@ impl NexAuth {
     /// Turns two-step sign-in off for `user`.
     #[cfg(feature = "mfa")]
     pub fn remove_totp(&self, user: UserId) -> Result<(), StoreError> {
-        let _ = self.auth()?.remove_totp(account_of(user)).map_err(nex)?;
-        self.set_field(user, "totp", "")?;
-        self.forget_devices(user)
+        let Some((rid, _)) = self.entry(user)? else {
+            return Err(StoreError::new(
+                StoreErrorKind::Invalid,
+                "the account is not in the directory",
+            ));
+        };
+        let account = account_of(user);
+        let now = now_ms().to_string();
+        // One commit: remembered devices forgotten, and two-step turned off
+        // in the directory and in nex-db together.
+        self.db
+            .db()
+            .commit(|tx| {
+                {
+                    let mut content = tx.content();
+                    content.save_draft(
+                        rid,
+                        Patch::new()
+                            .set("totp", "")
+                            .set("devices_after", now.as_str()),
+                    )?;
+                    content.publish(rid)?;
+                }
+                super::stop_point("two-step off: marked off, not yet removed")?;
+                self.auth_in(tx)?.remove_totp(account).map(|_| ())
+            })
+            .map_err(nex)
     }
 
     /// Every account, for the administrator.
@@ -806,23 +1554,10 @@ impl NexAuth {
         if let Some(why) = self.rules(user)?.refuse(new) {
             return Ok(Err(why));
         }
-        let auth = self.auth()?;
-        let hashed = auth.hash_password(new).map_err(nex)?;
-        let account = account_of(user);
-        // Keys first, as for a password change.
-        self.revoke_api_keys(user)?;
-        auth.set_password(account, &hashed).map_err(nex)?;
-        let _ = auth.revoke_all(account).map_err(nex)?;
-        if matches!(
-            auth.standing(account).map_err(nex)?,
-            Some(nex_db::Standing::LockedOut { .. })
-        ) {
-            auth.set_standing(account, nex_db::Standing::Active, None)
-                .map_err(nex)?;
-        }
+        let hashed = self.auth()?.hash_password(new).map_err(nex)?;
+        // As for a password change, in one commit, with a lockout lifted.
+        self.retire_secrets(user, Some(&hashed), true)?;
         self.failures.clear(user);
-        self.forget_devices(user)?;
-        self.revoker.account_sockets(user.0);
         Ok(Ok(()))
     }
 
@@ -954,18 +1689,15 @@ impl NexAuth {
             return Ok(Added::Taken);
         }
         let ids = self.role_ids(roles)?;
-        let auth = self.auth()?;
-        let hashed = auth.hash_password(password).map_err(nex)?;
-        match auth.create_account(&email, &hashed) {
-            Ok(account) => {
-                auth.assign_roles(account, &ids).map_err(nex)?;
-                let name = name.trim();
-                self.record_named(&email, account, (!name.is_empty()).then_some(name))?;
-                Ok(Added::Made(user_of(account)))
-            }
-            Err(nex_db::Error::AlreadyExists { .. }) => Ok(Added::Taken),
-            Err(e) => Err(nex(e)),
-        }
+        let hashed = self.auth()?.hash_password(password).map_err(nex)?;
+        // The account and its directory entry in one commit, the roles last:
+        // a stop partway leaves an account the admin page shows and can
+        // remove, holding no role.
+        let Some(account) = self.create_listed(&email, &hashed, Some(name.trim()))? else {
+            return Ok(Added::Taken);
+        };
+        self.first_roles(account, &ids)?;
+        Ok(Added::Made(user_of(account)))
     }
 
     /// Gives `user` the level `level`: that level's roles of the three, any
@@ -1054,9 +1786,7 @@ impl NexAuth {
                 "the account is not in the directory",
             ));
         };
-        let content = self.db.db().content();
-        content.save_draft(rid, patch).map_err(nex)?;
-        content.publish(rid).map_err(nex)?;
+        super::update_now(self.db.db(), rid, &patch).map_err(nex)?;
         Ok(Ok(()))
     }
 
@@ -1110,18 +1840,10 @@ impl NexAuth {
     pub fn remove(&self, user: UserId) -> Result<Removed, StoreError> {
         let account = account_of(user);
         let (first, rest) = self.left_by(account)?;
-        let realm = self.realm.clone();
         self.db
             .db()
             .commit(|tx| {
-                {
-                    let mut auth = if &*realm == DEFAULT_REALM {
-                        tx.auth()
-                    } else {
-                        tx.auth_realm(&realm)?
-                    };
-                    auth.erase_account(account)?;
-                }
+                self.auth_in(tx)?.erase_account(account)?;
                 let mut content = tx.content();
                 for &rid in &first {
                     // One the account page pruned meanwhile is gone already.

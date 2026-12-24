@@ -146,7 +146,10 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         {
             let _ = s.auth.sign_out(&old);
         }
-        let device = s.finish(cx, user, false)?;
+        // The token, not a password, is what was checked here.
+        let Some(device) = s.finish(cx, user, false, None)? else {
+            return cx.redirect(303, "/sign-in");
+        };
         crate::events::audit(&realm, &from, "admin_opened", &s.who(user));
         crate::site_device::go_on(cx, &device, "/admin")
     })

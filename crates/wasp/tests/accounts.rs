@@ -1371,6 +1371,70 @@ fn the_setup_step_refuses_a_disabled_account_and_is_good_once() {
     drop(door);
 }
 
+#[cfg(feature = "mfa")]
+#[test]
+fn a_reset_between_the_setup_page_and_its_code_keeps_two_step_off() {
+    let data = temp_dir("setup-reset");
+    let conf = config(
+        &data.0,
+        "[auth.mfa]\nenabled = true\n[auth.role.admin.mfa]\nmode = \"required\"\n[auth.lockout]\naddress_attempts = 100\n",
+    );
+    let (door, addr, auth) = open_with_auth(&conf);
+    let admin = auth.known(ADMIN).expect("directory").expect("admin");
+    let new = "a new password after the reset";
+
+    // The old password, then the set-up page with its key.
+    let (first, pre) = password_step(addr, ADMIN, PASSWORD, &[]);
+    let step = first.cookie("__Host-nexstep").expect("step");
+    let page = get(addr, "/sign-in/setup", &[&pre, &step]);
+    assert_eq!(page.status, 200, "{page:?}");
+    let key = base32(
+        &page
+            .between("<code class=\"secret\">", "</code>")
+            .expect("key"),
+    );
+
+    // The owner resets the password, as the reset page does.
+    auth.reset_password(ADMIN, new)
+        .expect("reset")
+        .expect("done");
+
+    // The set-up finished with the old step: refused.
+    let done = post(
+        addr,
+        "/sign-in/setup",
+        &[&pre, &step],
+        &format!(
+            "code={}&csrf_token={}",
+            code_for(&key, 0),
+            encode(&page.csrf())
+        ),
+    );
+    assert_eq!(done.status, 303, "{done:?}");
+    assert_eq!(done.field("location"), Some("/sign-in"));
+    assert!(done.cookie("__Host-nex").is_none(), "no session");
+    assert!(!auth.totp_on(admin).expect("on"), "two-step still off");
+    assert!(
+        auth.sessions_of(admin, wasp_core::SessionId(0))
+            .expect("sessions")
+            .is_empty(),
+        "no session for the account"
+    );
+
+    // The old password no longer gets that far; the new one asks for the
+    // set-up again.
+    let (old, _) = password_step(addr, ADMIN, PASSWORD, &[]);
+    assert!(old.cookie("__Host-nexstep").is_none(), "{old:?}");
+    let (again, _) = password_step(addr, ADMIN, new, &[]);
+    assert!(
+        again
+            .field("location")
+            .is_some_and(|l| l.starts_with("/sign-in/setup")),
+        "{again:?}"
+    );
+    drop(door);
+}
+
 /// Mail through a stand-in `sendmail` that keeps each message as a file.
 #[cfg(unix)]
 fn mail_config(data: &Path) -> (Config, PathBuf) {
