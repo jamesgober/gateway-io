@@ -1579,10 +1579,6 @@ pub struct NexAuth {
     damaged: Arc<Damaged>,
 }
 
-/// The identifiers of accounts whose data key slot is damaged: nex-db
-/// answers `Corrupt` for them, so listings leave them out rather than stop.
-/// Each is logged once per process, and the administrator's account list
-/// names them.
 /// Logs that a sign-in was refused because nex-db answered `Corrupt`, with
 /// its own words: at most once a minute, however many sign-ins it refuses.
 fn corrupt_sign_in(realm: &str, e: &nex_db::Error) {
@@ -1600,6 +1596,10 @@ fn corrupt_sign_in(realm: &str, e: &nex_db::Error) {
     ));
 }
 
+/// The identifiers of accounts whose data key slot is damaged: nex-db
+/// answers `Corrupt` for them, so listings leave them out rather than stop.
+/// Each is logged once per process, and the administrator's account list
+/// names them.
 #[derive(Debug, Default)]
 struct Damaged(std::sync::Mutex<std::collections::BTreeMap<String, (UserId, String)>>);
 

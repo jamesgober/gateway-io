@@ -239,6 +239,8 @@ thread_local! {
     /// Run once by two-step set-up inside its commit, after it read the
     /// secrets mark (tests).
     static MARK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Set, keeping where a session signed in from fails (tests).
+    static RECORD_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -470,6 +472,49 @@ mod stop_tests {
             auth.password_is(user, "the third long password")
                 .expect("is")
         );
+    }
+
+    #[test]
+    fn a_password_change_whose_session_is_not_recorded_still_answers_as_done() {
+        let (auth, user) = auth_with("rec@example.com", "the first long password");
+        let from = super::super::SignInFrom::default();
+        let before = auth.open_session_on(user, &from, None).expect("signed in");
+        super::RECORD_FAILS.with(|f| f.set(true));
+        let answer = auth.change_password(
+            user,
+            "the first long password",
+            "the second long password",
+            &from,
+            None,
+        );
+        super::RECORD_FAILS.with(|f| f.set(false));
+        let cookie = answer.expect("no error").expect("changed");
+        let token = |cookie: &str| {
+            cookie
+                .split_once('=')
+                .and_then(|(_, rest)| rest.split(';').next())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let a = auth.auth().expect("auth");
+        assert!(matches!(
+            a.validate(token(&cookie)).expect("validate"),
+            nex_db::Validation::Valid(_)
+        ));
+        assert!(!matches!(
+            a.validate(token(&before)).expect("validate"),
+            nex_db::Validation::Valid(_)
+        ));
+        assert!(
+            auth.password_is(user, "the second long password")
+                .expect("is")
+        );
+        // The account's session list still shows it, without where from.
+        let rows = auth
+            .sessions_of(user, wasp_core::SessionId(0))
+            .expect("sessions");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].device.is_empty() && rows[0].address.is_empty());
     }
 
     #[test]
@@ -1344,7 +1389,21 @@ impl NexAuth {
         let token = token.ok_or_else(|| {
             StoreError::new(StoreErrorKind::Unavailable, "the session was not issued")
         })?;
-        self.issued(user, &token, from, device, lasts).map(Ok)
+        // The change has landed and the session is valid: what follows only
+        // keeps where it signed in from. Failing, it is logged and the
+        // change still answers as done. A session without its record is
+        // what a stop between issuing and recording leaves on any sign-in:
+        // it works, and the account's session list shows it without its
+        // device and address.
+        match self.issued(user, &token, from, device, lasts) {
+            Ok(cookie) => Ok(Ok(cookie)),
+            Err(e) => {
+                crate::events::warn_always(format!(
+                    "a password change landed, but its new session was not recorded: {e}"
+                ));
+                Ok(Ok(super::session_cookie(token.as_str(), lasts)))
+            }
+        }
     }
 
     /// Keeps where session `id` of `user` signed in from, when, and the id
@@ -1357,6 +1416,13 @@ impl NexAuth {
         token: SessionId,
         from: &SignInFrom,
     ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if RECORD_FAILS.with(std::cell::Cell::get) {
+            return Err(StoreError::new(
+                StoreErrorKind::Unavailable,
+                "recording sessions fails (test)",
+            ));
+        }
         let content = self.db.db().content();
         let entity = nex_db::Entity::new(SESSION_KIND)
             .site(self.directory.as_ref())
