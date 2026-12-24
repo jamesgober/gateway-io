@@ -1575,6 +1575,42 @@ pub struct NexAuth {
     /// proved).
     #[cfg(feature = "devices")]
     owners: Arc<devices::Owners>,
+    /// The accounts the last listing left out because they can't be read.
+    damaged: Arc<Damaged>,
+}
+
+/// The identifiers of accounts whose data key slot is damaged: nex-db
+/// answers `Corrupt` for them, so listings leave them out rather than stop.
+/// Each is logged once per process, and the administrator's account list
+/// names them.
+#[derive(Debug, Default)]
+struct Damaged(std::sync::Mutex<std::collections::BTreeSet<String>>);
+
+impl Damaged {
+    /// The listing just made found `now`: keeps it, and logs those not
+    /// seen before.
+    fn found(&self, realm: &str, now: std::collections::BTreeSet<String>) {
+        let mut seen = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for identifier in now.difference(&seen) {
+            crate::events::warn_always(format!(
+                "account {identifier} in realm {realm} can't be read: the slot of its data key is damaged. \
+                 It is left out of account lists until it is repaired (nex-db's docs/RECOVERY.md)"
+            ));
+        }
+        *seen = now;
+    }
+
+    fn list(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
 }
 
 /// What a session's last recheck read (its account's permissions and
@@ -1659,6 +1695,7 @@ impl NexAuth {
             picture_files: pictures::PictureFiles::default(),
             #[cfg(feature = "devices")]
             owners: Arc::default(),
+            damaged: Arc::default(),
         }
     }
 
@@ -1676,8 +1713,9 @@ impl NexAuth {
             self.directory = Arc::from(DIRECTORY);
         }
         self.realm = Arc::from(name);
-        // A realm has its own pictures.
+        // A realm has its own pictures, and its own damaged accounts.
         self.picture_files = pictures::PictureFiles::default();
+        self.damaged = Arc::default();
         // Every call goes through `auth`, which fails rather than fall back
         // to another realm.
         let _ = self.auth()?;
@@ -2089,11 +2127,14 @@ impl NexAuth {
     }
 
     /// Every account in the directory that still exists, with its
-    /// identifier.
+    /// identifier. An account that can't be read (a damaged slot in the
+    /// data key file) is left out, so one such account never stops the
+    /// rest; [`NexAuth::damaged_accounts`] names those.
     pub fn accounts(&self) -> Result<Vec<(String, UserId)>, StoreError> {
         let content = self.db.db().content();
         let auth = self.auth()?;
         let mut out = Vec::new();
+        let mut damaged = std::collections::BTreeSet::new();
         let mut page = content
             .list(
                 &Listing::latest(DIRECTORY_KIND)
@@ -2113,8 +2154,13 @@ impl NexAuth {
                 else {
                     continue;
                 };
-                if auth.account(account).map_err(nex)?.is_some() {
-                    out.push((identifier.to_owned(), user_of(account)));
+                match auth.account(account) {
+                    Ok(Some(_)) => out.push((identifier.to_owned(), user_of(account))),
+                    Ok(None) => {}
+                    Err(nex_db::Error::Corrupt { .. }) => {
+                        damaged.insert(identifier.to_owned());
+                    }
+                    Err(e) => return Err(nex(e)),
                 }
                 if out.len() > MAX_ENTRIES {
                     return Err(StoreError::other(format!(
@@ -2128,7 +2174,15 @@ impl NexAuth {
             };
             page = next;
         }
+        self.damaged.found(&self.realm, damaged);
         Ok(out)
+    }
+
+    /// The identifiers of the accounts the last listing left out because
+    /// they can't be read, sorted.
+    #[must_use]
+    pub fn damaged_accounts(&self) -> Vec<String> {
+        self.damaged.list()
     }
 
     /// The account `identifier` names, when the directory knows it and it
@@ -2163,8 +2217,22 @@ impl NexAuth {
         identifier: &str,
         password: &str,
     ) -> Result<PasswordStep, StoreError> {
+        self.check_password_marked(identifier, password)
+            .map(|(step, _)| step)
+    }
+
+    /// As [`check_password`](Self::check_password), with nex-db's mark of
+    /// the check when the password matched.
+    fn check_password_marked(
+        &self,
+        identifier: &str,
+        password: &str,
+    ) -> Result<(PasswordStep, Option<nex_db::PasswordMark>), StoreError> {
         let auth = self.auth()?;
-        match auth.verify_password(identifier, password).map_err(nex)? {
+        let (check, mark) = auth
+            .verify_password_marked(identifier, password)
+            .map_err(nex)?;
+        let step = match check {
             PasswordCheck::Verified(account) => {
                 // An account made before the directory, or by another tool,
                 // joins it the first time it signs in.
@@ -2175,12 +2243,12 @@ impl NexAuth {
                 // the stricter side wins, and a code is asked for. A
                 // recovery code still signs in.
                 if self.totp_on(user)? {
-                    return Ok(PasswordStep::Code(user));
+                    PasswordStep::Code(user)
+                } else if self.rules(user)?.mfa == MfaMode::Required {
+                    PasswordStep::Setup(user)
+                } else {
+                    PasswordStep::Done(user)
                 }
-                if self.rules(user)?.mfa == MfaMode::Required && !self.totp_on(user)? {
-                    return Ok(PasswordStep::Setup(user));
-                }
-                Ok(PasswordStep::Done(user))
             }
             PasswordCheck::NeedsSecondFactor { account } => {
                 self.record(identifier, account)?;
@@ -2192,10 +2260,11 @@ impl NexAuth {
                 if !self.totp_on(user)? {
                     self.set_field(user, "totp", "on")?;
                 }
-                Ok(PasswordStep::Code(user))
+                PasswordStep::Code(user)
             }
-            _ => Ok(PasswordStep::Refused),
-        }
+            _ => PasswordStep::Refused,
+        };
+        Ok((step, mark))
     }
 
     /// As [`check_password`](Self::check_password), with the account's
@@ -2210,29 +2279,29 @@ impl NexAuth {
         password: &str,
     ) -> Result<(PasswordStep, PasswordChecked), StoreError> {
         let started = accounts::now_ms();
-        let step = self.check_password(identifier, password)?;
+        let (step, mark) = self.check_password_marked(identifier, password)?;
         #[cfg(test)]
         if let Some(hook) = PASSWORD_CHECKED.with(|h| h.borrow_mut().take()) {
             hook();
         }
         let user = match step {
             PasswordStep::Done(u) | PasswordStep::Code(u) | PasswordStep::Setup(u) => u,
-            PasswordStep::Refused => return Ok((step, PasswordChecked(0))),
+            PasswordStep::Refused => return Ok((step, PasswordChecked::at(0))),
         };
         let seen = self.secrets_changed_ms(user)?;
         if seen < started.saturating_sub(accounts::SECRETS_SLACK_MS) {
-            return Ok((step, PasswordChecked(seen)));
+            return Ok((step, PasswordChecked(seen, mark)));
         }
         let seen = self.secrets_changed_ms(user)?;
-        let again = self.check_password(identifier, password)?;
+        let (again, mark) = self.check_password_marked(identifier, password)?;
         let same = match again {
             PasswordStep::Done(u) | PasswordStep::Code(u) | PasswordStep::Setup(u) => u == user,
             PasswordStep::Refused => false,
         };
         if !same {
-            return Ok((PasswordStep::Refused, PasswordChecked(seen)));
+            return Ok((PasswordStep::Refused, PasswordChecked::at(seen)));
         }
-        Ok((again, PasswordChecked(seen)))
+        Ok((again, PasswordChecked(seen, mark)))
     }
 
     /// Opens a session for `user` (its password, and its code when it needs
@@ -2257,6 +2326,22 @@ impl NexAuth {
         from: &SignInFrom,
         device: BoundTo,
     ) -> Result<String, StoreError> {
+        self.issue(user, from, device, None)?.ok_or_else(|| {
+            StoreError::new(StoreErrorKind::Unavailable, "the session was not issued")
+        })
+    }
+
+    /// Issues the session for [`open_session_on`](Self::open_session_on);
+    /// with `mark`, through nex-db's marked issue: `None`, and no session,
+    /// when the password or the account's sign-out epoch changed since the
+    /// check that made the mark.
+    fn issue(
+        &self,
+        user: UserId,
+        from: &SignInFrom,
+        device: BoundTo,
+        mark: Option<&nex_db::PasswordMark>,
+    ) -> Result<Option<String>, StoreError> {
         let account = account_of(user);
         let policy = self.policy();
         let (perms, names) = self.roles_of(account)?;
@@ -2278,7 +2363,20 @@ impl NexAuth {
         #[cfg(not(feature = "devices"))]
         let _ = device;
         let auth = self.auth()?;
-        let token = issue_retrying(|| auth.issue_session(account, spec))?;
+        let token = match mark {
+            Some(mark) => {
+                let issued = issue_retrying(|| {
+                    self.db
+                        .db()
+                        .commit(|tx| self.auth_in(tx)?.issue_session_marked(mark, spec))
+                })?;
+                let Some(token) = issued else {
+                    return Ok(None);
+                };
+                token
+            }
+            None => issue_retrying(|| auth.issue_session(account, spec))?,
+        };
         #[cfg(feature = "devices")]
         if device.is_some() {
             self.owners.put(session_id(token.as_str()), user);
@@ -2286,7 +2384,7 @@ impl NexAuth {
         if let Validation::Valid(s) = auth.validate(token.as_str()).map_err(nex)? {
             self.record_session(user, s.id(), identity_id(&s, token.as_str()), from)?;
         }
-        Ok(session_cookie(token.as_str(), rules.absolute))
+        Ok(Some(session_cookie(token.as_str(), rules.absolute)))
     }
 
     /// As [`open_session_on`](Self::open_session_on), for a password
@@ -2301,7 +2399,12 @@ impl NexAuth {
         device: BoundTo,
         checked: PasswordChecked,
     ) -> Result<Option<String>, StoreError> {
-        let cookie = self.open_session_on(user, from, device)?;
+        // nex-db's mark, when the check was made in this request: the
+        // session is issued only while that password still stands.
+        let mark = checked.1.filter(|m| m.account() == account_of(user));
+        let Some(cookie) = self.issue(user, from, device, mark.as_ref())? else {
+            return Ok(None);
+        };
         if !self.secrets_moved(user, checked)? {
             return Ok(Some(cookie));
         }
@@ -2593,6 +2696,9 @@ impl NexAuth {
                 id,
                 scopes,
             }) => (account, id, Scopes::of_stored(&scopes)),
+            // A disabled or banned account: nex-db stops its keys itself
+            // and doesn't say which, so both get the disabled answer (403).
+            Ok(nex_db::ApiKeyCheck::Blocked) => return refused(out, Via::KeyRefused),
             Ok(_) => return refused(out, Via::BadKey),
             Err(_) => return Authentication::Unavailable,
         };

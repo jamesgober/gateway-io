@@ -283,7 +283,7 @@ impl NexAuth {
             return Err(nex(e));
         }
         if let Some(seen) = seen
-            && self.secrets_moved(user, super::PasswordChecked(seen))?
+            && self.secrets_moved(user, super::PasswordChecked::at(seen))?
         {
             self.drop_key(account, id)?;
             return Ok(Err(
