@@ -80,11 +80,12 @@ pub(crate) const ADMINING: Rule = Rule::needs(7, PermSet(ADMIN.0 | SESSION.0));
 const STEP_AAD: &[u8] = b"wasp sign-in step v1";
 const DEVICE_AAD: &[u8] = b"wasp device v1";
 
-/// The two sealed cookies' keys, derived from the master secret.
+/// The sealed cookies' keys, derived from the master secret.
 #[derive(Clone)]
 pub struct CookieKeys {
     step: Arc<Zeroizing<[u8; 32]>>,
     device: Arc<Zeroizing<[u8; 32]>>,
+    seen: Arc<Zeroizing<[u8; 32]>>,
 }
 
 impl std::fmt::Debug for CookieKeys {
@@ -94,13 +95,24 @@ impl std::fmt::Debug for CookieKeys {
 }
 
 impl CookieKeys {
-    /// The keys, from two derived keys.
+    /// The keys, from three derived keys: the half-done sign-in's, the
+    /// remembered device's, and the "has signed in here" cookie's.
     #[must_use]
-    pub fn new(step: Zeroizing<[u8; 32]>, device: Zeroizing<[u8; 32]>) -> CookieKeys {
+    pub fn new(
+        step: Zeroizing<[u8; 32]>,
+        device: Zeroizing<[u8; 32]>,
+        seen: Zeroizing<[u8; 32]>,
+    ) -> CookieKeys {
         CookieKeys {
             step: Arc::new(step),
             device: Arc::new(device),
+            seen: Arc::new(seen),
         }
+    }
+
+    /// The "has signed in here" cookie's key.
+    pub(crate) fn seen_key(&self) -> &[u8; 32] {
+        &self.seen
     }
 }
 
@@ -896,6 +908,7 @@ impl Accounts {
         }
         cx.set_header("set-cookie", clear(PRE_COOKIE));
         cx.set_header("set-cookie", clear(STEP_COOKIE));
+        crate::site_seen::remember(self, cx, user);
         if remember {
             let rules = self.auth.rules(user).map_err(store)?;
             if !rules.every_login
@@ -906,6 +919,32 @@ impl Accounts {
             }
         }
         Ok(Some(device))
+    }
+
+    /// What every refused sign-in says, whatever the reason: the same words
+    /// for all, whether a count was reached or not.
+    pub(crate) fn not_right(&self) -> String {
+        format!(
+            "Those sign-in details are not right. Please try again. {}",
+            self.after_wrong()
+        )
+    }
+
+    /// What a signed-in form says to a password that isn't right.
+    pub(crate) fn wrong_password(&self) -> String {
+        format!("The password is not right. {}", self.after_wrong())
+    }
+
+    /// The sentence every refused password or code gets: how long a wrong
+    /// one counts, and the reset link where the site sends mail.
+    fn after_wrong(&self) -> String {
+        let minutes = self.auth.wrong_password_wait().as_secs().div_ceil(60);
+        let reset = if self.mail.is_some() {
+            " or use the reset link"
+        } else {
+            ""
+        };
+        format!("After several wrong tries, wait {minutes} minutes{reset}.")
     }
 
     /// `path`, keeping this request's `next`.
@@ -1178,7 +1217,11 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
             .unwrap_or_default();
         let (step, seen) = s
             .auth
-            .check_password_seen(&form.email, form.password.expose())
+            .check_password_seen_as(
+                &form.email,
+                form.password.expose(),
+                crate::site_seen::class_for(&s, cx, &form.email),
+            )
             .map_err(store)?;
         match step {
             PasswordStep::Done(user) => {
@@ -1239,11 +1282,8 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
             PasswordStep::Refused => {
                 s.audit_failure(cx, "sign_in_failed", &form.email, "wrong email or password, or the account may not sign in now");
                 cx.status(401);
-                (s.show)(
-                    cx,
-                    "Those sign-in details are not right. Please try again.",
-                    &form.email,
-                )
+                let why = s.not_right();
+                (s.show)(cx, &why, &form.email)
             }
         }
     })
@@ -1361,7 +1401,15 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
                     "right password, wrong code",
                 );
                 cx.status(401);
-                code_page(&s, cx, user, "That code is not right. Please try again.")
+                code_page(
+                    &s,
+                    cx,
+                    user,
+                    &format!(
+                        "That code is not right. Please try again. {}",
+                        s.after_wrong()
+                    ),
+                )
             }
             CodeCheck::Blocked => {
                 s.audit_failure(
@@ -1372,11 +1420,7 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
                 );
                 cx.set_header("set-cookie", clear(STEP_COOKIE));
                 cx.status(401);
-                (s.show)(
-                    cx,
-                    "Those sign-in details are not right. Please try again.",
-                    "",
-                )
+                (s.show)(cx, &s.not_right(), "")
             }
         }
     })
@@ -1539,6 +1583,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
     let s = acc.clone();
     let page: NexRoute = get("/account/security", move |cx: &mut NexCx<'_>| {
         let user = me(cx)?;
+        crate::site_seen::catch_up(&s.auth, s.keys.seen_key(), cx, user);
         let notice = if cx.query("used")?.as_deref() == Some("recovery") {
             "You signed in with a recovery code, and it is now used up. If you lost your authenticator app, turn two-step sign-in off and on again with a new one, and make new recovery codes."
         } else {
@@ -1612,6 +1657,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
                 for c in crate::site_device::cookies_for(&device, rules.absolute.as_secs()) {
                     cx.set_header("set-cookie", c);
                 }
+                crate::site_seen::remember(&s, cx, user);
                 let who = s.who(user);
                 s.audit_here(cx, &who, "password_changed", &who, "");
                 s.security_page(
@@ -1620,6 +1666,11 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
                     "",
                     "Your password is changed. You are signed out everywhere else, and your API keys are revoked.",
                 )
+            }
+            Err(ChangeRefused::Wrong) => {
+                cx.status(422);
+                let why = format!("The current password is not right. {}", s.after_wrong());
+                s.security_page(cx, user, &why, "")
             }
             Err(ChangeRefused::Why(why)) => {
                 cx.status(422);
@@ -1655,6 +1706,8 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
         let user = me(cx)?;
         let who = s.who(user);
         s.auth.sign_out_everywhere(user).map_err(store)?;
+        // This browser signs in again as one that has before.
+        crate::site_seen::remember(&s, cx, user);
         s.audit_here(cx, &who, "signed_out_everywhere", &who, "");
         cx.set_header("set-cookie", clear(SESSION_COOKIE));
         cx.set_header("set-cookie", clear(DEVICE_COOKIE));
@@ -1667,6 +1720,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
     let devices: NexRoute = post("/account/forget-devices", move |cx: &mut NexCx<'_>| {
         let user = me(cx)?;
         s.auth.forget_devices(user).map_err(store)?;
+        crate::site_seen::remember(&s, cx, user);
         let who = s.who(user);
         s.audit_here(cx, &who, "devices_forgotten", &who, "");
         cx.set_header("set-cookie", clear(DEVICE_COOKIE));
@@ -1756,7 +1810,7 @@ fn key_routes(acc: &Accounts) -> Vec<NexRoute> {
         };
         let seen = s.auth.secrets_changed_ms(user).map_err(store)?;
         if form.password.is_empty() || !s.auth.password_is(user, &form.password).map_err(store)? {
-            return refused(cx, "The password is not right.");
+            return refused(cx, &s.wrong_password());
         }
         match s
             .auth
@@ -1902,10 +1956,11 @@ fn two_factor_routes(acc: &Accounts) -> Vec<NexRoute> {
             .map_err(store)?
         {
             cx.status(422);
-            return enroll_page(&s, cx, user, false, "The password is not right.");
+            return enroll_page(&s, cx, user, false, &s.wrong_password());
         }
         match s.auth.confirm_totp(user, &form.code).map_err(store)? {
             Some(codes) => {
+                crate::site_seen::remember(&s, cx, user);
                 let who = s.who(user);
                 crate::events::audit(s.auth.realm(), &who, "two_step_on", &who);
                 guard(cx);
@@ -1961,9 +2016,10 @@ fn two_factor_routes(acc: &Accounts) -> Vec<NexRoute> {
             .map_err(store)?
         {
             cx.status(422);
-            return s.security_page(cx, user, "The password is not right.", "");
+            return s.security_page(cx, user, &s.wrong_password(), "");
         }
         s.auth.remove_totp(user).map_err(store)?;
+        crate::site_seen::remember(&s, cx, user);
         let who = s.who(user);
         crate::events::audit(s.auth.realm(), &who, "two_step_off", &who);
         cx.set_header("set-cookie", clear(DEVICE_COOKIE));
@@ -1992,7 +2048,7 @@ fn two_factor_routes(acc: &Accounts) -> Vec<NexRoute> {
             .map_err(store)?
         {
             cx.status(422);
-            return s.security_page(cx, user, "The password is not right.", "");
+            return s.security_page(cx, user, &s.wrong_password(), "");
         }
         let codes = s.auth.recovery_codes(user).map_err(store)?;
         let who = s.who(user);

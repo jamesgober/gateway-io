@@ -607,10 +607,14 @@ fn a_ban_or_a_disable_stops_keys_at_once_and_a_lockout_does_not() {
     let me = |k: &str| call(addr, "GET", "/api/v1/me", &bearer(k), "");
     let user = user_of(addr, &key);
 
-    // Wrong sign-in codes (ten, the default) lock the account, not its
-    // programs.
-    for _ in 0..10 {
-        let _ = auth.check_code(user, "000000").expect("code");
+    // Wrong sign-in codes lock the account, not its programs. Two
+    // attempts are too few to split between kinds of browser, so every
+    // wrong code counts toward the lockout.
+    let mut two = wasp::policy::Policy::default();
+    two.lockout.attempts = 2;
+    let coder = auth.clone().with_policy(wasp::policy::PolicyCell::new(two));
+    for _ in 0..2 {
+        let _ = coder.check_code(user, "000000").expect("code");
     }
     assert!(!auth.may_sign_in(user).expect("standing"), "locked out");
     assert_eq!(me(&key).status, 200, "a lockout leaves keys working");

@@ -267,6 +267,201 @@ mod stop_tests {
         (auth, user)
     }
 
+    fn refused(auth: &NexAuth, email: &str, password: &str) -> bool {
+        auth.check_password(email, password).expect("check") == super::super::PasswordStep::Refused
+    }
+
+    #[test]
+    fn a_password_reset_clears_the_counts_of_wrong_passwords() {
+        let (auth, _) = auth_with("nine@example.com", "the first long password");
+        // The default lockout: 10 attempts, 5 of them for other browsers.
+        for n in 0..5 {
+            assert!(refused(&auth, "nine@example.com", &format!("not it {n}")));
+        }
+        assert!(refused(
+            &auth,
+            "nine@example.com",
+            "the first long password"
+        ));
+        auth.reset_password("nine@example.com", "the second long password")
+            .expect("no error")
+            .expect("reset");
+        assert!(!refused(
+            &auth,
+            "nine@example.com",
+            "the second long password"
+        ));
+    }
+
+    #[test]
+    fn enabling_a_disabled_account_makes_its_devices_ask_for_a_code() {
+        let (auth, user) = auth_with("eleven@example.com", "the first long password");
+        let before = auth.secrets_changed_ms(user).expect("mark");
+        // Disabled by its standing alone.
+        auth.auth()
+            .expect("auth")
+            .set_standing(
+                super::super::account_of(user),
+                nex_db::Standing::Suspended {
+                    until: None,
+                    reason: super::DISABLED,
+                },
+                None,
+            )
+            .expect("suspended");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(auth.enable(user, user).expect("enable"));
+        assert!(
+            auth.secrets_changed_ms(user).expect("mark") > before,
+            "every remembered device asks for a code again"
+        );
+        assert!(auth.may_sign_in(user).expect("standing"));
+    }
+
+    #[test]
+    fn fifty_checks_at_once_from_both_classes_stay_under_the_lockout() {
+        use super::super::Class;
+        let (auth, _) = auth_with("race@example.com", "the first long password");
+        std::thread::scope(|s| {
+            for n in 0..50 {
+                let auth = auth.clone();
+                s.spawn(move || {
+                    let class = if n % 2 == 0 {
+                        Class::Known
+                    } else {
+                        Class::Unknown
+                    };
+                    // A small machine has fewer hashing places than fifty:
+                    // a busy answer gives its place back, and is asked again.
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    let step = loop {
+                        match auth.check_password_seen_as(
+                            "race@example.com",
+                            &format!("not it {n}"),
+                            class,
+                        ) {
+                            Ok((step, _)) => break step,
+                            Err(e) if e.kind() == crate::content::StoreErrorKind::Unavailable => {
+                                assert!(
+                                    std::time::Instant::now() < until,
+                                    "busy for a minute: {e}"
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            Err(e) => panic!("check: {e}"),
+                        }
+                    };
+                    assert_eq!(step, super::super::PasswordStep::Refused);
+                });
+            }
+        });
+        // nex-db itself, asked past the counts: not locked.
+        let checked = auth
+            .auth()
+            .expect("auth")
+            .verify_password("race@example.com", "the first long password")
+            .expect("verify");
+        assert!(
+            matches!(checked, nex_db::PasswordCheck::Verified(_)),
+            "{checked:?}"
+        );
+        assert_eq!(auth.gate.held("race@example.com", Class::Unknown), 5);
+        assert_eq!(auth.gate.held("race@example.com", Class::Known), 4);
+    }
+
+    #[cfg(feature = "mfa")]
+    #[test]
+    fn wrong_app_codes_count_with_known_browsers() {
+        use super::super::Class;
+        let pw = "the first long password";
+        let (auth, user) = auth_with("codes@example.com", pw);
+        let (secret, _) = auth.start_totp(user, "test").expect("start");
+        assert!(
+            auth.confirm_totp(user, &code_now(&secret))
+                .expect("confirm")
+                .is_some()
+        );
+        // Five wrong passwords from other browsers.
+        for n in 0..5 {
+            assert!(refused(&auth, "codes@example.com", &format!("not it {n}")));
+        }
+        let wrong = if code_now(&secret) == "000000" {
+            "111111"
+        } else {
+            "000000"
+        };
+        for _ in 0..6 {
+            assert_eq!(
+                auth.check_code(user, wrong).expect("code"),
+                super::CodeCheck::Wrong
+            );
+        }
+        assert_eq!(auth.gate.held("codes@example.com", Class::Known), 4);
+        // Nine in all reached nex-db: the right password still opens.
+        let checked = auth
+            .auth()
+            .expect("auth")
+            .verify_password("codes@example.com", pw)
+            .expect("verify");
+        assert!(
+            matches!(checked, nex_db::PasswordCheck::NeedsSecondFactor { .. }),
+            "{checked:?}"
+        );
+    }
+
+    #[cfg(feature = "mfa")]
+    #[test]
+    fn a_code_check_first_after_a_start_counts_with_the_account() {
+        use super::super::Class;
+        let pw = "the first long password";
+        let (mut auth, user) = auth_with("first@example.com", pw);
+        let (secret, _) = auth.start_totp(user, "test").expect("start");
+        assert!(
+            auth.confirm_totp(user, &code_now(&secret))
+                .expect("confirm")
+                .is_some()
+        );
+        // As after a start: counts empty, the account emails not read yet.
+        auth.gate = std::sync::Arc::default();
+        assert!(!auth.gate.has_real());
+        let wrong = if code_now(&secret) == "000000" {
+            "111111"
+        } else {
+            "000000"
+        };
+        assert_eq!(
+            auth.check_code(user, wrong).expect("code"),
+            super::CodeCheck::Wrong
+        );
+        assert!(auth.gate.has_real(), "the emails were read first");
+        assert_eq!(auth.gate.held("first@example.com", Class::Known), 1);
+        assert_eq!(auth.gate.held("first@example.com", Class::Unknown), 0);
+    }
+
+    #[test]
+    fn every_authenticator_for_a_realm_shares_its_counts() {
+        let (auth, _) = auth_with("ten@example.com", "the first long password");
+        let again = auth
+            .clone()
+            .in_realm(super::super::DEFAULT_REALM)
+            .expect("realm");
+        let other = auth.clone().in_realm("elsewhere").expect("realm");
+        for n in 0..3 {
+            assert!(refused(&auth, "ten@example.com", &format!("not it {n}")));
+            assert!(refused(&again, "ten@example.com", &format!("not it {n}")));
+        }
+        assert!(
+            refused(&auth, "ten@example.com", "the first long password"),
+            "six wrong passwords across the two, past the five"
+        );
+        assert_eq!(
+            other
+                .gate
+                .held("ten@example.com", super::super::Class::Unknown),
+            0
+        );
+    }
+
     #[test]
     fn a_key_asked_for_with_the_old_password_before_a_change_is_refused() {
         let (auth, user) = auth_with("one@example.com", "the first long password");
@@ -1195,6 +1390,13 @@ impl NexAuth {
         if let Some(hook) = SECRETS_RETIRED.with(|h| h.borrow_mut().take()) {
             hook();
         }
+        // A password set clears nex-db's counts of wrong passwords for the
+        // account: its counts here go with them.
+        if password.is_some()
+            && let Ok(Some(identifier)) = self.identifier_of(user)
+        {
+            self.gate.forget(&identifier);
+        }
         // The change has landed: nothing after this turns it into a
         // failure. What the keys and the account's sockets had open ends
         // first, then the revoked keys leave the account's list (a row left
@@ -1365,8 +1567,22 @@ impl NexAuth {
         }
         let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         let good = if app_code(&code) {
-            self.app_code_good(account, &code)?
-                .then_some(CodeCheck::Code)
+            // nex-db counts a wrong app code with wrong passwords: it takes a
+            // place in the count of browsers that have signed in before,
+            // which the password just shown proves.
+            let identifier = self.identifier_of(user)?;
+            let place = match identifier.as_deref() {
+                Some(id) => match self.code_place(id) {
+                    Some(place) => place,
+                    None => return Ok(CodeCheck::Wrong),
+                },
+                None => None,
+            };
+            let good = self.app_code_good(account, &code)?;
+            if !good && let Some(place) = place {
+                place.keep();
+            }
+            good.then_some(CodeCheck::Code)
         } else if !code.is_empty() && code.len() <= 32 {
             auth.use_recovery_code(account, &code)
                 .map_err(nex)?
@@ -1388,6 +1604,22 @@ impl NexAuth {
         Ok(CodeCheck::Wrong)
     }
 
+    /// A place for an app code check in `identifier`'s count of browsers
+    /// that have signed in before: `Some(None)` when there is no count to
+    /// take one in, `None` when its places are taken.
+    fn code_place(&self, identifier: &str) -> Option<Option<super::gate::Slot<'_>>> {
+        let lockout = self.policy().lockout;
+        let Some((_, known)) = super::gate::shares(lockout.attempts) else {
+            return Some(None);
+        };
+        if !self.gate.has_real() {
+            self.read_real();
+        }
+        self.gate
+            .reserve(identifier, super::Class::Known, known, lockout.window)
+            .map(Some)
+    }
+
     #[cfg(feature = "mfa")]
     fn app_code_good(&self, account: nex_db::AccountId, code: &str) -> Result<bool, StoreError> {
         self.auth()?.check_totp(account, code).map_err(nex)
@@ -1399,22 +1631,54 @@ impl NexAuth {
         Ok(false)
     }
 
-    /// Whether `password` is `user`'s password now.
+    /// Whether `password` is `user`'s password now, asked by `user` from a
+    /// signed-in page (counted as a browser that has signed in before).
     pub fn password_is(&self, user: UserId, password: &str) -> Result<bool, StoreError> {
-        Ok(self.check_current(user, password)? == Current::Right)
+        self.password_is_as(user, password, super::Class::Known)
+    }
+
+    /// As [`password_is`](Self::password_is), counted for `class`.
+    pub fn password_is_as(
+        &self,
+        user: UserId,
+        password: &str,
+        class: super::Class,
+    ) -> Result<bool, StoreError> {
+        Ok(self.check_current(user, password, class)? == Current::Right)
     }
 
     /// Checks `password` against `user`'s password now, through its sign-in
-    /// email: [`Current::Locked`] while sign-in by that email is locked
-    /// after wrong passwords, when nothing was checked.
-    fn check_current(&self, user: UserId, password: &str) -> Result<Current, StoreError> {
+    /// email, counted for `class`: [`Current::Locked`] while sign-in by that
+    /// email is locked after wrong passwords, when nothing was checked.
+    fn check_current(
+        &self,
+        user: UserId,
+        password: &str,
+        class: super::Class,
+    ) -> Result<Current, StoreError> {
         let Some(identifier) = self.identifier_of(user)? else {
             return Ok(Current::Wrong);
         };
+        self.gated(
+            &identifier,
+            password,
+            class,
+            || self.check_current_ungated(user, &identifier, password),
+            |c| *c != Current::Right,
+            || Current::Wrong,
+        )
+    }
+
+    fn check_current_ungated(
+        &self,
+        user: UserId,
+        identifier: &str,
+        password: &str,
+    ) -> Result<Current, StoreError> {
         Ok(
             match self
                 .auth()?
-                .verify_password(&identifier, password)
+                .verify_password(identifier, password)
                 .map_err(nex)?
             {
                 nex_db::PasswordCheck::Verified(a)
@@ -1442,13 +1706,9 @@ impl NexAuth {
         from: &SignInFrom,
         device: super::BoundTo,
     ) -> Result<Result<String, ChangeRefused>, StoreError> {
-        match self.check_current(user, current)? {
+        match self.check_current(user, current, super::Class::Known)? {
             Current::Right => {}
-            Current::Wrong => {
-                return Ok(Err(ChangeRefused::Why(
-                    "The current password is not right.".to_owned(),
-                )));
-            }
+            Current::Wrong => return Ok(Err(ChangeRefused::Wrong)),
             Current::Locked(until) => return Ok(Err(ChangeRefused::Locked(until))),
         }
         if let Some(why) = self.rules(user)?.refuse(new) {
@@ -2081,15 +2341,15 @@ impl NexAuth {
 
     /// Lets `user` sign in again after a disable or a lockout: `false`, and
     /// nothing changed, for any other standing (a ban, an unverified account
-    /// stay as they are).
+    /// stay as they are). Enabling an account that was disabled makes its
+    /// remembered devices ask for a code again.
     pub fn enable(&self, user: UserId, by: UserId) -> Result<bool, StoreError> {
         let auth = self.auth()?;
         let account = account_of(user);
-        if !matches!(
-            auth.standing(account).map_err(nex)?,
-            Some(nex_db::Standing::Suspended { .. } | nex_db::Standing::LockedOut { .. })
-        ) {
-            return Ok(false);
+        match auth.standing(account).map_err(nex)? {
+            Some(nex_db::Standing::Suspended { .. }) => self.forget_devices(user)?,
+            Some(nex_db::Standing::LockedOut { .. }) => {}
+            _ => return Ok(false),
         }
         self.failures.clear(user);
         auth.set_standing(account, nex_db::Standing::Active, Some(account_of(by)))
@@ -2144,7 +2404,12 @@ impl NexAuth {
             Ok(())
         });
         match result {
-            Ok(()) => Ok(EmailChange::Changed { old }),
+            Ok(()) => {
+                // nex-db goes on counting against the account: so does the
+                // count here, under the new email.
+                self.gate.rename(&old, &new);
+                Ok(EmailChange::Changed { old })
+            }
             Err(nex_db::Error::AlreadyExists { what: "identifier" }) => Ok(EmailChange::Taken),
             Err(e) => Err(nex(e)),
         }
@@ -3449,8 +3714,9 @@ enum Current {
 /// Why [`NexAuth::change_password`] changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeRefused {
-    /// In words for the person: the current password is not right, or the
-    /// new one breaks a rule.
+    /// The current password is not right.
+    Wrong,
+    /// In words for the person: the new password breaks a rule.
     Why(String),
     /// Sign-in to the account is locked after wrong passwords, until then
     /// (`None`: no end known), so the current password was not checked.

@@ -347,7 +347,11 @@ mod tests {
     #[test]
     fn an_off_link_is_for_its_account_and_realm_and_grows_old() {
         use crypt_io::Zeroizing;
-        let k = CookieKeys::new(Zeroizing::new([7u8; 32]), Zeroizing::new([9u8; 32]));
+        let k = CookieKeys::new(
+            Zeroizing::new([7u8; 32]),
+            Zeroizing::new([9u8; 32]),
+            Zeroizing::new([5u8; 32]),
+        );
         let t = off_token(&k, "users", UserId(42), 1_000_000).expect("token");
         assert_eq!(read_off(&k, "users", &t, 1_000_000), Some(UserId(42)));
         assert_eq!(
@@ -366,7 +370,11 @@ mod tests {
             read_off(&k, "staff", &t, 1_000_000).is_none(),
             "another realm"
         );
-        let other = CookieKeys::new(Zeroizing::new([8u8; 32]), Zeroizing::new([9u8; 32]));
+        let other = CookieKeys::new(
+            Zeroizing::new([8u8; 32]),
+            Zeroizing::new([9u8; 32]),
+            Zeroizing::new([5u8; 32]),
+        );
         assert!(
             read_off(&other, "users", &t, 1_000_000).is_none(),
             "another key"
