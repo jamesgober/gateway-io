@@ -995,9 +995,11 @@ const REFUSED: u8 = 78;
 /// `wasp restore`'s exit code when the database is restored but originals
 /// it names have no file in the backup (whether or not its marks name
 /// them), or couldn't be checked.
+#[cfg(feature = "store-nex")]
 const RESTORED_SHORT: u8 = 65;
 
 /// What `wasp restore` says and exits with, for a restore that ran.
+#[cfg(feature = "store-nex")]
 fn restored(done: &wasp::backup::Restored) -> ExitCode {
     wasp::outln!("{}", done.said);
     if !done.kept.is_empty() {
