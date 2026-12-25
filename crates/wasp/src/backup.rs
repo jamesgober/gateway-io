@@ -1407,6 +1407,10 @@ pub struct Restored {
     /// The commits left out of a restore taken short with `--up-to`
     /// ([`restore_up_to`]), and what that means.
     pub short: Option<String>,
+    /// What the data folder had already at the top (a file or folder of
+    /// the same name as one the restore made, `audit.log` say), left as it
+    /// was. Not a loss: the restore is whole all the same.
+    pub kept: Vec<String>,
 }
 
 impl Restored {
@@ -1423,6 +1427,9 @@ impl Restored {
 impl std::fmt::Display for Restored {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.said)?;
+        if !self.kept.is_empty() {
+            write!(f, "\nkept as it was: {}", self.kept.join(", "))?;
+        }
         for m in &self.missing {
             write!(f, "\nmissing: {m}")?;
         }
@@ -1699,7 +1706,8 @@ impl Staged<'_> {
         // Nothing may have come into `nex` since the first look: if it has,
         // it is left alone, and nothing is moved in.
         empty_or_none(into)?;
-        let not_copied = move_beside(staging, data, moved)?;
+        let mut kept = Vec::new();
+        let not_copied = move_beside(staging, data, moved, &mut kept)?;
         // On the disk before `nex` is: a power cut can't leave the database
         // in place and these gone.
         sync_parent(data);
@@ -1749,19 +1757,22 @@ impl Staged<'_> {
             named_missing: point.missing.clone(),
             unchecked: checked.unchecked,
             short,
+            kept,
         })
     }
 }
 
 /// Moves what a restore made in `staging`, but its database, into `data`,
 /// each name it moved into `moved`. A file `data` has already stays as it
-/// is, and into a store's folder already there only the files it lacks
-/// are copied: a restore adds, and never deletes what is newer than the
-/// backup. The files that couldn't be copied are returned, named.
+/// is, named in `kept`, and into a store's folder already there only the
+/// files it lacks are copied: a restore adds, and never deletes what is
+/// newer than the backup. The files that couldn't be copied are returned,
+/// named.
 fn move_beside(
     staging: &Path,
     data: &Path,
     moved: &mut Vec<String>,
+    kept: &mut Vec<String>,
 ) -> Result<Vec<String>, String> {
     let mut not_copied = Vec::new();
     let entries = std::fs::read_dir(staging).map_err(|e| format!("{}: {e}", staging.display()))?;
@@ -1780,6 +1791,9 @@ fn move_beside(
                 let realm_to = to.join(realm.file_name());
                 let shown = format!("blobs/{}", realm.file_name().to_string_lossy());
                 if realm_to.exists() {
+                    // Named before any file goes in: an error part way
+                    // through the copy still says the store has some.
+                    moved.push(shown.clone());
                     let from =
                         crate::blob::LocalFiles::open(&realm.path()).map_err(|e| e.to_string())?;
                     let into =
@@ -1792,12 +1806,13 @@ fn move_beside(
                 } else {
                     std::fs::rename(realm.path(), &realm_to)
                         .map_err(|e| format!("{}: {e}", realm_to.display()))?;
+                    moved.push(shown);
                 }
-                moved.push(shown);
             }
             continue;
         }
         if to.exists() {
+            kept.push(name.to_string_lossy().into_owned());
             continue;
         }
         std::fs::rename(entry.path(), &to).map_err(|e| format!("{}: {e}", to.display()))?;
@@ -4325,6 +4340,9 @@ mod tests {
             .expect("account");
         make(&db, &to).expect("backup");
         db.close(Duration::from_secs(5)).expect("closed");
+        let audit = to.join(crate::audit::BACKUP_FOLDER);
+        std::fs::create_dir_all(&audit).expect("audit");
+        std::fs::write(audit.join("audit.log"), b"from the backup\n").expect("log");
         let data = dir.join("restored");
         // Something at `nex` after the files moved in: the last step fails.
         fn block(nex: &Path) {
@@ -4343,8 +4361,19 @@ mod tests {
         assert!(data.join("gate.key").is_file());
         assert!(!left_restoring(&data));
         std::fs::remove_file(data.join("nex")).expect("unblock");
+        // What the folder has already stays as it is, and is named.
+        std::fs::write(data.join("audit.log"), b"newer than the backup\n").expect("newer");
         let done = restore(&to, &data, Some(&secret)).expect("again, same folder");
         assert!(done.whole(), "{done}");
+        assert_eq!(done.kept, vec!["audit.log".to_owned()], "{done}");
+        assert!(
+            done.to_string().contains("\nkept as it was: audit.log"),
+            "{done}"
+        );
+        assert_eq!(
+            std::fs::read(data.join("audit.log")).expect("log"),
+            b"newer than the backup\n"
+        );
         assert!(data.join("nex").is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -138,11 +138,7 @@ fn main() -> ExitCode {
                 None => wasp::backup::restore_secret_in_place(from, into, file),
             };
             return match made {
-                Ok(done) if up_to.is_some() => restored(&done),
-                Ok(done) => {
-                    wasp::outln!("{done}");
-                    ExitCode::SUCCESS
-                }
+                Ok(done) => restored(&done),
                 Err(reason) => {
                     wasp::errln!("restore refused: {reason}");
                     ExitCode::from(REFUSED)
@@ -1004,6 +1000,9 @@ const RESTORED_SHORT: u8 = 65;
 /// What `wasp restore` says and exits with, for a restore that ran.
 fn restored(done: &wasp::backup::Restored) -> ExitCode {
     wasp::outln!("{}", done.said);
+    if !done.kept.is_empty() {
+        wasp::outln!("kept as it was: {}", done.kept.join(", "));
+    }
     if done.whole() {
         return ExitCode::SUCCESS;
     }

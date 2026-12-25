@@ -351,11 +351,12 @@ fn every_command_that_opens_the_database_opens_it_after_the_move() {
 
     // A backup of the moved database restores with the secret, and only
     // with it.
-    {
+    let position = {
         let db = wasp::nex::NexDb::open_beside_secret(&db_dir).expect("open");
-        wasp::backup::make(&db, &dir.join("backups")).expect("backup");
+        let made = wasp::backup::make(&db, &dir.join("backups")).expect("backup");
         db.close(Duration::from_secs(5)).expect("closed");
-    }
+        made.position
+    };
     let backups = dir.join("backups");
     let (code, said) = run(
         &[
@@ -410,6 +411,29 @@ fn every_command_that_opens_the_database_opens_it_after_the_move() {
         None,
     );
     assert!(!in_place.join("gate.key").exists(), "a copy of the secret");
+
+    // In place but incomplete (a file the backup's marks name as missing)
+    // is 65, as for any restore: a rehearsal that lacks files isn't a
+    // success.
+    let ended = backups.join("nex").join(wasp::backup::ENDED);
+    std::fs::write(&ended, format!("{position}\nusers.originals/ab\n")).expect("ended");
+    let (code, said) = run(
+        &[
+            "restore",
+            backups.to_str().expect("utf-8"),
+            dir.join("in-place-short").to_str().expect("utf-8"),
+            "--secret-in-place",
+            secret.to_str().expect("utf-8"),
+        ],
+        None,
+    );
+    assert_eq!(code, Some(65), "{said}");
+    assert!(
+        said.contains("missing, as the backup's marks say: users.originals/ab")
+            && said.contains("in place but incomplete"),
+        "{said}"
+    );
+    std::fs::remove_file(&ended).expect("unmark");
     {
         let master = wasp::secret::read(&secret).expect("secret");
         let key = wasp::secret::derive(&master, wasp::secret::DATABASE_KEY).expect("key");
