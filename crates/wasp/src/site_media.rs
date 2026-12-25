@@ -1647,7 +1647,7 @@ mod tests {
 
     #[test]
     fn memory_objects_keep_touch_and_remove() {
-        use crate::blob::{MemoryObjects, Name, Objects};
+        use crate::blob::{MemoryObjects, Name, Objects, ReadObjects as _};
         let objects = MemoryObjects::default();
         let name = Name([7; 32]);
         let mut w = objects.create().expect("create");

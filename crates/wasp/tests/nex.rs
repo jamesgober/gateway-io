@@ -1138,7 +1138,9 @@ fn a_restore_can_leave_the_secret_where_it_is() {
 
 #[test]
 fn files_kept_in_the_clear_are_sealed_once_and_their_backup_copies_put_aside() {
-    use wasp::blob::{BlobKeys, BlobStore, LocalFiles, Objects, PlainBlobs, SealedBlobs};
+    use wasp::blob::{
+        BlobKeys, BlobStore, LocalFiles, Objects, PlainBlobs, ReadObjects as _, SealedBlobs,
+    };
     use wasp::format::FILE_SEALING;
     let data = temp_dir("file-sealing");
     let backups = data.0.join("backups");

@@ -314,16 +314,9 @@ pub fn read_all(store: &dyn BlobStore, id: &BlobId) -> Result<Option<Vec<u8>>, B
 /// Bytes kept under names the caller picks: what a [`BlobStore`] keeps its
 /// blobs in. Every method is safe to call from many threads (and, for a
 /// shared store, many processes) at once. What is kept under a name never
-/// changes.
-pub trait Objects: Send + Sync {
-    /// Somewhere to write a new object, kept by [`Pending::keep`]; dropped
-    /// before that, nothing is kept.
-    ///
-    /// # Errors
-    ///
-    /// The store's.
-    fn create(&self) -> Result<Box<dyn Pending>, BlobError>;
-
+/// changes. These are its reads; a store opened only to read
+/// ([`ReadOnlyFiles`]) has nothing else.
+pub trait ReadObjects: Send + Sync {
     /// The object `name`, to read from any point; `None` when it is not
     /// here.
     ///
@@ -331,14 +324,12 @@ pub trait Objects: Send + Sync {
     ///
     /// The store's.
     fn open(&self, name: &Name) -> Result<Option<Box<dyn ReadSeek>>, BlobError>;
-
     /// Object `name`'s size in bytes; `None` when it is not here.
     ///
     /// # Errors
     ///
     /// The store's.
     fn size(&self, name: &Name) -> Result<Option<u64>, BlobError>;
-
     /// When object `name` was last kept or touched; `None` when it is not
     /// here.
     ///
@@ -346,43 +337,18 @@ pub trait Objects: Send + Sync {
     ///
     /// The store's.
     fn touched(&self, name: &Name) -> Result<Option<SystemTime>, BlobError>;
-
-    /// Object `name`'s [`touched`](Self::touched) time made now; `false`
-    /// when it is not here.
-    ///
-    /// # Errors
-    ///
-    /// The store's.
-    fn touch(&self, name: &Name) -> Result<bool, BlobError>;
-
-    /// Deletes object `name`; nothing when it is not here.
-    ///
-    /// # Errors
-    ///
-    /// The store's.
-    fn delete(&self, name: &Name) -> Result<(), BlobError>;
-
-    /// See [`BlobStore::remove_untouched`].
-    ///
-    /// # Errors
-    ///
-    /// The store's.
-    fn remove_untouched(&self, name: &Name, cutoff: SystemTime) -> Result<bool, BlobError>;
-
     /// Every object here, in no order.
     ///
     /// # Errors
     ///
     /// The store's.
     fn list(&self) -> Result<Vec<Name>, BlobError>;
-
     /// How many objects are here and their bytes in all.
     ///
     /// # Errors
     ///
     /// The store's.
     fn usage(&self) -> Result<BlobUsage, BlobError>;
-
     /// Whether every blob here is sealed ([`convert`] marks it once it
     /// is): a [`SealedBlobs`] then never reads a plain one.
     ///
@@ -390,7 +356,37 @@ pub trait Objects: Send + Sync {
     ///
     /// The store's.
     fn sealed(&self) -> Result<bool, BlobError>;
+}
 
+/// Bytes kept under names the caller picks, to write as well as read
+/// ([`ReadObjects`]).
+pub trait Objects: ReadObjects {
+    /// Somewhere to write a new object, kept by [`Pending::keep`]; dropped
+    /// before that, nothing is kept.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn create(&self) -> Result<Box<dyn Pending>, BlobError>;
+    /// Object `name`'s [`touched`](ReadObjects::touched) time made now; `false`
+    /// when it is not here.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn touch(&self, name: &Name) -> Result<bool, BlobError>;
+    /// Deletes object `name`; nothing when it is not here.
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn delete(&self, name: &Name) -> Result<(), BlobError>;
+    /// See [`BlobStore::remove_untouched`].
+    ///
+    /// # Errors
+    ///
+    /// The store's.
+    fn remove_untouched(&self, name: &Name, cutoff: SystemTime) -> Result<bool, BlobError>;
     /// Marks the store sealed, or not (a copy of a store's objects carries
     /// its mark: [`mirror_files`]).
     ///
@@ -421,7 +417,7 @@ pub trait Pending: Write + Send {
 /// # Errors
 ///
 /// Either store's.
-pub fn mirror_files(from: &dyn Objects, to: &dyn Objects) -> Result<usize, BlobError> {
+pub fn mirror_files(from: &dyn ReadObjects, to: &dyn Objects) -> Result<usize, BlobError> {
     let copied = copy_new_files(from, to)?;
     if let Some((name, why)) = copied.failed.first() {
         return Err(BlobError::Store(format!(
@@ -440,7 +436,7 @@ pub fn mirror_files(from: &dyn Objects, to: &dyn Objects) -> Result<usize, BlobE
 /// # Errors
 ///
 /// When `from` can't be listed.
-pub fn names(from: &dyn Objects) -> Result<HashSet<Name>, BlobError> {
+pub fn names(from: &dyn ReadObjects) -> Result<HashSet<Name>, BlobError> {
     Ok(from.list()?.into_iter().collect())
 }
 
@@ -460,7 +456,7 @@ pub struct Copied {
 /// # Errors
 ///
 /// When either store can't be listed, or `to` can't be marked.
-pub fn copy_new_files(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, BlobError> {
+pub fn copy_new_files(from: &dyn ReadObjects, to: &dyn Objects) -> Result<Copied, BlobError> {
     let (done, have, there) = copy_files_in(from, to, false)?;
     // The copy takes the site's mark, except from a store that lists none
     // of the copy's files: a folder emptied by accident has lost its mark
@@ -479,7 +475,10 @@ pub fn copy_new_files(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, Bl
 /// # Errors
 ///
 /// When either store can't be listed, or an empty `to` can't be marked.
-pub fn copy_new_files_unmarked(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, BlobError> {
+pub fn copy_new_files_unmarked(
+    from: &dyn ReadObjects,
+    to: &dyn Objects,
+) -> Result<Copied, BlobError> {
     copy_files_in(from, to, true).map(|(done, _, _)| done)
 }
 
@@ -487,7 +486,7 @@ pub fn copy_new_files_unmarked(from: &dyn Objects, to: &dyn Objects) -> Result<C
 /// mark of `from` when `mark_empty` and `to` holds nothing: what it did,
 /// what `from` listed and what `to` held before.
 fn copy_files_in(
-    from: &dyn Objects,
+    from: &dyn ReadObjects,
     to: &dyn Objects,
     mark_empty: bool,
 ) -> Result<(Copied, HashSet<Name>, HashSet<Name>), BlobError> {
@@ -515,7 +514,7 @@ fn copy_files_in(
 /// # Errors
 ///
 /// When either mark can't be read, or `to`'s written.
-pub fn copy_mark(from: &dyn Objects, to: &dyn Objects) -> Result<(), BlobError> {
+pub fn copy_mark(from: &dyn ReadObjects, to: &dyn Objects) -> Result<(), BlobError> {
     let sealed = from.sealed()?;
     if to.sealed()? != sealed {
         to.set_sealed(sealed)?;
@@ -524,7 +523,7 @@ pub fn copy_mark(from: &dyn Objects, to: &dyn Objects) -> Result<(), BlobError> 
 }
 
 /// Copies `name` from `from` into `to`: `false` when `from` no longer has it.
-fn copy_one(from: &dyn Objects, to: &dyn Objects, name: &Name) -> Result<bool, BlobError> {
+fn copy_one(from: &dyn ReadObjects, to: &dyn Objects, name: &Name) -> Result<bool, BlobError> {
     let Some(mut r) = from.open(name)? else {
         return Ok(false);
     };
@@ -543,7 +542,7 @@ fn copy_one(from: &dyn Objects, to: &dyn Objects, name: &Name) -> Result<bool, B
 ///
 /// When a file can't be deleted or listed.
 pub fn drop_files_gone(
-    from: &dyn Objects,
+    from: &dyn ReadObjects,
     to: &dyn Objects,
     held_before: &HashSet<Name>,
 ) -> Result<usize, BlobError> {
@@ -592,6 +591,7 @@ impl LocalFiles {
     ///
     /// When the folder can't be made.
     pub fn open(root: &Path) -> Result<LocalFiles, BlobError> {
+        let store = LocalFiles::at(root);
         let tmp = root.join("tmp");
         fs::create_dir_all(&tmp).map_err(|e| fail(&tmp, &e))?;
         private_dir(root);
@@ -603,13 +603,17 @@ impl LocalFiles {
                 let _ = fs::remove_file(f.path());
             }
         }
-        let store = LocalFiles {
+        store.restore_aside();
+        Ok(store)
+    }
+
+    /// The store in `root`, with nothing made, swept or put back.
+    fn at(root: &Path) -> LocalFiles {
+        LocalFiles {
             root: root.to_path_buf(),
             #[cfg(test)]
             aside: std::sync::Mutex::new(None),
-        };
-        store.restore_aside();
-        Ok(store)
+        }
     }
 
     /// The folder.
@@ -724,6 +728,144 @@ impl Drop for LocalPending {
     }
 }
 
+/// A [`LocalFiles`] folder opened only to read, such as a backup's copy: the
+/// open makes, removes and marks nothing (a [`LocalFiles::open`] sweeps
+/// `tmp/`, where a backup pass may be copying a file right now), and the
+/// type has no way to write.
+pub struct ReadOnlyFiles(LocalFiles);
+
+impl fmt::Debug for ReadOnlyFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ReadOnlyFiles").field(&self.0.root).finish()
+    }
+}
+
+impl ReadOnlyFiles {
+    /// The store in folder `root`, as it is.
+    ///
+    /// # Errors
+    ///
+    /// When `root` is not a folder that can be read.
+    pub fn open(root: &Path) -> Result<ReadOnlyFiles, BlobError> {
+        let m = fs::metadata(root).map_err(|e| fail(root, &e))?;
+        if !m.is_dir() {
+            return Err(BlobError::Store(format!(
+                "{} is not a folder",
+                root.display()
+            )));
+        }
+        Ok(ReadOnlyFiles(LocalFiles::at(root)))
+    }
+
+    /// Whether blob `id` is here, as a [`BlobStore::exists`] over these
+    /// files would say: sealed under its name from `keys` when there are
+    /// keys, or plain while the folder isn't marked sealed.
+    ///
+    /// # Errors
+    ///
+    /// When the folder can't be read.
+    pub fn holds(&self, keys: Option<&BlobKeys>, id: &BlobId) -> Result<bool, BlobError> {
+        let Some(keys) = keys else {
+            return Ok(self.size(&Name(id.0))?.is_some());
+        };
+        if self.size(&keys.name(id))?.is_some() {
+            return Ok(true);
+        }
+        Ok(!self.sealed()? && self.size(&Name(id.0))?.is_some())
+    }
+}
+
+impl ReadObjects for ReadOnlyFiles {
+    fn open(&self, name: &Name) -> Result<Option<Box<dyn ReadSeek>>, BlobError> {
+        self.0.open(name)
+    }
+
+    fn size(&self, name: &Name) -> Result<Option<u64>, BlobError> {
+        self.0.size(name)
+    }
+
+    fn touched(&self, name: &Name) -> Result<Option<SystemTime>, BlobError> {
+        self.0.touched(name)
+    }
+
+    fn list(&self) -> Result<Vec<Name>, BlobError> {
+        self.0.list()
+    }
+
+    fn usage(&self) -> Result<BlobUsage, BlobError> {
+        self.0.usage()
+    }
+
+    fn sealed(&self) -> Result<bool, BlobError> {
+        self.0.sealed()
+    }
+}
+
+impl ReadObjects for LocalFiles {
+    fn open(&self, name: &Name) -> Result<Option<Box<dyn ReadSeek>>, BlobError> {
+        let path = self.path(name);
+        match File::open(&path) {
+            Ok(f) => Ok(Some(Box::new(f))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(fail(&path, &e)),
+        }
+    }
+    fn size(&self, name: &Name) -> Result<Option<u64>, BlobError> {
+        let path = self.path(name);
+        match fs::metadata(&path) {
+            Ok(m) if m.is_file() => Ok(Some(m.len())),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(fail(&path, &e)),
+        }
+    }
+    fn touched(&self, name: &Name) -> Result<Option<SystemTime>, BlobError> {
+        let path = self.path(name);
+        match fs::metadata(&path) {
+            Ok(m) if m.is_file() => m.modified().map(Some).map_err(|e| fail(&path, &e)),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(fail(&path, &e)),
+        }
+    }
+    fn list(&self) -> Result<Vec<Name>, BlobError> {
+        let mut out = Vec::new();
+        let read = |p: &Path| fs::read_dir(p).map_err(|e| fail(p, &e));
+        for a in read(&self.root)?.flatten() {
+            let name = a.file_name();
+            let name = name.to_string_lossy();
+            if name.len() != 2 || !a.path().is_dir() {
+                continue;
+            }
+            for b in read(&a.path())?.flatten() {
+                if !b.path().is_dir() {
+                    continue;
+                }
+                for f in read(&b.path())?.flatten() {
+                    if let Ok(name) = f.file_name().to_string_lossy().parse::<Name>() {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+    fn usage(&self) -> Result<BlobUsage, BlobError> {
+        let mut usage = BlobUsage::default();
+        for name in self.list()? {
+            // One deleted since it was listed is simply not counted.
+            if let Ok(m) = fs::metadata(self.path(&name)) {
+                usage.blobs += 1;
+                usage.bytes += m.len();
+            }
+        }
+        Ok(usage)
+    }
+    fn sealed(&self) -> Result<bool, BlobError> {
+        Ok(self.root.join(SEALED_MARK).is_file())
+    }
+}
+
 impl Objects for LocalFiles {
     fn create(&self) -> Result<Box<dyn Pending>, BlobError> {
         let name = crypt_io::generate_key()
@@ -742,36 +884,6 @@ impl Objects for LocalFiles {
             root: self.root.clone(),
         }))
     }
-
-    fn open(&self, name: &Name) -> Result<Option<Box<dyn ReadSeek>>, BlobError> {
-        let path = self.path(name);
-        match File::open(&path) {
-            Ok(f) => Ok(Some(Box::new(f))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(fail(&path, &e)),
-        }
-    }
-
-    fn size(&self, name: &Name) -> Result<Option<u64>, BlobError> {
-        let path = self.path(name);
-        match fs::metadata(&path) {
-            Ok(m) if m.is_file() => Ok(Some(m.len())),
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(fail(&path, &e)),
-        }
-    }
-
-    fn touched(&self, name: &Name) -> Result<Option<SystemTime>, BlobError> {
-        let path = self.path(name);
-        match fs::metadata(&path) {
-            Ok(m) if m.is_file() => m.modified().map(Some).map_err(|e| fail(&path, &e)),
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(fail(&path, &e)),
-        }
-    }
-
     fn touch(&self, name: &Name) -> Result<bool, BlobError> {
         let path = self.path(name);
         match touch_file(&path) {
@@ -783,7 +895,6 @@ impl Objects for LocalFiles {
             Err(e) => Err(fail(&path, &e)),
         }
     }
-
     fn remove_untouched(&self, name: &Name, cutoff: SystemTime) -> Result<bool, BlobError> {
         let path = self.path(name);
         let aside = path.with_extension(ASIDE);
@@ -823,7 +934,6 @@ impl Objects for LocalFiles {
         }
         Ok(false)
     }
-
     fn delete(&self, name: &Name) -> Result<(), BlobError> {
         let path = self.path(name);
         match fs::remove_file(&path) {
@@ -832,46 +942,6 @@ impl Objects for LocalFiles {
             Err(e) => Err(fail(&path, &e)),
         }
     }
-
-    fn list(&self) -> Result<Vec<Name>, BlobError> {
-        let mut out = Vec::new();
-        let read = |p: &Path| fs::read_dir(p).map_err(|e| fail(p, &e));
-        for a in read(&self.root)?.flatten() {
-            let name = a.file_name();
-            let name = name.to_string_lossy();
-            if name.len() != 2 || !a.path().is_dir() {
-                continue;
-            }
-            for b in read(&a.path())?.flatten() {
-                if !b.path().is_dir() {
-                    continue;
-                }
-                for f in read(&b.path())?.flatten() {
-                    if let Ok(name) = f.file_name().to_string_lossy().parse::<Name>() {
-                        out.push(name);
-                    }
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn usage(&self) -> Result<BlobUsage, BlobError> {
-        let mut usage = BlobUsage::default();
-        for name in self.list()? {
-            // One deleted since it was listed is simply not counted.
-            if let Ok(m) = fs::metadata(self.path(&name)) {
-                usage.blobs += 1;
-                usage.bytes += m.len();
-            }
-        }
-        Ok(usage)
-    }
-
-    fn sealed(&self) -> Result<bool, BlobError> {
-        Ok(self.root.join(SEALED_MARK).is_file())
-    }
-
     fn set_sealed(&self, sealed: bool) -> Result<(), BlobError> {
         let mark = self.root.join(SEALED_MARK);
         if sealed {
@@ -970,6 +1040,33 @@ impl Pending for MemoryPending {
     }
 }
 
+impl ReadObjects for MemoryObjects {
+    fn open(&self, name: &Name) -> Result<Option<Box<dyn ReadSeek>>, BlobError> {
+        Ok(self.map().get(name).map(|(bytes, _)| {
+            Box::new(io::Cursor::new(bytes.as_ref().clone())) as Box<dyn ReadSeek>
+        }))
+    }
+    fn size(&self, name: &Name) -> Result<Option<u64>, BlobError> {
+        Ok(self.map().get(name).map(|(bytes, _)| bytes.len() as u64))
+    }
+    fn touched(&self, name: &Name) -> Result<Option<SystemTime>, BlobError> {
+        Ok(self.map().get(name).map(|(_, at)| *at))
+    }
+    fn list(&self) -> Result<Vec<Name>, BlobError> {
+        Ok(self.map().keys().copied().collect())
+    }
+    fn usage(&self) -> Result<BlobUsage, BlobError> {
+        let map = self.map();
+        Ok(BlobUsage {
+            blobs: map.len() as u64,
+            bytes: map.values().map(|(b, _)| b.len() as u64).sum(),
+        })
+    }
+    fn sealed(&self) -> Result<bool, BlobError> {
+        Ok(self.sealed.load(Ordering::Acquire))
+    }
+}
+
 impl Objects for MemoryObjects {
     fn create(&self) -> Result<Box<dyn Pending>, BlobError> {
         Ok(Box::new(MemoryPending {
@@ -977,21 +1074,6 @@ impl Objects for MemoryObjects {
             into: self.clone(),
         }))
     }
-
-    fn open(&self, name: &Name) -> Result<Option<Box<dyn ReadSeek>>, BlobError> {
-        Ok(self.map().get(name).map(|(bytes, _)| {
-            Box::new(io::Cursor::new(bytes.as_ref().clone())) as Box<dyn ReadSeek>
-        }))
-    }
-
-    fn size(&self, name: &Name) -> Result<Option<u64>, BlobError> {
-        Ok(self.map().get(name).map(|(bytes, _)| bytes.len() as u64))
-    }
-
-    fn touched(&self, name: &Name) -> Result<Option<SystemTime>, BlobError> {
-        Ok(self.map().get(name).map(|(_, at)| *at))
-    }
-
     fn touch(&self, name: &Name) -> Result<bool, BlobError> {
         Ok(self
             .map()
@@ -999,12 +1081,10 @@ impl Objects for MemoryObjects {
             .map(|have| have.1 = SystemTime::now())
             .is_some())
     }
-
     fn delete(&self, name: &Name) -> Result<(), BlobError> {
         self.map().remove(name);
         Ok(())
     }
-
     fn remove_untouched(&self, name: &Name, cutoff: SystemTime) -> Result<bool, BlobError> {
         let mut map = self.map();
         match map.get(name) {
@@ -1015,23 +1095,6 @@ impl Objects for MemoryObjects {
             _ => Ok(false),
         }
     }
-
-    fn list(&self) -> Result<Vec<Name>, BlobError> {
-        Ok(self.map().keys().copied().collect())
-    }
-
-    fn usage(&self) -> Result<BlobUsage, BlobError> {
-        let map = self.map();
-        Ok(BlobUsage {
-            blobs: map.len() as u64,
-            bytes: map.values().map(|(b, _)| b.len() as u64).sum(),
-        })
-    }
-
-    fn sealed(&self) -> Result<bool, BlobError> {
-        Ok(self.sealed.load(Ordering::Acquire))
-    }
-
     fn set_sealed(&self, sealed: bool) -> Result<(), BlobError> {
         self.sealed.store(sealed, Ordering::Release);
         Ok(())
