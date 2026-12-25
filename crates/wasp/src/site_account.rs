@@ -925,21 +925,27 @@ impl Accounts {
     /// What every refused sign-in says, whatever the reason: the same words
     /// for all, whether a count was reached or not.
     pub(crate) fn not_right(&self) -> String {
-        let minutes = self.auth.policy().lockout.window.as_secs().div_ceil(60);
-        let wait = if minutes == 1 {
-            "a minute".to_owned()
+        format!(
+            "Those sign-in details are not right. Please try again. {}",
+            self.after_wrong()
+        )
+    }
+
+    /// What a signed-in form says to a password that isn't right.
+    pub(crate) fn wrong_password(&self) -> String {
+        format!("The password is not right. {}", self.after_wrong())
+    }
+
+    /// The sentence every refused password or code gets: how long a wrong
+    /// one counts, and the reset link where the site sends mail.
+    fn after_wrong(&self) -> String {
+        let minutes = self.auth.wrong_password_wait().as_secs().div_ceil(60);
+        let reset = if self.mail.is_some() {
+            " or use the reset link"
         } else {
-            format!("{minutes} minutes")
+            ""
         };
-        if self.mail.is_some() {
-            format!(
-                "Those sign-in details are not right. Please try again. After several wrong tries, wait {wait} or use the reset link."
-            )
-        } else {
-            format!(
-                "Those sign-in details are not right. Please try again. After several wrong tries, wait {wait}."
-            )
-        }
+        format!("After several wrong tries, wait {minutes} minutes{reset}.")
     }
 
     /// `path`, keeping this request's `next`.
@@ -1396,7 +1402,15 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
                     "right password, wrong code",
                 );
                 cx.status(401);
-                code_page(&s, cx, user, "That code is not right. Please try again.")
+                code_page(
+                    &s,
+                    cx,
+                    user,
+                    &format!(
+                        "That code is not right. Please try again. {}",
+                        s.after_wrong()
+                    ),
+                )
             }
             CodeCheck::Blocked => {
                 s.audit_failure(
@@ -1570,6 +1584,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
     let s = acc.clone();
     let page: NexRoute = get("/account/security", move |cx: &mut NexCx<'_>| {
         let user = me(cx)?;
+        crate::site_seen::catch_up(&s.auth, s.keys.seen_key(), cx, user);
         let notice = if cx.query("used")?.as_deref() == Some("recovery") {
             "You signed in with a recovery code, and it is now used up. If you lost your authenticator app, turn two-step sign-in off and on again with a new one, and make new recovery codes."
         } else {
@@ -1652,6 +1667,11 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
                     "",
                     "Your password is changed. You are signed out everywhere else, and your API keys are revoked.",
                 )
+            }
+            Err(ChangeRefused::Wrong) => {
+                cx.status(422);
+                let why = format!("The current password is not right. {}", s.after_wrong());
+                s.security_page(cx, user, &why, "")
             }
             Err(ChangeRefused::Why(why)) => {
                 cx.status(422);
@@ -1791,7 +1811,7 @@ fn key_routes(acc: &Accounts) -> Vec<NexRoute> {
         };
         let seen = s.auth.secrets_changed_ms(user).map_err(store)?;
         if form.password.is_empty() || !s.auth.password_is(user, &form.password).map_err(store)? {
-            return refused(cx, "The password is not right.");
+            return refused(cx, &s.wrong_password());
         }
         match s
             .auth
@@ -1937,7 +1957,7 @@ fn two_factor_routes(acc: &Accounts) -> Vec<NexRoute> {
             .map_err(store)?
         {
             cx.status(422);
-            return enroll_page(&s, cx, user, false, "The password is not right.");
+            return enroll_page(&s, cx, user, false, &s.wrong_password());
         }
         match s.auth.confirm_totp(user, &form.code).map_err(store)? {
             Some(codes) => {
@@ -1997,7 +2017,7 @@ fn two_factor_routes(acc: &Accounts) -> Vec<NexRoute> {
             .map_err(store)?
         {
             cx.status(422);
-            return s.security_page(cx, user, "The password is not right.", "");
+            return s.security_page(cx, user, &s.wrong_password(), "");
         }
         s.auth.remove_totp(user).map_err(store)?;
         crate::site_seen::remember(&s, cx, user);
@@ -2029,7 +2049,7 @@ fn two_factor_routes(acc: &Accounts) -> Vec<NexRoute> {
             .map_err(store)?
         {
             cx.status(422);
-            return s.security_page(cx, user, "The password is not right.", "");
+            return s.security_page(cx, user, &s.wrong_password(), "");
         }
         let codes = s.auth.recovery_codes(user).map_err(store)?;
         let who = s.who(user);

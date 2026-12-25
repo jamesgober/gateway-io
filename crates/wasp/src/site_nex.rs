@@ -1113,7 +1113,11 @@ pub fn build(
     let p = pages.clone();
     let a = auth.clone();
     let verify = settings.signup.verify;
+    let seen = *keys.cookies.seen_key();
     let account: NexRoute = get("/account", move |cx: &mut NexCx<'_>| {
+        if let wasp_core::Subject::User(user) = cx.identity().identity.subject() {
+            crate::site_seen::catch_up(&a, &seen, cx, user);
+        }
         let notice = if cx.query("saved")?.is_some() {
             "Your profile is saved."
         } else if cx.query("confirmed")?.is_some() {

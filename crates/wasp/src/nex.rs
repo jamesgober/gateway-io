@@ -2125,7 +2125,12 @@ impl NexAuth {
             Ok(account)
         });
         match made {
-            Ok(account) => Ok(Some(account)),
+            Ok(account) => {
+                // An account's email from now on, with the tries made at
+                // it before.
+                self.gate.add_real(identifier);
+                Ok(Some(account))
+            }
             Err(nex_db::Error::AlreadyExists { what: "identifier" }) => Ok(None),
             Err(e) => Err(nex(e)),
         }
@@ -2355,6 +2360,13 @@ impl NexAuth {
             slot.keep();
         }
         Ok(found)
+    }
+
+    /// How long after a wrong password its place in a count comes back: the
+    /// lockout's window and the count's minute more.
+    #[must_use]
+    pub fn wrong_password_wait(&self) -> std::time::Duration {
+        self.policy().lockout.window + gate::MARGIN
     }
 
     /// Reads the realm's account emails into its counts, once.

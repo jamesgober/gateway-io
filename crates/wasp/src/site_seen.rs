@@ -2,8 +2,8 @@
 //! in to since their password last changed, at most four, newest first.
 //!
 //! It only chooses which count a wrong password goes to (see
-//! `auth.lockout.attempts`): a browser that has signed in to an account
-//! before keeps its own count. It never skips a password, a code or any
+//! `auth.lockout.attempts`): the browsers that have signed in to an
+//! account before share a count apart from other browsers'. It never skips a password, a code or any
 //! other check. An entry holds the account and its secrets mark when it was
 //! written, so a password change, a reset or signing out everywhere voids
 //! it, and a removed or disabled account's entry counts for nothing. A
@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use wasp_core::UserId;
 
-use crate::nex::{Class, cookie};
+use crate::nex::{Class, NexAuth, cookie};
 use crate::site_account::{Accounts, open, seal};
 use crate::site_nex::NexCx;
 
@@ -97,10 +97,31 @@ pub(crate) fn class_for(acc: &Accounts, cx: &NexCx<'_>, email: &str) -> Class {
 /// two-step on or off), so the owner's own browser never stops counting as
 /// one that has signed in.
 pub(crate) fn remember(acc: &Accounts, cx: &mut NexCx<'_>, user: UserId) {
-    let Ok(at) = acc.auth.secrets_changed_ms(user) else {
+    write(&acc.auth, acc.keys.seen_key(), cx, user);
+}
+
+/// On a signed-in account page loaded by a browser with its session cookie
+/// (never by an API key): writes the browser's entry for `user` when it has
+/// no valid one, since the session shows the same as a sign-in. The answer
+/// is then never cached.
+pub(crate) fn catch_up(auth: &NexAuth, key: &[u8; 32], cx: &mut NexCx<'_>, user: UserId) {
+    if cx.identity().via() != crate::nex::Via::Browser {
+        return;
+    }
+    let Ok(at) = auth.secrets_changed_ms(user) else {
         return;
     };
-    let key = acc.keys.seen_key();
+    if entries(cx, key).contains(&(user, at)) || !auth.may_sign_in(user).unwrap_or(false) {
+        return;
+    }
+    write(auth, key, cx, user);
+    cx.set_header("cache-control", "no-store");
+}
+
+fn write(auth: &NexAuth, key: &[u8; 32], cx: &mut NexCx<'_>, user: UserId) {
+    let Ok(at) = auth.secrets_changed_ms(user) else {
+        return;
+    };
     let mut list = entries(cx, key);
     list.retain(|(u, _)| *u != user);
     list.insert(0, (user, at));
