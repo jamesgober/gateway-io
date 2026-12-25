@@ -615,6 +615,11 @@ pub struct Security {
     pub token: String,
     /// The account's sessions, newest first.
     pub sessions: Arc<Vec<Arc<SessionView>>>,
+    /// Sessions the account has past the ones shown.
+    pub sessions_more: i64,
+    /// The sessions and keys are left out of this answer: the page was
+    /// loaded more times this minute than `auth.lockout.security_loads`.
+    pub unlisted: bool,
     /// The revoke-one button's address.
     pub revoke: String,
     /// The revoke-the-others button's address.
@@ -623,6 +628,8 @@ pub struct Security {
     pub api: bool,
     /// The account's API keys, newest first.
     pub keys: Arc<Vec<Arc<KeyView>>>,
+    /// Keys the account has past the ones shown.
+    pub keys_more: i64,
     /// A key just made: its text, shown this once.
     pub new_key: String,
     /// The make-a-key form's address.
@@ -1062,10 +1069,13 @@ luminess::view!(Security as "security" {
     pending: text,
     token: text,
     sessions: list(object(SessionView)),
+    sessions_more: int,
+    unlisted: bool,
     revoke: text,
     revoke_others: text,
     api: bool,
     keys: list(object(KeyView)),
+    keys_more: int,
     new_key: text,
     key_create: text,
     key_revoke: text,
