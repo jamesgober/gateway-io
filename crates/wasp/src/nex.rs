@@ -115,6 +115,14 @@ fn refused(class: &'static str) {
     }
 }
 
+/// Clears the last refusal, for a test.
+#[cfg(test)]
+fn refused_none() {
+    if let Ok(mut r) = REFUSAL.lock() {
+        *r = None;
+    }
+}
+
 /// The kind of the last refusal to open the database that needs a person,
 /// as a short name a front end or a check can act on: `database-log-damaged`
 /// (a damaged record in the commit log, with good records after it),
@@ -615,9 +623,10 @@ pub struct NexDb {
 struct Held {
     db: nex_db::Database,
     _closed: unclean::CloseRecord,
-    /// The key it was opened with, when wasp holds it: a restored copy of
-    /// its backup is opened with it to read it ([`NexDb::opens_restored`]).
-    key: Option<crypt_io::Zeroizing<[u8; 32]>>,
+    /// The key it opens with now, when wasp holds it: the one it was opened
+    /// with, or the one a re-key moved it to. A restored copy of its backup
+    /// is opened with it to read it ([`NexDb::open_own_copy`]).
+    key: std::sync::Mutex<Option<crypt_io::Zeroizing<[u8; 32]>>>,
 }
 
 impl std::ops::Deref for Held {
@@ -821,7 +830,23 @@ impl NexDb {
     /// [`open_restored`](Self::open_restored) with the key this database
     /// was opened with, which stays in memory: for a copy of its own backup.
     pub(crate) fn open_own_copy(&self, dir: &Path) -> Result<NexDb, StoreError> {
-        NexDb::open_restored(dir, self.db.key.as_deref())
+        let key = self
+            .db
+            .key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        NexDb::open_restored(dir, key.as_deref())
+    }
+
+    /// Notes that the database now opens with `key`.
+    fn keyed(&self, key: &[u8; 32]) {
+        *self
+            .db
+            .key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(crypt_io::Zeroizing::new(*key));
     }
 
     fn open_keyed_as(
@@ -840,11 +865,15 @@ impl NexDb {
                     && dir.join("auth").join("keys").is_file() =>
             {
                 let db = NexDb::open_with(dir, wait, None, copy)?;
+                // A copy made before the database moved to the master
+                // secret opens with its key file, and is read as it is.
+                if copy {
+                    return Ok(db);
+                }
                 let Some(key) = key else {
                     return Ok(db);
                 };
-                let mut copy = *key;
-                db.db.rekey(nex_db::Keys::secret(&mut copy)).map_err(nex)?;
+                db.rekey(key)?;
                 crate::events::warn(format!(
                     "{}: the database's key now comes from the master secret; its key file is gone",
                     dir.display()
@@ -897,7 +926,13 @@ impl NexDb {
             }
             // Not closed cleanly on this boot: the folder is copied before
             // this open's recovery changes it.
-            match unclean::before_open(dir) {
+            // A restored copy is made new from a backup: there is no
+            // recovery to keep a copy from.
+            match if copy {
+                Ok(None)
+            } else {
+                unclean::before_open(dir)
+            } {
                 Ok(None) => {}
                 Ok(Some((copy, why))) => crate::events::warn_always(format!(
                     "{}: {why}; the folder was copied to {} before this open",
@@ -918,11 +953,16 @@ impl NexDb {
                 }
                 None => nex_db::Keys::in_directory(),
             };
-            match nex_db::Database::builder(dir)
-                .observer(crate::events::StoreEvents)
-                .keys(keys)
-                .open()
-            {
+            // A copy's events are not the site's: none of them may count in
+            // its status, its alerts or its audit trail. What failed comes
+            // back in the error.
+            let builder = nex_db::Database::builder(dir);
+            let builder = if copy {
+                builder
+            } else {
+                builder.observer(crate::events::StoreEvents)
+            };
+            match builder.keys(keys).open() {
                 Ok(db) => break db,
                 Err(nex_db::Error::Locked) if std::time::Instant::now() < until => {
                     if !warned {
@@ -975,7 +1015,8 @@ impl NexDb {
                     return Err(StoreError::unavailable(format!(
                         "the database {} has a damaged record in its log at byte {at}, with good records after it, so it is not opened and nothing in it was changed: copy the whole folder, then see `wasp db log-cut` and the steps in BACKUP.md",
                         dir.display()
-                    )));
+                    ))
+                    .with_damage(true));
                 }
                 // A damaged store: never retried, a person copies the folder
                 // first. Every store that fails its check at open comes as
@@ -1011,7 +1052,7 @@ impl NexDb {
                 db: Arc::new(Held {
                     db,
                     _closed: unclean::CloseRecord::new(dir),
-                    key: key.map(|k| crypt_io::Zeroizing::new(*k)),
+                    key: std::sync::Mutex::new(key.map(|k| crypt_io::Zeroizing::new(*k))),
                 }),
                 temporary: None,
             }),
@@ -1044,7 +1085,17 @@ impl NexDb {
     /// with, or (after a crash) at the next open.
     pub fn rekey(&self, key: &[u8; 32]) -> Result<(), StoreError> {
         let mut copy = *key;
-        self.db.rekey(nex_db::Keys::secret(&mut copy)).map_err(nex)
+        self.db
+            .rekey(nex_db::Keys::secret(&mut copy))
+            .map_err(nex)?;
+        self.keyed(key);
+        Ok(())
+    }
+
+    /// Whether `e`, from opening a restored copy, is the copy refusing the
+    /// key it was opened with: that says nothing about the backup's data.
+    pub(crate) fn key_refused(e: &StoreError) -> bool {
+        e.message().contains(SECRET_REFUSED) || e.message().contains(KEY_REFUSED)
     }
 
     /// Seals, to the end now, the content stored in plaintext before
@@ -3141,6 +3192,43 @@ mod tests {
     use super::bearer;
     use super::{NexDb, Upgrading, upgrading};
     use std::time::Duration;
+
+    #[test]
+    fn a_damaged_copy_never_counts_as_the_site_refusing_to_start() {
+        let dir = std::env::temp_dir().join(format!("wasp-copy-refusal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nex = dir.join("nex");
+        let db = NexDb::open(&nex).expect("open");
+        let auth = super::NexAuth::new(db.clone());
+        for i in 0..20 {
+            auth.add_account(&format!("a{i}@example.com"), "A", "member", None)
+                .expect("account");
+        }
+        drop(auth);
+        db.close(Duration::from_secs(5)).expect("closed");
+        // A record three quarters into the log damaged, whole ones after it.
+        let mut segments: Vec<_> = std::fs::read_dir(nex.join("core/log"))
+            .expect("log")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && std::fs::metadata(p).map_or(0, |m| m.len()) > 4096)
+            .collect();
+        segments.sort();
+        let segment = segments.last().expect("a log segment").clone();
+        let mut bytes = std::fs::read(&segment).expect("segment");
+        let at = bytes.len() * 3 / 4;
+        bytes[at] ^= 0xff;
+        std::fs::write(&segment, &bytes).expect("damage");
+        super::refused_none();
+        let refused = NexDb::open_restored(&nex, None).expect_err("damaged");
+        assert!(refused.is_damage(), "{refused}");
+        assert_eq!(super::refusal(), None, "a copy's refusal");
+        let refused = NexDb::open_keyed(&nex, Duration::ZERO, None).expect_err("damaged");
+        assert!(refused.is_damage(), "{refused}");
+        assert_eq!(super::refusal(), Some("database-log-damaged"));
+        super::refused_none();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_restore_to_before_an_account_was_removed_brings_back_none_of_its_access() {
