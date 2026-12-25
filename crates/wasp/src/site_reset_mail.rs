@@ -1,6 +1,6 @@
 //! How much password reset mail goes out: per email, and for the whole
-//! site, each counted apart for browsers that have signed in to the account
-//! before and for the rest.
+//! site, for browsers that have signed in to the account before and for the
+//! rest.
 //!
 //! - Every count rolls over [`ROLL`], which is the link's own life. So when
 //!   an email's count is full, the oldest mail it counts was sent less than
@@ -13,13 +13,18 @@
 //!   the hour may go past that, up to `mail.reset_most_per_hour`: so when a
 //!   mail is held back short of that ceiling, the email was sent one within
 //!   the hour.
+//! - Known browsers' mail has a site count of its own,
+//!   `mail.reset_known_per_hour`, that other browsers never use. When it is
+//!   full, a known browser's request is counted as another browser's, under
+//!   all of their rules. When the email's own count for known browsers is
+//!   full, it was sent mail within the hour, and nothing else is tried.
 //! - One process has one set of counts, whatever its host profiles; an
 //!   email is counted per realm.
 //! - Past a count the request gets the same page as any other, and no mail.
 //! - The whole site's count of other browsers' mail shows on the admin
 //!   status page. At 80% of `mail.reset_per_hour` a `warn` line says so, at
-//!   most once an hour, and reaching `mail.reset_most_per_hour` says so at
-//!   once.
+//!   most once an hour; reaching `mail.reset_most_per_hour` says so at
+//!   once, and using up `mail.reset_known_per_hour` at most once an hour.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -79,6 +84,9 @@ pub(crate) struct ResetMail {
     warned: AtomicU64,
     /// When reaching the ceiling was last written, the same way.
     ceiling_said: AtomicU64,
+    /// When using up the known browsers' count was last written, the same
+    /// way.
+    known_said: AtomicU64,
 }
 
 /// A mail's place in the counts, given back when it is dropped before
@@ -138,6 +146,7 @@ impl ResetMail {
             known_budget: known,
             warned: AtomicU64::new(0),
             ceiling_said: AtomicU64::new(0),
+            known_said: AtomicU64::new(0),
         }
     }
 
@@ -173,6 +182,23 @@ impl ResetMail {
     }
 
     fn reserve_at(
+        self: &Arc<Self>,
+        email: IpAddr,
+        asker: Asker,
+        now: Instant,
+    ) -> Result<Pending, Held> {
+        match self.reserve_as(email, asker, now) {
+            // Known browsers' site count is full: counted as another
+            // browser's, its place in their counts.
+            Err(Held::Site) if asker == Asker::Known => {
+                self.say_known_full(now);
+                self.reserve_as(email, Asker::Other, now)
+            }
+            found => found,
+        }
+    }
+
+    fn reserve_as(
         self: &Arc<Self>,
         email: IpAddr,
         asker: Asker,
@@ -215,11 +241,15 @@ impl ResetMail {
             emails.entry(key).or_default().push_back(now);
         }
         drop(emails);
-        if asker == Asker::Other {
-            self.warn_near(used, now);
-            if used >= self.others_most {
-                self.warn_ceiling(now);
+        match asker {
+            Asker::Other => {
+                self.warn_near(used, now);
+                if used >= self.others_most {
+                    self.warn_ceiling(now);
+                }
             }
+            Asker::Known if used >= self.known_budget => self.say_known_full(now),
+            Asker::Known => {}
         }
         Ok(Pending {
             owner: Arc::clone(self),
@@ -255,18 +285,31 @@ impl ResetMail {
         }
     }
 
-    fn warn_ceiling(&self, now: Instant) {
+    /// Whether a line kept in `said` may be written now, at most once in
+    /// `every` seconds; marks it written.
+    fn may_say(&self, said: &AtomicU64, every: u64, now: Instant) -> bool {
         let secs = now.duration_since(self.start).as_secs().saturating_add(1);
-        let last = self.ceiling_said.load(Ordering::Relaxed);
-        if (last == 0 || secs.saturating_sub(last) >= CEILING_EVERY)
-            && self
-                .ceiling_said
+        let last = said.load(Ordering::Relaxed);
+        (last == 0 || secs.saturating_sub(last) >= every)
+            && said
                 .compare_exchange(last, secs, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
-        {
+    }
+
+    fn warn_ceiling(&self, now: Instant) {
+        if self.may_say(&self.ceiling_said, CEILING_EVERY, now) {
             crate::events::warn_always(format!(
                 "password reset mail reached mail.reset_most_per_hour ({}) for this hour: until some roll off, an email sent nothing this hour gets no link",
                 self.others_most
+            ));
+        }
+    }
+
+    fn say_known_full(&self, now: Instant) {
+        if self.may_say(&self.known_said, WARN_EVERY, now) {
+            crate::events::warn_always(format!(
+                "password reset mail for browsers that signed in before reached mail.reset_known_per_hour ({}) for this hour: until some roll off, their requests are counted with other browsers'",
+                self.known_budget
             ));
         }
     }
@@ -398,6 +441,40 @@ mod tests {
     }
 
     #[test]
+    fn a_known_browser_past_its_site_count_is_counted_as_another() {
+        let r = Arc::new(ResetMail::new(2, 3, 1));
+        let t = Instant::now();
+        r.reserve_at(key(1), Asker::Known, t).expect("known").sent();
+        assert_ne!(r.known_said.load(Ordering::Relaxed), 0, "said once full");
+        // The owner's request from a known browser goes through other
+        // browsers' counts, with their first-mail rule.
+        let p = r.reserve_at(key(2), Asker::Known, t).expect("as another");
+        assert_eq!(p.key, (key(2), Asker::Other));
+        // Not sent: its place goes back where it was taken.
+        drop(p);
+        assert_eq!(lock(&r.others).len(), 0);
+        assert_eq!(lock(&r.known).len(), 1);
+        r.reserve_at(key(2), Asker::Known, t).expect("again").sent();
+        r.reserve_at(key(3), Asker::Other, t).expect("3").sent();
+        r.reserve_at(key(4), Asker::Other, t).expect("4").sent();
+        // Other browsers' ceiling is full too: held.
+        assert_eq!(
+            r.reserve_at(key(5), Asker::Known, t).err(),
+            Some(Held::Site)
+        );
+        // The email's own known count full: nothing else is tried.
+        let r = Arc::new(ResetMail::new(100, 400, 100));
+        for _ in 0..PER_EMAIL {
+            r.reserve_at(key(1), Asker::Known, t).expect("known").sent();
+        }
+        assert_eq!(
+            r.reserve_at(key(1), Asker::Known, t).err(),
+            Some(Held::Email)
+        );
+        assert_eq!(lock(&r.others).len(), 0);
+    }
+
+    #[test]
     fn the_whole_sites_counts_are_apart() {
         let r = Arc::new(ResetMail::new(2, 2, 1));
         let t = Instant::now();
@@ -410,6 +487,7 @@ mod tests {
         r.reserve_at(key(3), Asker::Known, t)
             .expect("known browsers have their own part")
             .sent();
+        // Known browsers' part full, and other browsers' too.
         assert_eq!(
             r.reserve_at(key(4), Asker::Known, t).err(),
             Some(Held::Site)

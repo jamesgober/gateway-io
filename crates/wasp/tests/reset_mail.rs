@@ -1,6 +1,6 @@
-//! Password reset mail: counted per email and for the whole site, apart
-//! for a browser that has signed in to the account before, rolling over a
-//! link's life, and only once `sendmail` takes the mail. Unix only: the
+//! Password reset mail: counted per email and for the whole site, with a
+//! part for browsers that have signed in to the account before, rolling
+//! over a link's life, and only once `sendmail` takes the mail. Unix only: the
 //! mail goes through a stand-in `sendmail` script.
 
 #![cfg(all(feature = "store-nex", unix))]
@@ -341,7 +341,41 @@ fn an_emails_first_mail_passes_the_budget_up_to_the_ceiling() {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(mails(&outbox, 4), 3, "at the ceiling: no mail");
     ask(addr, OTHER, &[&seen]);
-    assert_eq!(mails(&outbox, 4), 4, "known browsers' part is apart");
+    assert_eq!(
+        mails(&outbox, 4),
+        4,
+        "other browsers never use known browsers' part"
+    );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn a_known_browser_past_its_part_is_counted_with_the_rest() {
+    let data = data_dir("known-full");
+    let (conf, outbox, _) = config(
+        &data.0,
+        "reset_per_hour = 1\nreset_most_per_hour = 3\nreset_known_per_hour = 1\n",
+    );
+    let (door, addr, auth) = open(&conf);
+    for email in ["c@example.com", "d@example.com"] {
+        auth.ensure_account(email, PASSWORD, &[MEMBER_ROLE])
+            .expect("account");
+    }
+    let seen_other = browser(addr, OTHER);
+    let seen = browser(addr, EMAIL);
+    ask(addr, OTHER, &[&seen_other]);
+    assert_eq!(mails(&outbox, 1), 1, "known browsers' part, now full");
+    // The owner's usual browser still gets a mail, counted with the rest
+    // as the email's first.
+    ask(addr, EMAIL, &[&seen]);
+    assert_eq!(mails(&outbox, 2), 2, "counted with other browsers");
+    ask(addr, "c@example.com", &[]);
+    ask(addr, "d@example.com", &[]);
+    assert_eq!(mails(&outbox, 4), 4);
+    // Both parts full: held, with the same page.
+    ask(addr, EMAIL, &[&seen]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(mails(&outbox, 5), 4, "no mail past both");
     let _ = door.close(Duration::from_secs(2));
 }
 
