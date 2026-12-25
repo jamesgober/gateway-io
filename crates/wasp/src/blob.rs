@@ -423,6 +423,13 @@ pub trait Pending: Write + Send {
 /// Either store's.
 pub fn mirror_files(from: &dyn Objects, to: &dyn Objects) -> Result<usize, BlobError> {
     let copied = copy_new_files(from, to)?;
+    if let Some((name, why)) = copied.failed.first() {
+        return Err(BlobError::Store(format!(
+            "{} file(s) not copied, the first {name}: {why}",
+            copied.failed.len()
+        )));
+    }
+    let copied = copied.copied;
     let have: HashSet<Name> = from.list()?.into_iter().collect();
     drop_files_gone(from, to, &have)?;
     Ok(copied)
@@ -437,34 +444,94 @@ pub fn names(from: &dyn Objects) -> Result<HashSet<Name>, BlobError> {
     Ok(from.list()?.into_iter().collect())
 }
 
+/// What [`copy_new_files`] did.
+#[derive(Debug, Default)]
+pub struct Copied {
+    /// How many files it copied.
+    pub copied: usize,
+    /// Each file it could not copy, and why.
+    pub failed: Vec<(Name, String)>,
+}
+
 /// Copies into `to` each file of `from` it lacks, deleting nothing, and
-/// marks `to` sealed as `from` is: how many it copied.
+/// marks `to` sealed as `from` is. A file that can't be copied is noted
+/// and the rest are copied all the same.
 ///
 /// # Errors
 ///
-/// When a file can't be read, written or listed.
-pub fn copy_new_files(from: &dyn Objects, to: &dyn Objects) -> Result<usize, BlobError> {
+/// When either store can't be listed, or `to` can't be marked.
+pub fn copy_new_files(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, BlobError> {
+    let (done, have, there) = copy_files_in(from, to, false)?;
+    // The copy takes the site's mark, except from a store that lists none
+    // of the copy's files: a folder emptied by accident has lost its mark
+    // too.
+    if !have.is_empty() || there.is_empty() {
+        copy_mark(from, to)?;
+    }
+    Ok(done)
+}
+
+/// As [`copy_new_files`], except that a copy holding files already keeps
+/// its mark (a backup sets it with [`copy_mark`] once it has judged what
+/// the site lists). An empty copy takes `from`'s mark before the first
+/// file goes in, so no file is ever in it without its mark.
+///
+/// # Errors
+///
+/// When either store can't be listed, or an empty `to` can't be marked.
+pub fn copy_new_files_unmarked(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, BlobError> {
+    copy_files_in(from, to, true).map(|(done, _, _)| done)
+}
+
+/// Copies into `to` each file of `from` it lacks, first giving `to` the
+/// mark of `from` when `mark_empty` and `to` holds nothing: what it did,
+/// what `from` listed and what `to` held before.
+fn copy_files_in(
+    from: &dyn Objects,
+    to: &dyn Objects,
+    mark_empty: bool,
+) -> Result<(Copied, HashSet<Name>, HashSet<Name>), BlobError> {
     let have: HashSet<Name> = from.list()?.into_iter().collect();
     let there: HashSet<Name> = to.list()?.into_iter().collect();
-    let mut copied = 0;
+    if mark_empty && there.is_empty() {
+        copy_mark(from, to)?;
+    }
+    let mut done = Copied::default();
     for name in &have {
         if there.contains(name) {
             continue;
         }
-        let Some(mut r) = from.open(name)? else {
-            continue;
-        };
-        let mut into = to.create()?;
-        io::copy(&mut r, &mut into)
-            .map_err(|e| BlobError::Store(format!("copying {name}: {e}")))?;
-        into.keep(name)?;
-        copied += 1;
+        match copy_one(from, to, name) {
+            Ok(true) => done.copied += 1,
+            Ok(false) => {}
+            Err(e) => done.failed.push((*name, e.to_string())),
+        }
     }
+    Ok((done, have, there))
+}
+
+/// Gives `to` the mark `from` has (sealed or not).
+///
+/// # Errors
+///
+/// When either mark can't be read, or `to`'s written.
+pub fn copy_mark(from: &dyn Objects, to: &dyn Objects) -> Result<(), BlobError> {
     let sealed = from.sealed()?;
     if to.sealed()? != sealed {
         to.set_sealed(sealed)?;
     }
-    Ok(copied)
+    Ok(())
+}
+
+/// Copies `name` from `from` into `to`: `false` when `from` no longer has it.
+fn copy_one(from: &dyn Objects, to: &dyn Objects, name: &Name) -> Result<bool, BlobError> {
+    let Some(mut r) = from.open(name)? else {
+        return Ok(false);
+    };
+    let mut into = to.create()?;
+    io::copy(&mut r, &mut into).map_err(|e| BlobError::Store(format!("copying {name}: {e}")))?;
+    into.keep(name)?;
+    Ok(true)
 }
 
 /// Deletes from `to` each file that `from` no longer holds and that was
@@ -1170,7 +1237,7 @@ impl BlobKeys {
     }
 
     /// The name blob `id` is kept under.
-    fn name(&self, id: &BlobId) -> Name {
+    pub(crate) fn name(&self, id: &BlobId) -> Name {
         Name(crypt_io::mac::blake3_keyed(&self.names, &id.0))
     }
 
@@ -2057,11 +2124,21 @@ mod tests {
         let to = LocalFiles::open(&b).expect("b");
         let one = from.put(&mut &b"one"[..], 10).expect("one");
         let two = from.put(&mut &b"two"[..], 10).expect("two");
-        assert_eq!(copy_new_files(from_files.as_ref(), &to).expect("copy"), 2);
+        assert_eq!(
+            copy_new_files(from_files.as_ref(), &to)
+                .expect("copy")
+                .copied,
+            2
+        );
         // The backup begins holding both; then one goes from the site.
         let before = names(from_files.as_ref()).expect("names");
         from.delete(&one.id).expect("delete");
-        assert_eq!(copy_new_files(from_files.as_ref(), &to).expect("again"), 0);
+        assert_eq!(
+            copy_new_files(from_files.as_ref(), &to)
+                .expect("again")
+                .copied,
+            0
+        );
         assert_eq!(to.list().expect("list").len(), 2, "copying deletes nothing");
         assert_eq!(
             drop_files_gone(from_files.as_ref(), &to, &before).expect("tidy"),

@@ -192,9 +192,21 @@ impl NexAuth {
                 let id = super::identity_id(&s, token);
                 self.record_session(user, s.id(), id, from)?;
                 // Only a session with a lasting id is replaced: one from
-                // before it would lose its open forms.
-                let renewed = if super::lasting_id(&s).is_some() {
-                    let new = auth.rotate(token).map_err(nex)?;
+                // before it would lose its open forms. A rotation nex-db
+                // refuses as busy (the session table full, or the session
+                // rotated 64 times within the hour; the browser proves every
+                // four minutes, so about 15) leaves the token working: the
+                // proof still holds, and the token is replaced at a later one.
+                let rotated = if super::lasting_id(&s).is_some() {
+                    match auth.rotate(token) {
+                        Ok(new) => Some(new),
+                        Err(nex_db::Error::Busy { .. }) => None,
+                        Err(e) => return Err(nex(e)),
+                    }
+                } else {
+                    None
+                };
+                let renewed = if let Some(new) = rotated {
                     self.owners.forget(super::session_id(token));
                     self.owners.put(super::session_id(new.as_str()), user);
                     if let nex_db::Validation::Valid(n) =

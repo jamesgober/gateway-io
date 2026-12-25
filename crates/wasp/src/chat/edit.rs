@@ -251,10 +251,17 @@ impl ChatConn {
                 .cloned();
             m.body = line.into_iter().chain(body).collect();
             m.edited_ms = now.max(m.at_ms + 1);
-            if !chat.store.replace(&m).map_err(|_| unavailable())? {
+            // The files it takes out can't be fetched once it is saved.
+            let files = chat.files_of(&before)?;
+            let ids: Vec<u128> = files.iter().map(|f| f.id).collect();
+            if !chat
+                .store
+                .replace_dropping(&m, &ids)
+                .map_err(|_| unavailable())?
+            {
                 return Err(no_message());
             }
-            dropped = before;
+            dropped = files;
             m
         };
         chat.drop_files(&dropped);
@@ -324,10 +331,17 @@ impl ChatConn {
                     .forget_edits(&id, number)
                     .map_err(|_| unavailable())?;
             }
-            if !chat.store.replace(&m).map_err(|_| unavailable())? {
+            // Its files can't be fetched once it is gone.
+            let files = chat.files_of(&before)?;
+            let ids: Vec<u128> = files.iter().map(|f| f.id).collect();
+            if !chat
+                .store
+                .replace_dropping(&m, &ids)
+                .map_err(|_| unavailable())?
+            {
                 return Err(no_message());
             }
-            gone = before;
+            gone = files;
             m
         };
         // Its files go with it, once the conversation is let go.

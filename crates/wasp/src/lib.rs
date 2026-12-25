@@ -417,6 +417,16 @@ fn reseal_files(
         return Ok(None);
     }
     let (old, new) = (blob_keys_at(from)?, blob_keys_at(to)?);
+    // Each file takes a new name under the new secret: the next backup is
+    // told first, so it doesn't hold the copies under the old names as
+    // files gone at once. They leave the backup a week after it.
+    if let Some(settings) = backup::BackupSettings::from_config(config)? {
+        let names: Vec<String> = stores
+            .iter()
+            .filter_map(|s| Some(s.root().file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        backup::expect_renamed(&settings.path, &names)?;
+    }
     let mut n = 0;
     for store in &stores {
         n += blob::convert(store, Some(&old), &new, false)
@@ -1036,11 +1046,13 @@ fn open_store_for(
                     .map(String::from)
                     .collect(),
             );
-            Arc::new(if label == DEFAULT_CONTENT {
+            let store = if label == DEFAULT_CONTENT {
                 store
             } else {
                 store.on_site(label)
-            })
+            };
+            nex::register_content(label, &store);
+            Arc::new(store)
         }
         #[cfg(not(feature = "store-nex"))]
         "nex" => {
@@ -1658,6 +1670,20 @@ fn boot_account(
             auth.mark_boot(user, &setting).map_err(e)?;
         }
         return auth.grant_roles(user, &roles).map_err(e);
+    }
+    // The boot account is there but can't be read (a damaged slot in the
+    // data key file): the site starts without it, and never makes another
+    // in its place unless the setting names a new email with a password.
+    if let Some(damaged) = auth.damaged_boot().map_err(e)?
+        && (damaged == setting || password.is_none())
+    {
+        notices.push(format!(
+            "the boot account {damaged} can't be read: the slot of its data key in the database's key file is damaged, so it can't sign in. \
+             The site starts without it and makes no other account in its place. Keep the site running and taking backups, and don't copy an older \
+             key file over the live one (nex-db's docs/RECOVERY.md). If it was your only admin: set {key} to another email you read mail at, \
+             put a password for it in {env}, and start the site once; that makes a new boot account"
+        ));
+        return Ok(());
     }
     // The password is needed only to make the account: once it exists, a
     // boot without it starts as usual.

@@ -4,6 +4,7 @@
 <h1>{{ page.title }}</h1>
 {% if page.security.error %}<p class="error" role="alert">{{ page.security.error }}</p>{% endif %}
 {% if page.security.notice %}<p class="notice" role="status">{{ page.security.notice }}</p>{% endif %}
+{% if page.security.account_damaged %}<div class="error" role="alert"><p>These accounts can't be read, so they are left out of the list below: the slot of each one's data key is damaged. nex-db's docs/RECOVERY.md says how to repair it.</p><ul>{% for d in page.security.account_damaged %}<li>{{ d }}</li>{% endfor %}</ul></div>{% endif %}
 <form class="inline" method="get" action="" role="search">
 <label>Find <input type="search" name="q" value="{{ page.security.account_q }}" maxlength="200" placeholder="email or name"></label>
 <label>Show <select name="level">
