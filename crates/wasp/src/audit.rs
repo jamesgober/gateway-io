@@ -135,21 +135,83 @@ pub fn line_from(
     text
 }
 
-/// Adds `text` to the file at `path`, made owner-only.
+/// Why a line was not kept, and whether its bytes reached the file anyway
+/// (only the sync after failed: written again, it would be there twice).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotKept {
+    /// The line is in the file, not yet synced.
+    pub written: bool,
+    /// What failed.
+    pub why: String,
+}
+
+impl From<NotKept> for String {
+    fn from(n: NotKept) -> String {
+        n.why
+    }
+}
+
+/// Adds `text` to the file at `path`, made owner-only. Its folder is
+/// synced once per process, and again for a file this makes, with `sync`
+/// or not, and until that sync works no line in the folder counts as kept.
+/// With `sync`, the line is on disk when this returns.
 ///
 /// # Errors
 ///
-/// When the file can't be opened or written.
-pub fn append(path: &Path, text: &str) -> Result<(), String> {
+/// When the file can't be opened, written or synced.
+pub fn append(path: &Path, text: &str, sync: bool) -> Result<(), NotKept> {
+    let failed = |written: bool| {
+        move |e: std::io::Error| NotKept {
+            written,
+            why: format!("{}: {e}", path.display()),
+        }
+    };
+    let e = failed(false);
+    // A file this write makes has its entry synced in its folder, synced
+    // write or not: a synced line after an unsynced one that made the file
+    // would find it there and not sync the folder.
+    let new = !path.exists();
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true).read(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(text.as_bytes())
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let mut file = options.open(path).map_err(e)?;
+    // A write cut short (a full disk) leaves part of a line at the end. The
+    // next line starts on a line of its own, so both aren't spoiled.
+    if torn(&mut file) {
+        file.write_all(b"\n").map_err(failed(false))?;
+    }
+    file.write_all(text.as_bytes()).map_err(failed(false))?;
+    if sync {
+        file.sync_data().map_err(failed(true))?;
+    }
+    if let Some(dir) = path.parent() {
+        let mut synced = SYNCED_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if new {
+            synced.remove(dir);
+        }
+        if !synced.contains(dir) {
+            crate::durable::sync_dir(dir).map_err(failed(true))?;
+            synced.insert(dir.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+/// The folders whose audit files' entries are known to be on disk: synced
+/// once per process, and again when a file is made in them. One whose sync
+/// failed stays out, and the next line syncs it again.
+static SYNCED_DIRS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether `file` ends partway through a line: not empty, and its last
+/// byte not a newline.
+fn torn(file: &mut std::fs::File) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut last = [0u8; 1];
+    file.seek(SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] != b'\n'
 }
 
 /// The files set aside in `data`, oldest first.
@@ -570,6 +632,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_line_after_one_cut_short_starts_on_its_own_line() {
+        let dir = std::env::temp_dir().join(format!("wasp-audit-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join(FILE);
+        // A disk that filled partway through a line left this behind.
+        std::fs::write(&file, "{\"by\":\"a\"}\n{\"by\":\"cut").expect("torn");
+        append(&file, &line("", "b", "signed_in", "b", ""), true).expect("retry");
+        append(&file, &line("", "c", "signed_in", "c", ""), false).expect("next");
+        let text = std::fs::read_to_string(&file).expect("read");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert_eq!(lines[1], "{\"by\":\"cut");
+        assert!(lines[2].contains("\"by\":\"b\"") && lines[3].contains("\"by\":\"c\""));
+        assert!(text.ends_with('\n') && !text.contains("\n\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_synced_line_is_on_disk_with_its_new_file_and_a_routine_one_waits() {
+        let dir = std::env::temp_dir().join(format!("wasp-audit-synced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join(FILE);
+        let _ = crate::durable::test::synced();
+        append(&file, "one\n", true).expect("new file");
+        assert_eq!(
+            crate::durable::test::synced(),
+            vec![dir.clone()],
+            "its folder too"
+        );
+        append(&file, "two\n", true).expect("there already");
+        append(&file, "three\n", false).expect("routine");
+        assert!(crate::durable::test::synced().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "one\ntwo\nthree\n"
+        );
+        // A routine line that makes the file (the first after a rotation)
+        // syncs its folder too, so a synced line after it needn't.
+        let rotated = dir.join("rotated.log");
+        append(&rotated, "five\n", false).expect("routine, new file");
+        assert_eq!(crate::durable::test::synced(), vec![dir.clone()]);
+        append(&rotated, "six\n", true).expect("synced, file there");
+        assert!(crate::durable::test::synced().is_empty());
+        // A folder that won't sync fails the line, so the action isn't
+        // answered as recorded.
+        let fresh = dir.join("fresh.log");
+        crate::durable::test::fail(true);
+        let failed = append(&fresh, "four\n", true);
+        crate::durable::test::fail(false);
+        assert!(
+            failed.expect_err("not synced").written,
+            "in the file, not synced"
+        );
+        // The folder is still owed its sync: the next line, the file there
+        // already, tries it again and counts as kept only once it works.
+        let _ = crate::durable::test::synced();
+        crate::durable::test::fail(true);
+        assert!(append(&fresh, "five\n", true).is_err(), "still owed");
+        crate::durable::test::fail(false);
+        append(&fresh, "six\n", true).expect("synced now");
+        assert_eq!(
+            crate::durable::test::synced(),
+            vec![dir.clone(), dir.clone()]
+        );
+        append(&fresh, "seven\n", true).expect("kept");
+        assert!(crate::durable::test::synced().is_empty(), "once is enough");
+        // On a mount without folder syncs, a new file's synced line is kept.
+        let other = dir.join("unsupported.log");
+        crate::durable::test::refuse(true);
+        let kept = append(&other, "eight\n", true);
+        crate::durable::test::refuse(false);
+        kept.expect("as well as the mount allows");
+        assert!(crate::durable::unsupported_mounts() >= 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_audit_file_goes_where_the_database_is() {
         let c = |t: &str| Config::from_text(t).expect("config");
         let data = Path::new("/home/me/.local/share/wasp");
@@ -611,7 +752,7 @@ path = \"nex\"
     }
 
     fn fill(data: &Path, bytes: usize) {
-        append(&data.join(FILE), &"x".repeat(bytes)).expect("append");
+        append(&data.join(FILE), &"x".repeat(bytes), false).expect("append");
     }
 
     #[test]
@@ -811,7 +952,8 @@ path = \"nex\"
         };
         let mut appended = 0;
         while !copying.is_finished() {
-            append(&log, &line("", "x", "during", "copy", "")).expect("a line during the copy");
+            append(&log, &line("", "x", "during", "copy", ""), false)
+                .expect("a line during the copy");
             appended += 1;
         }
         copying.join().expect("copied");
@@ -827,9 +969,9 @@ path = \"nex\"
         let data = folder("backup-data");
         let backup = folder("backup-backup");
         let restored = folder("backup-restored");
-        append(&data.join(FILE), &line("", "x", "a", "b", "")).expect("append");
+        append(&data.join(FILE), &line("", "x", "a", "b", ""), false).expect("append");
         assert_eq!(back_up(&data, &backup).expect("back up"), 1);
-        append(&data.join(FILE), &line("", "x", "c", "d", "")).expect("append");
+        append(&data.join(FILE), &line("", "x", "c", "d", ""), false).expect("append");
         back_up(&data, &backup).expect("again");
         let copy = std::fs::read_to_string(backup.join(BACKUP_FOLDER).join(FILE)).expect("copy");
         assert_eq!(

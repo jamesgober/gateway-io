@@ -1101,20 +1101,21 @@ impl NexDb {
     /// [`StoreErrorKind::Unavailable`] when another backup into `to` is
     /// running.
     pub fn backup(&self, to: &std::path::Path) -> Result<bool, StoreError> {
-        self.backup_held(to).map(|(incremental, _)| incremental)
+        self.backup_at(to).map(|(incremental, _, _)| incremental)
     }
 
-    /// As [`backup`](Self::backup), with how long commits waited for it.
+    /// As [`backup`](Self::backup), with how long commits waited for it
+    /// and the position of the last commit it holds, for [`restore_at`].
     ///
     /// # Errors
     ///
     /// As [`backup`](Self::backup).
-    pub fn backup_held(
+    pub fn backup_at(
         &self,
         to: &std::path::Path,
-    ) -> Result<(bool, std::time::Duration), StoreError> {
+    ) -> Result<(bool, std::time::Duration, u64), StoreError> {
         match self.db.backup(to) {
-            Ok(info) => Ok((info.incremental(), info.held())),
+            Ok(info) => Ok((info.incremental(), info.held(), info.position().get())),
             Err(nex_db::Error::Locked) => Err(StoreError::new(
                 StoreErrorKind::Unavailable,
                 format!("a backup into {} is already running", to.display()),
@@ -1132,15 +1133,55 @@ impl NexDb {
 ///
 /// When `into` is not empty or the backup fails nex-db's checks.
 pub fn restore(backup: &std::path::Path, into: &std::path::Path) -> Result<(), StoreError> {
-    nex_db::restore(backup, into, nex_db::RestorePoint::Latest).map_err(nex)?;
+    restore_at(backup, into, None).map(|_| ())
+}
+
+/// As [`restore`], up to and including the commit at `position` when one
+/// is given (a position [`NexDb::backup_at`] gave), else the last: the
+/// position of the last commit restored.
+///
+/// # Errors
+///
+/// As [`restore`], and when `position` is outside what the backup holds.
+pub fn restore_at(
+    backup: &std::path::Path,
+    into: &std::path::Path,
+    position: Option<u64>,
+) -> Result<u64, StoreError> {
+    restore_or_damage(backup, into, position).map_err(|(e, _)| e)
+}
+
+/// As [`restore_at`], with whether a failure means the backup is damaged,
+/// or in a format this build doesn't know (`true`), as against trouble
+/// reading or writing it, a full disk say, that may pass (`false`).
+pub(crate) fn restore_or_damage(
+    backup: &std::path::Path,
+    into: &std::path::Path,
+    position: Option<u64>,
+) -> Result<u64, (StoreError, bool)> {
+    let point = position.map_or(nex_db::RestorePoint::Latest, |p| {
+        nex_db::RestorePoint::Position(nex_db::Position::from_u64(p))
+    });
+    let at = nex_db::restore(backup, into, point).map_err(|e| {
+        let damaged = matches!(
+            e,
+            nex_db::Error::Corrupt { .. }
+                | nex_db::Error::LogDamaged { .. }
+                | nex_db::Error::StoreDamaged { .. }
+                | nex_db::Error::NewerFormat { .. }
+        );
+        (nex(e), damaged)
+    })?;
     // A finished restore is a whole database, not one left by a crash: once
     // it is all on disk, its first open has nothing to copy.
     unclean::record_restored(into).map_err(|e| {
-        StoreError::other(format!(
+        let e = StoreError::other(format!(
             "the database was restored into {}, but it could not be written to disk: {e}",
             into.display()
-        ))
-    })
+        ));
+        (e, false)
+    })?;
+    Ok(at.get())
 }
 
 impl std::fmt::Debug for NexDb {
@@ -2922,6 +2963,96 @@ mod tests {
     use super::bearer;
     use super::{NexDb, Upgrading, upgrading};
     use std::time::Duration;
+
+    #[test]
+    fn a_restore_to_before_an_account_was_removed_brings_back_none_of_its_access() {
+        #[cfg(feature = "devices")]
+        use super::account_of;
+        use super::{Added, NexAuth};
+        let dir = std::env::temp_dir().join(format!("wasp-nex-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        let auth = NexAuth::new(db.clone());
+        let (email, password) = ("gone@example.com", "a long password here");
+        let Added::Made(user) = auth
+            .add_account(email, "Gone", "member", Some(password))
+            .expect("add")
+        else {
+            panic!("not made");
+        };
+        let cookie = auth.sign_in(email, password).expect("sign in").expect("in");
+        let token = cookie
+            .split_once('=')
+            .and_then(|(_, rest)| rest.split(';').next())
+            .expect("token")
+            .to_owned();
+        let scopes = super::Scopes::parse(["account:read"]).expect("scopes");
+        let key = auth
+            .create_api_key(user, "key", scopes, 30)
+            .expect("key")
+            .expect("made")
+            .text
+            .clone();
+        #[cfg(feature = "devices")]
+        let device = nex_db::DeviceKey::ed25519(&[
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
+            0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68,
+            0xf7, 0x07, 0x51, 0x1a,
+        ])
+        .expect("device key");
+        #[cfg(feature = "devices")]
+        auth.auth()
+            .expect("auth")
+            .bind_device(account_of(user), &device)
+            .expect("bound");
+        // A backup that finishes, then the account goes, then a backup is
+        // cut short: a restore goes back to the one from before.
+        let to = dir.join("backup");
+        let none = crate::originals::OriginalStores::default();
+        assert!(crate::backup::back_up_once(&db, &to, None, &Vec::new(), &none).finished);
+        auth.remove(user).expect("removed");
+        crate::backup::make(&db, &to).expect("made");
+        std::fs::write(to.join(crate::backup::RUNNING), "1\n").expect("cut short");
+        let said = crate::backup::restore(&to, &dir.join("restored"), None).expect("restored");
+        assert!(said.contains("cut short"), "{said}");
+        let back =
+            NexDb::open_keyed(&dir.join("restored/nex"), Duration::ZERO, None).expect("reopen");
+        let restored = NexAuth::new(back.clone());
+        {
+            let a = restored.auth().expect("auth");
+            assert!(
+                !matches!(a.validate(&token), Ok(nex_db::Validation::Valid(_))),
+                "its session is gone"
+            );
+            assert!(
+                !matches!(
+                    a.validate_api_key(&key),
+                    Ok(nex_db::ApiKeyCheck::Valid { .. })
+                ),
+                "its key is gone"
+            );
+            #[cfg(feature = "devices")]
+            assert!(
+                a.devices(account_of(user)).map_or(true, |d| d.is_empty()),
+                "its device is gone"
+            );
+        }
+        assert!(
+            restored.known(email).expect("known").is_none(),
+            "email free"
+        );
+        assert!(matches!(
+            restored
+                .add_account(email, "New", "member", Some(password))
+                .expect("add"),
+            Added::Made(_)
+        ));
+        drop(restored);
+        drop(back);
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_content_listing_finds_a_post_under_two_slugs_and_a_draft_never_published() {

@@ -925,6 +925,9 @@ fn status_line(realms: &[NexAuth]) -> String {
     for (k, v) in crate::backup::status_fields() {
         o = o.num(k, v);
     }
+    for (k, v) in crate::events::audit_status_fields() {
+        o = o.num(k, v);
+    }
     if let Some((k, v)) = crate::backup::status_text() {
         o = o.str(k, &v);
     }
@@ -1347,7 +1350,7 @@ mod tests {
         let v = json::parse(r#"{"op":"ping"}"#).expect("json");
         let (ok, said) = answer(&[], None, &json::parse(&status_request()).expect("json"));
         assert!(ok);
-        let numbers = json::parse(&said).expect("a JSON object");
+        let numbers = json::parse_answer(&said).expect("a JSON object");
         assert_eq!(
             numbers.get("version").and_then(Value::as_str),
             Some(env!("CARGO_PKG_VERSION"))

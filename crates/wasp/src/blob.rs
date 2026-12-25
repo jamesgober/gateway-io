@@ -422,42 +422,156 @@ pub trait Pending: Write + Send {
 ///
 /// Either store's.
 pub fn mirror_files(from: &dyn Objects, to: &dyn Objects) -> Result<usize, BlobError> {
+    let copied = copy_new_files(from, to)?;
+    if let Some((name, why)) = copied.failed.first() {
+        return Err(BlobError::Store(format!(
+            "{} file(s) not copied, the first {name}: {why}",
+            copied.failed.len()
+        )));
+    }
+    let copied = copied.copied;
+    let have: HashSet<Name> = from.list()?.into_iter().collect();
+    drop_files_gone(from, to, &have)?;
+    Ok(copied)
+}
+
+/// The names `from` holds now, for [`drop_files_gone`].
+///
+/// # Errors
+///
+/// When `from` can't be listed.
+pub fn names(from: &dyn Objects) -> Result<HashSet<Name>, BlobError> {
+    Ok(from.list()?.into_iter().collect())
+}
+
+/// What [`copy_new_files`] did.
+#[derive(Debug, Default)]
+pub struct Copied {
+    /// How many files it copied.
+    pub copied: usize,
+    /// Each file it could not copy, and why.
+    pub failed: Vec<(Name, String)>,
+}
+
+/// Copies into `to` each file of `from` it lacks, deleting nothing, and
+/// marks `to` sealed as `from` is. A file that can't be copied is noted
+/// and the rest are copied all the same.
+///
+/// # Errors
+///
+/// When either store can't be listed, or `to` can't be marked.
+pub fn copy_new_files(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, BlobError> {
+    let (done, have, there) = copy_files_in(from, to, false)?;
+    // The copy takes the site's mark, except from a store that lists none
+    // of the copy's files: a folder emptied by accident has lost its mark
+    // too.
+    if !have.is_empty() || there.is_empty() {
+        copy_mark(from, to)?;
+    }
+    Ok(done)
+}
+
+/// As [`copy_new_files`], except that a copy holding files already keeps
+/// its mark (a backup sets it with [`copy_mark`] once it has judged what
+/// the site lists). An empty copy takes `from`'s mark before the first
+/// file goes in, so no file is ever in it without its mark.
+///
+/// # Errors
+///
+/// When either store can't be listed, or an empty `to` can't be marked.
+pub fn copy_new_files_unmarked(from: &dyn Objects, to: &dyn Objects) -> Result<Copied, BlobError> {
+    copy_files_in(from, to, true).map(|(done, _, _)| done)
+}
+
+/// Copies into `to` each file of `from` it lacks, first giving `to` the
+/// mark of `from` when `mark_empty` and `to` holds nothing: what it did,
+/// what `from` listed and what `to` held before.
+fn copy_files_in(
+    from: &dyn Objects,
+    to: &dyn Objects,
+    mark_empty: bool,
+) -> Result<(Copied, HashSet<Name>, HashSet<Name>), BlobError> {
     let have: HashSet<Name> = from.list()?.into_iter().collect();
     let there: HashSet<Name> = to.list()?.into_iter().collect();
-    let mut copied = 0;
+    if mark_empty && there.is_empty() {
+        copy_mark(from, to)?;
+    }
+    let mut done = Copied::default();
     for name in &have {
         if there.contains(name) {
             continue;
         }
-        let Some(mut r) = from.open(name)? else {
-            continue;
-        };
-        let mut into = to.create()?;
-        io::copy(&mut r, &mut into)
-            .map_err(|e| BlobError::Store(format!("copying {name}: {e}")))?;
-        into.keep(name)?;
-        copied += 1;
-    }
-    for name in there {
-        if !have.contains(&name) {
-            to.delete(&name)?;
+        match copy_one(from, to, name) {
+            Ok(true) => done.copied += 1,
+            Ok(false) => {}
+            Err(e) => done.failed.push((*name, e.to_string())),
         }
     }
+    Ok((done, have, there))
+}
+
+/// Gives `to` the mark `from` has (sealed or not).
+///
+/// # Errors
+///
+/// When either mark can't be read, or `to`'s written.
+pub fn copy_mark(from: &dyn Objects, to: &dyn Objects) -> Result<(), BlobError> {
     let sealed = from.sealed()?;
     if to.sealed()? != sealed {
         to.set_sealed(sealed)?;
     }
-    Ok(copied)
+    Ok(())
+}
+
+/// Copies `name` from `from` into `to`: `false` when `from` no longer has it.
+fn copy_one(from: &dyn Objects, to: &dyn Objects, name: &Name) -> Result<bool, BlobError> {
+    let Some(mut r) = from.open(name)? else {
+        return Ok(false);
+    };
+    let mut into = to.create()?;
+    io::copy(&mut r, &mut into).map_err(|e| BlobError::Store(format!("copying {name}: {e}")))?;
+    into.keep(name)?;
+    Ok(true)
+}
+
+/// Deletes from `to` each file that `from` no longer holds and that was
+/// not among `held_before` either: how many it deleted. A backup passes
+/// the names held before its database's backup began, so a file gone only
+/// since then (its record may still be in that backup) stays.
+///
+/// # Errors
+///
+/// When a file can't be deleted or listed.
+pub fn drop_files_gone(
+    from: &dyn Objects,
+    to: &dyn Objects,
+    held_before: &HashSet<Name>,
+) -> Result<usize, BlobError> {
+    let have: HashSet<Name> = from.list()?.into_iter().collect();
+    let mut dropped = 0;
+    for name in to.list()? {
+        if !have.contains(&name) && !held_before.contains(&name) {
+            to.delete(&name)?;
+            dropped += 1;
+        }
+    }
+    Ok(dropped)
 }
 
 /// Objects as files under one folder on this machine.
 pub struct LocalFiles {
     root: PathBuf,
+    /// The folders whose own entry is known to be on disk in the folder
+    /// above, synced by this process.
+    known: Known,
     /// Called with the file set aside, between setting it aside and reading
     /// its time again (for tests).
     #[cfg(test)]
     aside: std::sync::Mutex<Option<AsideHook>>,
 }
+
+/// Folders whose entry in the one above this process has synced.
+type Known = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>;
 
 /// What a test runs while a file is set aside.
 #[cfg(test)]
@@ -477,6 +591,15 @@ const ASIDE: &str = "sweeping";
 /// The file in a store's folder that marks it sealed.
 const SEALED_MARK: &str = "SEALED";
 
+/// The folder that holds `dir`'s entry: `.` for a relative path with one
+/// part, none for the top of a file system.
+fn folder_above(dir: &Path) -> Option<&Path> {
+    match dir.parent() {
+        Some(p) if p.as_os_str().is_empty() => Some(Path::new(".")),
+        above => above,
+    }
+}
+
 impl LocalFiles {
     /// The store in `root`, made (owner-only) when it is not there.
     ///
@@ -484,10 +607,28 @@ impl LocalFiles {
     ///
     /// When the folder can't be made.
     pub fn open(root: &Path) -> Result<LocalFiles, BlobError> {
+        // The folders this makes, deepest first, and the store's own folder
+        // every time (a process killed after making it may have left its
+        // entry unsynced): each one's entry in the folder above goes to
+        // disk before the store is used.
+        let mut entries = vec![root.to_path_buf()];
+        let mut at = root.parent();
+        while let Some(p) = at
+            && !p.as_os_str().is_empty()
+            && !p.exists()
+        {
+            entries.push(p.to_path_buf());
+            at = p.parent();
+        }
         let tmp = root.join("tmp");
         fs::create_dir_all(&tmp).map_err(|e| fail(&tmp, &e))?;
         private_dir(root);
         private_dir(&tmp);
+        for dir in entries.iter().rev() {
+            if let Some(above) = folder_above(dir) {
+                crate::durable::sync_dir_at_start(above).map_err(|e| fail(above, &e))?;
+            }
+        }
         // A put cut short by a crash leaves a temporary file; nothing points
         // at one, so they go.
         if let Ok(left) = fs::read_dir(&tmp) {
@@ -497,6 +638,7 @@ impl LocalFiles {
         }
         let store = LocalFiles {
             root: root.to_path_buf(),
+            known: Known::default(),
             #[cfg(test)]
             aside: std::sync::Mutex::new(None),
         };
@@ -565,6 +707,7 @@ struct LocalPending {
     file: Option<File>,
     tmp: PathBuf,
     root: PathBuf,
+    known: Known,
 }
 
 impl Write for LocalPending {
@@ -591,20 +734,52 @@ impl Pending for LocalPending {
         file.sync_all().map_err(|e| fail(&self.tmp, &e))?;
         drop(file);
         let to = object_path(&self.root, name);
-        if to.exists() {
-            // Kept already: the same blob put again now.
-            let _ = touch_file(&to);
-            return Ok(false);
-        }
         let dir = to.parent().unwrap_or(&self.root);
-        fs::create_dir_all(dir).map_err(|e| fail(dir, &e))?;
-        if let Some(mid) = dir.parent() {
+        let mid = dir.parent().unwrap_or(&self.root);
+        let kept = to.exists();
+        // A folder made by this put is new on disk, whatever this process
+        // synced under that name before (someone may have removed it).
+        let (mut dir_new, mut mid_new) = (false, false);
+        if kept {
+            // Kept already: the same blob put again now. Its folder is
+            // synced again, in case the put that renamed it failed after.
+            let _ = touch_file(&to);
+        } else {
+            mid_new = !mid.exists();
+            dir_new = mid_new || !dir.exists();
+            fs::create_dir_all(dir).map_err(|e| fail(dir, &e))?;
             private_dir(mid);
+            private_dir(dir);
+            fs::rename(&self.tmp, &to).map_err(|e| fail(&to, &e))?;
         }
-        private_dir(dir);
-        fs::rename(&self.tmp, &to).map_err(|e| fail(&to, &e))?;
-        sync_dir(dir);
-        Ok(true)
+        // The file's name in its folder, then each folder's own name in the
+        // one above, unless this process has synced that already: all on
+        // disk before the save is answered, or the save fails. A folder
+        // another put just made is synced here too, so neither answers
+        // before it is on disk.
+        crate::durable::sync_dir(dir).map_err(|e| fail(dir, &e))?;
+        let known = |f: &Path| {
+            self.known
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(f)
+        };
+        let (dir_known, mid_known) = (!dir_new && known(dir), !mid_new && known(mid));
+        if !dir_known {
+            crate::durable::sync_dir(mid).map_err(|e| fail(mid, &e))?;
+        }
+        if !mid_known {
+            crate::durable::sync_dir(&self.root).map_err(|e| fail(&self.root, &e))?;
+        }
+        if !(dir_known && mid_known) {
+            let mut set = self
+                .known
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            set.insert(dir.to_path_buf());
+            set.insert(mid.to_path_buf());
+        }
+        Ok(!kept)
     }
 }
 
@@ -632,6 +807,7 @@ impl Objects for LocalFiles {
             file: Some(file),
             tmp,
             root: self.root.clone(),
+            known: self.known.clone(),
         }))
     }
 
@@ -782,7 +958,7 @@ impl Objects for LocalFiles {
                 Err(e) => return Err(fail(&mark, &e)),
             }
         }
-        sync_dir(&self.root);
+        crate::durable::sync_dir(&self.root).map_err(|e| fail(&self.root, &e))?;
         Ok(())
     }
 }
@@ -1586,17 +1762,6 @@ fn private_dir(dir: &Path) {
     let _ = dir;
 }
 
-/// Makes a rename in `dir` durable (Unix; Windows has no folder handle to
-/// sync).
-fn sync_dir(dir: &Path) {
-    #[cfg(unix)]
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-}
-
 /// Sets `path`'s modified time to now.
 fn touch_file(path: &Path) -> io::Result<()> {
     OpenOptions::new()
@@ -1635,6 +1800,150 @@ mod tests {
     /// The file blob `id` is kept in, plain.
     fn plain_path(files: &LocalFiles, id: &BlobId) -> PathBuf {
         files.path(&Name(id.0))
+    }
+
+    #[test]
+    fn a_new_blob_and_each_folder_made_for_it_are_synced_before_the_put_returns() {
+        let dir = temp("synced");
+        let (s, files) = plain(&dir);
+        let _ = crate::durable::test::synced();
+        let id = s.put(&mut &b"first"[..], 64).expect("put").id;
+        let path = plain_path(&files, &id);
+        let leaf = path.parent().expect("leaf").to_path_buf();
+        let mid = leaf.parent().expect("mid").to_path_buf();
+        let root = mid.parent().expect("root").to_path_buf();
+        assert_eq!(
+            crate::durable::test::synced(),
+            vec![leaf.clone(), mid, root],
+            "the file's folder, then each new folder in the one above"
+        );
+        s.put(&mut &b"first"[..], 64).expect("again");
+        assert_eq!(crate::durable::test::synced(), vec![leaf], "kept already");
+    }
+
+    #[test]
+    fn a_folder_another_put_made_is_synced_before_this_one_answers() {
+        let dir = temp("synced-shared");
+        let (s, files) = plain(&dir);
+        let id = s.put(&mut &b"one"[..], 64).expect("put").id;
+        let leaf = plain_path(&files, &id)
+            .parent()
+            .expect("leaf")
+            .to_path_buf();
+        let mid = leaf.parent().expect("mid").to_path_buf();
+        let root = mid.parent().expect("root").to_path_buf();
+        // The same store opened again stands for a put whose folders were
+        // made by another, not yet known synced: it syncs them itself.
+        let (again, _) = plain(&dir);
+        let _ = crate::durable::test::synced();
+        again.put(&mut &b"one"[..], 64).expect("again");
+        assert_eq!(
+            crate::durable::test::synced(),
+            vec![leaf.clone(), mid.clone(), root],
+            "not known synced: every folder up to the store's"
+        );
+        again.put(&mut &b"one"[..], 64).expect("known now");
+        assert_eq!(crate::durable::test::synced(), vec![leaf.clone()]);
+        // A sync that failed is never taken as done.
+        let (third, _) = plain(&dir);
+        crate::durable::test::fail(true);
+        assert!(third.put(&mut &b"one"[..], 64).is_err());
+        crate::durable::test::fail(false);
+        let _ = crate::durable::test::synced();
+        third.put(&mut &b"one"[..], 64).expect("after");
+        assert_eq!(crate::durable::test::synced().len(), 3, "synced again");
+    }
+
+    #[test]
+    fn a_folder_removed_while_the_store_is_open_is_synced_when_made_again() {
+        let dir = temp("synced-removed");
+        let (s, files) = plain(&dir);
+        let id = s.put(&mut &b"one"[..], 64).expect("put").id;
+        let leaf = plain_path(&files, &id)
+            .parent()
+            .expect("leaf")
+            .to_path_buf();
+        std::fs::remove_dir_all(&leaf).expect("rm");
+        let _ = crate::durable::test::synced();
+        s.put(&mut &b"one"[..], 64).expect("again");
+        let synced = crate::durable::test::synced();
+        assert!(
+            synced.contains(&leaf.parent().expect("mid").to_path_buf()),
+            "the folder's own entry: {synced:?}"
+        );
+    }
+
+    #[test]
+    fn a_new_stores_own_folder_is_synced_in_the_one_above() {
+        let dir = temp("synced-root");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let _ = crate::durable::test::synced();
+        let _store = LocalFiles::open(&dir.join("blobs/newrealm")).expect("open");
+        let synced = crate::durable::test::synced();
+        assert!(synced.contains(&dir.join("blobs")), "{synced:?}");
+        assert!(synced.contains(&dir), "{synced:?}");
+        // Open again: only the store's own folder, in case a process killed
+        // after making it left its entry unsynced.
+        let _again = LocalFiles::open(&dir.join("blobs/newrealm")).expect("open");
+        assert_eq!(crate::durable::test::synced(), vec![dir.join("blobs")]);
+    }
+
+    #[test]
+    fn a_relative_store_whose_first_folder_is_missing_syncs_the_current_one() {
+        // A path like `backups/blobs/x`: the folder above `backups` is the
+        // current one, synced as `.` (an empty path can't be opened).
+        let top = std::path::PathBuf::from(format!("wasp-rel-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let _ = crate::durable::test::synced();
+        let opened = LocalFiles::open(&top.join("blobs").join("x"));
+        let synced = crate::durable::test::synced();
+        let _ = std::fs::remove_dir_all(&top);
+        opened.expect("open");
+        assert_eq!(
+            synced.first().map(PathBuf::as_path),
+            Some(Path::new(".")),
+            "{synced:?}"
+        );
+        assert!(
+            synced.iter().all(|p| !p.as_os_str().is_empty()),
+            "{synced:?}"
+        );
+        assert!(synced.contains(&top.join("blobs")), "{synced:?}");
+    }
+
+    #[test]
+    fn a_put_on_a_mount_without_folder_syncs_is_kept() {
+        let dir = temp("sync-unsupported-put");
+        let (s, _files) = plain(&dir);
+        crate::durable::test::refuse(true);
+        let put = s.put(&mut &b"kept"[..], 64);
+        crate::durable::test::refuse(false);
+        let id = put.expect("as well as the mount allows").id;
+        assert!(s.exists(&id).expect("exists"));
+        assert!(crate::durable::unsupported_mounts() >= 1);
+    }
+
+    #[test]
+    fn a_folder_sync_that_fails_fails_the_put() {
+        let dir = temp("sync-refused");
+        let (s, _files) = plain(&dir);
+        crate::durable::test::fail(true);
+        let put = s.put(&mut &b"refused"[..], 64);
+        crate::durable::test::fail(false);
+        assert!(put.is_err(), "never answered as kept");
+    }
+
+    #[test]
+    fn a_filesystem_that_refuses_folder_syncs_still_opens_the_store() {
+        let dir = temp("sync-unsupported");
+        crate::durable::test::refuse(true);
+        let opened = LocalFiles::open(&dir.join("files"));
+        crate::durable::test::refuse(false);
+        assert!(opened.is_ok(), "warned, and opened");
+        crate::durable::test::fail(true);
+        let failed = LocalFiles::open(&dir.join("other"));
+        crate::durable::test::fail(false);
+        assert!(failed.is_err(), "an I/O error still stops it");
     }
 
     #[test]
@@ -1831,6 +2140,47 @@ mod tests {
             assert_eq!(fs::read_dir(dir.join("tmp")).expect("tmp").count(), 0);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_gone_only_since_a_backup_began_stays_in_the_copy() {
+        let (a, b) = (temp("tidy-a"), temp("tidy-b"));
+        let (from, from_files) = sealed(&a, 1);
+        let to = LocalFiles::open(&b).expect("b");
+        let one = from.put(&mut &b"one"[..], 10).expect("one");
+        let two = from.put(&mut &b"two"[..], 10).expect("two");
+        assert_eq!(
+            copy_new_files(from_files.as_ref(), &to)
+                .expect("copy")
+                .copied,
+            2
+        );
+        // The backup begins holding both; then one goes from the site.
+        let before = names(from_files.as_ref()).expect("names");
+        from.delete(&one.id).expect("delete");
+        assert_eq!(
+            copy_new_files(from_files.as_ref(), &to)
+                .expect("again")
+                .copied,
+            0
+        );
+        assert_eq!(to.list().expect("list").len(), 2, "copying deletes nothing");
+        assert_eq!(
+            drop_files_gone(from_files.as_ref(), &to, &before).expect("tidy"),
+            0,
+            "gone only since the backup began: it stays"
+        );
+        // The next backup began without it: now it goes.
+        let before = names(from_files.as_ref()).expect("names");
+        assert_eq!(
+            drop_files_gone(from_files.as_ref(), &to, &before).expect("tidy"),
+            1
+        );
+        let copy = SealedBlobs::new(Arc::new(to), Arc::new(keys(1))).expect("copy");
+        assert!(!copy.exists(&one.id).expect("gone"));
+        assert!(copy.exists(&two.id).expect("kept"));
+        let _ = fs::remove_dir_all(&a);
+        let _ = fs::remove_dir_all(&b);
     }
 
     #[test]
