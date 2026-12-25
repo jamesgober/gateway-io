@@ -159,6 +159,11 @@ fn mark_unsure(to: &Path, nex: &Path) -> Result<(), String> {
 /// The temporary restore that reads the last commit of a backup an older
 /// release made, beside it.
 const READING: &str = "nex.reading";
+/// How many times reading the backup made before this release failed for
+/// a reason other than damage: at [`READ_TRIES_MOST`] it is put aside as
+/// one that doesn't restore, so the passes after it aren't stuck on it.
+const READ_TRIES: &str = "nex.read-tries";
+const READ_TRIES_MOST: u32 = 2;
 
 /// Marks `to` as holding a backup being made, on disk before it starts.
 /// The first time, in a folder a release before marks made, the last
@@ -207,13 +212,15 @@ const NOTED: &str = "not known to be whole";
 /// Notes the last commit of an unmarked backup in `to` as finished, but not
 /// known to be whole ([`NOTED`]), when it can be read: restored into a
 /// folder beside it, read, and removed. Not tried without room for that
-/// copy. A backup nex-db finds damaged is put aside as
-/// `nex.<time>.unreadable`, returned.
+/// copy. A backup nex-db finds damaged, or one that failed to read
+/// [`READ_TRIES_MOST`] times for another reason (a file missing from it,
+/// say), is put aside untouched as `nex.<time>.unreadable`, returned: the
+/// pass begins a new base beside it and calls for a person.
 ///
 /// # Errors
 ///
-/// When it couldn't be read for another reason (a full disk, say), or
-/// couldn't be put aside: it stays where it is, to be read again.
+/// When it couldn't be read for another reason the first time, or couldn't
+/// be put aside: it stays where it is, to be read again.
 fn note_unmarked(to: &Path) -> Result<Option<PathBuf>, String> {
     if !needs_note(to) {
         return Ok(None);
@@ -225,25 +232,42 @@ fn note_unmarked(to: &Path) -> Result<Option<PathBuf>, String> {
         return Ok(None);
     }
     let scratch = Scratch(to.join(READING));
+    let tries = to.join(READ_TRIES);
+    let failed = || {
+        std::fs::read_to_string(&tries)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+    };
     match first_read(&nex, &scratch.0) {
         Ok(position) => {
             let _ = write_synced(&nex.join(GOOD), &format!("{position}\n{NOTED}\n"));
+            let _ = std::fs::remove_file(&tries);
             Ok(None)
         }
-        Err((e, true)) => {
+        Err((e, false)) if failed().saturating_add(1) < READ_TRIES_MOST => {
+            let _ = write_synced(&tries, &format!("{}\n", failed().saturating_add(1)));
+            Err(format!(
+                "the backup made before this release could not be read, so it was left as it is, to be read again next time: {e}"
+            ))
+        }
+        Err((e, damaged)) => {
             drop(scratch);
+            if !damaged {
+                crate::events::warn_always(format!(
+                    "the backup made before this release failed to read {READ_TRIES_MOST} times ({e}): it is put aside as it is and a new base begun"
+                ));
+            }
             let old = to.join(format!("nex.{}.unreadable", now_secs()));
             std::fs::rename(&nex, &old).map_err(|why| {
                 format!(
                     "the backup made before this release does not restore ({e}), and it could not be put aside: {why}"
                 )
             })?;
+            let _ = std::fs::remove_file(&tries);
             sync_parent(to);
             Ok(Some(old))
         }
-        Err((e, false)) => Err(format!(
-            "the backup made before this release could not be read, so it was left as it is, to be read again next time: {e}"
-        )),
     }
 }
 
@@ -1079,19 +1103,27 @@ const KEEP_SET_ASIDE: usize = 2;
 /// Removes the backups put aside in `to` but the newest
 /// [`KEEP_SET_ASIDE`]: each restart of the database begins a new one, and
 /// the old ones are complete copies. The newest one with a finished point
-/// of its own ([`GOOD`] inside it) and the newest with an ended one
-/// ([`ENDED`]) always stay, however old: one may be the last backup that
-/// ran to its end.
+/// of its own ([`GOOD`] inside it), the newest known to be whole (a
+/// [`GOOD`] without [`NOTED`]) and the newest with an ended one ([`ENDED`])
+/// always stay, however old: one may be the last backup that ran to its
+/// end.
 fn prune_set_aside(to: &Path) -> u64 {
     let mut old = set_aside_backups(to);
     old.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
     // Only a copy with a backup in it: marks alone restore nothing.
-    let newest_with = |mark: &str| {
+    let newest = |found: &dyn Fn(&Path) -> bool| {
         old.iter()
-            .find(|(_, path)| path.join(mark).exists() && path.join("BACKUP").exists())
+            .find(|(_, path)| found(path) && path.join("BACKUP").exists())
             .map(|(at, _)| *at)
     };
-    let keep = [newest_with(GOOD), newest_with(ENDED)];
+    let keep = [
+        newest(&|p: &Path| p.join(GOOD).exists()),
+        newest(&|p: &Path| {
+            std::fs::read_to_string(p.join(GOOD))
+                .is_ok_and(|g| g.lines().nth(1).is_none_or(|l| l.trim() != NOTED))
+        }),
+        newest(&|p: &Path| p.join(ENDED).exists()),
+    ];
     let mut bytes = pruning_left(to)
         .iter()
         .map(|p| remove_dir_paced(p))
@@ -1838,7 +1870,7 @@ fn back_up_once_at(
         needs_a_person(
             to,
             &format!(
-                "the backup made before this release does not restore: it was put aside as {}, and a new base begun",
+                "the backup made before this release does not restore: it was put aside as {}, and a new base begun. Look at it (`wasp restore --verify` names what is wrong), then keep it elsewhere or remove it",
                 old.display()
             ),
         );
@@ -4573,6 +4605,67 @@ mod tests {
         assert_eq!(unreadable_backups(&other).len(), 1);
         drop(auth);
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_from_before_that_fails_to_read_twice_is_put_aside() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("before-twice");
+        let to = dir.join("backup");
+        pass_add(&auth, "a@example.com");
+        // A whole one by the release before, missing a file since.
+        make(&db, &to).expect("made");
+        let none = crate::originals::OriginalStores::default();
+        FIRST_READ_FAILS.with(|f| f.set(Some(false)));
+        let first = back_up_once(&db, &to, None, &Vec::new(), &none);
+        assert!(first.made.is_err());
+        assert!(unreadable_backups(&to).is_empty(), "read again next time");
+        let second = back_up_once(&db, &to, None, &Vec::new(), &none);
+        FIRST_READ_FAILS.with(|f| f.set(None));
+        let made = second.made.expect("a new base");
+        let old = made.set_aside.expect("put aside");
+        assert!(old.join("BACKUP").exists(), "put aside untouched");
+        assert!(second.finished);
+        assert_eq!(field("backup_needs_person"), Some(1));
+        assert!(!to.join(READ_TRIES).exists());
+        let said = std::fs::read_to_string(to.join(NEEDS_A_PERSON)).expect("the call");
+        assert!(
+            said.contains("then keep it elsewhere or remove it"),
+            "{said}"
+        );
+        restore(&to, &dir.join("r1"), None).expect("the new base restores");
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_copy_known_to_be_whole() {
+        let dir =
+            std::env::temp_dir().join(format!("wasp-backup-prune-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (at, good) in [
+            (100, Some("1\n")),
+            (200, Some("2\nnot known to be whole\n")),
+            (300, None),
+            (400, None),
+            (500, None),
+        ] {
+            let old = dir.join(format!("nex.{at}.old"));
+            std::fs::create_dir_all(&old).expect("dir");
+            std::fs::write(old.join("BACKUP"), "b").expect("backup");
+            if let Some(g) = good {
+                std::fs::write(old.join(GOOD), g).expect("good");
+            }
+        }
+        prune_set_aside(&dir);
+        assert!(dir.join("nex.100.old").exists(), "the whole one stays");
+        assert!(dir.join("nex.200.old").exists());
+        assert!(!dir.join("nex.300.old").exists());
+        assert!(dir.join("nex.400.old").exists() && dir.join("nex.500.old").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
