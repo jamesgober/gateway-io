@@ -143,9 +143,59 @@ OUT="$(roll clean alpha)"; rc=$?; echo "$OUT"; want 1 $rc
 roll accept alpha; want 0 $?
 check "accepted line" 'tail -1 "$T/roll/records/alpha.log" | grep -q " accepted $C$"'
 
-echo "== back"
+echo "== the new build itself, with every new mail key set"
+# The steps below stand an older build in for previous/; this one runs the
+# real new build on the keys: its check, then a start that serves.
+KCONF="$T/alpha/etc/wasp/wasp.conf"
+cp -a "$KCONF" "$T/alpha-conf-plain"
+printf '\n[mail]\nfrom = "Rehearsal <no-reply@a.test>"\nsendmail = "/bin/true"\nper_hour = 1000\nreset_per_hour = 60\nreset_most_per_hour = 240\nreset_known_per_hour = 20\n' >> "$KCONF"
+OUT="$(cd "$T/alpha/opt/wasp" && env WASP_INSTALL_ROOT="$T/alpha" WASP_CONFIG="$KCONF" ./wasp check 2>&1)"; rc=$?
+echo "$OUT" | tail -3; want 0 $rc
+LOG0="$(wc -l < "$T/stubs-alpha/wasp.log")"
+env PATH="$T/stubs-alpha:$PATH" systemctl restart wasp
+for _ in $(seq 1 100); do serving 18312 && break; sleep 0.2; done
+check "it starts and serves with them" 'serving 18312'
+check "no unknown key in its log" '! tail -n +"$((LOG0 + 1))" "$T/stubs-alpha/wasp.log" | grep -q "unknown key"'
+cat "$T/alpha-conf-plain" > "$KCONF"
+env PATH="$T/stubs-alpha:$PATH" systemctl restart wasp
+for _ in $(seq 1 100); do serving 18312 && break; sleep 0.2; done
+check "and serves again without them" 'serving 18312'
+
+echo "== back, with keys the build in previous/ doesn't know"
+# previous/ is the same build here: a stand-in in front of it refuses the
+# new mail keys, as an older build would.
+mkdir -p "$T/real"
+cp -a "$T/alpha/opt/wasp/previous/wasp" "$T/real/wasp"
+cat > "$T/alpha/opt/wasp/previous/wasp" << 'X'
+#!/bin/bash
+if [ "${1:-}" = check ] && grep -q 'reset_\|rehearsal-refuse' "${WASP_CONFIG:-wasp.conf}"; then
+  echo "unknown key mail.reset_per_hour" >&2; exit 1
+fi
+exec /srv/wasp-roll-test/real/wasp "$@"
+X
+chmod --reference="$T/real/wasp" "$T/alpha/opt/wasp/previous/wasp"
+ACONF="$T/alpha/etc/wasp/wasp.conf"
+cp -a "$ACONF" "$T/alpha-conf-before"
+printf '\n[mail]\nreset_per_hour = 10\nreset_most_per_hour = 40\n' >> "$ACONF"
+cp -a "$ACONF" "$T/alpha-conf-keys"
+MODE="$(stat -c '%a %U %G' "$ACONF")"
+# Something else previous/ refuses as well: the keys alone don't fix it.
+echo "# rehearsal-refuse" >> "$ACONF"
+SUM="$(sha256sum < "$ACONF")"
+OUT="$(roll back alpha)"; rc=$?; echo "$OUT"; want 1 $rc
+check "a refused rollback stops" 'echo "$OUT" | grep -q "STOP: the build in previous/ refuses"'
+check "and leaves the configuration as it was" '[ "$(sha256sum < "$ACONF")" = "$SUM" ]'
+check "with no copy made" '! ls "$ACONF".before-back-* > /dev/null 2>&1'
+check "no back line" '! tail -1 "$T/roll/records/alpha.log" | grep -q " back to "'
+cat "$T/alpha-conf-keys" > "$ACONF"
 roll back alpha; want 0 $?
 check "back line" 'tail -1 "$T/roll/records/alpha.log" | grep -q " back to $C from $C$"'
+check "the new keys taken out" '! grep -q "reset_" "$ACONF"'
+check "the rest kept" 'diff <(grep -v "^\[mail\]$" "$ACONF" | sed "/^$/d") <(sed "/^$/d" "$T/alpha-conf-before")'
+check "owner and mode kept" '[ "$(stat -c "%a %U %G" "$ACONF")" = "$MODE" ]'
+check "the old file kept beside it" 'grep -q "reset_most_per_hour = 40" "$ACONF".before-back-*'
+OUT="$(roll back alpha)"; rc=$?; echo "$OUT"; want 0 $rc
+check "a second back has nothing to take out" '! echo "$OUT" | grep -q "took out"'
 check "alpha serves after it" 'serving 18312'
 check "live untouched by alpha's rolls" '[ "$(grep -c " rolled " "$T/roll/records/live.log")" = 1 ]'
 

@@ -191,6 +191,85 @@ pub struct Mail {
     /// `~/mail` when it is one, as on cPanel; empty turns it off), read for
     /// the admin status page.
     pub bounces: Option<PathBuf>,
+    /// Password reset mails an hour for browsers that haven't signed in to
+    /// the account before, past each email's first (`mail.reset_per_hour`).
+    pub reset_per_hour: usize,
+    /// Their reset mails an hour in all, each email's first included
+    /// (`mail.reset_most_per_hour`).
+    pub reset_most_per_hour: usize,
+    /// Password reset mails an hour for browsers that have, apart from
+    /// `reset_per_hour` (`mail.reset_known_per_hour`).
+    pub reset_known_per_hour: usize,
+}
+
+/// Password reset mails an hour for browsers that haven't signed in to the
+/// account before, unless `mail.reset_per_hour` says otherwise.
+pub const RESET_PER_HOUR: u64 = 60;
+
+/// Password reset mails an hour for browsers that have, apart from the
+/// others, unless `mail.reset_known_per_hour` says otherwise.
+pub const RESET_KNOWN_PER_HOUR: u64 = 20;
+
+/// The most both reset budgets together may take of `mail.per_hour`, in
+/// percent, so sign-ups and other mail have room.
+const RESET_MOST: u64 = 60;
+
+/// `mail.reset_most_per_hour` is this many times `mail.reset_per_hour`
+/// unless set, and kept within [`RESET_MOST`] percent of `mail.per_hour`.
+const RESET_CEILING: u64 = 4;
+
+/// `mail.reset_per_hour`, `mail.reset_most_per_hour` and
+/// `mail.reset_known_per_hour`, each 1 to 1000000. With `mail.per_hour`
+/// (the host's limit) set, the first and the last together, and the second
+/// and the last together, may take at most [`RESET_MOST`] percent of it.
+fn reset_budget(config: &Config) -> Result<(usize, usize, usize), String> {
+    let e = |e: wasp_core::suite::Error| e.to_string();
+    let others: u64 = config
+        .get_or("mail.reset_per_hour", RESET_PER_HOUR)
+        .map_err(e)?;
+    let known: u64 = config
+        .get_or("mail.reset_known_per_hour", RESET_KNOWN_PER_HOUR)
+        .map_err(e)?;
+    for (key, n) in [
+        ("mail.reset_per_hour", others),
+        ("mail.reset_known_per_hour", known),
+    ] {
+        if !(1..=1_000_000).contains(&n) {
+            return Err(format!("{key} is 1 to 1000000, not {n}"));
+        }
+    }
+    let per_hour = config.get::<u64>("mail.per_hour").map_err(e)?;
+    let room = per_hour.map(|p| p.saturating_mul(RESET_MOST) / 100);
+    if let (Some(per_hour), Some(room)) = (per_hour, room)
+        && others.saturating_add(known) > room
+    {
+        return Err(format!(
+            "mail.reset_per_hour ({others}) and mail.reset_known_per_hour ({known}) together are at most {room}, {RESET_MOST}% of mail.per_hour ({per_hour}), so sign-ups and other mail have room"
+        ));
+    }
+    let ceiling = match config.get::<u64>("mail.reset_most_per_hour").map_err(e)? {
+        Some(n) => {
+            if !(others..=1_000_000).contains(&n) {
+                return Err(format!(
+                    "mail.reset_most_per_hour is mail.reset_per_hour ({others}) to 1000000, not {n}"
+                ));
+            }
+            if let (Some(per_hour), Some(room)) = (per_hour, room)
+                && n.saturating_add(known) > room
+            {
+                return Err(format!(
+                    "mail.reset_most_per_hour ({n}) and mail.reset_known_per_hour ({known}) together are at most {room}, {RESET_MOST}% of mail.per_hour ({per_hour})"
+                ));
+            }
+            n
+        }
+        None => {
+            let four = others.saturating_mul(RESET_CEILING).min(1_000_000);
+            room.map_or(four, |r| four.min(r.saturating_sub(known)).max(others))
+        }
+    };
+    let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    Ok((size(others), size(ceiling), size(known)))
 }
 
 /// `[mail]`, when `mail.from` is set.
@@ -215,10 +294,14 @@ fn mail(config: &Config) -> Result<Option<Mail>, String> {
             .map(|h| PathBuf::from(h).join("mail"))
             .filter(|d| d.join("new").is_dir()),
     };
+    let (reset_per_hour, reset_most_per_hour, reset_known_per_hour) = reset_budget(config)?;
     Ok(Some(Mail {
         sendmail,
         from,
         bounces,
+        reset_per_hour,
+        reset_most_per_hour,
+        reset_known_per_hour,
     }))
 }
 
@@ -1455,6 +1538,27 @@ mod gatekeeper_site {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reset_ceiling_is_four_budgets_within_the_hosts_room() {
+        let budget = |text: &str| reset_budget(&Config::from_text(text).expect("config"));
+        assert_eq!(budget(""), Ok((60, 240, 20)));
+        // 60% of 200 is 120: the ceiling and the known part fit in it.
+        assert_eq!(budget("[mail]\nper_hour = 200\n"), Ok((60, 100, 20)));
+        assert_eq!(
+            budget("[mail]\nper_hour = 1000\nreset_per_hour = 10\n"),
+            Ok((10, 40, 20))
+        );
+        assert!(
+            budget("[mail]\nper_hour = 100\n").is_err(),
+            "60 and 20 past 60"
+        );
+        assert!(budget("[mail]\nreset_per_hour = 10\nreset_most_per_hour = 9\n").is_err());
+        assert_eq!(
+            budget("[mail]\nreset_per_hour = 10\nreset_most_per_hour = 10\n"),
+            Ok((10, 10, 20))
+        );
+    }
     use crate::content::{Draft, Kind, Manifest, Meta};
 
     fn pages(meta: Meta) -> (Pages, Arc<Entry>) {

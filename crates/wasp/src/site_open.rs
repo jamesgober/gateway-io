@@ -166,7 +166,11 @@ mod tests {
     use crypt_io::Zeroizing;
 
     fn keys() -> CookieKeys {
-        CookieKeys::new(Zeroizing::new([7u8; 32]), Zeroizing::new([9u8; 32]))
+        CookieKeys::new(
+            Zeroizing::new([7u8; 32]),
+            Zeroizing::new([9u8; 32]),
+            Zeroizing::new([5u8; 32]),
+        )
     }
 
     #[test]
@@ -176,7 +180,11 @@ mod tests {
         let t = token_at(&k, "users", user, 5_000).expect("token");
         assert_eq!(read(&k, "users", &t, 0, 5_000).map(|(u, _)| u), Some(user));
         assert!(read(&k, "staff", &t, 0, 5_000).is_none());
-        let other = CookieKeys::new(Zeroizing::new([8u8; 32]), Zeroizing::new([9u8; 32]));
+        let other = CookieKeys::new(
+            Zeroizing::new([8u8; 32]),
+            Zeroizing::new([9u8; 32]),
+            Zeroizing::new([5u8; 32]),
+        );
         assert!(read(&other, "users", &t, 0, 5_000).is_none());
         let now = token(&k, "users", user).expect("token");
         assert!(read(&k, "users", &now, 0, now_ms()).is_some());

@@ -6,8 +6,10 @@
 //! - The answer is the same whether or not the email has an account, and
 //!   the mail goes out after the answer, so neither the words nor the time
 //!   tell anyone who is here.
-//! - Five requests an hour from one client address, and three an hour for
-//!   one email.
+//! - Five requests an hour from one client address. Mail for one email,
+//!   and for the whole site, is counted in `site_reset_mail`: only mail
+//!   `sendmail` takes counts, and every count rolls over a link's life, so
+//!   a full count always leaves a link from an earlier mail that works.
 //! - A link is sealed (the account and when it was made), works for an
 //!   hour, and only once: setting the password moves the account's
 //!   "secrets changed" time past it, and every older link dies with it.
@@ -32,18 +34,15 @@ use crate::site::{Mail, query_value};
 use crate::site_account::{Accounts, open, seal};
 use crate::site_nex::{NexCx, NexRoute, hash_slot};
 use crate::site_register::{email_key, email_ok};
+use crate::site_reset_mail::{Asker, Held, LINK_MS, Pending};
 use crate::theme::Form;
 
 /// The link's AAD: nothing else sealed with the same key opens as a link.
 const LINK_AAD: &[u8] = b"wasp password reset link v1";
-/// How long a link works, in milliseconds.
-const LINK_MS: u64 = 3_600_000;
 /// How long the link for a new account works, in milliseconds.
 const INVITE_MS: u64 = 3 * 24 * 3_600_000;
 /// Requests from one client address per hour.
 const PER_ADDRESS: u32 = 5;
-/// Requests for one email per hour.
-const PER_EMAIL: u32 = 3;
 
 form_net::form! {
     /// The request form.
@@ -142,16 +141,31 @@ fn message(mail: &Mail, to: &str, site: &str, link: &str, invite: bool) -> Optio
     ))
 }
 
+/// How long a link works, in milliseconds: three days for a new account
+/// (`invite`), else an hour.
+fn life(invite: bool) -> u64 {
+    if invite { INVITE_MS } else { LINK_MS }
+}
+
+/// How long a forgotten password's link works, in milliseconds.
+#[cfg(test)]
+pub(crate) fn link_life() -> u64 {
+    life(false)
+}
+
 /// Mails `email` a link that sets `user`'s password, after the answer:
 /// `false` when the site has no mail or the request's host is not one to
 /// put in a link. `invite`: for an account an administrator made (three
 /// days, and its own words); else a forgotten password (an hour).
+/// `counted`: the mail's place in the reset counts, kept once `sendmail`
+/// takes the mail and given back when it doesn't.
 pub(crate) fn mail_link(
     acc: &Accounts,
     cx: &mut NexCx<'_>,
     user: UserId,
     email: &str,
     invite: bool,
+    counted: Option<Pending>,
 ) -> Result<bool, web_net::Error> {
     let Some(mail) = acc.mail.clone() else {
         return Ok(false);
@@ -171,7 +185,9 @@ pub(crate) fn mail_link(
     } else {
         "https"
     };
-    let life = if invite { INVITE_MS } else { LINK_MS };
+    // The link's hour starts here, when it is sealed, after its place was
+    // counted: a full count's oldest link is never older than the count.
+    let life = life(invite);
     let tok =
         token(acc, user, now_ms(), life).ok_or_else(|| web_net::Error::internal("forgot.seal"))?;
     let link = format!(
@@ -184,8 +200,13 @@ pub(crate) fn mail_link(
     };
     let who = email.to_owned();
     // After the answer: how long sendmail takes tells nobody anything.
-    std::thread::spawn(move || {
-        if let Err(why) = send(&mail, &text) {
+    std::thread::spawn(move || match send(&mail, &text) {
+        Ok(()) => {
+            if let Some(c) = counted {
+                c.sent();
+            }
+        }
+        Err(why) => {
             crate::events::warn(format!("a set-password mail to {who} was not sent: {why}"));
         }
     });
@@ -212,8 +233,20 @@ pub(crate) fn send(mail: &Mail, text: &str) -> Result<(), String> {
 }
 
 fn hand_over(mail: &Mail, text: &str) -> Result<(), String> {
-    use std::io::Write as _;
+    hand_over_within(mail, text, SEND_LIMIT)
+}
+
+/// How long `sendmail` has to take a mail before it is stopped, and the
+/// mail counted as not sent.
+pub(crate) const SEND_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How much of what `sendmail` writes to stderr is kept for the log.
+const STDERR_KEPT: usize = 4096;
+
+fn hand_over_within(mail: &Mail, text: &str, limit: std::time::Duration) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
     use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex, PoisonError};
     let mut child = Command::new(&mail.sendmail)
         .args(["-t", "-i"])
         .stdin(Stdio::piped())
@@ -221,22 +254,59 @@ fn hand_over(mail: &Mail, text: &str) -> Result<(), String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{}: {e}", mail.sendmail.display()))?;
+    // Written, and its errors read, on threads of their own, so a sendmail
+    // that never reads, or writes a lot, or leaves a child holding a pipe,
+    // can't hold this one past the limit. Neither is waited for.
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| e.to_string())?;
+        let text = text.to_owned();
+        std::thread::spawn(move || stdin.write_all(text.as_bytes()));
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} exited with {}: {}",
-            mail.sendmail.display(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let reader = child.stderr.take().map(|mut err| {
+        let said = Arc::clone(&said);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            while let Ok(n @ 1..) = err.read(&mut chunk) {
+                let mut kept = said.lock().unwrap_or_else(PoisonError::into_inner);
+                let room = STDERR_KEPT.saturating_sub(kept.len()).min(n);
+                kept.extend_from_slice(&chunk[..room]);
+            }
+        })
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{} did not take the mail within {} s, and was stopped",
+                    mail.sendmail.display(),
+                    limit.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    if status.success() {
+        return Ok(());
     }
+    // What it said, once its stderr closes or a moment passes.
+    if let Some(r) = reader {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while !r.is_finished() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let err =
+        String::from_utf8_lossy(&said.lock().unwrap_or_else(PoisonError::into_inner)).into_owned();
+    Err(format!(
+        "{} exited with {status}: {}",
+        mail.sendmail.display(),
+        err.trim()
+    ))
 }
 
 /// A page with the form (or only a message), after the pre-session cookie
@@ -291,7 +361,7 @@ fn page(
 
 const FORGOT: &str = "Forgot your password?";
 const RESET: &str = "Set a new password";
-const SENT: &str = "If that email has an account here, a link to set a new password is on its way. It works once, for an hour. If nothing comes, look in your spam folder.";
+const SENT: &str = "If that email has an account here, a link to set a new password is on its way. It works once, for an hour. A link from an earlier mail sent in the last hour works too. If nothing comes, check your spam folder.";
 const DEAD: &str = "This link has expired or was already used. Ask for a new one.";
 
 /// The forgot-password and set-password routes, when the site has mail.
@@ -359,18 +429,6 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             );
         }
         let sent = |cx: &mut NexCx<'_>| cx.redirect(303, "/forgot?sent=1");
-        if !s
-            .resets
-            .admit(email_key(&email), now, PER_EMAIL, Duration::from_secs(3600))
-        {
-            crate::events::audit(
-                s.auth.realm(),
-                &from,
-                "password_reset_refused_email",
-                &email,
-            );
-            return sent(cx);
-        }
         let boot_unreachable = !crate::site_register::real_address(&email);
         if boot_unreachable
             && s.boot
@@ -392,7 +450,25 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             crate::events::audit(s.auth.realm(), &from, "password_reset_refused_boot", &email);
             return sent(cx);
         }
-        if mail_link(&s, cx, user, &email, false)? {
+        // Counted apart for a browser that has signed in to the account
+        // before, and per realm: one process counts every host profile.
+        let asker = match crate::site_seen::class_for(&s, cx, &email) {
+            crate::nex::Class::Known => Asker::Known,
+            crate::nex::Class::Unknown => Asker::Other,
+        };
+        let key = email_key(&format!("{} {email}", s.auth.realm()));
+        let counted = match s.reset_mail.reserve(key, asker) {
+            Ok(c) => c,
+            Err(held) => {
+                let action = match held {
+                    Held::Email => "password_reset_refused_email",
+                    Held::Site => "password_reset_refused_busy",
+                };
+                crate::events::audit(s.auth.realm(), &from, action, &email);
+                return sent(cx);
+            }
+        };
+        if mail_link(&s, cx, user, &email, false, Some(counted))? {
             crate::events::audit(s.auth.realm(), &from, "password_reset_sent", &email);
         }
         sent(cx)
@@ -457,6 +533,8 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             );
         }
         crate::events::audit(s.auth.realm(), &from, "password_reset", &email);
+        // The browser that opened the link signs in as one that has before.
+        crate::site_seen::remember(&s, cx, user);
         let to = format!(
             "/sign-in?reset=1&next={}",
             query_value(&cx.url(&s.welcome)?)
@@ -491,11 +569,80 @@ mod tests {
         assert!(!link_works(at + 120_000, LINK_MS, at, 0));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_sendmail_that_hangs_is_stopped_at_the_limit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("wasp-hang-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let script = dir.join("sendmail");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let mail = Mail {
+            sendmail: script,
+            bounces: None,
+            reset_per_hour: 100,
+            reset_most_per_hour: 400,
+            reset_known_per_hour: 20,
+            from: "wchat <no-reply@example.com>".to_owned(),
+        };
+        let began = std::time::Instant::now();
+        let got = hand_over_within(
+            &mail,
+            "To: a@example.com\n\nhi\n",
+            std::time::Duration::from_secs(1),
+        );
+        assert!(began.elapsed() < std::time::Duration::from_secs(10));
+        let why = got.expect_err("stopped");
+        assert!(why.contains("did not take the mail within 1 s"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sendmail_that_says_a_lot_and_fails_is_answered_at_once() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("wasp-loud-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let script = dir.join("sendmail");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncat > /dev/null\nhead -c 300000 /dev/zero | tr '\\0' x >&2\nexit 3\n",
+        )
+        .expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let mail = Mail {
+            sendmail: script,
+            bounces: None,
+            reset_per_hour: 100,
+            reset_most_per_hour: 400,
+            reset_known_per_hour: 20,
+            from: "wchat <no-reply@example.com>".to_owned(),
+        };
+        let began = std::time::Instant::now();
+        let why = hand_over_within(
+            &mail,
+            "To: a@example.com\n\nhi\n",
+            std::time::Duration::from_secs(20),
+        )
+        .expect_err("it failed");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(10),
+            "not held to the limit"
+        );
+        assert!(why.contains("exited with"), "{why}");
+        assert!(why.len() < STDERR_KEPT + 200, "kept short");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_mail_refuses_a_header_with_a_line_break() {
         let mail = Mail {
             sendmail: "/usr/sbin/sendmail".into(),
             bounces: None,
+            reset_per_hour: 100,
+            reset_most_per_hour: 240,
+            reset_known_per_hour: 20,
             from: "wchat <no-reply@example.com>".to_owned(),
         };
         assert!(

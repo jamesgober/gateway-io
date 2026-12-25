@@ -305,8 +305,9 @@ fn status_page(s: &Accounts, cx: &mut NexCx<'_>, user: UserId) -> web_net::Resul
         .join("; ");
     if let Some(mail) = &s.mail {
         let (bad, said) = crate::mail_health::report(&mail.from, mail.bounces.as_deref());
-        view.status_mail = said;
-        view.status_mail_bad = bad;
+        let (near, resets) = s.reset_mail.status();
+        view.status_mail = format!("{said} {resets}");
+        view.status_mail_bad = bad || near;
     }
     cx.render_named("admin/status", &s.pages.security_page("Status", view))
 }

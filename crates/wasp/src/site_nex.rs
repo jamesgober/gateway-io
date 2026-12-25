@@ -953,6 +953,10 @@ pub struct Hashing {
     refused: std::sync::atomic::AtomicU64,
     /// When the last note went out, and the count it gave.
     noted: std::sync::Mutex<(Option<std::time::Instant>, u64)>,
+    /// The process's password reset mail counts, shared by every host
+    /// profile like the hashing slots; made by the first site built with
+    /// mail, from its `[mail]`.
+    pub(crate) reset_mail: std::sync::OnceLock<Arc<crate::site_reset_mail::ResetMail>>,
 }
 
 impl Hashing {
@@ -968,6 +972,7 @@ impl Hashing {
             limit: cpu.min(by_memory).max(1),
             refused: std::sync::atomic::AtomicU64::new(0),
             noted: std::sync::Mutex::new((None, 0)),
+            reset_mail: std::sync::OnceLock::new(),
         }
     }
 
@@ -1113,7 +1118,11 @@ pub fn build(
     let p = pages.clone();
     let a = auth.clone();
     let verify = settings.signup.verify;
+    let seen = *keys.cookies.seen_key();
     let account: NexRoute = get("/account", move |cx: &mut NexCx<'_>| {
+        if let wasp_core::Subject::User(user) = cx.identity().identity.subject() {
+            crate::site_seen::catch_up(&a, &seen, cx, user);
+        }
         let notice = if cx.query("saved")?.is_some() {
             "Your profile is saved."
         } else if cx.query("confirmed")?.is_some() {
@@ -1227,6 +1236,16 @@ pub fn build(
     .template("sign-in")
     .name("sign-in");
 
+    // One set of reset mail counts for the process, from the first site
+    // with mail; a site without mail sends none.
+    let reset_mail = match settings.mail.as_ref() {
+        Some(m) => Arc::clone(
+            hashing
+                .reset_mail
+                .get_or_init(|| Arc::new(crate::site_reset_mail::ResetMail::for_process(Some(m)))),
+        ),
+        None => Arc::new(crate::site_reset_mail::ResetMail::new(1, 1, 1)),
+    };
     let accounts = Accounts {
         auth: auth.clone(),
         pages: pages.clone(),
@@ -1250,6 +1269,7 @@ pub fn build(
         resets: Arc::new(Attempts::default()),
         pictures: Arc::new(Attempts::default()),
         mail: settings.mail.clone(),
+        reset_mail,
         welcome: if settings.chat.is_some() && chat_page {
             "/chat".to_owned()
         } else {
