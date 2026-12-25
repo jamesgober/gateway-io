@@ -1008,6 +1008,11 @@ fn restored(done: &wasp::backup::Restored) -> ExitCode {
     if done.whole() {
         return ExitCode::SUCCESS;
     }
+    if let Some(why) = &done.not_opened {
+        wasp::errln!(
+            "the restored database did not open here, so nothing in it was checked: {why}"
+        );
+    }
     for m in &done.missing {
         wasp::errln!("missing: {m}");
     }
@@ -1020,7 +1025,9 @@ fn restored(done: &wasp::backup::Restored) -> ExitCode {
     if let Some(short) = &done.short {
         wasp::errln!("not in it: {short}");
     }
-    let what = if done.short.is_some()
+    let what = if done.not_opened.is_some() {
+        "the database did not open here, so nothing in it was checked; run `wasp restore --verify` on the backup before the site starts on it"
+    } else if done.short.is_some()
         && done.missing.is_empty()
         && done.named_missing.is_empty()
         && done.unchecked.is_empty()

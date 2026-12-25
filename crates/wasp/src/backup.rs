@@ -175,7 +175,7 @@ const READ_TRIES_MOST: u32 = 2;
 /// it went to is returned: the pass begins a new base. When it can't be
 /// read for some other reason (a full disk, say), it stays where it is,
 /// this pass fails and says why, and the next one reads it again.
-fn mark_running(to: &Path) -> Result<Option<PathBuf>, String> {
+fn mark_running(to: &Path, db: &NexDb) -> Result<Option<PathBuf>, String> {
     std::fs::create_dir_all(to).map_err(|e| format!("backup.path {}: {e}", to.display()))?;
     // Left by a stop while reading, or while removing it after: removed,
     // and counted as a try that failed, so a large backup can't hold every
@@ -189,7 +189,7 @@ fn mark_running(to: &Path) -> Result<Option<PathBuf>, String> {
     let unreadable = if to.join(RUNNING).exists() {
         None
     } else {
-        note_unmarked(to, stopped)?
+        note_unmarked(to, db, stopped)?
     };
     write_synced(&to.join(RUNNING), &format!("{}\n", now_secs()))?;
     Ok(unreadable)
@@ -229,7 +229,7 @@ const NOTED: &str = "not known to be whole";
 /// last commit couldn't be noted, or it couldn't be put aside: it stays
 /// where it is, to be read again, and the pass fails. When the free space
 /// can't be read, it is read anyway.
-fn note_unmarked(to: &Path, stopped: bool) -> Result<Option<PathBuf>, String> {
+fn note_unmarked(to: &Path, db: &NexDb, stopped: bool) -> Result<Option<PathBuf>, String> {
     if !needs_note(to) {
         return Ok(None);
     }
@@ -266,7 +266,7 @@ fn note_unmarked(to: &Path, stopped: bool) -> Result<Option<PathBuf>, String> {
         return put_aside_unread(to, &nex, &tries, "it was never read to its end").map(Some);
     }
     let scratch = Scratch(to.join(READING));
-    match first_read(&nex, &scratch.0) {
+    match first_read(db, &nex, &scratch.0) {
         Ok(position) => {
             // Without it, a pass cut short would leave nothing to restore:
             // the pass fails before it marks itself, and the next one reads
@@ -328,6 +328,8 @@ thread_local! {
     static ROOM: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
     /// Makes [`note_good`] fail on this thread.
     static GOOD_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes the open in [`first_read`] fail on this thread.
+    static OPEN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Puts the backup `nex` in `to` aside as it is, as `nex.<time>.unreadable`,
@@ -342,9 +344,15 @@ fn put_aside_unread(to: &Path, nex: &Path, tries: &Path, why: &str) -> Result<Pa
     Ok(old)
 }
 
-/// Restores the backup `nex` into `into` to read its last commit, with
-/// whether a failure means the backup is damaged.
-fn first_read(nex: &Path, into: &Path) -> Result<u64, (crate::content::StoreError, bool)> {
+/// Restores the backup `nex` into `into` and opens it with `db`'s key, to
+/// read its last commit, with whether a failure means the backup is
+/// damaged. A restore that doesn't open counts as one that failed for
+/// another reason, so it is read again before it is put aside.
+fn first_read(
+    db: &NexDb,
+    nex: &Path,
+    into: &Path,
+) -> Result<u64, (crate::content::StoreError, bool)> {
     #[cfg(test)]
     if let Some(damaged) = FIRST_READ_FAILS.with(std::cell::Cell::get) {
         return Err((
@@ -355,7 +363,101 @@ fn first_read(nex: &Path, into: &Path) -> Result<u64, (crate::content::StoreErro
             damaged,
         ));
     }
-    crate::nex::restore_or_damage(nex, into, None)
+    let position = crate::nex::restore_or_damage(nex, into, None)?;
+    #[cfg(test)]
+    if OPEN_FAILS.with(std::cell::Cell::get) {
+        return Err((
+            crate::content::StoreError::new(
+                crate::content::StoreErrorKind::Other,
+                "the restored copy did not open: NEX-1007: records missing (made for a test)",
+            ),
+            false,
+        ));
+    }
+    let copy = db.open_own_copy(into).map_err(|e| {
+        let damage = e.is_damage();
+        (
+            crate::content::StoreError::new(
+                e.kind(),
+                format!("the restored copy did not open: {e}"),
+            )
+            .with_damage(damage),
+            damage,
+        )
+    })?;
+    read_restored(&copy).map_err(|e| {
+        (
+            crate::content::StoreError::other(format!("the restored copy did not read: {e}")),
+            false,
+        )
+    })?;
+    drop(copy);
+    Ok(position)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: on this thread, [`read_restored`] fails at the first
+    /// realm, as for a copy that opens but one of whose realms doesn't read.
+    static REALM_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What reading a restored database found ([`read_restored`]).
+struct ReadBack {
+    /// Its realms, each with a line saying what its accounts are.
+    realms: Vec<(String, String)>,
+    /// How many content spaces were read.
+    spaces: usize,
+}
+
+/// Reads every realm's accounts and every content space of the restored
+/// database `db`: what `--verify` checks before the originals, and all the
+/// first read of a backup from before marks checks (its files may not all
+/// be there; [`NOTED`] says so).
+fn read_restored(db: &NexDb) -> Result<ReadBack, String> {
+    let (realms, spaces) = db.collections();
+    let mut read = Vec::new();
+    for realm in realms {
+        #[cfg(test)]
+        if REALM_FAILS.with(std::cell::Cell::get) {
+            return Err(format!("realm {realm}: a read made to fail for a test"));
+        }
+        let auth = crate::nex::NexAuth::new(db.clone())
+            .in_realm(&realm)
+            .map_err(|e| format!("realm {realm}: {e}"))?;
+        let accounts = auth
+            .account_rows()
+            .map_err(|e| format!("realm {realm}: {e}"))?;
+        let damaged = auth.damaged_accounts().len();
+        let line = if damaged == 0 {
+            format!("{realm} {} account(s)", accounts.len())
+        } else {
+            format!(
+                "{realm} {} account(s), and {damaged} that can't be read (a damaged slot in the data key file)",
+                accounts.len()
+            )
+        };
+        read.push((realm, line));
+    }
+    for space in &spaces {
+        db.check_space(space)
+            .map_err(|e| format!("space {space}: {e}"))?;
+    }
+    Ok(ReadBack {
+        realms: read,
+        spaces: spaces.len(),
+    })
+}
+
+/// The refusal for a backup in `backup` whose database restores but that
+/// nex-db finds damaged when it opens (`e`), with the copy set aside beside
+/// it to restore instead.
+fn opens_damaged(backup: &Path, e: &crate::content::StoreError) -> String {
+    format!(
+        "the backup in {} is damaged: its database restores, but it doesn't open ({e}). {}",
+        backup.display(),
+        aside_advice(backup)
+    )
 }
 
 #[cfg(test)]
@@ -1474,6 +1576,10 @@ pub struct Restored {
     /// database didn't open for them, or a store couldn't be read). The
     /// database is in place all the same.
     pub unchecked: Vec<String>,
+    /// Why the restored database didn't open here, when it didn't for a
+    /// reason other than damage (which refuses the restore): nothing in it
+    /// was checked. It is in place all the same.
+    pub not_opened: Option<String>,
     /// The commits left out of a restore taken short with `--up-to`
     /// ([`restore_up_to`]), and what that means.
     pub short: Option<String>,
@@ -1490,6 +1596,7 @@ impl Restored {
         self.missing.is_empty()
             && self.named_missing.is_empty()
             && self.unchecked.is_empty()
+            && self.not_opened.is_none()
             && self.short.is_none()
     }
 }
@@ -1826,6 +1933,7 @@ impl Staged<'_> {
             missing: checked.missing.into_iter().chain(not_copied).collect(),
             named_missing: point.missing.clone(),
             unchecked: checked.unchecked,
+            not_opened: checked.not_opened,
             short,
             kept,
         })
@@ -1959,6 +2067,9 @@ pub(crate) fn unfinished_restore(dir: &Path) -> Option<String> {
 struct Checked {
     missing: Vec<String>,
     unchecked: Vec<String>,
+    /// Why the restored database didn't open, when it didn't for a reason
+    /// other than damage: nothing in it was checked.
+    not_opened: Option<String>,
 }
 
 #[cfg(test)]
@@ -1988,12 +2099,10 @@ fn check_restored(
     let mut checked = Checked::default();
     #[cfg(test)]
     if FAIL_OPEN.with(std::cell::Cell::get) {
-        checked
-            .unchecked
-            .push("the restored database did not open: a failure made for a test".to_owned());
+        checked.not_opened = Some("a failure made for a test".to_owned());
         return Ok(checked);
     }
-    let opened = match crate::nex::NexDb::open_keyed(db, Duration::ZERO, key.as_deref()) {
+    let opened = match crate::nex::NexDb::open_restored(db, key.as_deref()) {
         Ok(opened) => opened,
         // A wrong secret: named by its file, not by the staging folder the
         // database was in (which is gone by the time this is read).
@@ -2007,10 +2116,10 @@ fn check_restored(
                 None => format!("the restored database did not open: {e}"),
             });
         }
+        // Damaged: refused, and nothing is put in place.
+        Err(e) if e.is_damage() => return Err(opens_damaged(backup, &e)),
         Err(e) => {
-            checked
-                .unchecked
-                .push(format!("the restored database did not open: {e}"));
+            checked.not_opened = Some(e.to_string());
             return Ok(checked);
         }
     };
@@ -2133,24 +2242,13 @@ fn database_in(backup: &Path) -> Result<(PathBuf, Kind), String> {
 /// can't be read.
 pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
     let (scratch, db, point) = open_restored(backup, secret, false)?;
-    let (realms, spaces) = db.collections();
+    let read = read_restored(&db)?;
     let mut found = Vec::new();
-    for realm in &realms {
+    for (realm, line) in &read.realms {
+        found.push(line.clone());
         let auth = crate::nex::NexAuth::new(db.clone())
             .in_realm(realm)
             .map_err(|e| format!("realm {realm}: {e}"))?;
-        let accounts = auth
-            .account_rows()
-            .map_err(|e| format!("realm {realm}: {e}"))?;
-        let damaged = auth.damaged_accounts().len();
-        if damaged == 0 {
-            found.push(format!("{realm} {} account(s)", accounts.len()));
-        } else {
-            found.push(format!(
-                "{realm} {} account(s), and {damaged} that can't be read (a damaged slot in the data key file)",
-                accounts.len()
-            ));
-        }
         let who = senders(&auth);
         let (originals, named, unnamed) =
             originals_with_files(backup, secret, realm, &auth, &point.missing, &who)?;
@@ -2167,10 +2265,6 @@ pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
             ));
         }
     }
-    for space in &spaces {
-        db.check_space(space)
-            .map_err(|e| format!("space {space}: {e}"))?;
-    }
     drop(db);
     let at = scratch.0.display().to_string();
     drop(scratch);
@@ -2182,9 +2276,9 @@ pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
         } else {
             ""
         },
-        realms.len(),
+        read.realms.len(),
         found.join(", "),
-        spaces.len(),
+        read.spaces,
         capitalize(&point.describe())
     ))
 }
@@ -2361,7 +2455,7 @@ fn back_up_once_at(
     // Marked before the database's backup, unmarked once the files are
     // in: a restore never trusts a backup cut short in between.
     let mut unreadable = None;
-    let mut made = mark_running(to).and_then(|old| {
+    let mut made = mark_running(to, db).and_then(|old| {
         unreadable = old;
         make(db, to)
     });
@@ -2639,8 +2733,13 @@ fn open_restored(
     let into = scratch.0.join("nex");
     let at = crate::nex::restore_at(&from, &into, point.upto).map_err(|e| e.to_string())?;
     reached(backup, &point, at, None, None)?;
-    let db = crate::nex::NexDb::open_keyed(&into, Duration::ZERO, key.as_deref())
-        .map_err(|e| format!("the restored database did not open: {e}"))?;
+    let db = crate::nex::NexDb::open_restored(&into, key.as_deref()).map_err(|e| {
+        if e.is_damage() {
+            opens_damaged(backup, &e)
+        } else {
+            format!("the restored database did not open: {e}")
+        }
+    })?;
     Ok((scratch, db, point))
 }
 
@@ -4089,7 +4188,7 @@ mod tests {
             // The first backup is cut short before its files are copied:
             // nothing finished, so there is nothing to restore.
             add(&db, "one@example.com");
-            mark_running(&to).expect("mark");
+            mark_running(&to, &db).expect("mark");
             make(&db, &to).expect("first");
             let refused = restore(&to, &dir.join("r0"), None).expect_err("refused");
             assert!(refused.contains("was cut short"), "{refused}");
@@ -4099,14 +4198,14 @@ mod tests {
                     .contains("was cut short")
             );
             // The next one finishes.
-            mark_running(&to).expect("mark");
+            mark_running(&to, &db).expect("mark");
             let made = make(&db, &to).expect("second");
             mark_finished(&to, made.position).expect("finished");
             assert!(!to.join(RUNNING).exists());
             // Then one is cut short: the account added before it is in the
             // database's backup, but its files never were.
             add(&db, "two@example.com");
-            mark_running(&to).expect("mark");
+            mark_running(&to, &db).expect("mark");
             make(&db, &to).expect("third");
             db.close(Duration::from_secs(5)).expect("closed");
         }
@@ -4121,7 +4220,7 @@ mod tests {
         // A later backup that finishes is trusted whole again.
         {
             let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
-            mark_running(&to).expect("mark");
+            mark_running(&to, &db).expect("mark");
             let made = make(&db, &to).expect("fourth");
             mark_finished(&to, made.position).expect("finished");
             db.close(Duration::from_secs(5)).expect("closed");
@@ -4340,7 +4439,7 @@ mod tests {
             done.missing.is_empty(),
             "a check that couldn't run isn't missing: {done}"
         );
-        assert_eq!(done.unchecked.len(), 1, "{done}");
+        assert!(done.not_opened.is_some(), "{done}");
         assert!(data.join("nex").is_dir(), "the database is in place");
         assert!(!left_restoring(&data));
         drop(NexDb::open(&data.join("nex")).expect("it opens"));
@@ -4962,7 +5061,7 @@ mod tests {
             .expect("made");
         pass_add(&auth, "late@example.com");
         // Power goes after the database's backup, before the finish mark.
-        mark_running(&to).expect("mark");
+        mark_running(&to, &db).expect("mark");
         let held = make(&db, &to).expect("made").position;
         assert!(held > first.position);
         assert_eq!(newest_position(&to, None).expect("position"), held);
@@ -4986,7 +5085,7 @@ mod tests {
         let none = crate::originals::OriginalStores::default();
         assert!(back_up_once(&db, &to, None, &Vec::new(), &none).finished);
         std::fs::rename(to.join("nex"), to.join("nex.100.old")).expect("aside");
-        mark_running(&to).expect("mark");
+        mark_running(&to, &db).expect("mark");
         db.backup(&to.join("nex")).expect("a new base, cut short");
         let refused = restore(&to, &dir.join("r1"), None).expect_err("refused");
         assert!(
@@ -5328,7 +5427,7 @@ mod tests {
         // A whole one by the release before, which wrote no marks.
         let before = make(&db, &to).expect("made").position;
         pass_add(&auth, "b@example.com");
-        mark_running(&to).expect("mark");
+        mark_running(&to, &db).expect("mark");
         make(&db, &to).expect("made");
         // The older release may have stopped before its files: the commit
         // noted for it is not known to be whole.
@@ -5369,7 +5468,7 @@ mod tests {
         std::fs::rename(to.join("nex"), to.join("nex.100.old")).expect("mv");
         db.backup_at(&to.join("nex")).expect("old release's base");
         // This release again: its first pass is cut short.
-        mark_running(&to).expect("mark");
+        mark_running(&to, &db).expect("mark");
         let said = restore(&to, &dir.join("r1"), None).expect("restores").said;
         assert!(!said.contains("this copy was made at"), "{said}");
         // And the whole copy put aside restores to its own marks, saying
@@ -5470,7 +5569,7 @@ mod tests {
                         copy_all(&to, &d);
                         snaps.push((s.into(), d));
                     };
-                    mark_running(&to).expect("running");
+                    mark_running(&to, &db).expect("running");
                     snap("running");
                     let into = to.join("nex");
                     if aside {
@@ -5505,7 +5604,7 @@ mod tests {
                         // The state as it is, then after another pass cut
                         // once the database is in.
                         for cut in [false, true] {
-                            if cut && mark_running(d).and_then(|_| make(&db, d)).is_err() {
+                            if cut && mark_running(d, &db).and_then(|_| make(&db, d)).is_err() {
                                 bad.push(format!("{before}/{aside}/{whole} {s}: pass failed"));
                                 continue;
                             }
@@ -5571,10 +5670,10 @@ mod tests {
         put_file(&live, 1);
         pass_add(&auth, "a@example.com");
         // The first pass stops once the database is in: no file copied.
-        mark_running(&to).expect("mark");
+        mark_running(&to, &db).expect("mark");
         make(&db, &to).expect("made");
         // The next can't add to it, puts it aside, and stops too.
-        mark_running(&to).expect("mark");
+        mark_running(&to, &db).expect("mark");
         let old = make(&db2, &to).expect("made").set_aside.expect("put aside");
         assert!(old.join(UNSURE).exists());
         let point = set_aside_point(&old);
@@ -5633,7 +5732,7 @@ mod tests {
         make(&db, &to).expect("made");
         std::fs::create_dir_all(to.join(READING).join("core")).expect("left");
         assert!(needs_note(&to));
-        mark_running(&to).expect("mark");
+        mark_running(&to, &db).expect("mark");
         assert!(!to.join(READING).exists());
         let good = std::fs::read_to_string(to.join("nex").join(GOOD)).expect("read again");
         assert!(good.ends_with(&format!("{NOTED}\n")), "{good}");
@@ -5836,6 +5935,161 @@ mod tests {
                 assert_eq!(unreadable_backups(&to).len(), usize::from(aside), "{why}");
             }
         }
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_from_before_that_restores_but_does_not_open_is_never_built_on() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("read-opens");
+        pass_add(&auth, "a@example.com");
+        let to = dir.join("backup");
+        old_backup(&db, &to, true);
+        // A restore that copies but doesn't open (a log file missing that
+        // nex-db's restore copies past, as one was on a real backup): made
+        // for the test on this thread.
+        OPEN_FAILS.with(|f| f.set(true));
+        let none = crate::originals::OriginalStores::default();
+        let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+        let said = p.made.expect_err("the first read fails");
+        assert!(said.contains("did not open"), "{said}");
+        assert!(!to.join(RUNNING).exists());
+        assert!(!to.join("nex").join(GOOD).exists(), "never noted");
+        passes_to_the_end(&db, &to, "a copy that doesn't open");
+        OPEN_FAILS.with(|f| f.set(false));
+        assert_eq!(
+            unreadable_backups(&to).len(),
+            1,
+            "put aside after the second try"
+        );
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A backup by the release before in `to`, made after a compaction as
+    /// live's are, so its first log file holds commits nothing else does,
+    /// and with that file gone: it restores, and nex-db finds the copy
+    /// damaged when it opens. Returns its files as they are then.
+    fn first_log_gone(
+        db: &NexDb,
+        auth: &crate::nex::NexAuth,
+        to: &Path,
+    ) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        for i in 0..40 {
+            pass_add(auth, &format!("log-gone-{i}@example.com"));
+        }
+        db.compact().expect("compact");
+        db.backup_at(&to.join("nex")).expect("old");
+        let gone = to.join("nex/base/content/store.dump/00000000000000000000.wal");
+        std::fs::remove_file(&gone).expect("the first log file");
+        contents(&to.join("nex"))
+    }
+
+    #[test]
+    fn a_backup_from_before_missing_its_first_log_file_is_put_aside_at_the_first_read() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("log-gone-read");
+        let to = dir.join("backup");
+        let before = first_log_gone(&db, &auth, &to);
+        let none = crate::originals::OriginalStores::default();
+        let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+        let made = p.made.expect("a new base");
+        let old = made.set_aside.expect("put aside at once: damage");
+        assert!(p.finished);
+        assert_eq!(unreadable_backups(&to), vec![old.clone()]);
+        let after = contents(&old);
+        // nex-db's restore opens the backup's logs where they are, and an
+        // open writes each log's synced mark: those, and nothing else.
+        let changed: Vec<_> = before
+            .keys()
+            .chain(after.keys())
+            .filter(|k| before.get(*k) != after.get(*k))
+            .filter(|k| k.file_name().is_none_or(|n| n != "synced"))
+            .collect();
+        assert!(changed.is_empty(), "put aside untouched: {changed:?}");
+        assert!(!to.join(READING).exists() && !to.join(READ_TRIES).exists());
+        verify(&to, None).expect("the new base verifies");
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restore_of_a_backup_missing_its_first_log_file_refuses_and_names_the_copy_aside() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("log-gone-restore");
+        let to = dir.join("backup");
+        let none = crate::originals::OriginalStores::default();
+        first_log_gone(&db, &auth, &to);
+        // Nothing set aside: another folder.
+        let data = dir.join("r0");
+        let refused = restore(&to, &data, None).expect_err("damaged");
+        assert!(
+            refused.contains("is damaged")
+                && refused.contains("NEX-1007")
+                && refused.contains("No copy set aside beside it holds a finished backup"),
+            "{refused}"
+        );
+        assert!(!refused.contains("Restore it from a backup"), "{refused}");
+        assert!(!data.join("nex").exists() && !left_restoring(&data));
+        let checked = verify(&to, None).expect_err("a check refuses too");
+        assert!(checked.contains("is damaged"), "{checked}");
+        // A finished copy set aside beside it: named, with its command.
+        let whole = dir.join("whole");
+        assert!(back_up_once(&db, &whole, None, &Vec::new(), &none).finished);
+        let aside = to.join("nex.100.old");
+        std::fs::rename(whole.join("nex"), &aside).expect("aside");
+        let data = dir.join("r1");
+        let refused = restore(&to, &data, None).expect_err("damaged");
+        assert!(
+            refused.contains("is damaged")
+                && refused.contains(&format!(
+                    "wasp restore {} <new data folder>",
+                    aside.display()
+                )),
+            "{refused}"
+        );
+        assert!(!data.join("nex").exists() && !left_restoring(&data));
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_that_opens_but_one_realm_does_not_read_is_never_built_on() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("realm-unread");
+        let to = dir.join("backup");
+        pass_add(&auth, "a@example.com");
+        old_backup(&db, &to, true);
+        let none = crate::originals::OriginalStores::default();
+        REALM_FAILS.with(|f| f.set(true));
+        let checked = verify(&to, None);
+        let first = back_up_once(&db, &to, None, &Vec::new(), &none);
+        REALM_FAILS.with(|f| f.set(false));
+        let checked = checked.expect_err("a check refuses");
+        assert!(checked.contains("realm "), "{checked}");
+        let why = first.made.expect_err("the first pass fails");
+        assert!(
+            why.contains("did not read") && why.contains("realm "),
+            "{why}"
+        );
+        assert!(!to.join(RUNNING).exists() && !to.join("nex").join(GOOD).exists());
+        assert!(needs_note(&to), "read again next time");
+        // The next pass reads it to its end, and builds on it.
+        passes_to_the_end(&db, &to, "after a realm read again");
+        assert!(unreadable_backups(&to).is_empty());
         drop(auth);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -6466,7 +6720,7 @@ mod tests {
         let (live, keys, id) = sealed_live(&dir.join("data/blobs/wfirst"));
         // The first pass into an empty folder: the database, the files,
         // then a stop before the tidy.
-        mark_running(&to).expect("mark");
+        mark_running(&to, &db).expect("mark");
         make(&db, &to).expect("made");
         copy_step(live.as_ref(), &to, "wfirst");
         let copy = crate::blob::LocalFiles::open(&to.join("blobs/wfirst")).expect("copy");
@@ -6495,7 +6749,7 @@ mod tests {
         // A store the backup hasn't seen; its first pass stops before the
         // tidy.
         let (live, keys, id) = sealed_live(&dir.join("data/blobs/wnew"));
-        mark_running(&to).expect("mark");
+        mark_running(&to, &db).expect("mark");
         make(&db, &to).expect("made");
         copy_step(live.as_ref(), &to, "wnew");
         let copy = crate::blob::LocalFiles::open(&to.join("blobs/wnew")).expect("copy");

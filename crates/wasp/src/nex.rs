@@ -513,7 +513,25 @@ fn private_folder(dir: &Path) -> std::io::Result<()> {
 }
 
 fn nex(e: nex_db::Error) -> StoreError {
-    StoreError::new(kind_of(&e), format!("nex-db: {}", open_words(&e)))
+    StoreError::new(kind_of(&e), format!("nex-db: {}", open_words(&e))).with_damage(is_damage(&e))
+}
+
+/// Whether nex-db's error `e` means the data is damaged, or in a format this
+/// build doesn't know, as against trouble that may pass (a full disk, a
+/// lock): a checksum or a check that failed, a damaged log or store, a newer
+/// format, or a file it needs that isn't there. The one place a backup, a
+/// restore and its check tell damage from other failures.
+pub(crate) fn is_damage(e: &nex_db::Error) -> bool {
+    match e {
+        nex_db::Error::Corrupt { .. }
+        | nex_db::Error::LogDamaged { .. }
+        | nex_db::Error::StoreDamaged { .. }
+        | nex_db::Error::NewerFormat { .. } => true,
+        nex_db::Error::Storage { source, .. } => source
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound),
+        _ => false,
+    }
 }
 
 /// What the site says after nex-db's error `e`, while the database is
@@ -597,6 +615,9 @@ pub struct NexDb {
 struct Held {
     db: nex_db::Database,
     _closed: unclean::CloseRecord,
+    /// The key it was opened with, when wasp holds it: a restored copy of
+    /// its backup is opened with it to read it ([`NexDb::opens_restored`]).
+    key: Option<crypt_io::Zeroizing<[u8; 32]>>,
 }
 
 impl std::ops::Deref for Held {
@@ -786,16 +807,39 @@ impl NexDb {
         wait: Duration,
         key: Option<&[u8; 32]>,
     ) -> Result<NexDb, StoreError> {
+        NexDb::open_keyed_as(dir, wait, key, false)
+    }
+
+    /// [`open_keyed`](Self::open_keyed) for a database restored from a
+    /// backup into a folder of its own, to check it: never waits, and a
+    /// refusal is only an error ([`is_damage`](StoreError::is_damage) when
+    /// nex-db found it damaged), never the kind the site's start reports.
+    pub(crate) fn open_restored(dir: &Path, key: Option<&[u8; 32]>) -> Result<NexDb, StoreError> {
+        NexDb::open_keyed_as(dir, Duration::ZERO, key, true)
+    }
+
+    /// [`open_restored`](Self::open_restored) with the key this database
+    /// was opened with, which stays in memory: for a copy of its own backup.
+    pub(crate) fn open_own_copy(&self, dir: &Path) -> Result<NexDb, StoreError> {
+        NexDb::open_restored(dir, self.db.key.as_deref())
+    }
+
+    fn open_keyed_as(
+        dir: &Path,
+        wait: Duration,
+        key: Option<&[u8; 32]>,
+        copy: bool,
+    ) -> Result<NexDb, StoreError> {
         if let Some(why) = crate::backup::unfinished_restore(dir) {
             return Err(StoreError::unavailable(why));
         }
-        match NexDb::open_with(dir, wait, key) {
+        match NexDb::open_with(dir, wait, key, copy) {
             Err(e)
                 if key.is_some()
                     && e.message().contains(KEY_REFUSED)
                     && dir.join("auth").join("keys").is_file() =>
             {
-                let db = NexDb::open_with(dir, wait, None)?;
+                let db = NexDb::open_with(dir, wait, None, copy)?;
                 let Some(key) = key else {
                     return Ok(db);
                 };
@@ -817,7 +861,14 @@ impl NexDb {
         }
     }
 
-    fn open_with(dir: &Path, wait: Duration, key: Option<&[u8; 32]>) -> Result<NexDb, StoreError> {
+    /// `copy`: a restored copy, opened to check it (see
+    /// [`open_restored`](Self::open_restored)).
+    fn open_with(
+        dir: &Path,
+        wait: Duration,
+        key: Option<&[u8; 32]>,
+        copy: bool,
+    ) -> Result<NexDb, StoreError> {
         private_folder(dir)
             .map_err(|e| StoreError::unavailable(format!("nex-db {}: {e}", dir.display())))?;
         let until = std::time::Instant::now() + wait;
@@ -906,12 +957,18 @@ impl NexDb {
                 }
                 // Never retried: a person copies the folder first.
                 Err(nex_db::Error::SyncFailed) => {
-                    refused("database-sync-failed");
+                    if !copy {
+                        refused("database-sync-failed");
+                    }
                     return Err(StoreError::unavailable(format!(
                         "the database {} stopped because writing it to disk failed, and it is not opened again until someone looks: copy the whole folder somewhere safe first, check the disk, then remove {} and start again",
                         dir.display(),
                         dir.join("core").join(SYNC_FAILED).display()
                     )));
+                }
+                Err(e @ nex_db::Error::LogDamaged { .. }) if copy => {
+                    return Err(StoreError::other(format!("nex-db {}: {e}", dir.display()))
+                        .with_damage(true));
                 }
                 Err(nex_db::Error::LogDamaged { at }) => {
                     refused("database-log-damaged");
@@ -923,14 +980,29 @@ impl NexDb {
                 // A damaged store: never retried, a person copies the folder
                 // first. Every store that fails its check at open comes as
                 // NEX-1018, with nothing in it removed.
+                Err(e @ nex_db::Error::StoreDamaged { .. }) if copy => {
+                    return Err(StoreError::other(format!("nex-db {}: {e}", dir.display()))
+                        .with_damage(true));
+                }
                 Err(nex_db::Error::StoreDamaged { store, reason }) => {
-                    return Err(damaged(dir, &format!("{}: {reason}", store.display())));
+                    return Err(
+                        damaged(dir, &format!("{}: {reason}", store.display())).with_damage(true)
+                    );
                 }
                 Err(other) => {
+                    // A copy's refusal is read in a running site's log too:
+                    // nex-db's "restore it from a backup" is not for it.
+                    let says = match &other {
+                        nex_db::Error::Corrupt { what, at } if copy => {
+                            format!("{}: {what} failed a check at {at}", other.code())
+                        }
+                        _ => other.to_string(),
+                    };
                     return Err(StoreError::new(
                         kind_of(&other),
-                        format!("nex-db {}: {other}", dir.display()),
-                    ));
+                        format!("nex-db {}: {says}", dir.display()),
+                    )
+                    .with_damage(is_damage(&other)));
                 }
             }
         };
@@ -939,6 +1011,7 @@ impl NexDb {
                 db: Arc::new(Held {
                     db,
                     _closed: unclean::CloseRecord::new(dir),
+                    key: key.map(|k| crypt_io::Zeroizing::new(*k)),
                 }),
                 temporary: None,
             }),
@@ -1168,13 +1241,7 @@ pub(crate) fn restore_or_damage(
         nex_db::RestorePoint::Position(nex_db::Position::from_u64(p))
     });
     let at = nex_db::restore(backup, into, point).map_err(|e| {
-        let damaged = matches!(
-            e,
-            nex_db::Error::Corrupt { .. }
-                | nex_db::Error::LogDamaged { .. }
-                | nex_db::Error::StoreDamaged { .. }
-                | nex_db::Error::NewerFormat { .. }
-        );
+        let damaged = is_damage(&e);
         (nex(e), damaged)
     })?;
     // A finished restore is a whole database, not one left by a crash: once
