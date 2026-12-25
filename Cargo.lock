@@ -941,8 +941,8 @@ checksum = "c1ce6aeaf581c70ed93b6fbecf728d84a75be3442a41a9be6e002cef15423a61"
 
 [[package]]
 name = "nex-db"
-version = "0.9.53"
-source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.53#994cbaaa0d64708b81ea628f9842d09b3955ae63"
+version = "0.9.55"
+source = "git+https://github.com/jamesgober/nex-db?tag=v0.9.55#27546f75537036c510ef7085e07c5f9a0bd147fc"
 dependencies = [
  "audit-trail",
  "crypt-io",

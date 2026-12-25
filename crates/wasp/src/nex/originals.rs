@@ -80,11 +80,7 @@ impl OriginalRecords for NexAuth {
             for (k, v) in fields(o) {
                 patch = patch.set(k, v);
             }
-            content
-                .save_draft(id, patch)
-                .map_err(|e| nex(e).to_string())?;
-            content.publish(id).map_err(|e| nex(e).to_string())?;
-            return Ok(());
+            return super::update_now(self.db.db(), id, &patch).map_err(|e| nex(e).to_string());
         }
         let mut entity = Entity::new(ORIGINAL_KIND)
             .site(self.originals_site().as_str())

@@ -38,7 +38,7 @@ use crate::profile::AVATAR;
 pub const PICTURE_MAX: usize = 512 * 1024;
 
 const PICTURES: &str = "wasp-pictures";
-const PICTURE_KIND: &str = "picture";
+pub(super) const PICTURE_KIND: &str = "picture";
 
 /// The image types a picture may be, by their first bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,24 +175,59 @@ impl std::fmt::Debug for PictureFiles {
     }
 }
 
-/// The picture files a realm's records name, for the store's sweep.
+/// The picture files a realm's records name, for the store's sweep: only
+/// those of accounts that still exist, so a removed account's picture goes
+/// like any other no one uses.
 pub struct ShownByAccounts {
     db: super::NexDb,
     site: String,
+    realm: Arc<str>,
 }
 
 impl crate::site_media::Shows for ShownByAccounts {
     fn shown(&self) -> Result<HashSet<BlobId>, String> {
+        let db = self.db.db();
+        let auth = if &*self.realm == super::DEFAULT_REALM {
+            db.auth()
+        } else {
+            db.auth_realm(&self.realm)
+                .map_err(|e| super::open_words(&e))?
+        };
         let mut ids = HashSet::new();
+        let mut failed = None;
         each_picture(&self.db, &self.site, |e| {
-            if let Ok(id) = text_of(e, "blob").parse::<BlobId>()
-                && in_store(e)
-            {
-                ids.insert(id);
+            let Ok(id) = text_of(e, "blob").parse::<BlobId>() else {
+                return;
+            };
+            if !in_store(e) {
+                return;
+            }
+            let account = e
+                .route()
+                .and_then(|(_, p)| super::account_of_hex(p.trim_start_matches('/')));
+            // A record that names no account is counted, to be safe.
+            // So is one of an account nex-db can't read (a damaged slot in
+            // the data key file): it still exists.
+            let exists = match account {
+                Some(a) => match auth.account(a) {
+                    Err(nex_db::Error::Corrupt { .. }) => Ok(true),
+                    other => other.map(|a| a.is_some()),
+                },
+                None => Ok(true),
+            };
+            match exists {
+                Ok(true) => {
+                    ids.insert(id);
+                }
+                Ok(false) => {}
+                Err(err) => failed = Some(super::open_words(&err)),
             }
         })
         .map_err(|e| e.to_string())?;
-        Ok(ids)
+        match failed {
+            Some(why) => Err(why),
+            None => Ok(ids),
+        }
     }
 }
 
@@ -229,6 +264,7 @@ impl NexAuth {
         let shown = Arc::new(ShownByAccounts {
             db: self.db.clone(),
             site: self.pictures_site(),
+            realm: self.realm.clone(),
         });
         let (_, kept) = self.picture_files.0.get_or_init(|| (store, shown));
         kept.clone()
@@ -285,15 +321,14 @@ impl NexAuth {
                     .set("blob_at", text_of(&e, "at"))
                     .set("data", "")
             };
-            content.save_draft(rid, patch).map_err(nex)?;
-            content.publish(rid).map_err(nex)?;
+            super::update_now(self.db.db(), rid, &patch).map_err(nex)?;
             moved += 1;
         }
         Ok(moved)
     }
 
     /// The content site the realm's pictures are kept in.
-    fn pictures_site(&self) -> String {
+    pub(super) fn pictures_site(&self) -> String {
         match self.directory.strip_prefix(super::DIRECTORY) {
             Some(rest) => format!("{PICTURES}{rest}"),
             None => PICTURES.to_owned(),
@@ -335,39 +370,53 @@ impl NexAuth {
         let site = self.pictures_site();
         let path = format!("/{}", hex_of(account_of(user)));
         let content = self.db.db().content();
-        match content.resolve(&site, &path).map_err(nex)? {
-            Some(route) => {
-                let rid = route.entity();
-                content
-                    .save_draft(
+        let record = content
+            .resolve(&site, &path)
+            .map_err(nex)?
+            .map(|r| r.entity());
+        let Some((entry, _)) = self.entry(user)? else {
+            return Err(StoreError::new(
+                StoreErrorKind::Invalid,
+                "the account is not in the directory",
+            ));
+        };
+        let address = NexAuth::picture_address(user, at);
+        let at = at.to_string();
+        let avatar = format!("{}{AVATAR}", crate::content::FIELD_PREFIX);
+        // The picture's record and the account's picture field in one
+        // commit: the field never names a picture that isn't kept.
+        self.db
+            .db()
+            .commit(|tx| {
+                match record {
+                    Some(rid) => super::update_in(
+                        tx,
                         rid,
                         Patch::new()
                             .set("type", kind.media_type())
                             .set("blob", blob.as_str())
-                            .set("blob_at", at.to_string().as_str())
+                            .set("blob_at", at.as_str())
                             .set("data", "")
-                            .set("at", at.to_string().as_str()),
-                    )
-                    .map_err(nex)?;
-                content.publish(rid).map_err(nex)?;
-            }
-            None => {
-                let entity = Entity::new(PICTURE_KIND)
-                    .site(site.as_str())
-                    .path(path)
-                    .field("type", kind.media_type().to_owned())
-                    .field("blob", blob)
-                    .field("blob_at", at.to_string())
-                    .field("at", at.to_string());
-                content.put(entity).map_err(nex)?;
-            }
-        }
-        let address = NexAuth::picture_address(user, at);
-        self.set_field(
-            user,
-            &format!("{}{AVATAR}", crate::content::FIELD_PREFIX),
-            &address,
-        )?;
+                            .set("at", at.as_str()),
+                    )?,
+                    None => {
+                        let entity = Entity::new(PICTURE_KIND)
+                            .site(site.as_str())
+                            .path(path.as_str())
+                            .field("type", kind.media_type().to_owned())
+                            .field("blob", blob.as_str())
+                            .field("blob_at", at.as_str())
+                            .field("at", at.as_str());
+                        tx.content().put(entity)?;
+                    }
+                }
+                super::update_in(
+                    tx,
+                    entry,
+                    Patch::new().set(avatar.as_str(), address.as_str()),
+                )
+            })
+            .map_err(nex)?;
         Ok(Ok(address))
     }
 
@@ -377,33 +426,50 @@ impl NexAuth {
         let site = self.pictures_site();
         let path = format!("/{}", hex_of(account_of(user)));
         let content = self.db.db().content();
-        if let Some(route) = content.resolve(&site, &path).map_err(nex)? {
-            let rid = route.entity();
-            content
-                .save_draft(
-                    rid,
-                    Patch::new()
-                        .set("type", "")
-                        .set("blob", "")
-                        .set("blob_at", "")
-                        .set("data", ""),
-                )
-                .map_err(nex)?;
-            content.publish(rid).map_err(nex)?;
-        }
-        self.set_field(
-            user,
-            &format!("{}{AVATAR}", crate::content::FIELD_PREFIX),
-            "",
-        )
+        let record = content
+            .resolve(&site, &path)
+            .map_err(nex)?
+            .map(|r| r.entity());
+        let Some((entry, _)) = self.entry(user)? else {
+            return Err(StoreError::new(
+                StoreErrorKind::Invalid,
+                "the account is not in the directory",
+            ));
+        };
+        let avatar = format!("{}{AVATAR}", crate::content::FIELD_PREFIX);
+        // The account's picture field and the stored image cleared in one
+        // commit.
+        self.db
+            .db()
+            .commit(|tx| {
+                super::update_in(tx, entry, Patch::new().set(avatar.as_str(), ""))?;
+                super::stop_point("picture: field cleared, image not yet")?;
+                if let Some(rid) = record {
+                    super::update_in(
+                        tx,
+                        rid,
+                        Patch::new()
+                            .set("type", "")
+                            .set("blob", "")
+                            .set("blob_at", "")
+                            .set("data", ""),
+                    )?;
+                }
+                Ok(())
+            })
+            .map_err(nex)
     }
 
     /// `account`'s picture, when it has one: its type, bytes, and when it
-    /// was set (the version in its address).
+    /// was set (the version in its address). An account that no longer
+    /// exists has none.
     pub fn picture(
         &self,
         account: u128,
     ) -> Result<Option<(PictureType, Vec<u8>, u64)>, StoreError> {
+        if !self.exists(UserId(account))? {
+            return Ok(None);
+        }
         let site = self.pictures_site();
         let path = format!("/{account:032x}");
         let content = self.db.db().content();
@@ -585,6 +651,35 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_removal_stopped_partway_leaves_the_picture_whole() {
+        let (auth, user, _store, _shows) = realm();
+        let address = auth
+            .set_picture(user, &png(5))
+            .expect("store")
+            .expect("kept");
+        let avatar = format!("{}{AVATAR}", crate::content::FIELD_PREFIX);
+        let shown = |auth: &NexAuth| {
+            auth.entry(user)
+                .expect("entry")
+                .and_then(|(_, e)| {
+                    e.field(&avatar)
+                        .and_then(nex_db::Value::as_text)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(shown(&auth), address);
+        super::super::stop_at(Some("picture: field cleared, image not yet"));
+        assert!(auth.remove_picture(user).is_err());
+        super::super::stop_at(None);
+        assert_eq!(shown(&auth), address, "the field still names it");
+        assert!(auth.picture(user.0).expect("store").is_some());
+        auth.remove_picture(user).expect("remove");
+        assert_eq!(shown(&auth), "");
+        assert_eq!(field(&auth, user, "blob"), "");
+    }
+
+    #[test]
     fn the_text_copy_the_release_before_kept_goes_at_start() {
         let (auth, user, _store, _shows) = realm();
         auth.set_picture(user, &png(4))
@@ -615,6 +710,57 @@ mod tests {
             png(4)
         );
         assert_eq!(auth.move_pictures_to_files().expect("moved"), 0);
+    }
+
+    #[test]
+    fn a_removed_accounts_picture_file_goes_at_the_next_sweep() {
+        let (auth, ann, store, shows) = realm();
+        let bob = auth
+            .ensure_account(
+                "bob@example.com",
+                "correct horse battery staple",
+                &[super::super::MEMBER_ROLE],
+            )
+            .expect("account")
+            .expect("new");
+        let cara = auth
+            .ensure_account(
+                "cara@example.com",
+                "correct horse battery staple",
+                &[super::super::MEMBER_ROLE],
+            )
+            .expect("account")
+            .expect("new");
+        for (user, n) in [(ann, 3), (bob, 5), (cara, 7)] {
+            auth.set_picture(user, &png(n))
+                .expect("store")
+                .expect("kept");
+        }
+        // Swept as the site does, a day after the grace began.
+        let day = std::time::Duration::from_secs(86_400);
+        let sweep = crate::site_media::PictureSweep::with_clock(
+            store.clone(),
+            day,
+            Arc::new(move || SystemTime::now() + 2 * day),
+        );
+        sweep.watch_shows(&shows);
+        assert_eq!(sweep.sweep().expect("swept").removed, 0);
+
+        // Ann removed; Bob removed by an older wasp, which left his record.
+        auth.remove(ann).expect("removed");
+        auth.auth()
+            .expect("auth")
+            .erase_account(account_of(bob))
+            .expect("erased");
+        assert_eq!(
+            shows.shown().expect("shown"),
+            HashSet::from([BlobId::of(&png(7))])
+        );
+        assert_eq!(sweep.sweep().expect("swept").removed, 2);
+        assert!(!store.exists(&BlobId::of(&png(3))).expect("store"));
+        assert!(!store.exists(&BlobId::of(&png(5))).expect("store"));
+        assert!(store.exists(&BlobId::of(&png(7))).expect("store"));
+        assert!(auth.picture(bob.0).expect("store").is_none());
     }
 
     #[test]

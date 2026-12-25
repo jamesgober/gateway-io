@@ -72,17 +72,45 @@ pub(crate) static PUB_WORDS: AtomicU64 = AtomicU64::new(0);
 /// Saves and removals the publishes took, together (a publish takes every one made by then).
 pub(crate) static PUBLISHED_SAVES: AtomicU64 = AtomicU64::new(0);
 
+/// Each batch of saves stored, and how long storing it took (one commit,
+/// or each save alone after a commit refused one).
+pub(crate) static BATCH: Timer = Timer::new();
+/// The saves all batches held.
+pub(crate) static BATCH_SAVES_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// The most saves one batch held.
+pub(crate) static BATCH_SAVES: AtomicU64 = AtomicU64::new(0);
+/// Saves waiting to be stored now.
+pub(crate) static LANE_WAITING: AtomicU64 = AtomicU64::new(0);
+/// The most saves that waited at once.
+pub(crate) static LANE_WAITING_MAX: AtomicU64 = AtomicU64::new(0);
+/// Saves refused because too many were waiting.
+pub(crate) static LANE_REFUSED: AtomicU64 = AtomicU64::new(0);
+
 /// The readings, named for the status line: saves and publishes counted,
 /// and the microseconds each part took, all together (a mean is a total
 /// over its count).
 #[cfg_attr(not(all(unix, feature = "store-nex")), allow(dead_code))]
-pub(crate) fn fields() -> [(&'static str, u64); 18] {
+pub(crate) fn fields() -> [(&'static str, u64); 26] {
     [
         ("saves", LOCK_WAIT.count()),
         ("save_lock_wait_us", LOCK_WAIT.total_us()),
         ("save_store_us", STORE.total_us()),
         ("save_live_us", LIVE.total_us()),
         ("save_live_us_max", LIVE.max_us()),
+        ("save_batches", BATCH.count()),
+        ("save_batch_us", BATCH.total_us()),
+        ("save_batch_us_max", BATCH.max_us()),
+        (
+            "save_batch_saves",
+            BATCH_SAVES_TOTAL.load(Ordering::Relaxed),
+        ),
+        ("save_batch_saves_max", BATCH_SAVES.load(Ordering::Relaxed)),
+        ("save_lane_waiting", LANE_WAITING.load(Ordering::Relaxed)),
+        (
+            "save_lane_waiting_max",
+            LANE_WAITING_MAX.load(Ordering::Relaxed),
+        ),
+        ("save_lane_refused", LANE_REFUSED.load(Ordering::Relaxed)),
         ("publishes", PUBLISH.count()),
         ("publish_us", PUBLISH.total_us()),
         ("publish_built_us", BUILT.total_us()),

@@ -1469,7 +1469,15 @@ pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
         let accounts = auth
             .account_rows()
             .map_err(|e| format!("realm {realm}: {e}"))?;
-        found.push(format!("{realm} {} account(s)", accounts.len()));
+        let damaged = auth.damaged_accounts().len();
+        if damaged == 0 {
+            found.push(format!("{realm} {} account(s)", accounts.len()));
+        } else {
+            found.push(format!(
+                "{realm} {} account(s), and {damaged} that can't be read (a damaged slot in the data key file)",
+                accounts.len()
+            ));
+        }
         let (originals, named) =
             originals_with_files(backup, secret, realm, &auth, &point.missing)?;
         if named > 0 {

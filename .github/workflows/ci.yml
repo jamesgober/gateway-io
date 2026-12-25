@@ -182,6 +182,18 @@ jobs:
         run: node dev/ci/shim-busy.js
       - name: The start shim when wasp refuses to start
         run: node dev/ci/shim-refused.js
+      - name: The start shim's WebSocket socket across restarts
+        run: node dev/ci/shim-ws.js
+      - name: The WebSocket socket test fails on the shim before the restart fix
+        run: |
+          git fetch --no-tags --depth=1 origin eb6f93b371f579f1de212b9e72ec272b73d5d977
+          git show eb6f93b371f579f1de212b9e72ec272b73d5d977:deploy/passenger/app.js > "$RUNNER_TEMP/app-before.js"
+          node dev/ci/shim-ws.js "$RUNNER_TEMP/app-before.js" > "$RUNNER_TEMP/shim-ws-before.log" 2>&1 || true
+          cat "$RUNNER_TEMP/shim-ws-before.log"
+          if ! grep -Eq '^shim-ws: cases failed: (.*, )?(b|c)(,|$)' "$RUNNER_TEMP/shim-ws-before.log"; then
+            echo "neither restart case (b, c) failed on the shim from before the fix: the test no longer catches the race"
+            exit 1
+          fi
 
   install-rehearsal:
     name: wasp install rehearsal (cPanel and systemd)
