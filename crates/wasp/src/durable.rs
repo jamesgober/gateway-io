@@ -26,6 +26,45 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// As [`sync_dir`], for the start: a filesystem that refuses folder syncs
+/// altogether (it doesn't support them, or won't open the folder for one)
+/// is said in the log, once per folder, and the start goes on as it did
+/// before folder syncs were checked. Any other failure is returned.
+///
+/// # Errors
+///
+/// When the sync fails for another reason (an I/O error).
+pub(crate) fn sync_dir_at_start(dir: &Path) -> io::Result<()> {
+    match sync_dir(dir) {
+        Err(e) if refused(&e) => {
+            static SAID: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+                std::sync::Mutex::new(std::collections::BTreeSet::new());
+            let first = SAID
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(dir.to_path_buf());
+            if first {
+                crate::events::warn_always(format!(
+                    "the filesystem refuses folder syncs for {} ({e}): starting anyway, but a power cut may lose a file made or removed there just before it",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// Whether `e` says the filesystem refuses folder syncs rather than failed
+/// one: not supported, an invalid request (`EINVAL`), or no permission to
+/// open the folder.
+fn refused(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+    ) || matches!(e.raw_os_error(), Some(22 | 95))
+}
+
 /// What the folder syncs of this thread did, for tests: each folder synced,
 /// and a switch that makes them fail.
 #[cfg(test)]
@@ -37,13 +76,26 @@ pub(crate) mod test {
     thread_local! {
         static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
         static FAIL: Cell<bool> = const { Cell::new(false) };
+        static REFUSE: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Notes `dir`, and the error to return when syncs are made to fail.
     pub(super) fn seen(dir: &Path) -> Option<io::Error> {
         SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
+        if REFUSE.get() {
+            return Some(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "folder syncs not supported (test)",
+            ));
+        }
         FAIL.get()
             .then(|| io::Error::other("folder sync refused (test)"))
+    }
+
+    /// Makes every folder sync on this thread fail as on a filesystem that
+    /// doesn't support them, or succeed again.
+    pub(crate) fn refuse(on: bool) {
+        REFUSE.set(on);
     }
 
     /// The folders synced on this thread since the last call, in order.

@@ -172,7 +172,8 @@ pub(super) fn before_open(dir: &Path) -> Result<Option<(PathBuf, &'static str)>,
                     to.display()
                 ));
             }
-            crate::durable::sync_dir(&copies).map_err(|e| format!("{}: {e}", copies.display()))?;
+            crate::durable::sync_dir_at_start(&copies)
+                .map_err(|e| format!("{}: {e}", copies.display()))?;
             prune(&copies);
             Some((to, why))
         }
@@ -180,7 +181,9 @@ pub(super) fn before_open(dir: &Path) -> Result<Option<(PathBuf, &'static str)>,
     match fs::remove_file(dir.join(RECORD)) {
         // A removal not on disk could bring the record back after a crash,
         // and the next start would skip the copy: so it must be.
-        Ok(()) => crate::durable::sync_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?,
+        Ok(()) => {
+            crate::durable::sync_dir_at_start(dir).map_err(|e| format!("{}: {e}", dir.display()))?
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{}: {e}", dir.join(RECORD).display())),
     }
@@ -451,6 +454,17 @@ mod tests {
         // The next open finds no record, and copies first: the safe side.
         drop(NexDb::open(&db).expect("open after"));
         assert_eq!(copies(&db).len(), 1);
+    }
+
+    #[test]
+    fn a_filesystem_that_refuses_folder_syncs_still_opens() {
+        let dir = folder("sync-unsupported");
+        let db = dir.0.join("nex");
+        drop(NexDb::open(&db).expect("open"));
+        crate::durable::test::refuse(true);
+        let opened = NexDb::open(&db);
+        crate::durable::test::refuse(false);
+        drop(opened.expect("warned, and opened"));
     }
 
     #[test]

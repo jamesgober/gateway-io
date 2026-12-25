@@ -151,9 +151,10 @@ impl From<NotKept> for String {
     }
 }
 
-/// Adds `text` to the file at `path`, made owner-only. A file this makes
-/// has its folder synced, with `sync` or not. With `sync`, the line is on
-/// disk when this returns.
+/// Adds `text` to the file at `path`, made owner-only. Its folder is
+/// synced once per process, and again for a file this makes, with `sync`
+/// or not, and until that sync works no line in the folder counts as kept.
+/// With `sync`, the line is on disk when this returns.
 ///
 /// # Errors
 ///
@@ -184,11 +185,26 @@ pub fn append(path: &Path, text: &str, sync: bool) -> Result<(), NotKept> {
     if sync {
         file.sync_data().map_err(failed(true))?;
     }
-    if new && let Some(dir) = path.parent() {
-        crate::durable::sync_dir(dir).map_err(failed(true))?;
+    if let Some(dir) = path.parent() {
+        let mut synced = SYNCED_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if new {
+            synced.remove(dir);
+        }
+        if !synced.contains(dir) {
+            crate::durable::sync_dir(dir).map_err(failed(true))?;
+            synced.insert(dir.to_path_buf());
+        }
     }
     Ok(())
 }
+
+/// The folders whose audit files' entries are known to be on disk: synced
+/// once per process, and again when a file is made in them. One whose sync
+/// failed stays out, and the next line syncs it again.
+static SYNCED_DIRS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Whether `file` ends partway through a line: not empty, and its last
 /// byte not a newline.
@@ -671,6 +687,19 @@ mod tests {
             failed.expect_err("not synced").written,
             "in the file, not synced"
         );
+        // The folder is still owed its sync: the next line, the file there
+        // already, tries it again and counts as kept only once it works.
+        let _ = crate::durable::test::synced();
+        crate::durable::test::fail(true);
+        assert!(append(&fresh, "five\n", true).is_err(), "still owed");
+        crate::durable::test::fail(false);
+        append(&fresh, "six\n", true).expect("synced now");
+        assert_eq!(
+            crate::durable::test::synced(),
+            vec![dir.clone(), dir.clone()]
+        );
+        append(&fresh, "seven\n", true).expect("kept");
+        assert!(crate::durable::test::synced().is_empty(), "once is enough");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

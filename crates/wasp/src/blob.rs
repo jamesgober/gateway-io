@@ -626,7 +626,7 @@ impl LocalFiles {
         private_dir(&tmp);
         for dir in entries.iter().rev() {
             if let Some(above) = folder_above(dir) {
-                crate::durable::sync_dir(above).map_err(|e| fail(above, &e))?;
+                crate::durable::sync_dir_at_start(above).map_err(|e| fail(above, &e))?;
             }
         }
         // A put cut short by a crash leaves a temporary file; nothing points
@@ -1919,6 +1919,19 @@ mod tests {
         let put = s.put(&mut &b"refused"[..], 64);
         crate::durable::test::fail(false);
         assert!(put.is_err(), "never answered as kept");
+    }
+
+    #[test]
+    fn a_filesystem_that_refuses_folder_syncs_still_opens_the_store() {
+        let dir = temp("sync-unsupported");
+        crate::durable::test::refuse(true);
+        let opened = LocalFiles::open(&dir.join("files"));
+        crate::durable::test::refuse(false);
+        assert!(opened.is_ok(), "warned, and opened");
+        crate::durable::test::fail(true);
+        let failed = LocalFiles::open(&dir.join("other"));
+        crate::durable::test::fail(false);
+        assert!(failed.is_err(), "an I/O error still stops it");
     }
 
     #[test]

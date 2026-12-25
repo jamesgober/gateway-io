@@ -155,16 +155,14 @@ pub fn security_warns(event: &str) -> bool {
     event != "sign_in_failed"
 }
 
-/// The audit actions that go to the log at warn as well as to the audit
-/// file: sessions ended by their owner or the operator, devices removed,
-/// and a device's proof that did not hold. Routine ones (a device bound at
-/// sign-in, a sign-in without a device key) stay at info.
 /// The audit actions whose line is written and synced to disk before
-/// the request that did them answers: whatever grants or changes access
-/// (sign-ins, what lets someone in, roles and access), deletions and
-/// restores. Refusals go through the events thread like routine lines
-/// (forms, profile changes), written soon after: a refusal opens nothing,
-/// and a flood of bad requests never waits on the disk.
+/// the request that did them answers: sign-ins, what lets someone in,
+/// roles and access given or taken away, deletions and restores. Refusals
+/// go through the events thread like routine lines (forms, profile
+/// changes), written soon after: a refusal opens nothing, and a flood of
+/// bad requests never waits on the disk. So does `registered`, a new
+/// account by sign-up: anyone can start one, and it opens nothing an
+/// administrator gave.
 #[cfg(feature = "store-nex")]
 #[must_use]
 pub fn audit_synced(action: &str) -> bool {
@@ -207,6 +205,11 @@ pub fn audit_synced(action: &str) -> bool {
             | "chat.room_ban"
             | "chat.staff_ban_account"
             | "chat.staff_room_ban"
+            | "chat.unban"
+            | "chat.room_unban"
+            | "chat.report_ban"
+            | "chat.kick"
+            | "account_repaired"
             // Deletions and restores.
             | "account_removed"
             | "original_deleted"
@@ -215,6 +218,9 @@ pub fn audit_synced(action: &str) -> bool {
             | "chat.message_deleted"
             | "chat.group_deleted"
             | "chat.staff_delete_room"
+            | "chat.delete_room"
+            | "accounts_cleaned"
+            | "form_deleted"
     )
 }
 
@@ -463,9 +469,10 @@ const EVENTS_BATCH: usize = 256;
 /// size by one append at most. For each line, what writing it gave (a
 /// rotation is said by the first line it came before), or `None` for a line
 /// with nothing to write (or no writer set up, which the line's own write
-/// then says). An append that fails is the answer for each of its lines and
-/// every line after: some may have reached the file, and none is written
-/// twice.
+/// then says). An append that fails with nothing written is tried again a
+/// line at a time, so one failure gives up only the lines that fail on
+/// their own; one that may have reached the file is the answer for each of
+/// its lines, and none is written twice.
 #[cfg(feature = "store-nex")]
 fn write_batch(
     out: Option<&std::sync::Mutex<AuditOut>>,
@@ -475,8 +482,10 @@ fn write_batch(
     let Some(out) = out.filter(|_| lines.iter().any(todo)) else {
         return vec![None; lines.len()];
     };
-    // The appends: their text, and the lines each holds.
+    // The appends: their text, and the lines each holds, each line's text
+    // kept for a try on its own.
     let mut appends: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut texts: Vec<String> = vec![String::new(); lines.len()];
     for (i, l) in lines.iter().enumerate() {
         if let Line::Audit {
             realm,
@@ -490,6 +499,7 @@ fn write_batch(
         } = l
         {
             let line = crate::audit::line_from(realm, by, action, account, detail, from);
+            texts[i].clone_from(&line);
             match appends.last_mut() {
                 Some((text, held)) if text.len() + line.len() <= BATCH_BYTES => {
                     text.push_str(&line);
@@ -503,21 +513,24 @@ fn write_batch(
     let held = out
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut failed: Option<String> = None;
     for (text, those) in &appends {
-        let written = match &failed {
-            Some(why) => Err(why.clone()),
-            None => held.write_text(text).map_err(String::from),
-        };
-        if let Err(why) = &written {
-            failed = Some(why.clone());
-        }
-        let mut rotated = written.as_ref().ok().cloned().flatten();
-        for &i in those {
-            answers[i] = Some(match &written {
-                Ok(_) => Ok(rotated.take()),
-                Err(why) => Err(why.clone()),
-            });
+        match held.write_text(text) {
+            Ok(mut rotated) => {
+                for &i in those {
+                    answers[i] = Some(Ok(rotated.take()));
+                }
+            }
+            Err(not) if !not.written && those.len() > 1 => {
+                for &i in those {
+                    answers[i] = Some(held.write_text(&texts[i]).map_err(String::from));
+                }
+            }
+            Err(not) => {
+                let why = String::from(not);
+                for &i in those {
+                    answers[i] = Some(Err(why.clone()));
+                }
+            }
         }
     }
     drop(held);
@@ -569,11 +582,25 @@ impl AuditOut {
     /// As [`write`](Self::write), for whole lines already made, added in
     /// one write and not synced.
     fn write_text(&self, text: &str) -> Result<Option<String>, crate::audit::NotKept> {
+        #[cfg(test)]
+        if APPENDS_FAIL.with(|n| n.replace(n.get().saturating_sub(1))) > 0 {
+            return Err(crate::audit::NotKept {
+                written: false,
+                why: "the append was refused (test)".to_owned(),
+            });
+        }
         let rotated = crate::audit::rotate(&self.data, self.settings, self.backup.as_deref())
             .unwrap_or_else(|why| Some(format!("not set aside: {why}")));
         crate::audit::append(&self.data.join(crate::audit::FILE), text, false)?;
         Ok(rotated)
     }
+}
+
+#[cfg(all(test, feature = "store-nex"))]
+thread_local! {
+    /// Makes this many of the events thread's next appends on this thread
+    /// fail with nothing written.
+    static APPENDS_FAIL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Writes one line through the shared writer `out`, one writer at a time.
@@ -615,9 +642,36 @@ fn write_now(
     match keep_audit(out, realm, by, action, account, detail, from, true) {
         Ok(rotated) => Some(rotated),
         Err(not) => {
-            AUDIT_SYNC_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let n = AUDIT_SYNC_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            sync_failed_said(&not.why, n);
             not.written.then_some(None)
         }
+    }
+}
+
+/// When a failed audit sync was last said in the log, in seconds since the
+/// Unix epoch, plus one (0: never).
+#[cfg(feature = "store-nex")]
+static SYNC_FAILED_SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Says a failed audit sync in the log, at most once a minute, with how
+/// many there have been (`audit_sync_failures`).
+#[cfg(feature = "store-nex")]
+fn sync_failed_said(why: &str, count: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        .saturating_add(1);
+    let last = SYNC_FAILED_SAID.load(Relaxed);
+    if (last == 0 || now.saturating_sub(last) >= 60)
+        && SYNC_FAILED_SAID
+            .compare_exchange(last, now, Relaxed, Relaxed)
+            .is_ok()
+    {
+        warn(format!(
+            "a security audit line could not be synced to disk ({why}); {count} so far (audit_sync_failures)"
+        ));
     }
 }
 
@@ -1023,6 +1077,14 @@ mod tests {
             "original_restored",
             "password_changed",
             "api_key_made",
+            "chat.unban",
+            "chat.room_unban",
+            "chat.report_ban",
+            "chat.kick",
+            "account_repaired",
+            "accounts_cleaned",
+            "chat.delete_room",
+            "form_deleted",
         ] {
             assert!(super::audit_synced(action), "{action}");
         }
@@ -1033,6 +1095,7 @@ mod tests {
             "name_changed",
             "picture_changed",
             "audit_lines_lost",
+            "registered",
         ] {
             assert!(!super::audit_synced(action), "{action}");
         }
@@ -1117,6 +1180,35 @@ mod tests {
             written.iter().all(|w| matches!(w, Some(Err(_)))),
             "{written:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_batch_whose_append_fails_tries_each_line_on_its_own() {
+        let dir = std::env::temp_dir().join(format!("wasp-events-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let out = std::sync::Mutex::new(super::AuditOut {
+            data: dir.clone(),
+            settings: crate::audit::AuditSettings::default(),
+            backup: None,
+        });
+        let batch: Vec<super::Line> = (0..5)
+            .map(|n| queued("sign_in_failed", format!("try {n}")))
+            .collect();
+        // The batch's one append fails, then the first two lines' own tries.
+        super::APPENDS_FAIL.with(|n| n.set(3));
+        let written = super::write_batch(Some(&out), &batch);
+        super::APPENDS_FAIL.with(|n| n.set(0));
+        let failed: Vec<usize> = (0..5)
+            .filter(|&i| matches!(written[i], Some(Err(_))))
+            .collect();
+        assert_eq!(failed, vec![0, 1], "{written:?}");
+        let file = std::fs::read_to_string(dir.join(crate::audit::FILE)).expect("file");
+        assert_eq!(file.lines().count(), 3, "{file}");
+        for n in 2..5 {
+            assert!(file.contains(&format!("try {n}")), "{file}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
