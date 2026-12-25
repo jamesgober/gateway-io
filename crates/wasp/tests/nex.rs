@@ -608,9 +608,7 @@ fn a_lost_password_is_set_from_the_command_line() {
     );
     // The session from before is signed out.
     let user = auth.known(WHO).expect("known").expect("the account");
-    let left = auth
-        .sessions_of(user, wasp_core::SessionId(0))
-        .expect("sessions");
+    let left = auth.sessions_of(user, None).expect("sessions");
     assert_eq!(left.len(), 1, "only the session made after the reset");
     assert!(!old_session.is_empty());
 }

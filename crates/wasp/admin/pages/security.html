@@ -66,6 +66,9 @@
 
 <section>
 <h2>Sessions</h2>
+{% if page.security.unlisted %}
+<p>This page was loaded many times in the last minute, so your sessions and API keys are not listed. They show again in a minute.</p>
+{% else %}
 <table class="entries">
 <thead><tr><th>Device</th><th>Address</th><th>Signed in</th><th>Last used</th><th></th></tr></thead>
 <tbody>
@@ -75,6 +78,8 @@
 {%- endfor %}
 </tbody>
 </table>
+{% if page.security.sessions_more %}<p class="muted">And {{ page.security.sessions_more }} more.</p>{% endif %}
+{% endif %}
 <form method="post" action="{{ page.security.revoke_others }}">
 <input type="hidden" name="csrf_token" value="{{ page.security.csrf }}">
 <button type="submit">Sign out all other sessions</button>
@@ -102,7 +107,9 @@
 </div>
 {% endif %}
 <p class="muted">A program uses a key by sending it as <code>Authorization: Bearer &lt;key&gt;</code>. A key can do only what its scopes allow. It can never edit content, manage accounts or change this account. At most {{ page.security.max_keys }} keys. Changing your password or signing out everywhere revokes them all.</p>
-{% if page.security.keys %}
+{% if page.security.unlisted %}
+<p>Not listed this minute.</p>
+{% elif page.security.keys %}
 <table class="entries">
 <thead><tr><th>Label</th><th>Scopes</th><th>Made</th><th>Expires</th><th></th></tr></thead>
 <tbody>
@@ -112,6 +119,7 @@
 {%- endfor %}
 </tbody>
 </table>
+{% if page.security.keys_more %}<p class="muted">And {{ page.security.keys_more }} more.</p>{% endif %}
 {% else %}
 <p>No keys yet.</p>
 {% endif %}

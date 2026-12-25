@@ -7,6 +7,14 @@
 //! identifier, two fields wasp keeps itself: `totp` (`on` while two-step
 //! sign-in is on) and `devices_after` (Unix milliseconds: a device
 //! remembered at or before it no longer skips the code).
+//!
+//! Beside them it keeps a record of each session, at
+//! `/<account>/s/<session>`: where and when it signed in. A sign-out, a
+//! session signed out from the account page, and the end of every session
+//! (a password change, a reset, signing out everywhere, a disable) delete the
+//! records with the sessions. Records of sessions nex-db ended itself (one
+//! that expired, or the oldest past the session cap) go in a sweep that
+//! the sessions page moves on by a small step at a time.
 
 use std::time::{Duration, SystemTime};
 
@@ -15,7 +23,7 @@ use wasp_core::UserId;
 
 use super::{
     ADMIN_ROLE, DEFAULT_REALM, EDITOR_ROLE, MAX_ENTRIES, MEMBER_ROLE, NexAuth, StoreError,
-    StoreErrorKind, account_of, hex_of, nex, user_of,
+    StoreErrorKind, account_of, account_of_hex, hex_of, nex, user_of,
 };
 use crate::policy::Rules;
 use wasp_core::SessionId;
@@ -509,12 +517,23 @@ mod stop_tests {
             auth.password_is(user, "the second long password")
                 .expect("is")
         );
-        // The account's session list still shows it, without where from.
-        let rows = auth
-            .sessions_of(user, wasp_core::SessionId(0))
-            .expect("sessions");
+        // The account's session list still shows it, without where from,
+        // and marks it as this one: known from its token, not its record.
+        let this = auth.session_of(&token(&cookie)).expect("read");
+        assert!(this.is_some());
+        let rows = auth.sessions_of(user, this).expect("sessions");
         assert_eq!(rows.len(), 1);
         assert!(rows[0].device.is_empty() && rows[0].address.is_empty());
+        assert!(rows[0].current);
+        // Ending the others leaves it.
+        assert_eq!(
+            auth.revoke_others(user, this.expect("id")).expect("others"),
+            0
+        );
+        assert!(matches!(
+            a.validate(token(&cookie)).expect("validate"),
+            nex_db::Validation::Valid(_)
+        ));
     }
 
     #[test]
@@ -971,12 +990,31 @@ pub struct SessionRow {
     pub signed_in: SystemTime,
     /// When it was last used.
     pub last_used: SystemTime,
-    /// The session that asked (`this one`).
+    /// The session that asked (`this one`), known from its token, so it is
+    /// marked even when its record is missing.
     pub current: bool,
 }
 
 /// The directory's session records: `/<account>/s/<session>`.
 const SESSION_KIND: &str = "session";
+
+/// Session records one step of the sweep reads at most. nex-db lists the
+/// records of every account together, newest first, so a step reads this
+/// many whoever's they are, and looks up the live sessions of at most this
+/// many accounts.
+pub(super) const SWEEP_RECORDS: usize = 20;
+
+/// The least time between two steps of the sweep, for the whole realm.
+pub(super) const SWEEP_EVERY: Duration = Duration::from_secs(10);
+
+/// The records one commit deletes with the sessions it ends, at most; the
+/// sweep takes any past it.
+const RECORDS_PER_COMMIT: usize = 1000;
+
+/// Where the sweep of session records is: when its last step ran, and the
+/// page it reads next (`None`: from the newest again).
+#[derive(Debug, Default)]
+pub(super) struct Sweep(std::sync::Mutex<(Option<std::time::Instant>, Option<nex_db::Cursor>)>);
 
 /// What [`NexAuth::change_email`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1048,8 +1086,9 @@ impl NexAuth {
         super::update_now(self.db.db(), rid, &Patch::new().set(name, value)).map_err(nex)
     }
 
-    /// In one commit: `user`'s API keys revoked, every session ended, the
-    /// devices remembered and the reset links made before now retired, and,
+    /// In one commit: `user`'s API keys revoked, every session ended and its
+    /// record deleted, the devices remembered and the reset links made
+    /// before now retired, and,
     /// when given, the new password set and a lockout lifted. All of it
     /// lands or none does, so a stop never leaves a new password beside old
     /// keys, sessions or links. How many sessions ended.
@@ -1082,6 +1121,14 @@ impl NexAuth {
             ));
         };
         let account = account_of(user);
+        // The records of the sessions that end go in the same commit; one
+        // that can't be listed or read now is left for the sweep.
+        let ids = self.live_ids(user)?;
+        let records = self.records_at(
+            ids.iter()
+                .take(RECORDS_PER_COMMIT)
+                .map(|id| format!("/{}/s/{id}", hex_of(account))),
+        );
         let auth = self.auth()?;
         let keys: Vec<nex_db::ApiKeyId> = auth
             .api_keys(account)
@@ -1101,7 +1148,12 @@ impl NexAuth {
                 hook();
             }
         });
+        // The record deletes go with the first try only: a sign-out of one
+        // of those sessions at the same moment conflicts with them, and the
+        // sweep takes what a later try leaves.
+        let first = std::cell::Cell::new(true);
         let retire = || {
+            let records: &[nex_db::EntityId] = if first.replace(false) { &records } else { &[] };
             self.db.db().commit(|tx| {
                 let (ended, token) = {
                     let mut auth = self.auth_in(tx)?;
@@ -1128,17 +1180,17 @@ impl NexAuth {
                 let mut content = tx.content();
                 content.save_draft(rid, Patch::new().set("devices_after", now.as_str()))?;
                 content.publish(rid)?;
+                for r in records {
+                    // A delete refused (a record gone meanwhile) stages
+                    // nothing: the sessions end all the same.
+                    let _ = content.delete(*r);
+                }
                 Ok((ended, token))
             })
         };
-        // A sign-in of the same account at the same moment can conflict
-        // with a commit that issues a session (the session cap): tried
-        // again, as a sign-in is.
-        let (ended, token) = if session.is_some() {
-            super::issue_retrying(retire)?
-        } else {
-            retire().map_err(nex)?
-        };
+        // A sign-in or a sign-out of the same account at the same moment
+        // can conflict with this commit: tried again, as a sign-in is.
+        let (ended, token) = super::issue_retrying(retire)?;
         #[cfg(test)]
         if let Some(hook) = SECRETS_RETIRED.with(|h| h.borrow_mut().take()) {
             hook();
@@ -1349,23 +1401,39 @@ impl NexAuth {
 
     /// Whether `password` is `user`'s password now.
     pub fn password_is(&self, user: UserId, password: &str) -> Result<bool, StoreError> {
+        Ok(self.check_current(user, password)? == Current::Right)
+    }
+
+    /// Checks `password` against `user`'s password now, through its sign-in
+    /// email: [`Current::Locked`] while sign-in by that email is locked
+    /// after wrong passwords, when nothing was checked.
+    fn check_current(&self, user: UserId, password: &str) -> Result<Current, StoreError> {
         let Some(identifier) = self.identifier_of(user)? else {
-            return Ok(false);
+            return Ok(Current::Wrong);
         };
-        Ok(matches!(
-            self.auth()?
+        Ok(
+            match self
+                .auth()?
                 .verify_password(&identifier, password)
-                .map_err(nex)?,
-            nex_db::PasswordCheck::Verified(a) | nex_db::PasswordCheck::NeedsSecondFactor { account: a }
-                if a == account_of(user)
-        ))
+                .map_err(nex)?
+            {
+                nex_db::PasswordCheck::Verified(a)
+                | nex_db::PasswordCheck::NeedsSecondFactor { account: a }
+                    if a == account_of(user) =>
+                {
+                    Current::Right
+                }
+                nex_db::PasswordCheck::LockedOut { until } => Current::Locked(until),
+                _ => Current::Wrong,
+            },
+        )
     }
 
     /// Changes `user`'s password: `current` must be its password now and
     /// `new` must keep its rules. Every session of the account ends and the
     /// remembered devices are forgotten; the new session's cookie value comes
-    /// back, bound to `device` when it names one. `Ok(Err(why))` when it is
-    /// refused, in words for the person.
+    /// back, bound to `device` when it names one. `Ok(Err(_))` when it is
+    /// refused.
     pub fn change_password(
         &self,
         user: UserId,
@@ -1373,12 +1441,18 @@ impl NexAuth {
         new: &str,
         from: &SignInFrom,
         device: super::BoundTo,
-    ) -> Result<Result<String, String>, StoreError> {
-        if !self.password_is(user, current)? {
-            return Ok(Err("The current password is not right.".to_owned()));
+    ) -> Result<Result<String, ChangeRefused>, StoreError> {
+        match self.check_current(user, current)? {
+            Current::Right => {}
+            Current::Wrong => {
+                return Ok(Err(ChangeRefused::Why(
+                    "The current password is not right.".to_owned(),
+                )));
+            }
+            Current::Locked(until) => return Ok(Err(ChangeRefused::Locked(until))),
         }
         if let Some(why) = self.rules(user)?.refuse(new) {
-            return Ok(Err(why));
+            return Ok(Err(ChangeRefused::Why(why)));
         }
         let hashed = self.auth()?.hash_password(new).map_err(nex)?;
         // A key made by whoever had the old password goes with it, and so
@@ -1404,6 +1478,80 @@ impl NexAuth {
                 Ok(Ok(super::session_cookie(token.as_str(), lasts)))
             }
         }
+    }
+
+    /// The ids of `user`'s live sessions, which name their records: none
+    /// when nex-db can't list them now (the sessions still end, and the
+    /// sweep takes the records).
+    fn live_ids(&self, user: UserId) -> Result<Vec<nex_db::SessionId>, StoreError> {
+        Ok(self
+            .auth()?
+            .sessions(account_of(user))
+            .map(|live| live.iter().map(nex_db::SessionInfo::id).collect())
+            .unwrap_or_default())
+    }
+
+    /// Ends every session of `user` and deletes the records of `ids`, in
+    /// one commit: how many sessions ended.
+    fn end_sessions(&self, user: UserId, ids: &[nex_db::SessionId]) -> Result<u32, StoreError> {
+        let account = account_of(user);
+        let records = self.records_at(
+            ids.iter()
+                .take(RECORDS_PER_COMMIT)
+                .map(|id| format!("/{}/s/{id}", hex_of(account))),
+        );
+        self.with_records(&records, |auth| auth.revoke_all(account))
+    }
+
+    /// Commits what `change` does to the realm's sessions, with the session
+    /// records `records` deleted in the same commit on the first try. A
+    /// sign-out or a revoke of one of those sessions at the same moment
+    /// conflicts with the deletes: tried again without them, as a sign-in
+    /// is, and the sweep takes the records.
+    fn with_records<T>(
+        &self,
+        records: &[nex_db::EntityId],
+        change: impl Fn(&mut nex_db::AuthTx<'_, '_>) -> nex_db::Result<T>,
+    ) -> Result<T, StoreError> {
+        let first = std::cell::Cell::new(true);
+        super::issue_retrying(|| {
+            let records: &[nex_db::EntityId] = if first.replace(false) { records } else { &[] };
+            self.db.db().commit(|tx| {
+                let done = change(&mut self.auth_in(tx)?)?;
+                let mut content = tx.content();
+                for r in records {
+                    // A delete refused (a record gone meanwhile) stages
+                    // nothing: the sessions end all the same.
+                    let _ = content.delete(*r);
+                }
+                Ok(done)
+            })
+        })
+    }
+
+    /// The entities of the session records at `paths` that are there (a
+    /// path that can't be read now is left for the sweep).
+    fn records_at(&self, paths: impl Iterator<Item = String>) -> Vec<nex_db::EntityId> {
+        let content = self.db.db().content();
+        paths
+            .filter_map(|p| content.resolve(&self.directory, &p).ok().flatten())
+            .map(|route| route.entity())
+            .collect()
+    }
+
+    /// Ends the session `token` names, `session` as nex-db validated it,
+    /// and deletes its record, in one commit.
+    pub(super) fn revoke_with_record(
+        &self,
+        token: &str,
+        session: &nex_db::Session,
+    ) -> Result<bool, StoreError> {
+        let records = self.records_at(std::iter::once(format!(
+            "/{}/s/{}",
+            hex_of(session.account()),
+            session.id()
+        )));
+        self.with_records(&records, |auth| auth.revoke(token))
     }
 
     /// Keeps where session `id` of `user` signed in from, when, and the id
@@ -1481,19 +1629,36 @@ impl NexAuth {
         Ok(())
     }
 
-    /// Every live session of `user`, newest first, `current` marking the
-    /// one with the token digest `this`. Records of sessions that ended go.
+    /// Every live session of `user`, newest first, `current` marking
+    /// `this`, nex-db's id for the session that asked (see
+    /// [`session_of`](Self::session_of)). It reads the records of `user`'s
+    /// live sessions only, and moves the sweep of records whose sessions
+    /// ended on by one step.
     pub fn sessions_of(
         &self,
         user: UserId,
-        this: SessionId,
+        this: Option<nex_db::SessionId>,
     ) -> Result<Vec<SessionRow>, StoreError> {
+        self.session_rows(user, this, usize::MAX)
+            .map(|(rows, _)| rows)
+    }
+
+    /// As [`sessions_of`](Self::sessions_of), the newest `limit` sessions
+    /// only (their records alone are read), and how many more there are.
+    pub fn session_rows(
+        &self,
+        user: UserId,
+        this: Option<nex_db::SessionId>,
+        limit: usize,
+    ) -> Result<(Vec<SessionRow>, usize), StoreError> {
         let account = account_of(user);
         let content = self.db.db().content();
+        // Newest first.
         let live = self.auth()?.sessions(account).map_err(nex)?;
+        let more = live.len().saturating_sub(limit);
         let prefix = format!("/{}/s/", hex_of(account));
-        let mut rows = Vec::with_capacity(live.len());
-        for s in &live {
+        let mut rows = Vec::with_capacity(live.len().min(limit));
+        for s in live.iter().take(limit) {
             let path = format!("{prefix}{}", s.id());
             let record = match content.resolve(&self.directory, &path).map_err(nex)? {
                 Some(route) => content.get(route.entity()).map_err(nex)?,
@@ -1509,7 +1674,7 @@ impl NexAuth {
             };
             rows.push(SessionRow {
                 id: s.id().to_string(),
-                current: field("token") == format!("{:032x}", this.0),
+                current: this == Some(s.id()),
                 device: field("device"),
                 address: field("address"),
                 // nex-db's time is the newest token's; the record keeps when
@@ -1521,34 +1686,102 @@ impl NexAuth {
                 last_used: s.last_used_at(),
             });
         }
-        // Records of sessions nex-db no longer has.
-        let mut page = content
-            .list(
+        // The sweep never fails the page: a step that can't run now is
+        // taken by a later visit.
+        let ids = live.iter().map(|s| s.id().to_string()).collect();
+        let _ = self.sweep_records(std::time::Instant::now(), Some((account, ids)));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.signed_in));
+        Ok((rows, more))
+    }
+
+    /// One step of the sweep of session records whose sessions ended: the
+    /// next [`SWEEP_RECORDS`] records of the realm, newest first and on from
+    /// where the last step stopped (from the newest again after the
+    /// oldest), each deleted when nex-db no longer has its session. At most
+    /// one step runs at a time, and at most one every [`SWEEP_EVERY`];
+    /// another visit meanwhile skips it. `known`: an account's live session
+    /// ids, already read. How many records the step read.
+    pub(super) fn sweep_records(
+        &self,
+        now: std::time::Instant,
+        known: Option<(nex_db::AccountId, Vec<String>)>,
+    ) -> Result<usize, StoreError> {
+        let mut at = match self.sweep.0.try_lock() {
+            Ok(at) => at,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(0),
+        };
+        if at
+            .0
+            .is_some_and(|last| now.saturating_duration_since(last) < SWEEP_EVERY)
+        {
+            return Ok(0);
+        }
+        at.0 = Some(now);
+        let content = self.db.db().content();
+        let page = match &at.1 {
+            Some(cursor) => content.next_page(cursor),
+            None => content.list(
                 &nex_db::Listing::latest(SESSION_KIND)
                     .site(self.directory.as_ref())
-                    .limit(1000),
-            )
-            .map_err(nex)?;
+                    .limit(SWEEP_RECORDS),
+            ),
+        }
+        .map_err(nex)?;
+        let auth = self.auth()?;
+        // `known` was listed before this page was read: a session issued
+        // since may have a record here and not be in it, so an id it lacks
+        // is looked up again before its record goes.
+        let mut stale = known.as_ref().map(|(account, _)| *account);
+        let mut live: std::collections::HashMap<nex_db::AccountId, Vec<String>> =
+            known.into_iter().collect();
+        let list = |account| -> Result<Vec<String>, StoreError> {
+            Ok(auth
+                .sessions(account)
+                .map_err(nex)?
+                .iter()
+                .map(|s| s.id().to_string())
+                .collect())
+        };
         let mut gone = Vec::new();
-        loop {
-            for e in page.items() {
-                if let Some((_, p)) = e.route()
-                    && let Some(id) = p.strip_prefix(&prefix)
-                    && !live.iter().any(|s| s.id().to_string() == id)
-                {
-                    gone.push(e.id());
+        for e in page.items() {
+            let Some((hex, id)) = e
+                .route()
+                .and_then(|(_, p)| p.strip_prefix('/'))
+                .and_then(|p| p.split_once("/s/"))
+            else {
+                continue;
+            };
+            let Some(account) = account_of_hex(hex) else {
+                continue;
+            };
+            // A failed look-up leaves the cursor where it was: the next
+            // step reads this page again.
+            let ids = match live.entry(account) {
+                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => v.insert(list(account)?),
+            };
+            if stale == Some(account) && !ids.iter().any(|s| s == id) {
+                stale = None;
+                *ids = list(account)?;
+            }
+            if !ids.iter().any(|s| s == id) {
+                gone.push(e.id());
+            }
+        }
+        if !gone.is_empty() {
+            let _ = self.db.db().commit(|tx| {
+                let mut content = tx.content();
+                for rid in &gone {
+                    // A delete refused stages nothing; the next pass tries it
+                    // again.
+                    let _ = content.delete(*rid);
                 }
-            }
-            match page.next() {
-                Some(c) => page = content.next_page(c).map_err(nex)?,
-                None => break,
-            }
+                Ok(())
+            });
         }
-        for rid in gone {
-            let _ = content.delete(rid);
-        }
-        rows.sort_by_key(|r| std::cmp::Reverse(r.signed_in));
-        Ok(rows)
+        at.1 = page.next().cloned();
+        Ok(page.items().len())
     }
 
     /// Ends `user`'s session `id` (32 hex digits): `false` when it has no
@@ -1577,13 +1810,34 @@ impl NexAuth {
         Ok(ended)
     }
 
-    /// Ends every session of `user` but the one with the token digest
-    /// `this`; how many ended.
-    pub fn revoke_others(&self, user: UserId, this: SessionId) -> Result<usize, StoreError> {
+    /// Ends every session of `user` but `this`, nex-db's id for the
+    /// session that asked (see [`session_of`](Self::session_of)); how many
+    /// ended.
+    pub fn revoke_others(
+        &self,
+        user: UserId,
+        this: nex_db::SessionId,
+    ) -> Result<usize, StoreError> {
+        // A sign-in while the list is worked through is not in it: listed
+        // again until none is left, a few rounds at most.
+        const ROUNDS: usize = 4;
         let mut ended = 0;
-        for row in self.sessions_of(user, this)? {
-            if !row.current && self.revoke_session(user, &row.id)? {
-                ended += 1;
+        for _ in 0..ROUNDS {
+            let others: Vec<nex_db::SessionId> = self
+                .auth()?
+                .sessions(account_of(user))
+                .map_err(nex)?
+                .iter()
+                .map(nex_db::SessionInfo::id)
+                .filter(|id| *id != this)
+                .collect();
+            if others.is_empty() {
+                break;
+            }
+            for id in others {
+                if self.revoke_session(user, &id.to_string())? {
+                    ended += 1;
+                }
             }
         }
         Ok(ended)
@@ -1801,6 +2055,7 @@ impl NexAuth {
     pub fn disable(&self, user: UserId, by: UserId) -> Result<(), StoreError> {
         let auth = self.auth()?;
         let account = account_of(user);
+        let ids = self.live_ids(user)?;
         auth.set_standing(
             account,
             nex_db::Standing::Suspended {
@@ -1810,9 +2065,18 @@ impl NexAuth {
             Some(account_of(by)),
         )
         .map_err(nex)?;
-        let _ = auth.revoke_all(account).map_err(nex)?;
+        // The suspension has landed and ended every session: the rest is
+        // done whatever the records' commit says, and records it leaves go
+        // in the sweep.
+        let records = self.end_sessions(user, &ids);
         self.revoker.account(user.0);
-        self.forget_devices(user)
+        let forgot = self.forget_devices(user);
+        if let Err(e) = records {
+            crate::events::warn_always(format!(
+                "an account was disabled; the records of its sessions are left for the sweep: {e}"
+            ));
+        }
+        forgot
     }
 
     /// Lets `user` sign in again after a disable or a lockout: `false`, and
@@ -3169,5 +3433,340 @@ mod removal_tests {
                 .expect("devices")
                 .is_empty()
         );
+    }
+}
+
+/// What a check of an account's own password found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Current {
+    Right,
+    Wrong,
+    /// Sign-in by its email is locked after wrong passwords, until then
+    /// (`None`: no end known); nothing was checked.
+    Locked(Option<SystemTime>),
+}
+
+/// Why [`NexAuth::change_password`] changed nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeRefused {
+    /// In words for the person: the current password is not right, or the
+    /// new one breaks a rule.
+    Why(String),
+    /// Sign-in to the account is locked after wrong passwords, until then
+    /// (`None`: no end known), so the current password was not checked.
+    Locked(Option<SystemTime>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nex::NexDb;
+
+    const PASSWORD: &str = "correct horse battery staple";
+
+    fn auth() -> NexAuth {
+        NexAuth::new(NexDb::open_temporary().expect("database"))
+    }
+
+    fn account(auth: &NexAuth, email: &str) -> UserId {
+        auth.ensure_account(email, PASSWORD, &[MEMBER_ROLE])
+            .expect("account")
+            .expect("new")
+    }
+
+    /// The token in a session cookie.
+    fn token(set: &str) -> String {
+        set.split(';')
+            .next()
+            .and_then(|c| c.split_once('='))
+            .expect("cookie")
+            .1
+            .to_owned()
+    }
+
+    fn valid(auth: &NexAuth, token: &str) -> bool {
+        matches!(
+            auth.auth()
+                .expect("auth")
+                .validate(token)
+                .expect("validate"),
+            nex_db::Validation::Valid(_)
+        )
+    }
+
+    /// How many session records `user` has.
+    fn records(auth: &NexAuth, user: UserId) -> usize {
+        let content = auth.db.db().content();
+        let prefix = format!("/{}/s/", hex_of(account_of(user)));
+        let mut page = content
+            .list(
+                &nex_db::Listing::latest(SESSION_KIND)
+                    .site(auth.directory.as_ref())
+                    .limit(1000),
+            )
+            .expect("list");
+        let mut n = 0;
+        loop {
+            n += page
+                .items()
+                .iter()
+                .filter(|e| e.route().is_some_and(|(_, p)| p.starts_with(&prefix)))
+                .count();
+            match page.next() {
+                Some(c) => page = content.next_page(c).expect("page"),
+                None => return n,
+            }
+        }
+    }
+
+    fn from() -> SignInFrom {
+        SignInFrom::new(Some("Firefox/132.0 (Windows)"), None)
+    }
+
+    #[test]
+    fn a_sign_out_deletes_the_session_record() {
+        let auth = auth();
+        let ann = account(&auth, "ann@example.com");
+        let kept = token(&auth.open_session(ann, &from()).expect("session"));
+        let ended = token(&auth.open_session(ann, &from()).expect("session"));
+        assert_eq!(records(&auth, ann), 2);
+        auth.sign_out(&ended).expect("sign out");
+        assert!(!valid(&auth, &ended));
+        assert_eq!(records(&auth, ann), 1, "its record went with it");
+        assert!(valid(&auth, &kept), "the other session stays");
+        // Signing out a session that has ended changes nothing.
+        auth.sign_out(&ended).expect("again");
+        assert_eq!(records(&auth, ann), 1);
+    }
+
+    #[test]
+    fn ending_every_session_deletes_their_records() {
+        let auth = auth();
+        let ann = account(&auth, "ann@example.com");
+        let bob = account(&auth, "bob@example.com");
+        for _ in 0..3 {
+            auth.open_session(ann, &from()).expect("session");
+        }
+        let bobs = token(&auth.open_session(bob, &from()).expect("session"));
+        assert_eq!(auth.sign_out_everywhere(ann).expect("everywhere"), 3);
+        assert_eq!(records(&auth, ann), 0);
+        assert_eq!(records(&auth, bob), 1, "another account's stay");
+        assert!(valid(&auth, &bobs));
+
+        for _ in 0..2 {
+            auth.open_session(ann, &from()).expect("session");
+        }
+        let set = auth
+            .change_password(ann, PASSWORD, "another long password", &from(), None)
+            .expect("store")
+            .expect("changed");
+        assert!(valid(&auth, &token(&set)));
+        assert_eq!(records(&auth, ann), 1, "the new session's alone");
+
+        let others: Vec<String> = (0..2)
+            .map(|_| token(&auth.open_session(ann, &from()).expect("session")))
+            .collect();
+        assert_eq!(records(&auth, ann), 3);
+        auth.reset_password("ann@example.com", "a third long password")
+            .expect("store")
+            .expect("reset");
+        assert_eq!(records(&auth, ann), 0);
+        assert!(others.iter().all(|t| !valid(&auth, t)));
+    }
+
+    #[test]
+    fn the_default_cap_is_fifty_sessions_and_the_oldest_ends_first() {
+        let auth = auth();
+        let ann = account(&auth, "ann@example.com");
+        assert_eq!(auth.rules(ann).expect("rules").max_sessions, 50);
+        let tokens: Vec<String> = (0..51)
+            .map(|_| token(&auth.open_session(ann, &from()).expect("session")))
+            .collect();
+        assert!(!valid(&auth, &tokens[0]), "the oldest ended");
+        assert!(tokens[1..].iter().all(|t| valid(&auth, t)), "fifty stay");
+        assert_eq!(
+            auth.auth()
+                .expect("auth")
+                .sessions(account_of(ann))
+                .expect("sessions")
+                .len(),
+            50
+        );
+    }
+
+    #[test]
+    fn one_visit_to_the_sessions_page_reads_at_most_one_small_step() {
+        let auth = auth();
+        let ann = account(&auth, "ann@example.com");
+        let bob = account(&auth, "bob@example.com");
+        // Records of bob's whose sessions are gone.
+        for n in 1..=50u128 {
+            let id: nex_db::SessionId = format!("{n:032x}").parse().expect("id");
+            auth.record_session(bob, id, SessionId(n), &from())
+                .expect("record");
+        }
+        let _ = auth.open_session(ann, &from()).expect("session");
+        assert_eq!(records(&auth, bob), 50);
+
+        let rows = auth.sessions_of(ann, None).expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].device, "Firefox on Windows");
+        let left = records(&auth, bob);
+        assert!(
+            left < 50 && 50 - left <= SWEEP_RECORDS,
+            "one visit read at most {SWEEP_RECORDS} records: {left} of bob's are left"
+        );
+        // A visit straight after reads none.
+        let _ = auth.sessions_of(ann, None).expect("rows");
+        assert_eq!(records(&auth, bob), left);
+
+        // Each later step reads at most its share, until none are left.
+        let t = std::time::Instant::now();
+        for k in 1..=10u32 {
+            let read = auth.sweep_records(t + SWEEP_EVERY * k, None).expect("step");
+            assert!(read <= SWEEP_RECORDS, "{read}");
+            if records(&auth, bob) == 0 {
+                break;
+            }
+        }
+        assert_eq!(records(&auth, bob), 0);
+        assert_eq!(records(&auth, ann), 1, "a live session's record stays");
+    }
+
+    /// Twelve sessions of one account, `singles` of them signed out one by
+    /// one and, with more than one, six others revoked, while a reset or a
+    /// sign out everywhere runs: each lands, and no session made before it
+    /// or on the old password is live after it.
+    fn changes_land_while_sessions_sign_out(singles: usize) {
+        let auth = auth();
+        let ann = account(&auth, "ann@example.com");
+        let mut pw = PASSWORD.to_owned();
+        for round in 0..60u32 {
+            let held: Vec<String> = (0..12)
+                .map(|_| token(&auth.open_session(ann, &from()).expect("session")))
+                .collect();
+            let ids: Vec<String> = auth
+                .auth()
+                .expect("auth")
+                .sessions(account_of(ann))
+                .expect("listed")
+                .iter()
+                .map(|s| s.id().to_string())
+                .collect();
+            let new = format!("a long new password {round}");
+            let mut late = Vec::new();
+            let mut answer = Ok(());
+            std::thread::scope(|s| {
+                let (a, old, h, ids) = (&auth, pw.clone(), &held, &ids);
+                let sign = s.spawn(move || {
+                    (0..2)
+                        .filter_map(|_| a.sign_in("ann@example.com", &old).ok().flatten())
+                        .collect::<Vec<_>>()
+                });
+                s.spawn(move || {
+                    for t in &h[..singles] {
+                        let _ = a.sign_out(t);
+                    }
+                });
+                if singles > 1 {
+                    s.spawn(move || {
+                        for id in &ids[..6] {
+                            let _ = a.revoke_session(ann, id);
+                        }
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(u64::from(round % 30) * 2));
+                answer = if round % 2 == 0 {
+                    a.reset_password("ann@example.com", &new).map(|r| {
+                        r.expect("reset");
+                    })
+                } else {
+                    a.sign_out_everywhere(ann).map(|_| ())
+                };
+                late = sign.join().expect("join");
+            });
+            answer.unwrap_or_else(|e| panic!("round {round}: {e}"));
+            let live = held.iter().filter(|t| valid(&auth, t)).count();
+            assert_eq!(live, 0, "round {round}: sessions from before it");
+            if round % 2 == 0 {
+                let live = late.iter().filter(|c| valid(&auth, &token(c))).count();
+                assert_eq!(live, 0, "round {round}: sessions on the old password");
+                pw = new;
+            }
+        }
+    }
+
+    #[test]
+    fn changes_land_while_one_session_signs_out() {
+        changes_land_while_sessions_sign_out(1);
+    }
+
+    #[test]
+    fn changes_land_while_many_sessions_sign_out() {
+        changes_land_while_sessions_sign_out(6);
+    }
+
+    #[test]
+    fn a_sweep_keeps_the_record_of_a_session_made_after_its_list() {
+        let auth = auth();
+        let ann = account(&auth, "ann@example.com");
+        let listed: Vec<String> = auth
+            .live_ids(ann)
+            .expect("ids")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let t = token(&auth.open_session(ann, &from()).expect("session"));
+        auth.sweep_records(std::time::Instant::now(), Some((account_of(ann), listed)))
+            .expect("swept");
+        assert!(valid(&auth, &t));
+        assert_eq!(records(&auth, ann), 1, "its record stays");
+    }
+
+    #[test]
+    fn a_disable_lands_whole_while_sessions_sign_out() {
+        let auth = auth();
+        let ann = account(&auth, "ann@example.com");
+        let boss = account(&auth, "boss@example.com");
+        for round in 0..60u32 {
+            let held: Vec<String> = (0..12)
+                .map(|_| token(&auth.open_session(ann, &from()).expect("session")))
+                .collect();
+            let ids: Vec<String> = auth
+                .auth()
+                .expect("auth")
+                .sessions(account_of(ann))
+                .expect("listed")
+                .iter()
+                .map(|s| s.id().to_string())
+                .collect();
+            let before = auth.secrets_changed_ms(ann).expect("ms");
+            std::thread::sleep(Duration::from_millis(3));
+            let mut answer = Ok(());
+            std::thread::scope(|s| {
+                let (a, h, ids) = (&auth, &held, &ids);
+                s.spawn(move || {
+                    for t in &h[..6] {
+                        let _ = a.sign_out(t);
+                    }
+                });
+                s.spawn(move || {
+                    for id in &ids[..6] {
+                        let _ = a.revoke_session(ann, id);
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(u64::from(round % 10)));
+                answer = a.disable(ann, boss);
+            });
+            answer.unwrap_or_else(|e| panic!("round {round}: {e}"));
+            let live = held.iter().filter(|t| valid(&auth, t)).count();
+            assert_eq!(live, 0, "round {round}: sessions live after a disable");
+            assert_ne!(
+                auth.secrets_changed_ms(ann).expect("ms"),
+                before,
+                "round {round}: remembered devices forgotten"
+            );
+            assert!(auth.enable(ann, boss).expect("enable"), "it was disabled");
+        }
     }
 }
