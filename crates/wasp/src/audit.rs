@@ -700,6 +700,13 @@ mod tests {
         );
         append(&fresh, "seven\n", true).expect("kept");
         assert!(crate::durable::test::synced().is_empty(), "once is enough");
+        // On a mount without folder syncs, a new file's synced line is kept.
+        let other = dir.join("unsupported.log");
+        crate::durable::test::refuse(true);
+        let kept = append(&other, "eight\n", true);
+        crate::durable::test::refuse(false);
+        kept.expect("as well as the mount allows");
+        assert!(crate::durable::unsupported_mounts() >= 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

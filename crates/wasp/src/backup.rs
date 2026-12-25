@@ -3276,6 +3276,32 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_pass_on_a_mount_without_folder_syncs_finishes() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("no-folder-syncs");
+        let to = dir.join("backup");
+        pass_add(&auth, "a@example.com");
+        let none = crate::originals::OriginalStores::default();
+        crate::durable::test::refuse(true);
+        let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+        crate::durable::test::refuse(false);
+        assert!(p.finished, "{:?}", p.made);
+        assert!(marks(&to).join(GOOD).exists());
+        assert!(crate::durable::unsupported_mounts() >= 1);
+        restore(&to, &dir.join("r"), None).expect("restores");
+        // An I/O error still fails the pass.
+        crate::durable::test::fail(true);
+        let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+        crate::durable::test::fail(false);
+        assert!(!p.finished);
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_backup_folder_this_build_cannot_read_is_put_aside_for_a_new_base() {
         let dir =
             std::env::temp_dir().join(format!("wasp-backup-unreadable-{}", std::process::id()));

@@ -72,16 +72,21 @@ static AUDIT_REWRITE_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic:
 
 /// `audit_sync_failures` and `audit_rewrite_failures` for the status: the
 /// security lines not synced before their answer, and those then not
-/// written at all.
+/// written at all; and `folder_syncs_unsupported`, the filesystems that
+/// don't do folder syncs (0 on a disk that does).
 #[cfg(feature = "store-nex")]
 #[must_use]
-pub fn audit_status_fields() -> [(&'static str, u64); 2] {
+pub fn audit_status_fields() -> [(&'static str, u64); 3] {
     use std::sync::atomic::Ordering::Relaxed;
     [
         ("audit_sync_failures", AUDIT_SYNC_FAILURES.load(Relaxed)),
         (
             "audit_rewrite_failures",
             AUDIT_REWRITE_FAILURES.load(Relaxed),
+        ),
+        (
+            "folder_syncs_unsupported",
+            crate::durable::unsupported_mounts(),
         ),
     ]
 }

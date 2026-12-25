@@ -1912,6 +1912,18 @@ mod tests {
     }
 
     #[test]
+    fn a_put_on_a_mount_without_folder_syncs_is_kept() {
+        let dir = temp("sync-unsupported-put");
+        let (s, _files) = plain(&dir);
+        crate::durable::test::refuse(true);
+        let put = s.put(&mut &b"kept"[..], 64);
+        crate::durable::test::refuse(false);
+        let id = put.expect("as well as the mount allows").id;
+        assert!(s.exists(&id).expect("exists"));
+        assert!(crate::durable::unsupported_mounts() >= 1);
+    }
+
+    #[test]
     fn a_folder_sync_that_fails_fails_the_put() {
         let dir = temp("sync-refused");
         let (s, _files) = plain(&dir);
