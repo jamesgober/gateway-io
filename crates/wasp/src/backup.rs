@@ -1046,15 +1046,23 @@ const FRESH_BASE_EVERY_S: u64 = 24 * 3600;
 /// No new base beside an unreadable backup once the disk is this full: the
 /// line where the alerts warn.
 const FRESH_BASE_DISK_PCT: f64 = 80.0;
+/// Unreadable backups that may stand side by side, each beside a new base:
+/// going without backups is worse than a few set-aside copies. At this many
+/// no new base is made until a person has looked; none is ever deleted by
+/// itself.
+const UNREADABLE_MOST: usize = 3;
 
 /// Why no new base may be made beside an unreadable backup now, if not,
 /// with how full the disk holding a path is (in percent) read through
 /// `used`.
 fn fresh_base_refused_at(to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Option<String> {
-    if let Some(kept) = unreadable_backups(to).first() {
+    let kept = unreadable_backups(to);
+    if kept.len() >= UNREADABLE_MOST {
+        let names: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
         return Some(format!(
-            "{} is still there from the last time: look at it, keep it elsewhere or remove it",
-            kept.display()
+            "{} backups set aside as unreadable are there already ({}): look at them, keep them elsewhere or remove them",
+            kept.len(),
+            names.join(", ")
         ));
     }
     let last = std::fs::read_to_string(to.join(FRESH_BASE_AT))
@@ -1067,10 +1075,18 @@ fn fresh_base_refused_at(to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Opti
             "one was made at {at} (unix time), and one a day at most is made"
         ));
     }
-    match used(to) {
-        Some(used) if used >= FRESH_BASE_DISK_PCT => {
-            Some(format!("the backup disk is {used:.0}% full"))
-        }
+    if let Some(used) = used(to)
+        && used >= FRESH_BASE_DISK_PCT
+    {
+        return Some(format!("the backup disk is {used:.0}% full"));
+    }
+    // Room for a new base as big as the backup there, and a tenth more.
+    let size = folder_bytes(&to.join("nex"));
+    let need = size.saturating_add(size / 10);
+    match free_space(to) {
+        Some(room) if room < need => Some(format!(
+            "there is no room beside it for a new base ({need} bytes needed, {room} free)"
+        )),
         _ => None,
     }
 }
@@ -4519,7 +4535,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_stays_unreadable_gets_one_new_base_then_needs_a_person() {
+    fn a_folder_that_stays_unreadable_gets_up_to_three_new_bases_a_day_apart() {
         let dir = std::env::temp_dir().join(format!("wasp-backup-persist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let to = dir.join("backup");
@@ -4540,34 +4556,61 @@ mod tests {
                 .filter(|e| e.as_ref().is_ok_and(|e| e.path().is_dir()))
                 .count()
         };
+        let a_day_on = || {
+            let day_ago = now_secs() - FRESH_BASE_EVERY_S - 1;
+            std::fs::write(to.join(FRESH_BASE_AT), format!("{day_ago}\n")).expect("a day on");
+        };
         damage();
         let first = make_at(&db, &to, &ROOMY).expect("one new base");
-        assert!(first.set_aside.expect("aside").ends_with(format!(
+        let oldest = first.set_aside.expect("aside");
+        assert!(oldest.ends_with(format!(
             "nex.{}.unreadable",
             std::fs::read_to_string(to.join(FRESH_BASE_AT)).expect("at").trim()
         )));
-        // Unreadable again, interval after interval: no second new base,
-        // nothing more set aside, a loud failure each time.
+        // Unreadable again the same day: no second new base yet, nothing
+        // more on disk, a loud failure.
         let held = folders();
-        for _ in 0..4 {
+        damage();
+        let why = make_at(&db, &to, &ROOMY).expect_err("once a day");
+        assert!(
+            why.contains("no new base beside it") && why.contains("one a day at most"),
+            "{why}"
+        );
+        assert_eq!(folders(), held);
+        // A day on each time: a second and a third new base, each with the
+        // damaged one set aside beside the ones before.
+        for n in 2..=UNREADABLE_MOST {
+            a_day_on();
+            // Unique names: one set aside per second at most.
+            std::thread::sleep(Duration::from_millis(1100));
             damage();
-            let why = make_at(&db, &to, &ROOMY).expect_err("needs a person");
-            assert!(why.contains("no new base beside it"), "{why}");
-            assert!(why.contains("is still there from the last time"), "{why}");
-            assert_eq!(folders(), held, "nothing more on disk");
-            assert!(to.join(NEEDS_A_PERSON).exists());
+            make_at(&db, &to, &ROOMY).expect("another new base a day on");
+            assert_eq!(unreadable_backups(&to).len(), n);
         }
-        // A person keeps the folder elsewhere: still once a day at most.
+        // The fourth waits for a person; the oldest is never deleted.
+        a_day_on();
+        damage();
+        let held = folders();
+        let why = make_at(&db, &to, &ROOMY).expect_err("needs a person");
+        assert!(
+            why.contains("3 backups set aside as unreadable are there already"),
+            "{why}"
+        );
+        assert_eq!(folders(), held, "nothing more on disk");
+        assert!(oldest.is_dir(), "the oldest stays");
+        assert!(to.join(NEEDS_A_PERSON).exists());
+        // A person keeps them elsewhere; without room for a new base, none.
         for old in unreadable_backups(&to) {
             std::fs::remove_dir_all(old).expect("kept elsewhere");
         }
-        let why = make_at(&db, &to, &ROOMY).expect_err("once a day");
-        assert!(why.contains("one a day at most"), "{why}");
-        // A day on, one new base again; the person file stays while the
-        // folder it set aside is there, and goes once a person moved it.
-        let day_ago = now_secs() - FRESH_BASE_EVERY_S - 1;
-        std::fs::write(to.join(FRESH_BASE_AT), format!("{day_ago}\n")).expect("a day on");
-        make_at(&db, &to, &ROOMY).expect("a new base a day on");
+        ROOM.with(|r| r.set(Some(Some(0))));
+        let why = make_at(&db, &to, &ROOMY).expect_err("no room");
+        ROOM.with(|r| r.set(None));
+        assert!(
+            why.contains("there is no room beside it for a new base"),
+            "{why}"
+        );
+        make_at(&db, &to, &ROOMY).expect("a new base with room");
         assert_eq!(unreadable_backups(&to).len(), 1);
         make_at(&db, &to, &ROOMY).expect("works");
         assert!(to.join(NEEDS_A_PERSON).exists());
