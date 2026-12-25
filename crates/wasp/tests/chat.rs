@@ -1594,7 +1594,9 @@ fn a_backup_made_while_the_site_runs_restores_the_whole_site() {
     );
     let without = wasp::backup::restore(&backups, &restored.0, None).expect_err("no secret");
     assert!(without.contains("--secret"), "{without}");
-    let done = wasp::backup::restore(&backups, &restored.0, Some(&secret)).expect("restore");
+    let done = wasp::backup::restore(&backups, &restored.0, Some(&secret))
+        .expect("restore")
+        .said;
     assert!(done.contains("master secret"), "{done}");
     assert_eq!(
         std::fs::read(restored.0.join("gate.key")).expect("key"),

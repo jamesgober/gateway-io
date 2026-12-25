@@ -115,6 +115,14 @@ fn refused(class: &'static str) {
     }
 }
 
+/// Clears the last refusal, for a test.
+#[cfg(test)]
+fn refused_none() {
+    if let Ok(mut r) = REFUSAL.lock() {
+        *r = None;
+    }
+}
+
 /// The kind of the last refusal to open the database that needs a person,
 /// as a short name a front end or a check can act on: `database-log-damaged`
 /// (a damaged record in the commit log, with good records after it),
@@ -513,7 +521,25 @@ fn private_folder(dir: &Path) -> std::io::Result<()> {
 }
 
 fn nex(e: nex_db::Error) -> StoreError {
-    StoreError::new(kind_of(&e), format!("nex-db: {}", open_words(&e)))
+    StoreError::new(kind_of(&e), format!("nex-db: {}", open_words(&e))).with_damage(is_damage(&e))
+}
+
+/// Whether nex-db's error `e` means the data is damaged, or in a format this
+/// build doesn't know, as against trouble that may pass (a full disk, a
+/// lock): a checksum or a check that failed, a damaged log or store, a newer
+/// format, or a file it needs that isn't there. The one place a backup, a
+/// restore and its check tell damage from other failures.
+pub(crate) fn is_damage(e: &nex_db::Error) -> bool {
+    match e {
+        nex_db::Error::Corrupt { .. }
+        | nex_db::Error::LogDamaged { .. }
+        | nex_db::Error::StoreDamaged { .. }
+        | nex_db::Error::NewerFormat { .. } => true,
+        nex_db::Error::Storage { source, .. } => source
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound),
+        _ => false,
+    }
 }
 
 /// What the site says after nex-db's error `e`, while the database is
@@ -597,6 +623,10 @@ pub struct NexDb {
 struct Held {
     db: nex_db::Database,
     _closed: unclean::CloseRecord,
+    /// The key it opens with now, when wasp holds it: the one it was opened
+    /// with, or the one a re-key moved it to. A restored copy of its backup
+    /// is opened with it to read it ([`NexDb::open_own_copy`]).
+    key: std::sync::Mutex<Option<crypt_io::Zeroizing<[u8; 32]>>>,
 }
 
 impl std::ops::Deref for Held {
@@ -786,18 +816,64 @@ impl NexDb {
         wait: Duration,
         key: Option<&[u8; 32]>,
     ) -> Result<NexDb, StoreError> {
-        match NexDb::open_with(dir, wait, key) {
+        NexDb::open_keyed_as(dir, wait, key, false)
+    }
+
+    /// [`open_keyed`](Self::open_keyed) for a database restored from a
+    /// backup into a folder of its own, to check it: never waits, and a
+    /// refusal is only an error ([`is_damage`](StoreError::is_damage) when
+    /// nex-db found it damaged), never the kind the site's start reports.
+    pub(crate) fn open_restored(dir: &Path, key: Option<&[u8; 32]>) -> Result<NexDb, StoreError> {
+        NexDb::open_keyed_as(dir, Duration::ZERO, key, true)
+    }
+
+    /// [`open_restored`](Self::open_restored) with the key this database
+    /// was opened with, which stays in memory: for a copy of its own backup.
+    pub(crate) fn open_own_copy(&self, dir: &Path) -> Result<NexDb, StoreError> {
+        let key = self
+            .db
+            .key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        NexDb::open_restored(dir, key.as_deref())
+    }
+
+    /// Notes that the database now opens with `key`.
+    fn keyed(&self, key: &[u8; 32]) {
+        *self
+            .db
+            .key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(crypt_io::Zeroizing::new(*key));
+    }
+
+    fn open_keyed_as(
+        dir: &Path,
+        wait: Duration,
+        key: Option<&[u8; 32]>,
+        copy: bool,
+    ) -> Result<NexDb, StoreError> {
+        if let Some(why) = crate::backup::unfinished_restore(dir) {
+            return Err(StoreError::unavailable(why));
+        }
+        match NexDb::open_with(dir, wait, key, copy) {
             Err(e)
                 if key.is_some()
                     && e.message().contains(KEY_REFUSED)
                     && dir.join("auth").join("keys").is_file() =>
             {
-                let db = NexDb::open_with(dir, wait, None)?;
+                let db = NexDb::open_with(dir, wait, None, copy)?;
+                // A copy made before the database moved to the master
+                // secret opens with its key file, and is read as it is.
+                if copy {
+                    return Ok(db);
+                }
                 let Some(key) = key else {
                     return Ok(db);
                 };
-                let mut copy = *key;
-                db.db.rekey(nex_db::Keys::secret(&mut copy)).map_err(nex)?;
+                db.rekey(key)?;
                 crate::events::warn(format!(
                     "{}: the database's key now comes from the master secret; its key file is gone",
                     dir.display()
@@ -814,7 +890,14 @@ impl NexDb {
         }
     }
 
-    fn open_with(dir: &Path, wait: Duration, key: Option<&[u8; 32]>) -> Result<NexDb, StoreError> {
+    /// `copy`: a restored copy, opened to check it (see
+    /// [`open_restored`](Self::open_restored)).
+    fn open_with(
+        dir: &Path,
+        wait: Duration,
+        key: Option<&[u8; 32]>,
+        copy: bool,
+    ) -> Result<NexDb, StoreError> {
         private_folder(dir)
             .map_err(|e| StoreError::unavailable(format!("nex-db {}: {e}", dir.display())))?;
         let until = std::time::Instant::now() + wait;
@@ -843,7 +926,13 @@ impl NexDb {
             }
             // Not closed cleanly on this boot: the folder is copied before
             // this open's recovery changes it.
-            match unclean::before_open(dir) {
+            // A restored copy is made new from a backup: there is no
+            // recovery to keep a copy from.
+            match if copy {
+                Ok(None)
+            } else {
+                unclean::before_open(dir)
+            } {
                 Ok(None) => {}
                 Ok(Some((copy, why))) => crate::events::warn_always(format!(
                     "{}: {why}; the folder was copied to {} before this open",
@@ -864,11 +953,16 @@ impl NexDb {
                 }
                 None => nex_db::Keys::in_directory(),
             };
-            match nex_db::Database::builder(dir)
-                .observer(crate::events::StoreEvents)
-                .keys(keys)
-                .open()
-            {
+            // A copy's events are not the site's: none of them may count in
+            // its status, its alerts or its audit trail. What failed comes
+            // back in the error.
+            let builder = nex_db::Database::builder(dir);
+            let builder = if copy {
+                builder
+            } else {
+                builder.observer(crate::events::StoreEvents)
+            };
+            match builder.keys(keys).open() {
                 Ok(db) => break db,
                 Err(nex_db::Error::Locked) if std::time::Instant::now() < until => {
                     if !warned {
@@ -903,31 +997,53 @@ impl NexDb {
                 }
                 // Never retried: a person copies the folder first.
                 Err(nex_db::Error::SyncFailed) => {
-                    refused("database-sync-failed");
+                    if !copy {
+                        refused("database-sync-failed");
+                    }
                     return Err(StoreError::unavailable(format!(
                         "the database {} stopped because writing it to disk failed, and it is not opened again until someone looks: copy the whole folder somewhere safe first, check the disk, then remove {} and start again",
                         dir.display(),
                         dir.join("core").join(SYNC_FAILED).display()
                     )));
                 }
+                Err(e @ nex_db::Error::LogDamaged { .. }) if copy => {
+                    return Err(StoreError::other(format!("nex-db {}: {e}", dir.display()))
+                        .with_damage(true));
+                }
                 Err(nex_db::Error::LogDamaged { at }) => {
                     refused("database-log-damaged");
                     return Err(StoreError::unavailable(format!(
                         "the database {} has a damaged record in its log at byte {at}, with good records after it, so it is not opened and nothing in it was changed: copy the whole folder, then see `wasp db log-cut` and the steps in BACKUP.md",
                         dir.display()
-                    )));
+                    ))
+                    .with_damage(true));
                 }
                 // A damaged store: never retried, a person copies the folder
                 // first. Every store that fails its check at open comes as
                 // NEX-1018, with nothing in it removed.
+                Err(e @ nex_db::Error::StoreDamaged { .. }) if copy => {
+                    return Err(StoreError::other(format!("nex-db {}: {e}", dir.display()))
+                        .with_damage(true));
+                }
                 Err(nex_db::Error::StoreDamaged { store, reason }) => {
-                    return Err(damaged(dir, &format!("{}: {reason}", store.display())));
+                    return Err(
+                        damaged(dir, &format!("{}: {reason}", store.display())).with_damage(true)
+                    );
                 }
                 Err(other) => {
+                    // A copy's refusal is read in a running site's log too:
+                    // nex-db's "restore it from a backup" is not for it.
+                    let says = match &other {
+                        nex_db::Error::Corrupt { what, at } if copy => {
+                            format!("{}: {what} failed a check at {at}", other.code())
+                        }
+                        _ => other.to_string(),
+                    };
                     return Err(StoreError::new(
                         kind_of(&other),
-                        format!("nex-db {}: {other}", dir.display()),
-                    ));
+                        format!("nex-db {}: {says}", dir.display()),
+                    )
+                    .with_damage(is_damage(&other)));
                 }
             }
         };
@@ -936,6 +1052,7 @@ impl NexDb {
                 db: Arc::new(Held {
                     db,
                     _closed: unclean::CloseRecord::new(dir),
+                    key: std::sync::Mutex::new(key.map(|k| crypt_io::Zeroizing::new(*k))),
                 }),
                 temporary: None,
             }),
@@ -968,7 +1085,17 @@ impl NexDb {
     /// with, or (after a crash) at the next open.
     pub fn rekey(&self, key: &[u8; 32]) -> Result<(), StoreError> {
         let mut copy = *key;
-        self.db.rekey(nex_db::Keys::secret(&mut copy)).map_err(nex)
+        self.db
+            .rekey(nex_db::Keys::secret(&mut copy))
+            .map_err(nex)?;
+        self.keyed(key);
+        Ok(())
+    }
+
+    /// Whether `e`, from opening a restored copy, is the copy refusing the
+    /// key it was opened with: that says nothing about the backup's data.
+    pub(crate) fn key_refused(e: &StoreError) -> bool {
+        e.message().contains(SECRET_REFUSED) || e.message().contains(KEY_REFUSED)
     }
 
     /// Seals, to the end now, the content stored in plaintext before
@@ -1103,20 +1230,21 @@ impl NexDb {
     /// [`StoreErrorKind::Unavailable`] when another backup into `to` is
     /// running.
     pub fn backup(&self, to: &std::path::Path) -> Result<bool, StoreError> {
-        self.backup_held(to).map(|(incremental, _)| incremental)
+        self.backup_at(to).map(|(incremental, _, _)| incremental)
     }
 
-    /// As [`backup`](Self::backup), with how long commits waited for it.
+    /// As [`backup`](Self::backup), with how long commits waited for it
+    /// and the position of the last commit it holds, for [`restore_at`].
     ///
     /// # Errors
     ///
     /// As [`backup`](Self::backup).
-    pub fn backup_held(
+    pub fn backup_at(
         &self,
         to: &std::path::Path,
-    ) -> Result<(bool, std::time::Duration), StoreError> {
+    ) -> Result<(bool, std::time::Duration, u64), StoreError> {
         match self.db.backup(to) {
-            Ok(info) => Ok((info.incremental(), info.held())),
+            Ok(info) => Ok((info.incremental(), info.held(), info.position().get())),
             Err(nex_db::Error::Locked) => Err(StoreError::new(
                 StoreErrorKind::Unavailable,
                 format!("a backup into {} is already running", to.display()),
@@ -1134,15 +1262,49 @@ impl NexDb {
 ///
 /// When `into` is not empty or the backup fails nex-db's checks.
 pub fn restore(backup: &std::path::Path, into: &std::path::Path) -> Result<(), StoreError> {
-    nex_db::restore(backup, into, nex_db::RestorePoint::Latest).map_err(nex)?;
+    restore_at(backup, into, None).map(|_| ())
+}
+
+/// As [`restore`], up to and including the commit at `position` when one
+/// is given (a position [`NexDb::backup_at`] gave), else the last: the
+/// position of the last commit restored.
+///
+/// # Errors
+///
+/// As [`restore`], and when `position` is outside what the backup holds.
+pub fn restore_at(
+    backup: &std::path::Path,
+    into: &std::path::Path,
+    position: Option<u64>,
+) -> Result<u64, StoreError> {
+    restore_or_damage(backup, into, position).map_err(|(e, _)| e)
+}
+
+/// As [`restore_at`], with whether a failure means the backup is damaged,
+/// or in a format this build doesn't know (`true`), as against trouble
+/// reading or writing it, a full disk say, that may pass (`false`).
+pub(crate) fn restore_or_damage(
+    backup: &std::path::Path,
+    into: &std::path::Path,
+    position: Option<u64>,
+) -> Result<u64, (StoreError, bool)> {
+    let point = position.map_or(nex_db::RestorePoint::Latest, |p| {
+        nex_db::RestorePoint::Position(nex_db::Position::from_u64(p))
+    });
+    let at = nex_db::restore(backup, into, point).map_err(|e| {
+        let damaged = is_damage(&e);
+        (nex(e), damaged)
+    })?;
     // A finished restore is a whole database, not one left by a crash: once
     // it is all on disk, its first open has nothing to copy.
     unclean::record_restored(into).map_err(|e| {
-        StoreError::other(format!(
+        let e = StoreError::other(format!(
             "the database was restored into {}, but it could not be written to disk: {e}",
             into.display()
-        ))
-    })
+        ));
+        (e, false)
+    })?;
+    Ok(at.get())
 }
 
 impl std::fmt::Debug for NexDb {
@@ -3030,6 +3192,135 @@ mod tests {
     use super::bearer;
     use super::{NexDb, Upgrading, upgrading};
     use std::time::Duration;
+
+    #[test]
+    fn a_damaged_copy_never_counts_as_the_site_refusing_to_start() {
+        let dir = std::env::temp_dir().join(format!("wasp-copy-refusal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nex = dir.join("nex");
+        let db = NexDb::open(&nex).expect("open");
+        let auth = super::NexAuth::new(db.clone());
+        for i in 0..20 {
+            auth.add_account(&format!("a{i}@example.com"), "A", "member", None)
+                .expect("account");
+        }
+        drop(auth);
+        db.close(Duration::from_secs(5)).expect("closed");
+        // A record three quarters into the log damaged, whole ones after it.
+        let mut segments: Vec<_> = std::fs::read_dir(nex.join("core/log"))
+            .expect("log")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && std::fs::metadata(p).map_or(0, |m| m.len()) > 4096)
+            .collect();
+        segments.sort();
+        let segment = segments.last().expect("a log segment").clone();
+        let mut bytes = std::fs::read(&segment).expect("segment");
+        let at = bytes.len() * 3 / 4;
+        bytes[at] ^= 0xff;
+        std::fs::write(&segment, &bytes).expect("damage");
+        super::refused_none();
+        let refused = NexDb::open_restored(&nex, None).expect_err("damaged");
+        assert!(refused.is_damage(), "{refused}");
+        assert_eq!(super::refusal(), None, "a copy's refusal");
+        let refused = NexDb::open_keyed(&nex, Duration::ZERO, None).expect_err("damaged");
+        assert!(refused.is_damage(), "{refused}");
+        assert_eq!(super::refusal(), Some("database-log-damaged"));
+        super::refused_none();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restore_to_before_an_account_was_removed_brings_back_none_of_its_access() {
+        #[cfg(feature = "devices")]
+        use super::account_of;
+        use super::{Added, NexAuth};
+        let dir = std::env::temp_dir().join(format!("wasp-nex-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        let auth = NexAuth::new(db.clone());
+        let (email, password) = ("gone@example.com", "a long password here");
+        let Added::Made(user) = auth
+            .add_account(email, "Gone", "member", Some(password))
+            .expect("add")
+        else {
+            panic!("not made");
+        };
+        let cookie = auth.sign_in(email, password).expect("sign in").expect("in");
+        let token = cookie
+            .split_once('=')
+            .and_then(|(_, rest)| rest.split(';').next())
+            .expect("token")
+            .to_owned();
+        let scopes = super::Scopes::parse(["account:read"]).expect("scopes");
+        let key = auth
+            .create_api_key(user, "key", scopes, 30)
+            .expect("key")
+            .expect("made")
+            .text
+            .clone();
+        #[cfg(feature = "devices")]
+        let device = nex_db::DeviceKey::ed25519(&[
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
+            0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68,
+            0xf7, 0x07, 0x51, 0x1a,
+        ])
+        .expect("device key");
+        #[cfg(feature = "devices")]
+        auth.auth()
+            .expect("auth")
+            .bind_device(account_of(user), &device)
+            .expect("bound");
+        // A backup that finishes, then the account goes, then a backup is
+        // cut short: a restore goes back to the one from before.
+        let to = dir.join("backup");
+        let none = crate::originals::OriginalStores::default();
+        assert!(crate::backup::back_up_once(&db, &to, None, &Vec::new(), &none).finished);
+        auth.remove(user).expect("removed");
+        crate::backup::make(&db, &to).expect("made");
+        std::fs::write(to.join(crate::backup::RUNNING), "1\n").expect("cut short");
+        let said = crate::backup::restore(&to, &dir.join("restored"), None)
+            .expect("restored")
+            .said;
+        assert!(said.contains("cut short"), "{said}");
+        let back =
+            NexDb::open_keyed(&dir.join("restored/nex"), Duration::ZERO, None).expect("reopen");
+        let restored = NexAuth::new(back.clone());
+        {
+            let a = restored.auth().expect("auth");
+            assert!(
+                !matches!(a.validate(&token), Ok(nex_db::Validation::Valid(_))),
+                "its session is gone"
+            );
+            assert!(
+                !matches!(
+                    a.validate_api_key(&key),
+                    Ok(nex_db::ApiKeyCheck::Valid { .. })
+                ),
+                "its key is gone"
+            );
+            #[cfg(feature = "devices")]
+            assert!(
+                a.devices(account_of(user)).map_or(true, |d| d.is_empty()),
+                "its device is gone"
+            );
+        }
+        assert!(
+            restored.known(email).expect("known").is_none(),
+            "email free"
+        );
+        assert!(matches!(
+            restored
+                .add_account(email, "New", "member", Some(password))
+                .expect("add"),
+            Added::Made(_)
+        ));
+        drop(restored);
+        drop(back);
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_content_listing_finds_a_post_under_two_slugs_and_a_draft_never_published() {

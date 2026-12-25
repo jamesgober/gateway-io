@@ -1410,6 +1410,7 @@ pub enum StoreErrorKind {
 pub struct StoreError {
     kind: StoreErrorKind,
     message: String,
+    damage: bool,
 }
 
 impl StoreError {
@@ -1418,7 +1419,24 @@ impl StoreError {
         StoreError {
             kind,
             message: message.into(),
+            damage: false,
         }
+    }
+
+    /// The same, saying whether the store found its data damaged
+    /// ([`is_damage`](Self::is_damage)).
+    #[must_use]
+    pub fn with_damage(mut self, damage: bool) -> StoreError {
+        self.damage = damage;
+        self
+    }
+
+    /// The store found its data damaged, or in a format this build doesn't
+    /// know: trying again won't help, and a backup that holds it doesn't
+    /// restore.
+    #[must_use]
+    pub fn is_damage(&self) -> bool {
+        self.damage
     }
 
     /// The store cannot answer now.

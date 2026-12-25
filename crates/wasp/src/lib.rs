@@ -394,7 +394,7 @@ fn open_blob_files(
     dir: &std::path::Path,
     keys: Option<&Arc<blob::BlobKeys>>,
 ) -> Result<Arc<blob::LocalFiles>, String> {
-    use blob::Objects as _;
+    use blob::{Objects as _, ReadObjects as _};
     let files = blob::LocalFiles::open(dir).map_err(|e| e.to_string())?;
     if keys.is_some()
         && !files.sealed().map_err(|e| e.to_string())?
@@ -771,7 +771,7 @@ fn finish_changes(
         && let Some(path) = master_secret_path(config, Some(dir))?
         && path.exists()
     {
-        use blob::Objects as _;
+        use blob::ReadObjects as _;
         let stores = blob_stores_in(&blob_root(config, dir)?)?;
         let unmarked = stores.iter().any(|s| !s.sealed().unwrap_or(false));
         let keys = blob_keys_at(&path)?;

@@ -83,7 +83,27 @@ fn main() -> ExitCode {
     // comes from the file `wasp secret export` wrote.
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("restore") {
-        let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        let mut rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        // `--up-to <commit>`: a backup whose log ends short of its mark is
+        // taken up to the commit it reaches, as the refusal names; never by
+        // default, and never for a check.
+        let up_to = match rest.iter().position(|a| *a == "--up-to") {
+            None => None,
+            Some(i) => match rest.get(i + 1).and_then(|n| n.parse::<u64>().ok()) {
+                Some(n) if !rest.contains(&"--verify") => {
+                    rest.drain(i..=i + 1);
+                    Some(n)
+                }
+                Some(_) => {
+                    wasp::errln!("--up-to is for a restore, not a check");
+                    return ExitCode::from(64);
+                }
+                None => {
+                    wasp::errln!("--up-to needs the commit the refusal named");
+                    return ExitCode::from(64);
+                }
+            },
+        };
         // `--verify`: restores into a temporary folder, opens and reads it,
         // and removes it; nothing is kept and no key is written.
         let check = match rest.as_slice() {
@@ -108,15 +128,17 @@ fn main() -> ExitCode {
         // `--secret-in-place`: the secret is read where it is and no copy
         // is written; the new folder opens with `[auth] secret` naming it.
         if let [from, into, "--secret-in-place", file] = rest.as_slice() {
-            return match wasp::backup::restore_secret_in_place(
+            let (from, into, file) = (
                 std::path::Path::new(from),
                 std::path::Path::new(into),
                 std::path::Path::new(file),
-            ) {
-                Ok(done) => {
-                    wasp::outln!("{done}");
-                    ExitCode::SUCCESS
-                }
+            );
+            let made = match up_to {
+                Some(n) => wasp::backup::restore_up_to(from, into, Some(file), true, n),
+                None => wasp::backup::restore_secret_in_place(from, into, file),
+            };
+            return match made {
+                Ok(done) => restored(&done),
                 Err(reason) => {
                     wasp::errln!("restore refused: {reason}");
                     ExitCode::from(REFUSED)
@@ -128,20 +150,18 @@ fn main() -> ExitCode {
             [from, into, "--secret", file] => (*from, *into, Some(std::path::Path::new(*file))),
             _ => {
                 wasp::errln!(
-                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>]\n       wasp restore <backup folder> <new data folder> --secret-in-place <master secret>\n       wasp restore --verify <backup folder> [--secret <master secret>]"
+                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>] [--up-to <commit>]\n       wasp restore <backup folder> <new data folder> --secret-in-place <master secret> [--up-to <commit>]\n       wasp restore --verify <backup folder> [--secret <master secret>]"
                 );
                 return ExitCode::from(64);
             }
         };
-        return match wasp::backup::restore(
-            std::path::Path::new(from),
-            std::path::Path::new(into),
-            secret,
-        ) {
-            Ok(done) => {
-                wasp::outln!("{done}");
-                ExitCode::SUCCESS
-            }
+        let (from, into) = (std::path::Path::new(from), std::path::Path::new(into));
+        let made = match up_to {
+            Some(n) => wasp::backup::restore_up_to(from, into, secret, false, n),
+            None => wasp::backup::restore(from, into, secret),
+        };
+        return match made {
+            Ok(done) => restored(&done),
             Err(reason) => {
                 wasp::errln!("restore refused: {reason}");
                 ExitCode::from(REFUSED)
@@ -971,6 +991,56 @@ fn owner_of_this_install() -> String {
 /// The exit code when the configuration names something that cannot be
 /// loaded (`EX_CONFIG`).
 const REFUSED: u8 = 78;
+
+/// `wasp restore`'s exit code when the database is restored but originals
+/// it names have no file in the backup (whether or not its marks name
+/// them), or couldn't be checked.
+#[cfg(feature = "store-nex")]
+const RESTORED_SHORT: u8 = 65;
+
+/// What `wasp restore` says and exits with, for a restore that ran.
+#[cfg(feature = "store-nex")]
+fn restored(done: &wasp::backup::Restored) -> ExitCode {
+    wasp::outln!("{}", done.said);
+    if !done.kept.is_empty() {
+        wasp::outln!("kept as it was: {}", done.kept.join(", "));
+    }
+    if done.whole() {
+        return ExitCode::SUCCESS;
+    }
+    if let Some(why) = &done.not_opened {
+        wasp::errln!(
+            "the restored database did not open here, so nothing in it was checked: {why}"
+        );
+    }
+    for m in &done.missing {
+        wasp::errln!("missing: {m}");
+    }
+    for m in &done.named_missing {
+        wasp::errln!("missing, as the backup's marks say: {m}");
+    }
+    for why in &done.unchecked {
+        wasp::errln!("not checked: {why}");
+    }
+    if let Some(short) = &done.short {
+        wasp::errln!("not in it: {short}");
+    }
+    let what = if done.not_opened.is_some() {
+        "the database did not open here, so nothing in it was checked; run `wasp restore --verify` on the backup before the site starts on it"
+    } else if done.short.is_some()
+        && done.missing.is_empty()
+        && done.named_missing.is_empty()
+        && done.unchecked.is_empty()
+    {
+        "it stops short of the backup's last commits, as asked"
+    } else if done.missing.is_empty() && done.named_missing.is_empty() {
+        "the originals were not all checked"
+    } else {
+        "bring the files named above back from another copy"
+    };
+    wasp::errln!("the restore is in place but incomplete: {what}");
+    ExitCode::from(RESTORED_SHORT)
+}
 
 /// The record a refused start leaves for its front end, at the path in
 /// `WASP_REFUSED_FILE` (the Passenger start shim sets it): the kind of
