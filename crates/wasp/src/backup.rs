@@ -178,17 +178,18 @@ const READ_TRIES_MOST: u32 = 2;
 fn mark_running(to: &Path) -> Result<Option<PathBuf>, String> {
     std::fs::create_dir_all(to).map_err(|e| format!("backup.path {}: {e}", to.display()))?;
     // Left by a stop while reading, or while removing it after: removed,
-    // and never tried again, so a large backup can't hold every start.
+    // and counted as a try that failed, so a large backup can't hold every
+    // start, and one that was never read is never built on.
     let reading = to.join(READING);
-    let tried = reading.exists();
-    if tried {
+    let stopped = reading.exists();
+    if stopped {
         let _ = std::fs::remove_dir_all(&reading);
         sync_parent(to);
     }
-    let unreadable = if tried || to.join(RUNNING).exists() {
+    let unreadable = if to.join(RUNNING).exists() {
         None
     } else {
-        note_unmarked(to)?
+        note_unmarked(to, stopped)?
     };
     write_synced(&to.join(RUNNING), &format!("{}\n", now_secs()))?;
     Ok(unreadable)
@@ -215,24 +216,24 @@ const NOTED: &str = "not known to be whole";
 /// folder beside it, read, and removed. Not tried without room for that
 /// copy. A backup nex-db finds damaged, or one that failed to read
 /// [`READ_TRIES_MOST`] times for another reason (a file missing from it,
-/// say), is put aside untouched as `nex.<time>.unreadable`, returned: the
-/// pass begins a new base beside it and calls for a person.
+/// say, or a stop while it was read: `stopped`), is put aside untouched as
+/// `nex.<time>.unreadable`, returned: the pass begins a new base beside it
+/// and calls for a person. A backup that wasn't read is never built on: a
+/// pass that finished on it would mark as whole a backup that may not
+/// restore.
 ///
 /// # Errors
 ///
-/// When it couldn't be read for another reason the first time, or couldn't
-/// be put aside: it stays where it is, to be read again.
-fn note_unmarked(to: &Path) -> Result<Option<PathBuf>, String> {
+/// When it couldn't be read for another reason the first time, there is no
+/// room beside it for the copy (or for a new base, to put it aside), its
+/// last commit couldn't be noted, or it couldn't be put aside: it stays
+/// where it is, to be read again, and the pass fails. When the free space
+/// can't be read, it is read anyway.
+fn note_unmarked(to: &Path, stopped: bool) -> Result<Option<PathBuf>, String> {
     if !needs_note(to) {
         return Ok(None);
     }
     let nex = marks(to);
-    let size = folder_bytes(&nex);
-    let room = sys_lib::disk::space(to).ok().map(|s| s.available.raw());
-    if room.is_none_or(|room| room < size.saturating_add(size / 10)) {
-        return Ok(None);
-    }
-    let scratch = Scratch(to.join(READING));
     let tries = to.join(READ_TRIES);
     let failed = || {
         std::fs::read_to_string(&tries)
@@ -240,9 +241,37 @@ fn note_unmarked(to: &Path) -> Result<Option<PathBuf>, String> {
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(0)
     };
+    if stopped {
+        write_synced(&tries, &format!("{}\n", failed().saturating_add(1)))?;
+    }
+    // Room for the copy, which is also room for a new base if it is put
+    // aside: without it, nothing is moved and the pass fails. When the free
+    // space can't be read, it is read anyway: a read that fails is counted
+    // and moves nothing.
+    let size = folder_bytes(&nex);
+    let no_room = || free_space(to).is_some_and(|room| room < size.saturating_add(size / 10));
+    let too_full = || {
+        format!(
+            "the backup made before this release could not be read: there is no room beside it for a copy of it ({size} bytes and a tenth more); it is left as it is, and no backup is made on it until it is read"
+        )
+    };
+    if no_room() {
+        return Err(too_full());
+    }
+    if failed() >= READ_TRIES_MOST {
+        crate::events::warn_always(format!(
+            "a read of the backup made before this release did not end {} times (stopped part way, or failed): it is put aside as it is and a new base begun",
+            failed()
+        ));
+        return put_aside_unread(to, &nex, &tries, "it was never read to its end").map(Some);
+    }
+    let scratch = Scratch(to.join(READING));
     match first_read(&nex, &scratch.0) {
         Ok(position) => {
-            let _ = write_synced(&nex.join(GOOD), &format!("{position}\n{NOTED}\n"));
+            // Without it, a pass cut short would leave nothing to restore:
+            // the pass fails before it marks itself, and the next one reads
+            // again.
+            note_good(&nex, position)?;
             let _ = std::fs::remove_file(&tries);
             Ok(None)
         }
@@ -255,21 +284,62 @@ fn note_unmarked(to: &Path) -> Result<Option<PathBuf>, String> {
         Err((e, damaged)) => {
             drop(scratch);
             if !damaged {
+                // Counted, so a pass with room puts it aside unread.
+                let _ = write_synced(&tries, &format!("{}\n", failed().saturating_add(1)));
+                if no_room() {
+                    return Err(too_full());
+                }
                 crate::events::warn_always(format!(
                     "the backup made before this release failed to read {READ_TRIES_MOST} times ({e}): it is put aside as it is and a new base begun"
                 ));
             }
-            let old = to.join(format!("nex.{}.unreadable", now_secs()));
-            std::fs::rename(&nex, &old).map_err(|why| {
-                format!(
-                    "the backup made before this release does not restore ({e}), and it could not be put aside: {why}"
-                )
-            })?;
-            let _ = std::fs::remove_file(&tries);
-            sync_parent(to);
-            Ok(Some(old))
+            put_aside_unread(to, &nex, &tries, &format!("it does not restore ({e})")).map(Some)
         }
     }
+}
+
+/// The free space beside the backup folder `to`, in bytes, when it can be
+/// read.
+fn free_space(to: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(room) = ROOM.with(std::cell::Cell::get) {
+        return room;
+    }
+    sys_lib::disk::space(to).ok().map(|s| s.available.raw())
+}
+
+/// Notes `position` as the last commit of the backup `nex` an older release
+/// made, finished but not known to be whole ([`NOTED`]).
+fn note_good(nex: &Path, position: u64) -> Result<(), String> {
+    #[cfg(test)]
+    if GOOD_FAILS.with(std::cell::Cell::get) {
+        return Err(format!(
+            "{}: no space left on the device",
+            nex.join(GOOD).display()
+        ));
+    }
+    write_synced(&nex.join(GOOD), &format!("{position}\n{NOTED}\n"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The free space [`free_space`] gives on this thread: `Some(None)` as
+    /// when it can't be read.
+    static ROOM: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+    /// Makes [`note_good`] fail on this thread.
+    static GOOD_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Puts the backup `nex` in `to` aside as it is, as `nex.<time>.unreadable`,
+/// and forgets its tries; `why` says why, for an error.
+fn put_aside_unread(to: &Path, nex: &Path, tries: &Path, why: &str) -> Result<PathBuf, String> {
+    let old = to.join(format!("nex.{}.unreadable", now_secs()));
+    std::fs::rename(nex, &old).map_err(|e| {
+        format!("the backup made before this release could not be put aside ({why}): {e}")
+    })?;
+    let _ = std::fs::remove_file(tries);
+    sync_parent(to);
+    Ok(old)
 }
 
 /// Restores the backup `nex` into `into` to read its last commit, with
@@ -5551,7 +5621,7 @@ mod tests {
     }
 
     #[test]
-    fn a_read_left_by_a_stop_is_removed_and_never_tried_again() {
+    fn a_read_left_by_a_stop_counts_as_a_failed_try_and_is_never_built_on() {
         let _one = VERIFYING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5559,19 +5629,266 @@ mod tests {
         let to = dir.join("backup");
         pass_add(&auth, "a@example.com");
         // A whole one by the release before, then a start stopped while
-        // reading it.
+        // reading it: removed, counted, and read again.
         make(&db, &to).expect("made");
         std::fs::create_dir_all(to.join(READING).join("core")).expect("left");
         assert!(needs_note(&to));
         mark_running(&to).expect("mark");
         assert!(!to.join(READING).exists());
-        assert!(!to.join("nex").join(GOOD).exists(), "read again");
+        let good = std::fs::read_to_string(to.join("nex").join(GOOD)).expect("read again");
+        assert!(good.ends_with(&format!("{NOTED}\n")), "{good}");
+        assert!(
+            !to.join(READ_TRIES).exists(),
+            "a read that worked forgets the tries"
+        );
+        std::fs::remove_file(to.join(RUNNING)).expect("unmark");
         // Left after a pass that ran to its end: removed by the next.
         let none = crate::originals::OriginalStores::default();
         assert!(back_up_once(&db, &to, None, &Vec::new(), &none).finished);
         std::fs::create_dir_all(to.join(READING).join("core")).expect("left");
         back_up_once(&db, &to, None, &Vec::new(), &none);
         assert!(!to.join(READING).exists());
+
+        // One that doesn't restore (a base file gone), with a read of it
+        // left by a stop: the next pass never marks it finished. It reads
+        // it again, fails a second time, and puts it aside.
+        let other = dir.join("backup2");
+        old_backup(&db, &other, false);
+        std::fs::create_dir_all(other.join(READING).join("core")).expect("left");
+        FIRST_READ_FAILS.with(|f| f.set(Some(false)));
+        let p = back_up_once(&db, &other, None, &Vec::new(), &none);
+        FIRST_READ_FAILS.with(|f| f.set(None));
+        let made = p.made.expect("a new base");
+        let old = made.set_aside.expect("put aside");
+        assert!(old.join("BACKUP").exists(), "put aside as it is");
+        assert_eq!(unreadable_backups(&other), vec![old]);
+        assert!(p.finished);
+        verify(&other, None).expect("the newest finished backup restores");
+
+        // Two stops while reading a large one: put aside unread.
+        let third = dir.join("backup3");
+        make(&db, &third).expect("made");
+        std::fs::write(third.join(READ_TRIES), "1\n").expect("one try");
+        std::fs::create_dir_all(third.join(READING).join("core")).expect("left");
+        let p = back_up_once(&db, &third, None, &Vec::new(), &none);
+        assert_eq!(unreadable_backups(&third).len(), 1, "{:?}", p.made);
+        assert!(p.finished);
+        assert!(!third.join(READ_TRIES).exists());
+        verify(&third, None).expect("the new base restores");
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A backup by the release before, in `to`: whole, or (`readable`
+    /// false) with its biggest base file gone. A test database's log still
+    /// holds every commit, so that one restores all the same: reads of it
+    /// fail on this thread as for a file missing ([`FIRST_READ_FAILS`])
+    /// until [`readable_again`].
+    fn old_backup(db: &NexDb, to: &Path, readable: bool) {
+        db.backup_at(&to.join("nex")).expect("old");
+        if !readable {
+            let gone = walk(&to.join("nex/base"))
+                .into_iter()
+                .max_by_key(|p| p.metadata().expect("meta").len())
+                .expect("a base file");
+            std::fs::remove_file(&gone).expect("gone");
+        }
+        FIRST_READ_FAILS.with(|f| f.set((!readable).then_some(false)));
+    }
+
+    /// Ends what [`old_backup`] set for an unreadable one.
+    fn readable_again() {
+        FIRST_READ_FAILS.with(|f| f.set(None));
+    }
+
+    /// Every file under `dir` with its bytes, by its path inside `dir`.
+    fn contents(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        walk(dir)
+            .into_iter()
+            .map(|p| {
+                let bytes = std::fs::read(&p).expect("read");
+                (p.strip_prefix(dir).expect("inside").to_path_buf(), bytes)
+            })
+            .collect()
+    }
+
+    /// Runs passes into `to` until one finishes (at most four), and checks
+    /// that the folder then verifies.
+    fn passes_to_the_end(db: &NexDb, to: &Path, why: &str) {
+        let none = crate::originals::OriginalStores::default();
+        for _ in 0..4 {
+            if back_up_once(db, to, None, &Vec::new(), &none).finished {
+                verify(to, None).unwrap_or_else(|e| panic!("{why}: {e}"));
+                return;
+            }
+        }
+        panic!("{why}: no pass finished");
+    }
+
+    #[test]
+    fn without_room_for_the_read_nothing_moves_and_the_pass_fails() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("read-room");
+        pass_add(&auth, "a@example.com");
+        let none = crate::originals::OriginalStores::default();
+        for readable in [true, false] {
+            for left in [false, true] {
+                let to = dir.join(format!("full-{readable}-{left}"));
+                old_backup(&db, &to, readable);
+                if left {
+                    std::fs::write(to.join(READ_TRIES), "1\n").expect("one try");
+                    std::fs::create_dir_all(to.join(READING).join("core")).expect("left");
+                }
+                let before = contents(&to.join("nex"));
+                let why = format!("readable {readable}, left {left}");
+                ROOM.with(|r| r.set(Some(Some(0))));
+                let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+                ROOM.with(|r| r.set(None));
+                let said = p.made.expect_err("the pass fails");
+                assert!(said.contains("no room beside it"), "{why}: {said}");
+                assert!(!p.finished, "{why}");
+                assert!(!to.join(RUNNING).exists(), "{why}");
+                assert!(
+                    unreadable_backups(&to).is_empty(),
+                    "{why}: nothing put aside"
+                );
+                assert_eq!(contents(&to.join("nex")), before, "{why}: untouched");
+                assert!(!to.join(READING).exists(), "{why}");
+                passes_to_the_end(&db, &to, &why);
+                readable_again();
+                assert_eq!(
+                    unreadable_backups(&to).len(),
+                    usize::from(!readable || left),
+                    "{why}"
+                );
+            }
+            // The free space can't be read: read anyway.
+            let to = dir.join(format!("unknown-{readable}"));
+            old_backup(&db, &to, readable);
+            ROOM.with(|r| r.set(Some(None)));
+            let first = back_up_once(&db, &to, None, &Vec::new(), &none);
+            ROOM.with(|r| r.set(None));
+            if readable {
+                assert!(first.finished, "{:?}", first.made);
+                let good = std::fs::read_to_string(to.join("nex").join(GOOD)).expect("noted");
+                assert!(!good.contains(NOTED), "a pass ran to its end on it: {good}");
+            }
+            passes_to_the_end(&db, &to, &format!("unknown room, readable {readable}"));
+            readable_again();
+            assert_eq!(unreadable_backups(&to).len(), usize::from(!readable));
+        }
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stop_at_any_step_of_the_first_read_leaves_a_folder_that_restores() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("read-stops");
+        pass_add(&auth, "a@example.com");
+        // The state on disk a stop leaves at each step of mark_running, in
+        // order; the last four only after a read that worked.
+        type Stop = (&'static str, fn(&Path, u64));
+        let stops: [Stop; 7] = [
+            ("read left", |to, _| {
+                std::fs::create_dir_all(to.join(READING).join("core")).expect("w");
+            }),
+            ("read removed", |_, _| {}),
+            ("count written", |to, _| {
+                std::fs::write(to.join(READ_TRIES), "1\n").expect("w");
+            }),
+            ("put aside", |to, _| {
+                std::fs::write(to.join(READ_TRIES), "2\n").expect("w");
+                std::fs::rename(to.join("nex"), to.join("nex.1.unreadable")).expect("w");
+            }),
+            ("tries removed", |to, _| {
+                std::fs::rename(to.join("nex"), to.join("nex.1.unreadable")).expect("w");
+            }),
+            ("noted", |to, at| {
+                std::fs::write(to.join(READ_TRIES), "1\n").expect("w");
+                std::fs::write(to.join("nex").join(GOOD), format!("{at}\n{NOTED}\n")).expect("w");
+            }),
+            ("running", |to, at| {
+                std::fs::write(to.join("nex").join(GOOD), format!("{at}\n{NOTED}\n")).expect("w");
+                std::fs::write(to.join(RUNNING), "1\n").expect("w");
+            }),
+        ];
+        for readable in [true, false] {
+            for (i, (name, stop)) in stops.iter().enumerate() {
+                if !readable && i >= 5 {
+                    continue;
+                }
+                let to = dir.join(format!("stop-{readable}-{i}"));
+                old_backup(&db, &to, readable);
+                stop(&to, db.position());
+                let why = format!("{name}, readable {readable}");
+                passes_to_the_end(&db, &to, &why);
+                readable_again();
+                assert!(!to.join(READING).exists(), "{why}");
+                // Read, or put aside after two tries (or already).
+                let aside = !readable || (3..=4).contains(&i);
+                assert_eq!(unreadable_backups(&to).len(), usize::from(aside), "{why}");
+            }
+        }
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marks_renamed_by_a_rollback_are_not_marks() {
+        // A rollback to a release before marks renames the marks; a copy
+        // that release sets aside later keeps the renamed names.
+        let dir = std::env::temp_dir().join(format!("wasp-rolled-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let old = dir.join("nex.100.old");
+        std::fs::create_dir_all(&old).expect("dir");
+        std::fs::write(old.join("BACKUP"), "base").expect("w");
+        std::fs::write(old.join(format!("{GOOD}.rolled-back-99")), "7\n").expect("w");
+        std::fs::write(old.join(format!("{ENDED}.rolled-back-99")), "7\nw/ab\n").expect("w");
+        std::fs::write(dir.join(format!("{RUNNING}.rolled-back-99")), "1\n").expect("w");
+        assert!(set_aside_point(&old).unmarked, "taken as unmarked");
+        assert_eq!(
+            newest_finished_aside(&dir),
+            None,
+            "never the newest that finished"
+        );
+        assert_eq!(set_aside_backups(&dir).len(), 1);
+        assert!(unreadable_backups(&dir).is_empty());
+        assert!(pruning_left(&dir).is_empty());
+        // In the folder itself: no running mark, so not cut short.
+        std::fs::create_dir_all(dir.join("nex")).expect("dir");
+        std::fs::write(dir.join("nex/BACKUP"), "base").expect("w");
+        std::fs::write(dir.join(format!("nex/{GOOD}.rolled-back-99")), "7\n").expect("w");
+        assert!(needs_note(&dir), "read first, as any old one");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_whose_mark_does_not_write_leaves_no_running_mark() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("read-good-fails");
+        let to = dir.join("backup");
+        pass_add(&auth, "a@example.com");
+        old_backup(&db, &to, true);
+        let none = crate::originals::OriginalStores::default();
+        GOOD_FAILS.with(|f| f.set(true));
+        let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+        GOOD_FAILS.with(|f| f.set(false));
+        assert!(p.made.is_err());
+        assert!(!to.join(RUNNING).exists());
+        assert!(!to.join("nex").join(GOOD).exists());
+        restore(&to, &dir.join("r"), None).expect("the old one still restores");
+        passes_to_the_end(&db, &to, "after the mark failed");
+        drop(auth);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
