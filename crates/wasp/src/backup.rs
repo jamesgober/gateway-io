@@ -2809,8 +2809,8 @@ fn no_locks_here(e: &std::io::Error) -> bool {
         || (cfg!(target_os = "linux") && matches!(e.raw_os_error(), Some(37 | 95)))
 }
 
-/// Who holds the lock file `lock`, when the system says: " (held by process
-/// <pid>, <command>)", or nothing.
+/// Who holds the lock file `lock`, when the system says: `" (held by
+/// process <pid>, <command>)"`, or nothing.
 fn lock_holder(lock: &Path) -> String {
     #[cfg(target_os = "linux")]
     {
@@ -2899,7 +2899,7 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File, String> {
     }
 }
 
-/// Whose file `path` is, when the system says: " (owned by <name>)".
+/// Whose file `path` is, when the system says: `" (owned by <name>)"`.
 fn owned_by(path: &Path) -> String {
     #[cfg(unix)]
     {
