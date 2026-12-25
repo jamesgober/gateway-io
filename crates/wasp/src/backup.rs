@@ -1702,6 +1702,8 @@ fn restore_into(
     up_to: Option<u64>,
 ) -> Result<Restored, String> {
     let (from, kind) = database_in(backup)?;
+    // Held to the end: no pass writes the folder while it is read.
+    let _lock = lock_for_reading(backup, kind)?;
     let into = data.join("nex");
     empty_or_none(&into)?;
     let key = match secret {
@@ -2295,7 +2297,7 @@ pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
         }
     }
     drop(db);
-    let at = scratch.0.display().to_string();
+    let at = scratch.scratch.0.display().to_string();
     drop(scratch);
     Ok(format!(
         "{} restores and opens{}: {} realm(s) read ({}), {} content space(s) read; the copy in {at} is removed, and no key was written. {}",
@@ -2440,6 +2442,9 @@ pub struct Pass {
     /// Stores with files the site no longer lists that records still name,
     /// with how many (kept).
     pub kept: Vec<(String, usize)>,
+    /// Not run: a restore or check held the folder ([`LOCK`]), and this one
+    /// isn't counted as a failure yet (`made` says why).
+    pub skipped: bool,
 }
 
 /// One backup into `to`, as the running site makes them, without the log:
@@ -2475,6 +2480,15 @@ fn back_up_once_at(
     originals: &crate::originals::OriginalStores,
     now: u64,
 ) -> Pass {
+    // The folder's lock for the whole pass: no restore or check reads it
+    // meanwhile.
+    let _lock = match lock_for_pass(to) {
+        PassLock::Held(file) => Some(file),
+        PassLock::Unlocked => None,
+        PassLock::Busy(why) => return not_run(to, why, true),
+        PassLock::Failed(why) => return not_run(to, why, false),
+    };
+    SKIPPED.store(0, Ordering::Relaxed);
     // What each store held before the database's backup: a file gone only
     // since then may still be named by it, so it stays in the copy.
     let listed_before: Vec<Option<std::collections::HashSet<crate::blob::Name>>> = blobs
@@ -2660,6 +2674,7 @@ fn back_up_once_at(
     let waiting = unreadable_backups(to);
     if finished && held.is_empty() && waiting.is_empty() {
         FAILURES.store(0, Ordering::Relaxed);
+        LAST_WHOLE_AT.store(now_secs(), Ordering::Relaxed);
     } else {
         FAILURES.fetch_add(1, Ordering::Relaxed);
     }
@@ -2712,11 +2727,296 @@ fn back_up_once_at(
         point,
         held,
         kept,
+        skipped: false,
+    }
+}
+
+/// The lock file in a backup folder. A pass holds it for its whole run; a
+/// restore, a check and the log cut's preview hold it while they read the
+/// folder. So a restore never reads a folder a pass is writing, and a pass
+/// never changes one a restore is reading. It is never deleted or renamed:
+/// whoever did would split the lock in two, one holder on the old file and
+/// one on the new. A copy of the folder carries the file but not the lock.
+pub const LOCK: &str = "BACKUP-LOCK";
+
+/// How long a restore or check waits for a pass to end before it refuses.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Passes skipped in a row because a restore or check held the folder; the
+/// third, or one past [`SKIPPED_FAILS_AFTER_S`] since the last whole one,
+/// counts as a failure.
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Passes skipped in a row that count as a failure.
+const SKIPPED_FAIL_AT: u64 = 3;
+/// Past this long since the last whole pass, a skipped one counts as a
+/// failure (the alerts warn when the newest backup is older than this).
+const SKIPPED_FAILS_AFTER_S: u64 = 150 * 60;
+/// When the last pass finished whole (Unix seconds), 0 before one has.
+static LAST_WHOLE_AT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: how long a restore or check waits for the lock.
+    static LOCK_WAIT_TEST: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `e`, from taking a lock, means the file system has no locks.
+fn no_locks_here(e: &std::io::Error) -> bool {
+    // ENOLCK and EOPNOTSUPP on Linux (a network mount, say).
+    e.kind() == std::io::ErrorKind::Unsupported
+        || (cfg!(target_os = "linux") && matches!(e.raw_os_error(), Some(37 | 95)))
+}
+
+/// Who holds the lock file `lock`, when the system says: " (held by process
+/// <pid>, <command>)", or nothing.
+fn lock_holder(lock: &Path) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let Ok(meta) = std::fs::metadata(lock) else {
+            return String::new();
+        };
+        let ino = meta.ino().to_string();
+        let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+        for line in locks.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            // "1: FLOCK ADVISORY WRITE <pid> <maj>:<min>:<inode> 0 EOF"
+            let Some(at) = f.iter().position(|w| *w == "FLOCK") else {
+                continue;
+            };
+            let (Some(pid), Some(file)) = (f.get(at + 3), f.get(at + 4)) else {
+                continue;
+            };
+            if file.rsplit(':').next() != Some(ino.as_str()) {
+                continue;
+            }
+            let command = std::fs::read(format!("/proc/{pid}/cmdline"))
+                .ok()
+                .map(|c| {
+                    c.split(|b| *b == 0)
+                        .filter(|a| !a.is_empty())
+                        .take(2)
+                        .map(|a| {
+                            let a = String::from_utf8_lossy(a);
+                            a.rsplit('/').next().unwrap_or_default().to_owned()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            return if command.is_empty() {
+                format!(" (held by process {pid})")
+            } else {
+                format!(" (held by process {pid}, {command})")
+            };
+        }
+        String::new()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = lock;
+        String::new()
+    }
+}
+
+/// What a pass got when it asked for the backup folder's lock.
+enum PassLock {
+    /// Held until dropped.
+    Held(#[allow(dead_code)] std::fs::File),
+    /// The file system has no locks (said once at start): the pass runs.
+    Unlocked,
+    /// A restore or check holds it: this pass is skipped, with why.
+    Busy(String),
+    /// The lock file can't be made or opened: the pass fails, with why.
+    Failed(String),
+}
+
+/// The lock of the backup folder `to` for a pass, never waited for.
+fn lock_for_pass(to: &Path) -> PassLock {
+    if let Err(e) = std::fs::create_dir_all(to) {
+        return PassLock::Failed(format!("{}: {e}", to.display()));
+    }
+    let path = to.join(LOCK);
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) => return PassLock::Failed(format!("{}: {e}", path.display())),
+    };
+    match file.try_lock() {
+        Ok(()) => PassLock::Held(file),
+        Err(std::fs::TryLockError::WouldBlock) => PassLock::Busy(format!(
+            "{} is being read by a restore or a check{}",
+            to.display(),
+            lock_holder(&path)
+        )),
+        Err(std::fs::TryLockError::Error(e)) if no_locks_here(&e) => PassLock::Unlocked,
+        Err(std::fs::TryLockError::Error(e)) => {
+            PassLock::Failed(format!("{}: {e}", path.display()))
+        }
+    }
+}
+
+/// Why the file system of the backup folder `to` can't keep restores and
+/// checks away from a pass, when it can't: said once when the site starts.
+fn lock_unsupported(to: &Path) -> Option<String> {
+    std::fs::create_dir_all(to).ok()?;
+    let path = to.join(LOCK);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .ok()?;
+    match file.try_lock() {
+        Err(std::fs::TryLockError::Error(e)) if no_locks_here(&e) => Some(format!(
+            "the file system of {} has no file locks ({e}): a restore or `wasp restore --verify` of it can't be kept away from a backup pass, so check only a copy of it taken between passes",
+            to.display()
+        )),
+        _ => None,
+    }
+}
+
+/// The lock of the backup folder holding the backup `backup` (itself, or
+/// the folder around a copy set aside in it), for a restore or check that
+/// reads it: waited for while a pass runs, then refused. `None` when there
+/// can be no lock (a read-only medium without the file, a file system
+/// without locks): said, and the read goes on.
+fn lock_for_reading(backup: &Path, kind: Kind) -> Result<Option<std::fs::File>, String> {
+    let folder = beside(backup, kind);
+    let path = folder.join(LOCK);
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .open(&path)
+        .or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)
+            } else {
+                Err(e)
+            }
+        });
+    let file = match opened {
+        Ok(f) => f,
+        Err(e) => {
+            crate::events::warn_always(format!(
+                "{} can't be locked ({e}): read without a lock; make sure no backup pass writes to it now",
+                folder.display()
+            ));
+            return Ok(None);
+        }
+    };
+    let wait = {
+        #[cfg(test)]
+        {
+            LOCK_WAIT_TEST
+                .with(std::cell::Cell::get)
+                .unwrap_or(LOCK_WAIT)
+        }
+        #[cfg(not(test))]
+        {
+            LOCK_WAIT
+        }
+    };
+    let until = std::time::Instant::now() + wait;
+    let mut said = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::Error(e)) if no_locks_here(&e) => {
+                crate::events::warn_always(format!(
+                    "{} can't be locked on this file system ({e}): read without a lock; make sure no backup pass writes to it now",
+                    folder.display()
+                ));
+                return Ok(None);
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("{}: {e}", path.display()));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= until {
+                    return Err(format!(
+                        "a backup pass is writing {}{}, still after {} s: try again once it has ended, or check a copy of the folder taken between passes",
+                        folder.display(),
+                        lock_holder(&path),
+                        wait.as_secs()
+                    ));
+                }
+                if !said {
+                    said = true;
+                    crate::events::warn_always(format!(
+                        "a backup pass is writing {}{}: waiting up to {} s for it to end",
+                        folder.display(),
+                        lock_holder(&path),
+                        wait.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// A pass that didn't run: skipped while a restore or check held the
+/// folder (counted as a failure from the third in a row, or once the last
+/// whole pass is older than the alerts allow), or failed before it began.
+fn not_run(to: &Path, why: String, skipped: bool) -> Pass {
+    let (made, skipped) = if skipped {
+        let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        let last = LAST_WHOLE_AT.load(Ordering::Relaxed);
+        let late = last > 0 && now_secs().saturating_sub(last) > SKIPPED_FAILS_AFTER_S;
+        if n >= SKIPPED_FAIL_AT || late {
+            FAILURES.fetch_add(1, Ordering::Relaxed);
+            (
+                Err(format!(
+                    "{why}: {n} backup pass(es) in a row skipped for it, so no backup was made"
+                )),
+                false,
+            )
+        } else {
+            (
+                Err(format!(
+                    "{why}: this pass is skipped, the next one tries again"
+                )),
+                true,
+            )
+        }
+    } else {
+        FAILURES.fetch_add(1, Ordering::Relaxed);
+        (Err(why), false)
+    };
+    let point = restore_point(to);
+    Pass {
+        made,
+        audit: None,
+        blobs: Vec::new(),
+        finished: false,
+        point,
+        held: Vec::new(),
+        kept: Vec::new(),
+        skipped,
     }
 }
 
 /// A temporary folder, removed however its use ends.
 struct Scratch(PathBuf);
+
+/// What [`open_restored`] holds while the restored copy is read: its
+/// temporary folder, and the backup folder's lock (when there can be one),
+/// let go after the folder is removed.
+struct Restoring {
+    scratch: Scratch,
+    _lock: Option<std::fs::File>,
+}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -2733,8 +3033,9 @@ fn open_restored(
     backup: &Path,
     secret: Option<&Path>,
     last: bool,
-) -> Result<(Scratch, NexDb, RestorePoint), String> {
+) -> Result<(Restoring, NexDb, RestorePoint), String> {
     let (from, kind) = database_in(backup)?;
+    let lock = lock_for_reading(backup, kind)?;
     let point = if last {
         RestorePoint::default()
     } else {
@@ -2769,7 +3070,14 @@ fn open_restored(
             format!("the restored database did not open: {e}")
         }
     })?;
-    Ok((scratch, db, point))
+    Ok((
+        Restoring {
+            scratch,
+            _lock: lock,
+        },
+        db,
+        point,
+    ))
 }
 
 /// The last commit the newest backup in `backup` holds, as a position
@@ -2788,6 +3096,74 @@ pub fn newest_position(backup: &Path, secret: Option<&Path>) -> Result<u64, Stri
     drop(db);
     drop(scratch);
     Ok(at)
+}
+
+/// [`newest_position`] read on a copy of the backup's database, made under
+/// the backup folder's lock beside `work` (a folder on the disk the copy
+/// goes on) and removed after, so the backup folder is held only while it
+/// is copied. Without room for the copy and a restore of it, read in place,
+/// under the lock. With the position, how it was read, in words.
+///
+/// # Errors
+///
+/// As [`newest_position`], and a copy that fails.
+pub fn newest_position_from_copy(
+    backup: &Path,
+    secret: Option<&Path>,
+    work: &Path,
+) -> Result<(u64, String), String> {
+    let (from, kind) = database_in(backup)?;
+    let size = folder_bytes(&from);
+    let parent = work.parent().unwrap_or(work);
+    // The copy, then a restore of it in the temporary folder: twice, and a
+    // tenth more.
+    let need = size.saturating_mul(2).saturating_add(size / 10);
+    let room = free_space(parent);
+    if room.is_some_and(|r| r < need) {
+        let at = newest_position(backup, secret)?;
+        return Ok((
+            at,
+            format!(
+                "read in place: no room beside {} for a copy ({need} bytes needed)",
+                parent.display()
+            ),
+        ));
+    }
+    let name = work
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("scratch");
+    let copy = Scratch(parent.join(format!(".{name}.backup-copy-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&copy.0);
+    {
+        let _lock = lock_for_reading(backup, kind)?;
+        std::fs::create_dir_all(&copy.0).map_err(|e| format!("{}: {e}", copy.0.display()))?;
+        private(&copy.0);
+        copy_folder(&from, &copy.0.join("nex"))?;
+    }
+    let at = newest_position(&copy.0, secret)?;
+    drop(copy);
+    Ok((at, "read on a copy of it".to_owned()))
+}
+
+/// Copies the folder `from` into the new folder `to`, files and folders
+/// only (nex-db refuses links in a backup).
+fn copy_folder(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    for entry in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", from.display()))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+        let into = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_folder(&entry.path(), &into)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &into)
+                .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Each realm's files (its blob store's objects, sealed) with its realm's
@@ -3478,11 +3854,24 @@ impl Backups {
             point,
             held,
             kept,
+            skipped,
         } = back_up_once(db, to, audit, blobs, originals);
         let Some(link) = link else {
             return;
         };
         let log = link.foundation().log();
+        if skipped {
+            let reason = result.err().unwrap_or_default();
+            let path = to.display().to_string();
+            log::warn!(
+                log,
+                "backup skipped",
+                when = when,
+                path = path.as_str(),
+                reason = reason.as_str()
+            );
+            return;
+        }
         let shown = to.display().to_string();
         let restore = match &point {
             Ok(p) => p.describe(),
@@ -3623,6 +4012,13 @@ impl Subsystem for Backups {
 
     fn start(&mut self, link: &Link) -> Result<(), Failure> {
         self.link = Some(link.clone());
+        if let Some(why) = lock_unsupported(&self.settings.path) {
+            log::warn!(
+                link.foundation().log(),
+                "backup folder without locks",
+                reason = why.as_str()
+            );
+        }
         *PRUNE_NOT_BEFORE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -6247,6 +6643,237 @@ mod tests {
         let p = back_up_once(&db, &to, None, &Vec::new(), &none);
         assert!(p.made.expect("a new base").set_aside.is_some());
         assert_eq!(site(&db), was);
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Holds the lock of the backup folder `to` as a pass does, until the
+    /// returned file is dropped.
+    fn hold_as_a_pass(to: &Path) -> std::fs::File {
+        match lock_for_pass(to) {
+            PassLock::Held(file) => file,
+            _ => panic!("no lock for {}", to.display()),
+        }
+    }
+
+    #[test]
+    fn a_pass_skips_while_a_restore_holds_the_folder_and_counts_from_the_third() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("lock-skip");
+        pass_add(&auth, "a@example.com");
+        let to = dir.join("backup");
+        let none = crate::originals::OriginalStores::default();
+        assert!(back_up_once(&db, &to, None, &Vec::new(), &none).finished);
+        let failures = field("backup_failures");
+        let held = lock_for_reading(&to, Kind::Folder)
+            .expect("lock")
+            .expect("held");
+        for n in 1..=2 {
+            let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+            assert!(p.skipped && !p.finished, "{n}");
+            let why = p.made.expect_err("not run");
+            assert!(
+                why.contains("is being read by a restore or a check")
+                    && why.contains("the next one tries again"),
+                "{why}"
+            );
+            if cfg!(target_os = "linux") {
+                assert!(why.contains("held by process"), "{why}");
+            }
+            assert_eq!(field("backup_failures"), failures, "a skip isn't a failure");
+        }
+        let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+        assert!(!p.skipped, "the third counts");
+        let why = p.made.expect_err("not run");
+        assert!(why.contains("3 backup pass(es) in a row skipped"), "{why}");
+        assert_eq!(field("backup_failures"), failures.map(|f| f + 1));
+        drop(held);
+        let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+        assert!(p.finished && !p.skipped, "{:?}", p.made);
+        assert_eq!(field("backup_failures"), Some(0));
+        // Past the alerts' limit since the last whole pass, the first skip
+        // counts.
+        LAST_WHOLE_AT.store(now_secs() - SKIPPED_FAILS_AFTER_S - 60, Ordering::Relaxed);
+        let held = lock_for_reading(&to, Kind::Folder)
+            .expect("lock")
+            .expect("held");
+        let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+        assert!(!p.skipped, "late: counted at once");
+        assert_eq!(field("backup_failures"), Some(1));
+        drop(held);
+        assert!(back_up_once(&db, &to, None, &Vec::new(), &none).finished);
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restore_or_check_waits_for_a_pass_and_then_refuses() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("lock-wait");
+        pass_add(&auth, "a@example.com");
+        let to = dir.join("backup");
+        let none = crate::originals::OriginalStores::default();
+        assert!(back_up_once(&db, &to, None, &Vec::new(), &none).finished);
+        LOCK_WAIT_TEST.with(|w| w.set(Some(Duration::from_millis(300))));
+        let held = hold_as_a_pass(&to);
+        let data = dir.join("r0");
+        let refused = restore(&to, &data, None).expect_err("a pass holds it");
+        assert!(refused.contains("a backup pass is writing"), "{refused}");
+        assert!(!data.join("nex").exists() && !left_restoring(&data));
+        let checked = verify(&to, None).expect_err("a pass holds it");
+        assert!(checked.contains("a backup pass is writing"), "{checked}");
+        // A set-aside copy is read under the lock of the folder around it.
+        let aside = to.join("nex.100.old");
+        copy_folder(&to.join("nex"), &aside).expect("aside");
+        assert!(
+            verify(&aside, None).is_err(),
+            "the folder's lock covers its copies"
+        );
+        // A pass that ends while it waits: the restore goes ahead.
+        LOCK_WAIT_TEST.with(|w| w.set(Some(Duration::from_secs(20))));
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(held);
+        });
+        restore(&to, &dir.join("r1"), None).expect("restored once the pass ended");
+        ends.join().expect("joined");
+        verify(&aside, None).expect("the copy set aside verifies");
+        LOCK_WAIT_TEST.with(|w| w.set(None));
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_lock_file_stays_through_put_aside_and_prune_and_a_copy_carries_no_lock() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("lock-stays");
+        let to = dir.join("backup");
+        first_log_gone(&db, &auth, &to);
+        let none = crate::originals::OriginalStores::default();
+        let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+        assert!(p.made.expect("a new base").set_aside.is_some());
+        assert!(to.join(LOCK).is_file(), "put aside: the lock file stays");
+        std::fs::create_dir_all(to.join("nex.100.old")).expect("an old copy");
+        prune_set_aside(&to);
+        assert!(to.join(LOCK).is_file(), "pruned: the lock file stays");
+        assert!(restore(&to, &dir.join("r"), None).is_ok());
+        assert!(to.join(LOCK).is_file(), "restored: the lock file stays");
+        assert!(
+            !dir.join("r").join(LOCK).exists(),
+            "a restore doesn't copy it"
+        );
+        // A copy of the folder, made while a pass holds it, carries the file
+        // and not the lock.
+        let held = hold_as_a_pass(&to);
+        let copy = dir.join("copy");
+        copy_folder(&to, &copy).expect("copy");
+        assert!(copy.join(LOCK).is_file());
+        LOCK_WAIT_TEST.with(|w| w.set(Some(Duration::from_millis(300))));
+        verify(&copy, None).expect("the copy isn't locked");
+        LOCK_WAIT_TEST.with(|w| w.set(None));
+        drop(held);
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_on_a_medium_that_cannot_be_written_restores_without_a_lock() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("lock-ro");
+        pass_add(&auth, "a@example.com");
+        let to = dir.join("backup");
+        let none = crate::originals::OriginalStores::default();
+        assert!(back_up_once(&db, &to, None, &Vec::new(), &none).finished);
+        std::fs::remove_file(to.join(LOCK)).expect("no lock file, as on a medium written before");
+        let mode = |m: u32| {
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(m)).expect("mode");
+        };
+        mode(0o555);
+        // As root, a folder without write is written all the same: nothing
+        // to test there.
+        if std::fs::write(to.join("probe"), b"").is_ok() {
+            let _ = std::fs::remove_file(to.join("probe"));
+            mode(0o755);
+            drop(auth);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        verify(&to, None).expect("a check reads it without a lock");
+        restore(&to, &dir.join("r"), None).expect("a restore too");
+        // The pass needs its lock: it fails, and isn't a skip.
+        let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+        assert!(!p.skipped && !p.finished, "{:?}", p.made);
+        mode(0o755);
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_system_without_locks_is_known_by_its_error() {
+        let unsupported = std::io::Error::from(std::io::ErrorKind::Unsupported);
+        assert!(no_locks_here(&unsupported));
+        assert!(!no_locks_here(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        if cfg!(target_os = "linux") {
+            assert!(
+                no_locks_here(&std::io::Error::from_raw_os_error(37)),
+                "ENOLCK"
+            );
+            assert!(
+                no_locks_here(&std::io::Error::from_raw_os_error(95)),
+                "EOPNOTSUPP"
+            );
+        }
+        let dir = std::env::temp_dir().join(format!("wasp-lock-support-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lock_unsupported(&dir), None, "this one has locks");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_log_cut_reads_the_newest_backup_from_a_copy() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("lock-logcut");
+        pass_add(&auth, "a@example.com");
+        let to = dir.join("backup");
+        let none = crate::originals::OriginalStores::default();
+        assert!(back_up_once(&db, &to, None, &Vec::new(), &none).finished);
+        let held = db.position();
+        let before = contents(&to);
+        let work = dir.join("scratch");
+        let (at, how) = newest_position_from_copy(&to, None, &work).expect("read");
+        assert_eq!((at, how.as_str()), (held, "read on a copy of it"));
+        assert_eq!(contents(&to), before, "the backup folder is as it was");
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .expect("dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("backup-copy"))
+            .collect();
+        assert!(left.is_empty(), "the copy is removed");
+        ROOM.with(|r| r.set(Some(Some(0))));
+        let (at, how) = newest_position_from_copy(&to, None, &work).expect("read");
+        ROOM.with(|r| r.set(None));
+        assert_eq!(at, held);
+        assert!(how.starts_with("read in place: no room"), "{how}");
         drop(auth);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
