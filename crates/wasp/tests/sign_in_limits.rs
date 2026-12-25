@@ -227,8 +227,18 @@ fn with<'a>(lines: &'a [String], action: &str) -> Vec<&'a String> {
     lines.iter().filter(|l| l.contains(&key)).collect()
 }
 
+/// One test at a time: every test's audit lines reach the one capture, so
+/// a test that reads them must not see another's.
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    ONE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[test]
 fn sign_ins_and_password_changes_are_limited_per_account() {
+    let _one = one_at_a_time();
     let rx = wasp::events::capture_audit().expect("the only audit in this binary");
     let dir = std::env::temp_dir().join(format!("wasp-sign-in-limits-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -340,6 +350,7 @@ fn change(addr: SocketAddr, session: &str, current: &str, new: &str) -> Got {
 
 #[test]
 fn wrong_passwords_use_none_of_the_accounts_sign_ins() {
+    let _one = one_at_a_time();
     let data = data_dir("lockout-ends");
     let (door, addr, _) = open(&lockout_config(&data.0));
     let first = sign_in(addr, EMAIL, PASSWORD, &[]);
@@ -368,6 +379,7 @@ fn wrong_passwords_use_none_of_the_accounts_sign_ins() {
 /// them again.
 #[test]
 fn after_a_restart_the_counts_start_again() {
+    let _one = one_at_a_time();
     let data = data_dir("limits-restart");
     let conf = lockout_config(&data.0);
     let (door, addr, _) = open(&conf);
