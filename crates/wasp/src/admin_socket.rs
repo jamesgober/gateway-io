@@ -1350,7 +1350,7 @@ mod tests {
         let v = json::parse(r#"{"op":"ping"}"#).expect("json");
         let (ok, said) = answer(&[], None, &json::parse(&status_request()).expect("json"));
         assert!(ok);
-        let numbers = json::parse(&said).expect("a JSON object");
+        let numbers = json::parse_answer(&said).expect("a JSON object");
         assert_eq!(
             numbers.get("version").and_then(Value::as_str),
             Some(env!("CARGO_PKG_VERSION"))
