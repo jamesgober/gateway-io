@@ -340,12 +340,10 @@ fn change(addr: SocketAddr, session: &str, current: &str, new: &str) -> Got {
 }
 
 #[test]
-fn a_lockout_from_wrong_passwords_ends_once_they_stop() {
+fn a_lockout_ends_after_its_duration() {
     let data = data_dir("lockout-ends");
     let (door, addr, _) = open(&lockout_config(&data.0));
 
-    // A stranger who knows the email, not the password: three wrong ones
-    // lock the account.
     for _ in 0..3 {
         assert_eq!(sign_in(addr, EMAIL, "not it", &[]).status, 401);
     }
@@ -355,8 +353,7 @@ fn a_lockout_from_wrong_passwords_ends_once_they_stop() {
     assert!(refused.cookie("__Host-nex").is_none(), "{refused:?}");
     assert_ne!(refused.status, 303, "{refused:?}");
 
-    // Once `duration` has passed with no more wrong passwords, the owner
-    // signs in. One try only: each refused try counts against the email.
+    // Once `duration` has passed, the owner signs in.
     std::thread::sleep(Duration::from_secs(62).saturating_sub(locked_at.elapsed()));
     let back = sign_in(addr, EMAIL, PASSWORD, &[]);
     assert_eq!(back.status, 303, "{back:?}");

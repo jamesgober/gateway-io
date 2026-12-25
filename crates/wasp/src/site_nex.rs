@@ -805,9 +805,14 @@ impl<K> Default for Attempts<K> {
     }
 }
 
+/// The window an attempt was counted in, to give it back to that window
+/// only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Counted(std::time::Instant);
+
 impl<K: Copy + Eq + std::hash::Hash> Attempts<K> {
-    /// Counts one attempt from `client`: `false` when it is over `limit`
-    /// within `window`.
+    /// Counts one attempt from `client`: `false` when `limit` within
+    /// `window` is used up (and nothing is counted).
     pub(crate) fn admit(
         &self,
         client: K,
@@ -815,6 +820,18 @@ impl<K: Copy + Eq + std::hash::Hash> Attempts<K> {
         limit: u32,
         window: std::time::Duration,
     ) -> bool {
+        self.count(client, now, limit, window).is_some()
+    }
+
+    /// As [`admit`](Self::admit): the window the attempt was counted in, or
+    /// `None` when `limit` is used up.
+    pub(crate) fn count(
+        &self,
+        client: K,
+        now: std::time::Instant,
+        limit: u32,
+        window: std::time::Duration,
+    ) -> Option<Counted> {
         let mut map = self
             .0
             .lock()
@@ -835,8 +852,11 @@ impl<K: Copy + Eq + std::hash::Hash> Attempts<K> {
         if now.duration_since(entry.0) >= window {
             *entry = (now, 0);
         }
-        entry.1 = entry.1.saturating_add(1);
-        entry.1 <= limit
+        if entry.1 >= limit {
+            return None;
+        }
+        entry.1 += 1;
+        Some(Counted(entry.0))
     }
 
     /// Whether `client` has used all of `limit` within `window`, counting
@@ -855,20 +875,16 @@ impl<K: Copy + Eq + std::hash::Hash> Attempts<K> {
             .is_some_and(|(since, n)| now.duration_since(*since) < window && *n >= limit)
     }
 
-    /// Takes back one attempt [`admit`](Self::admit) counted for `client`
-    /// in this window (one that did not go through after all).
-    pub(crate) fn give_back(
-        &self,
-        client: K,
-        now: std::time::Instant,
-        window: std::time::Duration,
-    ) {
+    /// Takes back one attempt [`count`](Self::count) counted for `client`
+    /// (one that did not go through after all), while the window it was
+    /// counted in lasts: a later window keeps its own count.
+    pub(crate) fn give_back(&self, client: K, counted: Counted) {
         let mut map = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((since, n)) = map.get_mut(&client)
-            && now.duration_since(*since) < window
+            && *since == counted.0
         {
             *n = n.saturating_sub(1);
         }

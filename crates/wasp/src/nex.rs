@@ -173,8 +173,8 @@ const SYNC_FAILED: &str = "SYNC_FAILED";
 #[cfg(feature = "mfa")]
 pub use accounts::TotpOn;
 pub use accounts::{
-    AccountRow, Added, CLEANUP_FEW, CLEANUP_MAX, Cleanup, CodeCheck, EmailChange, LEVELS,
-    PasswordChecked, REMOVAL_BATCH, Removed, SessionRow, SignInFrom, level_of,
+    AccountRow, Added, CLEANUP_FEW, CLEANUP_MAX, ChangeRefused, Cleanup, CodeCheck, EmailChange,
+    LEVELS, PasswordChecked, REMOVAL_BATCH, Removed, SessionRow, SignInFrom, level_of,
 };
 pub use contact::{CONTACT_MAX, ContactMessage};
 pub use keys::{

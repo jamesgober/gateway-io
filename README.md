@@ -681,7 +681,7 @@ Every key here is read again on a reload. A value under its floor stops the boot
 | `auth.lockout.address_window` | `10m` | the window `address_attempts` are counted in |
 | `auth.lockout.account_sign_ins` | 30 | sign-ins one account may complete within `account_window` (1 to 100000). Only a sign-in with the right password (and the right code, with two-step sign-in) counts; past it, the answer is 429 until the window ends |
 | `auth.lockout.account_window` | `1h` | the window `account_sign_ins` are counted in (`1m` to `1d`) |
-| `auth.lockout.password_changes` | 5 | password changes one account may try within `password_window` (1 to 1000); each one counts toward `address_attempts` too |
+| `auth.lockout.password_changes` | 5 | password changes one account may try within `password_window` (1 to 1000); each one counts toward `address_attempts` too. A change answered busy, or refused while sign-in to the account is locked, doesn't count |
 | `auth.lockout.password_window` | `1h` | the window `password_changes` are counted in (`1m` to `1d`) |
 | `auth.lockout.security_loads` | 20 | loads of the security page (which lists the sessions and API keys) one account may make a minute (1 to 10000); past it, a load is answered 429 |
 

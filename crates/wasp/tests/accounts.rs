@@ -477,7 +477,7 @@ fn change_password(addr: SocketAddr, session: &str, csrf: &str, current: &str, n
 }
 
 #[test]
-fn many_loads_of_the_security_page_leave_password_changes_resets_and_signing_out_working() {
+fn the_security_page_loads_twenty_times_a_minute_and_changes_are_not_loads() {
     let data = temp_dir("many-loads");
     let conf = config(
         &data.0,
@@ -522,8 +522,8 @@ fn many_loads_of_the_security_page_leave_password_changes_resets_and_signing_out
     }
     assert_eq!(refused, 5);
 
-    // A password change, a reset and signing out everywhere still work,
-    // for this account and for another one.
+    // Password changes, resets and signing out everywhere are not loads,
+    // here or for another account.
     let changed = change_password(addr, &session, &csrf, PASSWORD, "a new long password");
     assert_eq!(changed.status, 200, "{changed:?}");
     assert!(

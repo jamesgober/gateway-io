@@ -51,12 +51,12 @@ use web_net::form_net::{self, Secret};
 use web_net::{get, post};
 
 use crate::nex::{
-    Added, CodeCheck, EmailChange, LEVELS, NexAuth, PRE_COOKIE, PasswordChecked, PasswordStep,
-    SESSION, SESSION_COOKIE, SignInFrom, cookie, level_of,
+    Added, ChangeRefused, CodeCheck, EmailChange, LEVELS, NexAuth, PRE_COOKIE, PasswordChecked,
+    PasswordStep, SESSION, SESSION_COOKIE, SignInFrom, cookie, level_of,
 };
 use crate::policy::{Lockout, MfaMode};
 use crate::site::{Pages, address_key, query_value};
-use crate::site_nex::{ADMIN, Attempts, EDITOR, NexCx, NexRoute, hash_slot};
+use crate::site_nex::{ADMIN, Attempts, Counted, EDITOR, NexCx, NexRoute, hash_slot};
 use crate::theme::{ADMIN_CSP, AccountView, Choice, KeyView, ScopeView, Security, SessionView};
 
 /// The half-done sign-in's cookie.
@@ -928,16 +928,15 @@ impl Accounts {
 
     /// Counts one completed sign-in of `user`: `Err` with how long to wait
     /// past `auth.lockout.account_sign_ins`.
-    fn count_sign_in(&self, user: UserId) -> Result<(), Duration> {
+    fn count_sign_in(&self, user: UserId) -> Result<Counted, Duration> {
         self.limits
             .sign_in(user, std::time::Instant::now(), &self.auth.policy().lockout)
     }
 
     /// Takes back a sign-in [`count_sign_in`](Self::count_sign_in) counted
     /// for `user` that did not complete.
-    fn uncount_sign_in(&self, user: UserId) {
-        self.limits
-            .not_signed_in(user, std::time::Instant::now(), &self.auth.policy().lockout);
+    fn uncount_sign_in(&self, user: UserId, counted: Counted) {
+        self.limits.not_signed_in(user, counted);
     }
 
     /// How long until `user` may complete a sign-in again, when it has
@@ -1006,21 +1005,16 @@ impl Limits {
         user: UserId,
         now: std::time::Instant,
         l: &Lockout,
-    ) -> Result<(), Duration> {
-        if self
-            .sign_ins
-            .admit(user, now, l.account_sign_ins, l.account_window)
-        {
-            Ok(())
-        } else {
-            Err(self.sign_ins.wait(user, now, l.account_window))
-        }
+    ) -> Result<Counted, Duration> {
+        self.sign_ins
+            .count(user, now, l.account_sign_ins, l.account_window)
+            .ok_or_else(|| self.sign_ins.wait(user, now, l.account_window))
     }
 
     /// Takes back a sign-in [`sign_in`](Self::sign_in) counted that did not
-    /// complete.
-    pub(crate) fn not_signed_in(&self, user: UserId, now: std::time::Instant, l: &Lockout) {
-        self.sign_ins.give_back(user, now, l.account_window);
+    /// complete, while its window lasts.
+    pub(crate) fn not_signed_in(&self, user: UserId, counted: Counted) {
+        self.sign_ins.give_back(user, counted);
     }
 
     /// How long until `user` may complete a sign-in again, when it has
@@ -1052,6 +1046,13 @@ impl Limits {
         }
     }
 
+    /// Takes back a password change [`password_change`](Self::password_change)
+    /// counted for `user` that checked nothing, while its window lasts (the
+    /// address keeps its attempt).
+    pub(crate) fn not_changed(&self, user: UserId, counted: Counted) {
+        self.changes.give_back(user, counted);
+    }
+
     /// Counts one password change `user` tries from `client`: toward the
     /// address's attempts and the account's changes.
     pub(crate) fn password_change(
@@ -1060,29 +1061,40 @@ impl Limits {
         user: UserId,
         now: std::time::Instant,
         l: &Lockout,
-    ) -> Result<(), Over> {
-        if !self.address(client, now, l) {
-            let wait = client.map_or(Duration::ZERO, |c| {
-                self.addresses.wait(address_key(c), now, l.address_window)
-            });
-            return Err(Over::Address(wait));
-        }
-        if !self
-            .changes
-            .admit(user, now, l.password_changes, l.password_window)
-        {
-            // Nothing is hashed: the address keeps that attempt.
-            if let Some(c) = client {
-                self.addresses
-                    .give_back(address_key(c), now, l.address_window);
+    ) -> Result<Counted, Over> {
+        let address = match client {
+            Some(c) => {
+                let key = address_key(c);
+                match self
+                    .addresses
+                    .count(key, now, l.address_attempts, l.address_window)
+                {
+                    Some(counted) => Some((key, counted)),
+                    None => {
+                        let wait = self.addresses.wait(key, now, l.address_window);
+                        return Err(Over::Address(wait));
+                    }
+                }
             }
-            return Err(Over::Account(self.changes.wait(
-                user,
-                now,
-                l.password_window,
-            )));
+            None => None,
+        };
+        match self
+            .changes
+            .count(user, now, l.password_changes, l.password_window)
+        {
+            Some(counted) => Ok(counted),
+            None => {
+                // Nothing is hashed: the address doesn't keep that attempt.
+                if let Some((key, counted)) = address {
+                    self.addresses.give_back(key, counted);
+                }
+                Err(Over::Account(self.changes.wait(
+                    user,
+                    now,
+                    l.password_window,
+                )))
+            }
         }
-        Ok(())
     }
 }
 
@@ -1170,12 +1182,15 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
             .map_err(store)?;
         match step {
             PasswordStep::Done(user) => {
-                if let Err(wait) = s.count_sign_in(user) {
-                    let why = s.too_many_sign_ins(cx, user, wait);
-                    return (s.show)(cx, why, &form.email);
-                }
+                let counted = match s.count_sign_in(user) {
+                    Ok(counted) => counted,
+                    Err(wait) => {
+                        let why = s.too_many_sign_ins(cx, user, wait);
+                        return (s.show)(cx, why, &form.email);
+                    }
+                };
                 let Some(device) = s.finish(cx, user, false, Some(seen))? else {
-                    s.uncount_sign_in(user);
+                    s.uncount_sign_in(user, counted);
                     return cx.redirect(303, "/sign-in");
                 };
                 crate::site_device::go_on(cx, &device, &next)
@@ -1186,12 +1201,15 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
                     && who == user
                     && s.auth.remembered(user, at, &rules).map_err(store)?
                 {
-                    if let Err(wait) = s.count_sign_in(user) {
-                        let why = s.too_many_sign_ins(cx, user, wait);
-                        return (s.show)(cx, why, &form.email);
-                    }
+                    let counted = match s.count_sign_in(user) {
+                        Ok(counted) => counted,
+                        Err(wait) => {
+                            let why = s.too_many_sign_ins(cx, user, wait);
+                            return (s.show)(cx, why, &form.email);
+                        }
+                    };
                     let Some(device) = s.finish(cx, user, false, Some(seen))? else {
-                        s.uncount_sign_in(user);
+                        s.uncount_sign_in(user, counted);
                         return cx.redirect(303, "/sign-in");
                     };
                     return crate::site_device::go_on(cx, &device, &next);
@@ -1289,19 +1307,22 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
         // Counted before the code is read, so a recovery code is never used
         // up by a sign-in that is then refused; given back when the step
         // does not complete.
-        if let Err(wait) = s.count_sign_in(user) {
-            let why = s.too_many_sign_ins(cx, user, wait);
-            return code_page(&s, cx, user, why);
-        }
+        let counted = match s.count_sign_in(user) {
+            Ok(counted) => counted,
+            Err(wait) => {
+                let why = s.too_many_sign_ins(cx, user, wait);
+                return code_page(&s, cx, user, why);
+            }
+        };
         let check = match s.auth.check_code(user, &form.code) {
             Ok(check) => check,
             Err(e) => {
-                s.uncount_sign_in(user);
+                s.uncount_sign_in(user, counted);
                 return Err(store(e));
             }
         };
         if !matches!(check, CodeCheck::Code | CodeCheck::Recovery) {
-            s.uncount_sign_in(user);
+            s.uncount_sign_in(user, counted);
         }
         if matches!(
             check,
@@ -1310,14 +1331,14 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
         {
             // Spent by another request at the same moment.
             if check != CodeCheck::Blocked {
-                s.uncount_sign_in(user);
+                s.uncount_sign_in(user, counted);
             }
             return cx.redirect(303, "/sign-in");
         }
         match check {
             CodeCheck::Code => {
                 let Some(device) = s.finish(cx, user, form.remember, Some(seen))? else {
-                    s.uncount_sign_in(user);
+                    s.uncount_sign_in(user, counted);
                     return cx.redirect(303, "/sign-in");
                 };
                 let next = cx.next_path()?.unwrap_or_else(|| "/account".to_owned());
@@ -1325,7 +1346,7 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
             }
             CodeCheck::Recovery => {
                 let Some(device) = s.finish(cx, user, form.remember, Some(seen))? else {
-                    s.uncount_sign_in(user);
+                    s.uncount_sign_in(user, counted);
                     return cx.redirect(303, "/sign-in");
                 };
                 let who = s.who(user);
@@ -1439,27 +1460,30 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
                 "Too many attempts from your address. Please wait a few minutes, then try again.",
             );
         }
-        if let Err(wait) = s.count_sign_in(user) {
-            let why = s.too_many_sign_ins(cx, user, wait);
-            return setup_page(&s, cx, user, false, why);
-        }
+        let counted = match s.count_sign_in(user) {
+            Ok(counted) => counted,
+            Err(wait) => {
+                let why = s.too_many_sign_ins(cx, user, wait);
+                return setup_page(&s, cx, user, false, why);
+            }
+        };
         let confirmed = match s.auth.confirm_totp_at(user, &form.code, Some(seen)) {
             Ok(c) => c,
             Err(e) => {
-                s.uncount_sign_in(user);
+                s.uncount_sign_in(user, counted);
                 return Err(store(e));
             }
         };
         match confirmed {
             // The password changed since it was checked: sign in again.
             crate::nex::TotpOn::Moved => {
-                s.uncount_sign_in(user);
+                s.uncount_sign_in(user, counted);
                 cx.set_header("set-cookie", clear(STEP_COOKIE));
                 cx.redirect(303, "/sign-in")
             }
             crate::nex::TotpOn::On(codes, wrote) => {
                 if !s.spent.spend(nonce) {
-                    s.uncount_sign_in(user);
+                    s.uncount_sign_in(user, counted);
                     return cx.redirect(303, "/sign-in");
                 }
                 // Turning two-step on moved the account's cut-off itself:
@@ -1467,7 +1491,7 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
                 if s.finish(cx, user, false, Some(PasswordChecked::at(wrote)))?
                     .is_none()
                 {
-                    s.uncount_sign_in(user);
+                    s.uncount_sign_in(user, counted);
                     return cx.redirect(303, "/sign-in");
                 }
                 let who = s.who(user);
@@ -1486,7 +1510,7 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
                 )
             }
             crate::nex::TotpOn::WrongCode => {
-                s.uncount_sign_in(user);
+                s.uncount_sign_in(user, counted);
                 cx.status(422);
                 setup_page(
                     &s,
@@ -1534,13 +1558,19 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
             cx.status(422);
             return s.security_page(cx, user, "The two new passwords are not the same.", "");
         }
-        let counted = s.limits.password_change(
+        // The hashing slot first: a change answered busy counts nothing.
+        let Some(_slot) = hash_slot(&s.hashing) else {
+            cx.set_header("retry-after", "2");
+            return Err(web_net::Error::unavailable("auth.busy"));
+        };
+        let counted = match s.limits.password_change(
             cx.request().client().addr(),
             user,
             std::time::Instant::now(),
             &s.auth.policy().lockout,
-        );
-        if let Err(over) = counted {
+        ) {
+            Ok(counted) => counted,
+            Err(over) => {
             let (wait, detail, why) = match over {
                 Over::Address(wait) => (
                     wait,
@@ -1557,10 +1587,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
             cx.status(429);
             cx.set_header("retry-after", wait.as_secs().max(1).to_string());
             return s.security_page(cx, user, why, "");
-        }
-        let Some(_slot) = hash_slot(&s.hashing) else {
-            cx.set_header("retry-after", "2");
-            return Err(web_net::Error::unavailable("auth.busy"));
+            }
         };
         let found = crate::site_device::sign_in_device(&s.auth, cx, user);
         let device = found.bound;
@@ -1594,9 +1621,26 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
                     "Your password is changed. You are signed out everywhere else, and your API keys are revoked.",
                 )
             }
-            Err(why) => {
+            Err(ChangeRefused::Why(why)) => {
                 cx.status(422);
                 s.security_page(cx, user, &why, "")
+            }
+            Err(ChangeRefused::Locked(until)) => {
+                // Not one of the account's changes: nothing was checked.
+                // Said only here, to the account's own signed-in owner.
+                s.limits.not_changed(user, counted);
+                s.audit_refused(cx, "password_change_refused", user, "sign-in locked");
+                cx.status(429);
+                let wait = until
+                    .and_then(|u| u.duration_since(SystemTime::now()).ok())
+                    .map_or(60, |d| d.as_secs().max(1));
+                cx.set_header("retry-after", wait.to_string());
+                let why = if s.mail.is_some() {
+                    "Sign-in to this account is locked for a while after too many wrong passwords, so the password can't be changed here until it opens. A reset link from the sign-in page also opens it."
+                } else {
+                    "Sign-in to this account is locked for a while after too many wrong passwords, so the password can't be changed here until it opens."
+                };
+                s.security_page(cx, user, why, "")
             }
         }
     })
@@ -2421,7 +2465,7 @@ mod tests {
         let user = UserId(7);
         let t = Instant::now();
         for n in 0..30 {
-            assert_eq!(limits.sign_in(user, t, &l), Ok(()), "sign-in {}", n + 1);
+            assert!(limits.sign_in(user, t, &l).is_ok(), "sign-in {}", n + 1);
         }
         assert_eq!(
             limits.sign_ins_spent(user, t, &l),
@@ -2435,7 +2479,7 @@ mod tests {
         );
         let later = t + l.account_window;
         assert_eq!(limits.sign_ins_spent(user, later, &l), None);
-        assert_eq!(limits.sign_in(user, later, &l), Ok(()), "a new window");
+        assert!(limits.sign_in(user, later, &l).is_ok(), "a new window");
     }
 
     #[test]
@@ -2448,11 +2492,53 @@ mod tests {
             limits.sign_in(user, t, &l).expect("in");
         }
         // The 30th is counted at the code, and the code is wrong.
-        limits.sign_in(user, t, &l).expect("counted");
-        limits.not_signed_in(user, t, &l);
+        let counted = limits.sign_in(user, t, &l).expect("counted");
+        limits.not_signed_in(user, counted);
         assert_eq!(limits.sign_ins_spent(user, t, &l), None);
-        assert_eq!(limits.sign_in(user, t, &l), Ok(()), "the 30th");
+        assert!(limits.sign_in(user, t, &l).is_ok(), "the 30th");
         assert!(limits.sign_in(user, t, &l).is_err(), "the 31st");
+    }
+
+    #[test]
+    fn a_refused_sign_in_adds_nothing() {
+        let limits = Limits::default();
+        let l = Lockout {
+            account_sign_ins: 3,
+            ..Lockout::default()
+        };
+        let user = UserId(7);
+        let t = Instant::now();
+        let first = limits.sign_in(user, t, &l).expect("1");
+        limits.sign_in(user, t, &l).expect("2");
+        limits.sign_in(user, t, &l).expect("3");
+        for _ in 0..3 {
+            assert!(limits.sign_in(user, t, &l).is_err(), "refused");
+        }
+        // One of the three did not complete: one more completes, as the
+        // refused ones were never added.
+        limits.not_signed_in(user, first);
+        assert!(limits.sign_in(user, t, &l).is_ok(), "the one given back");
+        assert!(limits.sign_in(user, t, &l).is_err());
+    }
+
+    #[test]
+    fn a_give_back_goes_only_to_the_window_it_was_counted_in() {
+        let limits = Limits::default();
+        let l = Lockout {
+            account_sign_ins: 2,
+            ..Lockout::default()
+        };
+        let user = UserId(7);
+        let t = Instant::now();
+        let old = limits.sign_in(user, t, &l).expect("in the first window");
+        let later = t + l.account_window;
+        limits.sign_in(user, later, &l).expect("1");
+        limits.sign_in(user, later, &l).expect("2");
+        limits.not_signed_in(user, old);
+        assert!(
+            limits.sign_in(user, later, &l).is_err(),
+            "the new window keeps its own count"
+        );
     }
 
     #[test]
@@ -2471,7 +2557,7 @@ mod tests {
                 "203.0.113.9"
             };
             assert!(limits.address(ip(from), t, &l));
-            assert_eq!(limits.sign_in(user, t, &l), Ok(()));
+            assert!(limits.sign_in(user, t, &l).is_ok());
         }
         assert!(limits.address(ip("192.0.2.44"), t, &l), "a third address");
         assert!(
@@ -2494,7 +2580,7 @@ mod tests {
         for user in [ann, bob] {
             for _ in 0..5 {
                 assert!(limits.address(from, t, &l));
-                assert_eq!(limits.sign_in(user, t, &l), Ok(()));
+                assert!(limits.sign_in(user, t, &l).is_ok());
             }
         }
         assert!(
@@ -2549,9 +2635,8 @@ mod tests {
         let from = ip("198.51.100.7");
         let t = Instant::now();
         for n in 0..5 {
-            assert_eq!(
-                limits.password_change(from, user, t, &l),
-                Ok(()),
+            assert!(
+                limits.password_change(from, user, t, &l).is_ok(),
                 "change {}",
                 n + 1
             );
@@ -2568,10 +2653,30 @@ mod tests {
         }
         assert!(!limits.address(from, t, &l));
         let later = t + l.password_window;
-        assert_eq!(
-            limits.password_change(from, user, later, &l),
-            Ok(()),
+        assert!(
+            limits.password_change(from, user, later, &l).is_ok(),
             "a new window"
+        );
+    }
+
+    #[test]
+    fn a_password_change_that_checked_nothing_is_given_back() {
+        let limits = Limits::default();
+        let l = Lockout::default();
+        let user = UserId(7);
+        let t = Instant::now();
+        for _ in 0..4 {
+            limits.password_change(None, user, t, &l).expect("counted");
+        }
+        let fifth = limits.password_change(None, user, t, &l).expect("5th");
+        limits.not_changed(user, fifth);
+        assert!(
+            limits.password_change(None, user, t, &l).is_ok(),
+            "the 5th again"
+        );
+        assert!(
+            limits.password_change(None, user, t, &l).is_err(),
+            "the 6th"
         );
     }
 
@@ -2591,7 +2696,7 @@ mod tests {
         );
         let later = t + l.address_window;
         for _ in 0..5 {
-            assert_eq!(limits.password_change(from, user, later, &l), Ok(()));
+            assert!(limits.password_change(from, user, later, &l).is_ok());
         }
     }
 
