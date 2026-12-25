@@ -1322,7 +1322,12 @@ fn restore_into(
     let point = point_of(backup, kind)?;
     std::fs::create_dir_all(data).map_err(|e| format!("{}: {e}", data.display()))?;
     private(data);
-    crate::nex::restore_at(&from, &into, point.upto).map_err(|e| e.to_string())?;
+    // A restore that fails part way leaves no database behind: the folder
+    // was empty, and a second try needs it so.
+    if let Err(e) = crate::nex::restore_at(&from, &into, point.upto) {
+        let _ = std::fs::remove_dir_all(&into);
+        return Err(format!("{e} (nothing was left in {})", into.display()));
+    }
     // A database whose key comes from the master secret opens with nothing
     // else: without it the restore is no use.
     if key.is_none() && !key_to.exists() && !into.join("auth").join("keys").exists() {
@@ -1549,6 +1554,9 @@ pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
 /// are among the files the restore point names as missing (`missing`, as
 /// `<store>/<key>` or `<store>/*`). Any other record whose file the copy
 /// lacks fails the check, whatever left it so.
+/// The most missing originals a check names, the rest counted.
+const NAMED_MOST: usize = 10;
+
 fn originals_with_files(
     backup: &Path,
     secret: Option<&Path>,
@@ -1599,7 +1607,7 @@ fn originals_with_files(
     let files: Arc<dyn crate::blob::Objects> =
         Arc::new(crate::blob::LocalFiles::open(&dir).map_err(|e| e.to_string())?);
     let store = crate::blob::over(files, keys.as_ref()).map_err(|e| e.to_string())?;
-    let (mut unnamed, mut known) = (0, 0);
+    let (mut unnamed, mut known) = (Vec::new(), 0);
     for o in &live {
         if !store
             .exists(&o.blob)
@@ -1608,14 +1616,22 @@ fn originals_with_files(
             if named(o) {
                 known += 1;
             } else {
-                unnamed += 1;
+                unnamed.push(o.key.to_string());
             }
         }
     }
-    if unnamed > 0 {
+    if !unnamed.is_empty() {
+        let shown = unnamed.len().min(NAMED_MOST);
+        let more = if unnamed.len() > shown {
+            format!(" and {} more", unnamed.len() - shown)
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "realm {realm}: {unnamed} of {} original(s) the backup names have no file in it, and its marks don't name them as missing",
-            live.len()
+            "realm {realm}: {} of {} original(s) the backup names have no file in it, and its marks don't name them as missing: {}{more}",
+            unnamed.len(),
+            live.len(),
+            unnamed[..shown].join(", ")
         ));
     }
     Ok((live.len(), known))
@@ -3503,6 +3519,48 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_that_fails_part_way_leaves_no_database() {
+        let dir = std::env::temp_dir().join(format!("wasp-restore-fails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let to = dir.join("backup");
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        crate::nex::NexAuth::new(db.clone())
+            .add_account(
+                "one@example.com",
+                "One",
+                "member",
+                Some("a long password here"),
+            )
+            .expect("account");
+        make(&db, &to).expect("backup");
+        db.close(Duration::from_secs(5)).expect("closed");
+        // The base's catalog taken out: nex-db reads it while it copies.
+        let catalog = walk(&to.join("nex"))
+            .into_iter()
+            .find(|p| p.file_name().is_some_and(|n| n == "catalog.ckpt"))
+            .unwrap_or_else(|| panic!("no catalog in {:?}", walk(&to.join("nex"))));
+        std::fs::remove_file(catalog).expect("rm");
+        let into = dir.join("restored");
+        let refused = restore(&to, &into, None).expect_err("a file missing");
+        assert!(refused.contains("nothing was left"), "{refused}");
+        assert!(!into.join("nex").exists(), "no half-restored database");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                found.extend(walk(&p));
+            } else {
+                found.push(p);
+            }
+        }
+        found
+    }
+
+    #[test]
     fn a_backup_check_fails_when_an_original_it_names_has_no_file() {
         let _one = VERIFYING
             .lock()
@@ -3532,8 +3590,9 @@ mod tests {
         db.backup(&to.join("nex")).expect("backup");
         let said = verify(&to, None).expect_err("a file missing");
         assert!(
-            said.contains("1 of 2 original(s) the backup names have no file"),
-            "{said}"
+            said.contains("1 of 2 original(s) the backup names have no file")
+                && said.ends_with(&format!("missing: {}", b.original.key)),
+            "the missing one named: {said}"
         );
         // A pass that ended naming another file doesn't cover it...
         let ended = to.join("nex").join(ENDED);
