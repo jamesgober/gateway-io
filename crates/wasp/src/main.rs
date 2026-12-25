@@ -138,10 +138,7 @@ fn main() -> ExitCode {
             std::path::Path::new(into),
             secret,
         ) {
-            Ok(done) => {
-                wasp::outln!("{done}");
-                ExitCode::SUCCESS
-            }
+            Ok(done) => restored(&done),
             Err(reason) => {
                 wasp::errln!("restore refused: {reason}");
                 ExitCode::from(REFUSED)
@@ -971,6 +968,25 @@ fn owner_of_this_install() -> String {
 /// The exit code when the configuration names something that cannot be
 /// loaded (`EX_CONFIG`).
 const REFUSED: u8 = 78;
+
+/// `wasp restore`'s exit code when the database is restored but originals
+/// it names have no file in the backup.
+const RESTORED_SHORT: u8 = 65;
+
+/// What `wasp restore` says and exits with, for a restore that ran.
+fn restored(done: &wasp::backup::Restored) -> ExitCode {
+    wasp::outln!("{}", done.said);
+    if done.missing.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+    for m in &done.missing {
+        wasp::errln!("missing: {m}");
+    }
+    wasp::errln!(
+        "the database is restored, but the files above are not in the backup: restore them from another copy, or remove those originals"
+    );
+    ExitCode::from(RESTORED_SHORT)
+}
 
 /// The record a refused start leaves for its front end, at the path in
 /// `WASP_REFUSED_FILE` (the Passenger start shim sets it): the kind of

@@ -3013,7 +3013,9 @@ mod tests {
         auth.remove(user).expect("removed");
         crate::backup::make(&db, &to).expect("made");
         std::fs::write(to.join(crate::backup::RUNNING), "1\n").expect("cut short");
-        let said = crate::backup::restore(&to, &dir.join("restored"), None).expect("restored");
+        let said = crate::backup::restore(&to, &dir.join("restored"), None)
+            .expect("restored")
+            .said;
         assert!(said.contains("cut short"), "{said}");
         let back =
             NexDb::open_keyed(&dir.join("restored/nex"), Duration::ZERO, None).expect("reopen");

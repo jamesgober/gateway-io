@@ -36,6 +36,7 @@
 //! runs is not a backup: use these, or copy the folder while it is
 //! stopped. `wasp restore` makes a data folder from one.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1251,8 +1252,31 @@ fn set_aside_backups(to: &Path) -> Vec<(u64, PathBuf)> {
 /// When `<data>/nex` is not empty, a `gate.key` already there differs from
 /// the one given, the database opens only with a master secret and none
 /// was given, or the backup fails nex-db's checks.
-pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<String, String> {
+pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<Restored, String> {
     restore_into(backup, data, secret, false)
+}
+
+/// What a restore did: what it says, and each original the restored
+/// database names whose file the backup doesn't hold (empty when there's
+/// none). A restore with originals missing is not a clean one: `wasp
+/// restore` exits with its own code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restored {
+    /// What the restore did, in a line.
+    pub said: String,
+    /// The originals without their files, by realm, as the backup check
+    /// names them.
+    pub missing: Vec<String>,
+}
+
+impl std::fmt::Display for Restored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.said)?;
+        for m in &self.missing {
+            write!(f, "\nmissing: {m}")?;
+        }
+        Ok(())
+    }
 }
 
 /// Makes a data folder from a backup like [`restore`], with the master
@@ -1273,7 +1297,7 @@ pub fn restore_secret_in_place(
     backup: &Path,
     data: &Path,
     secret: &Path,
-) -> Result<String, String> {
+) -> Result<Restored, String> {
     restore_into(backup, data, Some(secret), true)
 }
 
@@ -1282,9 +1306,12 @@ fn restore_into(
     data: &Path,
     secret: Option<&Path>,
     in_place: bool,
-) -> Result<String, String> {
+) -> Result<Restored, String> {
     let (from, kind) = database_in(backup)?;
     let into = data.join("nex");
+    // Made beside it and moved into place last: a restore that fails or
+    // is stopped part way leaves no `nex` a start could open.
+    let staging = data.join(format!("nex.restoring-{}", std::process::id()));
     if into.read_dir().is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!(
             "{} is not empty: restore into a new folder, never over a database",
@@ -1322,16 +1349,14 @@ fn restore_into(
     let point = point_of(backup, kind)?;
     std::fs::create_dir_all(data).map_err(|e| format!("{}: {e}", data.display()))?;
     private(data);
-    // A restore that fails part way leaves no database behind: the folder
-    // was empty, and a second try needs it so.
-    if let Err(e) = crate::nex::restore_at(&from, &into, point.upto) {
-        let _ = std::fs::remove_dir_all(&into);
+    let _ = std::fs::remove_dir_all(&staging);
+    let staged = Staged(staging.clone());
+    if let Err(e) = crate::nex::restore_at(&from, &staging, point.upto) {
         return Err(format!("{e} (nothing was left in {})", into.display()));
     }
     // A database whose key comes from the master secret opens with nothing
     // else: without it the restore is no use.
-    if key.is_none() && !key_to.exists() && !into.join("auth").join("keys").exists() {
-        let _ = std::fs::remove_dir_all(&into);
+    if key.is_none() && !key_to.exists() && !staging.join("auth").join("keys").exists() {
         return Err(
             "this backup's database opens only with its master secret: run again with --secret <the file `wasp secret export` wrote>"
                 .to_owned(),
@@ -1339,10 +1364,7 @@ fn restore_into(
     }
     let said = match &key {
         Some(key) if in_place => {
-            if let Err(reason) = opens_with(&into, key) {
-                let _ = std::fs::remove_dir_all(&into);
-                return Err(reason);
-            }
+            opens_with(&staging, key)?;
             "opened with the master secret where it is (no copy written: set [auth] secret to it)"
         }
         Some(key) => {
@@ -1375,11 +1397,87 @@ fn restore_into(
     } else {
         format!("; {}", set_aside_since(point.made_at))
     };
-    Ok(format!(
-        "restored {} into {}{cut}, {said}, with {audit} audit file(s) and {blobs} file(s) sent in chat{since}",
-        backup.display(),
-        into.display()
-    ))
+    let master = key
+        .clone()
+        .or_else(|| key_to.exists().then(|| key_to.clone()));
+    let missing = originals_missing(backup, &staging, master.as_deref(), &point.missing)?;
+    if into.exists() {
+        // Empty, as checked above: a folder can't be renamed over one
+        // everywhere.
+        std::fs::remove_dir(&into).map_err(|e| format!("{}: {e}", into.display()))?;
+    }
+    std::fs::rename(&staging, &into).map_err(|e| {
+        format!(
+            "{} could not be moved into place as {}: {e}",
+            staging.display(),
+            into.display()
+        )
+    })?;
+    staged.keep();
+    sync_parent(data);
+    Ok(Restored {
+        said: format!(
+            "restored {} into {}{cut}, {said}, with {audit} audit file(s) and {blobs} file(s) sent in chat{since}",
+            backup.display(),
+            into.display()
+        ),
+        missing,
+    })
+}
+
+/// A restore's database while it is made, removed unless kept.
+struct Staged(PathBuf);
+
+impl Staged {
+    fn keep(mut self) {
+        self.0 = PathBuf::new();
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// The originals the restored database in `db` names whose file the
+/// backup doesn't hold and its marks don't name as missing, by realm, as
+/// [`verify`] names them. The database is opened with the key from the
+/// master secret in `master` when there is one, and closed again.
+fn originals_missing(
+    backup: &Path,
+    db: &Path,
+    master: Option<&Path>,
+    named: &[String],
+) -> Result<Vec<String>, String> {
+    let key = match master {
+        Some(s) => Some(crate::secret::derive(
+            &*crate::secret::read(s)?,
+            crate::secret::DATABASE_KEY,
+        )?),
+        None => None,
+    };
+    let opened = crate::nex::NexDb::open_keyed(db, Duration::ZERO, key.as_deref())
+        .map_err(|e| format!("the restored database did not open: {e}"))?;
+    let (realms, _) = opened.collections();
+    let mut missing = Vec::new();
+    for realm in &realms {
+        let found = crate::nex::NexAuth::new(opened.clone())
+            .in_realm(realm)
+            .map_err(|e| format!("realm {realm}: {e}"))
+            .and_then(|auth| {
+                originals_with_files(backup, master, realm, &auth, named, &senders(&auth))
+            });
+        if let Err(why) = found {
+            missing.push(why);
+        }
+    }
+    opened
+        .close(Duration::from_secs(30))
+        .map_err(|held| format!("the restored database did not close: {held} handle(s) held"))?;
+    Ok(missing)
 }
 
 /// What a restore of a copy set aside, made at `made_at` (unix seconds,
@@ -1515,8 +1613,9 @@ pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
                 accounts.len()
             ));
         }
+        let who = senders(&auth);
         let (originals, named) =
-            originals_with_files(backup, secret, realm, &auth, &point.missing)?;
+            originals_with_files(backup, secret, realm, &auth, &point.missing, &who)?;
         if named > 0 {
             found.push(format!(
                 "{realm} {originals} original(s), each with its file but the {named} named missing below"
@@ -1549,20 +1648,30 @@ pub fn verify(backup: &Path, secret: Option<&Path>) -> Result<String, String> {
     ))
 }
 
+/// Each account's email by its id, to say who sent an original; none
+/// when the accounts can't be read.
+fn senders(auth: &crate::nex::NexAuth) -> HashMap<u128, String> {
+    auth.account_rows()
+        .map(|rows| rows.into_iter().map(|r| (r.user.0, r.identifier)).collect())
+        .unwrap_or_default()
+}
+
+/// The most missing originals a check names, the rest counted.
+const NAMED_MOST: usize = 20;
+
 /// How many of `realm`'s originals (not deleted) the restored database
 /// names, and how many of them lack their file in the backup's copy and
 /// are among the files the restore point names as missing (`missing`, as
 /// `<store>/<key>` or `<store>/*`). Any other record whose file the copy
-/// lacks fails the check, whatever left it so.
-/// The most missing originals a check names, the rest counted.
-const NAMED_MOST: usize = 10;
-
+/// lacks fails the check, whatever left it so; it names them, with the
+/// account that sent each when the database knows it.
 fn originals_with_files(
     backup: &Path,
     secret: Option<&Path>,
     realm: &str,
     records: &dyn crate::originals::OriginalRecords,
     missing: &[String],
+    who: &HashMap<u128, String>,
 ) -> Result<(usize, usize), String> {
     let live: Vec<_> = records
         .originals()
@@ -1616,7 +1725,10 @@ fn originals_with_files(
             if named(o) {
                 known += 1;
             } else {
-                unnamed.push(o.key.to_string());
+                unnamed.push(match o.by.and_then(|by| who.get(&by)) {
+                    Some(email) => format!("{} (sent by {email})", o.key),
+                    None => o.key.to_string(),
+                });
             }
         }
     }
@@ -3443,7 +3555,7 @@ mod tests {
             make(&db, &to).expect("third");
             db.close(Duration::from_secs(5)).expect("closed");
         }
-        let said = restore(&to, &dir.join("r1"), None).expect("restored");
+        let said = restore(&to, &dir.join("r1"), None).expect("restored").said;
         assert!(said.contains("the newest backup was cut short"), "{said}");
         assert!(
             verify(&to, None)
@@ -3547,7 +3659,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &Path) -> Vec<PathBuf> {
         let mut found = Vec::new();
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
@@ -3593,6 +3705,21 @@ mod tests {
             said.contains("1 of 2 original(s) the backup names have no file")
                 && said.ends_with(&format!("missing: {}", b.original.key)),
             "the missing one named: {said}"
+        );
+        // A restore of it restores, and names what is missing the same way.
+        let restored = restore(&to, &dir.join("restored"), None).expect("restores");
+        assert_eq!(restored.missing.len(), 1, "{restored}");
+        assert!(
+            restored.missing[0].contains(&b.original.key.to_string())
+                && restored.missing[0].contains("1 of 2 original(s)"),
+            "{restored}"
+        );
+        assert!(dir.join("restored/nex").is_dir());
+        assert!(
+            !std::fs::read_dir(dir.join("restored"))
+                .expect("restored")
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("nex.restoring"))
         );
         // A pass that ended naming another file doesn't cover it...
         let ended = to.join("nex").join(ENDED);
@@ -3781,7 +3908,9 @@ mod tests {
             "{said}"
         );
         std::fs::remove_file(to.join("blobs/w")).expect("rm");
-        let restored = restore(&to, &dir.join("restored"), None).expect("restore");
+        let restored = restore(&to, &dir.join("restored"), None)
+            .expect("restore")
+            .said;
         assert!(
             restored.contains("could not list or check: w"),
             "{restored}"
@@ -3918,7 +4047,9 @@ mod tests {
         db.backup(&to.join("nex")).expect("a new base, cut short");
         let refused = restore(&to, &dir.join("r1"), None).expect_err("refused");
         assert!(refused.contains("nex.<time>.old"), "{refused}");
-        let said = restore(&to.join("nex.100.old"), &dir.join("r2"), None).expect("the older copy");
+        let said = restore(&to.join("nex.100.old"), &dir.join("r2"), None)
+            .expect("the older copy")
+            .said;
         assert!(said.contains("nex.100.old"), "{said}");
         let checked = verify(&to.join("nex.100.old"), None).expect("verified");
         assert!(checked.contains("users 1 account(s)"), "{checked}");
@@ -4255,7 +4386,7 @@ mod tests {
         let point = restore_point(&to).expect("point");
         assert_eq!(point.upto, Some(before));
         assert!(point.unsure);
-        let said = restore(&to, &dir.join("r1"), None).expect("restores");
+        let said = restore(&to, &dir.join("r1"), None).expect("restores").said;
         assert!(said.contains("not known to be whole"), "{said}");
         let back = NexDb::open_keyed(&dir.join("r1/nex"), Duration::ZERO, None).expect("o");
         assert_eq!(
@@ -4290,11 +4421,13 @@ mod tests {
         db.backup_at(&to.join("nex")).expect("old release's base");
         // This release again: its first pass is cut short.
         mark_running(&to).expect("mark");
-        let said = restore(&to, &dir.join("r1"), None).expect("restores");
+        let said = restore(&to, &dir.join("r1"), None).expect("restores").said;
         assert!(!said.contains("this copy was made at"), "{said}");
         // And the whole copy put aside restores to its own marks, saying
         // what comes back with it.
-        let said = restore(&to.join("nex.100.old"), &dir.join("r2"), None).expect("restores");
+        let said = restore(&to.join("nex.100.old"), &dir.join("r2"), None)
+            .expect("restores")
+            .said;
         assert!(said.contains("this copy was made at 20"), "{said}");
         assert!(
             said.contains("UTC: accounts removed after that are back"),
@@ -4321,7 +4454,7 @@ mod tests {
     /// made after its file.
     fn honest(from: &Path, scratch: &Path) -> Result<(usize, bool), String> {
         let _ = std::fs::remove_dir_all(scratch);
-        let said = restore(from, scratch, None)?;
+        let said = restore(from, scratch, None)?.said;
         let back = NexDb::open_keyed(&scratch.join("nex"), Duration::ZERO, None)
             .map_err(|e| e.to_string())?;
         let n = crate::nex::NexAuth::new(back.clone())
@@ -4497,7 +4630,7 @@ mod tests {
         assert!(old.join(UNSURE).exists());
         let point = set_aside_point(&old);
         assert!(point.unsure);
-        let said = restore(&old, &dir.join("r1"), None).expect("restores");
+        let said = restore(&old, &dir.join("r1"), None).expect("restores").said;
         assert!(
             said.contains("isn't known whether all its files were copied"),
             "{said}"
@@ -4529,7 +4662,9 @@ mod tests {
             .expect("aside")
             .expect("moved");
         assert!(aside.join("nex").join(ENDED).exists());
-        let said = restore(&aside, &dir.join("r1"), None).expect("restores");
+        let said = restore(&aside, &dir.join("r1"), None)
+            .expect("restores")
+            .said;
         assert!(said.contains("without 1 file(s)"), "{said}");
         assert!(matches!(honest(&aside, &dir.join("r2")), Ok((1, true))));
         drop(db);

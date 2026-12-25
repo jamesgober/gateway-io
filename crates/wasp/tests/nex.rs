@@ -1111,7 +1111,9 @@ fn a_restore_can_leave_the_secret_where_it_is() {
     // The right one: the database is there, no copy of the secret is, and
     // it opens with the key from the secret where it is.
     let into = data.0.join("restored");
-    let done = wasp::backup::restore_secret_in_place(&backups, &into, &secret).expect("restore");
+    let done = wasp::backup::restore_secret_in_place(&backups, &into, &secret)
+        .expect("restore")
+        .said;
     assert!(done.contains("no copy written"), "{done}");
     assert!(!into.join("gate.key").exists(), "a copy of the secret");
     let master = wasp::secret::read(&secret).expect("secret");
