@@ -325,6 +325,7 @@ mod tests {
             sendmail: "/usr/sbin/sendmail".into(),
             bounces: None,
             reset_per_hour: 100,
+            reset_most_per_hour: 240,
             reset_known_per_hour: 20,
             from: "site <no-reply@example.com>".to_owned(),
         };

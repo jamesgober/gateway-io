@@ -4,14 +4,22 @@
 //!
 //! - Every count rolls over [`ROLL`], which is the link's own life. So when
 //!   an email's count is full, the oldest mail it counts was sent less than
-//!   a link's life ago, and its link still works: nobody can use up an
-//!   owner's resets without mailing the owner a link that works.
+//!   a link's life ago, and its link still works.
 //! - A mail counts only once `sendmail` takes it: a send that fails gives
-//!   its place back. While it is being sent, it holds its place.
+//!   its place back, and so does one `sendmail` hasn't taken within
+//!   `site_forgot::SEND_LIMIT`. While it is being sent, it holds its place.
+//! - The whole site's count of other browsers' mail holds second and third
+//!   mails to an email to `mail.reset_per_hour`. An email's first mail in
+//!   the hour may go past that, up to `mail.reset_most_per_hour`: so when a
+//!   mail is held back short of that ceiling, the email was sent one within
+//!   the hour.
+//! - One process has one set of counts, whatever its host profiles; an
+//!   email is counted per realm.
 //! - Past a count the request gets the same page as any other, and no mail.
 //! - The whole site's count of other browsers' mail shows on the admin
-//!   status page, and at 80% of `mail.reset_per_hour` a `warn` line says so,
-//!   at most once an hour.
+//!   status page. At 80% of `mail.reset_per_hour` a `warn` line says so, at
+//!   most once an hour, and reaching `mail.reset_most_per_hour` says so at
+//!   once.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -30,6 +38,8 @@ pub(crate) const PER_EMAIL: usize = 3;
 const MAX_EMAILS: usize = 100_000;
 /// How often the 80% warning may be written, in seconds.
 const WARN_EVERY: u64 = 3600;
+/// How often reaching the ceiling may be written, in seconds.
+const CEILING_EVERY: u64 = 600;
 
 /// Who asked for a reset mail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -56,13 +66,19 @@ pub(crate) struct ResetMail {
     emails: Mutex<HashMap<(IpAddr, Asker), VecDeque<Instant>>>,
     others: Mutex<VecDeque<Instant>>,
     known: Mutex<VecDeque<Instant>>,
-    /// `mail.reset_per_hour`: other browsers' mails within [`ROLL`].
+    /// `mail.reset_per_hour`: other browsers' mails within [`ROLL`] that
+    /// aren't an email's first.
     others_budget: usize,
+    /// `mail.reset_most_per_hour`: other browsers' mails within [`ROLL`],
+    /// first mails included.
+    others_most: usize,
     /// `mail.reset_known_per_hour`: known browsers' mails within [`ROLL`].
     known_budget: usize,
     /// When the 80% warning was last written, in seconds from `start`,
     /// plus one (0: never).
     warned: AtomicU64,
+    /// When reaching the ceiling was last written, the same way.
+    ceiling_said: AtomicU64,
 }
 
 /// A mail's place in the counts, given back when it is dropped before
@@ -108,35 +124,39 @@ fn remove(log: &mut VecDeque<Instant>, at: Instant) {
 }
 
 impl ResetMail {
-    /// Counts allowing `others` and `known` mails within [`ROLL`] for the
-    /// whole site.
-    pub(crate) fn new(others: usize, known: usize) -> ResetMail {
+    /// Counts allowing, within [`ROLL`] for the whole site, `others` mails
+    /// from other browsers that aren't an email's first, `most` of theirs
+    /// in all, and `known` from known browsers.
+    pub(crate) fn new(others: usize, most: usize, known: usize) -> ResetMail {
         ResetMail {
             start: Instant::now(),
             emails: Mutex::default(),
             others: Mutex::default(),
             known: Mutex::default(),
             others_budget: others,
+            others_most: most.max(others),
             known_budget: known,
             warned: AtomicU64::new(0),
+            ceiling_said: AtomicU64::new(0),
         }
     }
 
-    /// The counts for a site with `mail`, its budgets in the start log once
-    /// per process.
-    pub(crate) fn for_site(mail: Option<&crate::site::Mail>) -> ResetMail {
-        static SAID: std::sync::Once = std::sync::Once::new();
+    /// The process's counts, for `mail`, its budgets in the start log.
+    pub(crate) fn for_process(mail: Option<&crate::site::Mail>) -> ResetMail {
         let Some(m) = mail else {
-            return ResetMail::new(1, 1);
+            return ResetMail::new(1, 1, 1);
         };
-        SAID.call_once(|| {
-            crate::outln!(
-                "mail: password reset mail at most {} an hour (mail.reset_per_hour), and {} for browsers that signed in before (mail.reset_known_per_hour)",
-                m.reset_per_hour,
-                m.reset_known_per_hour
-            );
-        });
-        ResetMail::new(m.reset_per_hour, m.reset_known_per_hour)
+        crate::outln!(
+            "mail: password reset mail at most {} an hour past each email's first (mail.reset_per_hour), {} in all (mail.reset_most_per_hour), and {} for browsers that signed in before (mail.reset_known_per_hour)",
+            m.reset_per_hour,
+            m.reset_most_per_hour,
+            m.reset_known_per_hour
+        );
+        ResetMail::new(
+            m.reset_per_hour,
+            m.reset_most_per_hour,
+            m.reset_known_per_hour,
+        )
     }
 
     fn site(&self, asker: Asker) -> (&Mutex<VecDeque<Instant>>, usize) {
@@ -160,17 +180,26 @@ impl ResetMail {
     ) -> Result<Pending, Held> {
         let key = (email, asker);
         let mut emails = lock(&self.emails);
+        let mut first = true;
         if let Some(log) = emails.get_mut(&key) {
             roll(log, now);
             if log.len() >= PER_EMAIL {
                 return Err(Held::Email);
             }
+            first = log.is_empty();
         }
         let (site, budget) = self.site(asker);
+        // An email's first mail in the hour from other browsers may go past
+        // the budget, up to the ceiling.
+        let limit = if first && asker == Asker::Other {
+            self.others_most
+        } else {
+            budget
+        };
         let used = {
             let mut site = lock(site);
             roll(&mut site, now);
-            if site.len() >= budget {
+            if site.len() >= limit {
                 return Err(Held::Site);
             }
             site.push_back(now);
@@ -188,6 +217,9 @@ impl ResetMail {
         drop(emails);
         if asker == Asker::Other {
             self.warn_near(used, now);
+            if used >= self.others_most {
+                self.warn_ceiling(now);
+            }
         }
         Ok(Pending {
             owner: Arc::clone(self),
@@ -223,6 +255,22 @@ impl ResetMail {
         }
     }
 
+    fn warn_ceiling(&self, now: Instant) {
+        let secs = now.duration_since(self.start).as_secs().saturating_add(1);
+        let last = self.ceiling_said.load(Ordering::Relaxed);
+        if (last == 0 || secs.saturating_sub(last) >= CEILING_EVERY)
+            && self
+                .ceiling_said
+                .compare_exchange(last, secs, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            crate::events::warn_always(format!(
+                "password reset mail reached mail.reset_most_per_hour ({}) for this hour: until some roll off, an email sent nothing this hour gets no link",
+                self.others_most
+            ));
+        }
+    }
+
     /// The admin status page's line: other browsers' and known browsers'
     /// reset mails within the last hour, and whether the first is at 80%.
     pub(crate) fn status(&self) -> (bool, String) {
@@ -239,7 +287,8 @@ impl ResetMail {
         (
             near,
             format!(
-                "Password reset mail in the last hour: {others} of {others_budget}, and {known} of {known_budget} from browsers that signed in before."
+                "Password reset mail in the last hour: {others} of {others_budget} (first mails up to {}), and {known} of {known_budget} from browsers that signed in before.",
+                self.others_most
             ),
         )
     }
@@ -264,7 +313,7 @@ mod tests {
 
     #[test]
     fn three_per_email_for_each_kind_of_browser() {
-        let r = Arc::new(ResetMail::new(100, 100));
+        let r = Arc::new(ResetMail::new(100, 400, 100));
         let t = Instant::now();
         for _ in 0..PER_EMAIL {
             r.reserve_at(key(1), Asker::Other, t).expect("place").sent();
@@ -282,7 +331,7 @@ mod tests {
 
     #[test]
     fn a_failed_send_gives_its_place_back() {
-        let r = Arc::new(ResetMail::new(1, 1));
+        let r = Arc::new(ResetMail::new(1, 1, 1));
         let t = Instant::now();
         drop(r.reserve_at(key(1), Asker::Other, t).expect("place"));
         let p = r.reserve_at(key(1), Asker::Other, t).expect("given back");
@@ -300,7 +349,7 @@ mod tests {
 
     #[test]
     fn the_counts_roll() {
-        let r = Arc::new(ResetMail::new(100, 100));
+        let r = Arc::new(ResetMail::new(100, 400, 100));
         let t = Instant::now();
         for n in 0..PER_EMAIL {
             let at = t + Duration::from_secs(60 * n as u64);
@@ -317,8 +366,40 @@ mod tests {
     }
 
     #[test]
+    fn an_emails_first_mail_passes_the_budget_up_to_the_ceiling() {
+        let r = Arc::new(ResetMail::new(2, 4, 1));
+        let t = Instant::now();
+        r.reserve_at(key(1), Asker::Other, t).expect("first").sent();
+        r.reserve_at(key(1), Asker::Other, t)
+            .expect("second")
+            .sent();
+        // The budget is used: a third to the same email is held back, and
+        // that email has two links from this hour.
+        assert_eq!(
+            r.reserve_at(key(1), Asker::Other, t).err(),
+            Some(Held::Site)
+        );
+        // Other emails' first mails go past it, up to the ceiling.
+        r.reserve_at(key(2), Asker::Other, t).expect("first").sent();
+        assert_eq!(
+            r.reserve_at(key(2), Asker::Other, t).err(),
+            Some(Held::Site),
+            "a second waits for the budget"
+        );
+        r.reserve_at(key(3), Asker::Other, t).expect("first").sent();
+        assert_eq!(
+            r.reserve_at(key(4), Asker::Other, t).err(),
+            Some(Held::Site),
+            "the ceiling"
+        );
+        assert_ne!(r.ceiling_said.load(Ordering::Relaxed), 0, "said at once");
+        let (_, line) = r.status();
+        assert!(line.contains("4 of 2 (first mails up to 4)"), "{line}");
+    }
+
+    #[test]
     fn the_whole_sites_counts_are_apart() {
-        let r = Arc::new(ResetMail::new(2, 1));
+        let r = Arc::new(ResetMail::new(2, 2, 1));
         let t = Instant::now();
         r.reserve_at(key(1), Asker::Other, t).expect("1").sent();
         r.reserve_at(key(2), Asker::Other, t).expect("2").sent();

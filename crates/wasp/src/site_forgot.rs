@@ -233,7 +233,15 @@ pub(crate) fn send(mail: &Mail, text: &str) -> Result<(), String> {
 }
 
 fn hand_over(mail: &Mail, text: &str) -> Result<(), String> {
-    use std::io::Write as _;
+    hand_over_within(mail, text, SEND_LIMIT)
+}
+
+/// How long `sendmail` has to take a mail before it is stopped, and the
+/// mail counted as not sent.
+pub(crate) const SEND_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn hand_over_within(mail: &Mail, text: &str, limit: std::time::Duration) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
     use std::process::{Command, Stdio};
     let mut child = Command::new(&mail.sendmail)
         .args(["-t", "-i"])
@@ -242,20 +250,44 @@ fn hand_over(mail: &Mail, text: &str) -> Result<(), String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{}: {e}", mail.sendmail.display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| e.to_string())?;
+    // Written on its own thread, so a sendmail that never reads can't hold
+    // this one past the limit.
+    let writer = child.stdin.take().map(|mut stdin| {
+        let text = text.to_owned();
+        std::thread::spawn(move || stdin.write_all(text.as_bytes()).map_err(|e| e.to_string()))
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{} did not take the mail within {} s, and was stopped",
+                    mail.sendmail.display(),
+                    limit.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    if let Some(w) = writer {
+        w.join()
+            .map_err(|_| "writing the mail stopped".to_owned())??;
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() {
+    if status.success() {
         Ok(())
     } else {
+        let mut err = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_string(&mut err);
+        }
         Err(format!(
-            "{} exited with {}: {}",
+            "{} exited with {status}: {}",
             mail.sendmail.display(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            err.trim()
         ))
     }
 }
@@ -401,13 +433,14 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             crate::events::audit(s.auth.realm(), &from, "password_reset_refused_boot", &email);
             return sent(cx);
         }
-        // A browser that has signed in to the account before has counts of
-        // its own, so other browsers' requests never use them up.
+        // Counted apart for a browser that has signed in to the account
+        // before, and per realm: one process counts every host profile.
         let asker = match crate::site_seen::class_for(&s, cx, &email) {
             crate::nex::Class::Known => Asker::Known,
             crate::nex::Class::Unknown => Asker::Other,
         };
-        let counted = match s.reset_mail.reserve(email_key(&email), asker) {
+        let key = email_key(&format!("{} {email}", s.auth.realm()));
+        let counted = match s.reset_mail.reserve(key, asker) {
             Ok(c) => c,
             Err(held) => {
                 let action = match held {
@@ -519,12 +552,42 @@ mod tests {
         assert!(!link_works(at + 120_000, LINK_MS, at, 0));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_sendmail_that_hangs_is_stopped_at_the_limit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("wasp-hang-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let script = dir.join("sendmail");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let mail = Mail {
+            sendmail: script,
+            bounces: None,
+            reset_per_hour: 100,
+            reset_most_per_hour: 400,
+            reset_known_per_hour: 20,
+            from: "wchat <no-reply@example.com>".to_owned(),
+        };
+        let began = std::time::Instant::now();
+        let got = hand_over_within(
+            &mail,
+            "To: a@example.com\n\nhi\n",
+            std::time::Duration::from_secs(1),
+        );
+        assert!(began.elapsed() < std::time::Duration::from_secs(10));
+        let why = got.expect_err("stopped");
+        assert!(why.contains("did not take the mail within 1 s"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_mail_refuses_a_header_with_a_line_break() {
         let mail = Mail {
             sendmail: "/usr/sbin/sendmail".into(),
             bounces: None,
             reset_per_hour: 100,
+            reset_most_per_hour: 240,
             reset_known_per_hour: 20,
             from: "wchat <no-reply@example.com>".to_owned(),
         };

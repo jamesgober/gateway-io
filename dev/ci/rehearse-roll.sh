@@ -143,9 +143,31 @@ OUT="$(roll clean alpha)"; rc=$?; echo "$OUT"; want 1 $rc
 roll accept alpha; want 0 $?
 check "accepted line" 'tail -1 "$T/roll/records/alpha.log" | grep -q " accepted $C$"'
 
-echo "== back"
+echo "== back, with keys the build in previous/ doesn't know"
+# previous/ is the same build here: a stand-in in front of it refuses the
+# new mail keys, as an older build would.
+mkdir -p "$T/real"
+cp -a "$T/alpha/opt/wasp/previous/wasp" "$T/real/wasp"
+cat > "$T/alpha/opt/wasp/previous/wasp" << 'X'
+#!/bin/bash
+if [ "${1:-}" = check ] && grep -q 'reset_' "${WASP_CONFIG:-wasp.conf}"; then
+  echo "unknown key mail.reset_per_hour" >&2; exit 1
+fi
+exec /srv/wasp-roll-test/real/wasp "$@"
+X
+chmod --reference="$T/real/wasp" "$T/alpha/opt/wasp/previous/wasp"
+ACONF="$T/alpha/etc/wasp/wasp.conf"
+cp -a "$ACONF" "$T/alpha-conf-before"
+printf '\n[mail]\nreset_per_hour = 10\nreset_most_per_hour = 40\n' >> "$ACONF"
+MODE="$(stat -c '%a %U %G' "$ACONF")"
 roll back alpha; want 0 $?
 check "back line" 'tail -1 "$T/roll/records/alpha.log" | grep -q " back to $C from $C$"'
+check "the new keys taken out" '! grep -q "reset_" "$ACONF"'
+check "the rest kept" 'diff <(grep -v "^\[mail\]$" "$ACONF" | sed "/^$/d") <(sed "/^$/d" "$T/alpha-conf-before")'
+check "owner and mode kept" '[ "$(stat -c "%a %U %G" "$ACONF")" = "$MODE" ]'
+check "the old file kept beside it" 'grep -q "reset_most_per_hour = 40" "$ACONF".before-back-*'
+OUT="$(roll back alpha)"; rc=$?; echo "$OUT"; want 0 $rc
+check "a second back has nothing to take out" '! echo "$OUT" | grep -q "took out"'
 check "alpha serves after it" 'serving 18312'
 check "live untouched by alpha's rolls" '[ "$(grep -c " rolled " "$T/roll/records/live.log")" = 1 ]'
 

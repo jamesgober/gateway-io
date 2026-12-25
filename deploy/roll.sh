@@ -33,6 +33,11 @@
 #   <time> accepted <commit>               an operator went on after a stop
 #   <time> back to <commit> from <commit>  rolled back
 #
+# `back` first asks the build in previous/ to read the configuration. If it
+# refuses, and the configuration holds keys newer than that build (NEW_KEYS:
+# keys whose absence means their default), it takes those keys out, keeping
+# the file as it was in <config>.before-back-<time>, and asks again.
+#
 # `up` refuses a build that the `after` install has no `clean` line for,
 # refuses in the quiet hours, and refuses after a stop until `back` or
 # `accept`. `clean` is refused before the build has run `soak` minutes;
@@ -92,6 +97,41 @@ wasp_root() { env ${ROOT:+WASP_INSTALL_ROOT="$ROOT"} PATH="${XPATH:+$XPATH:}$PAT
 # said goes in CHECKED.
 check_with() {
     CHECKED="$(cd "$DIR" && env ${ROOT:+WASP_INSTALL_ROOT="$ROOT"} WASP_CONFIG="$CONF" "$1" check 2>&1 9>&-)"
+}
+
+# Keys an older build may not know, each set only to change its default: a
+# rollback may take them out. Added to as releases add keys.
+NEW_KEYS="mail.per_hour mail.reset_per_hour mail.reset_most_per_hour mail.reset_known_per_hour"
+
+# Writes $1 without the NEW_KEYS lines (as `[table]` then `key =`, or as
+# `table.key =`) to standard output.
+without_new_keys() {
+    awk -v keys="$NEW_KEYS" '
+        BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) drop[k[i]] = 1 }
+        /^[[:space:]]*\[[^]]+\][[:space:]]*(#.*)?$/ {
+            s = $0; sub(/^[[:space:]]*\[[[:space:]]*/, "", s); sub(/[[:space:]]*\].*$/, "", s); table = s
+        }
+        /^[[:space:]]*[A-Za-z0-9_.-]+[[:space:]]*=/ {
+            key = $0; sub(/^[[:space:]]*/, "", key); sub(/[[:space:]]*=.*$/, "", key)
+            if ((table != "" && ((table "." key) in drop)) || (table == "" && (key in drop))) next
+        }
+        { print }
+    ' "$1"
+}
+
+# Takes the NEW_KEYS out of the install's configuration, keeping the file as
+# it was beside it; the file keeps its owner, mode and ACL (rewritten in
+# place). Says what it did; false when there was nothing to take out.
+drop_new_keys() {
+    local tmp kept
+    tmp="$(mktemp "$(dirname "$CONF")/.roll-back.XXXXXX")" || return 1
+    without_new_keys "$CONF" > "$tmp" || { rm -f "$tmp"; return 1; }
+    if cmp -s "$tmp" "$CONF"; then rm -f "$tmp"; return 1; fi
+    kept="$CONF.before-back-$(date -u +%Y%m%dT%H%M%SZ)"
+    cp -a "$CONF" "$kept" || { rm -f "$tmp"; return 1; }
+    cat "$tmp" > "$CONF" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+    say "took out  keys previous/ doesn't know from $CONF; it was kept as $kept"
 }
 
 # Whether the time is inside a UTC window HH:MM-HH:MM.
@@ -209,6 +249,10 @@ accept)
 back)
     case "${1:-}" in '' | --restore-before-upgrade) ;; *) die "back takes --restore-before-upgrade or nothing" 64 ;; esac
     [ -x "$DIR/previous/wasp" ] || die "$NAME: nothing in previous/"
+    if ! check_with "$DIR/previous/wasp"; then
+        drop_new_keys || die "STOP: the build in previous/ refuses $CONF, and it holds none of the keys a rollback may take out: $(printf '%s' "$CHECKED" | tail -2)"
+        check_with "$DIR/previous/wasp" || die "STOP: the build in previous/ still refuses $CONF (the old one is kept beside it): $(printf '%s' "$CHECKED" | tail -2)"
+    fi
     wasp_root "$DIR/wasp" rollback --dir "$DIR" ${SERVICE:+--service "$SERVICE"} ${1:+"$1"}
     rc=$?
     if [ "$rc" != 0 ]; then

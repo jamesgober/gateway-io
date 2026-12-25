@@ -314,11 +314,11 @@ fn a_mail_sendmail_refused_gives_its_place_back() {
 }
 
 #[test]
-fn the_whole_sites_budget_holds_and_known_browsers_have_their_own() {
+fn an_emails_first_mail_passes_the_budget_up_to_the_ceiling() {
     let data = data_dir("budget");
     let (conf, outbox, _) = config(
         &data.0,
-        "per_hour = 10\nreset_per_hour = 2\nreset_known_per_hour = 1\n",
+        "per_hour = 10\nreset_per_hour = 2\nreset_most_per_hour = 3\nreset_known_per_hour = 1\n",
     );
     let (door, addr, auth) = open(&conf);
     for email in ["c@example.com", "d@example.com"] {
@@ -327,18 +327,26 @@ fn the_whole_sites_budget_holds_and_known_browsers_have_their_own() {
     }
     let seen = browser(addr, OTHER);
     ask(addr, EMAIL, &[]);
-    ask(addr, "c@example.com", &[]);
+    ask(addr, EMAIL, &[]);
     assert_eq!(mails(&outbox, 2), 2);
+    // The budget is used: a third to the same email waits, and that
+    // email has two links from this hour.
+    ask(addr, EMAIL, &[]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(mails(&outbox, 3), 2);
+    // Another email's first mail goes past the budget, up to the ceiling.
+    ask(addr, "c@example.com", &[]);
+    assert_eq!(mails(&outbox, 3), 3);
     ask(addr, "d@example.com", &[]);
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(mails(&outbox, 3), 2, "past the budget: no mail");
+    assert_eq!(mails(&outbox, 4), 3, "at the ceiling: no mail");
     ask(addr, OTHER, &[&seen]);
-    assert_eq!(mails(&outbox, 3), 3, "known browsers' part is apart");
+    assert_eq!(mails(&outbox, 4), 4, "known browsers' part is apart");
     let _ = door.close(Duration::from_secs(2));
 }
 
 #[test]
-fn reset_shares_must_leave_room_for_other_mail() {
+fn reset_budgets_must_leave_room_for_other_mail() {
     let data = data_dir("shares");
     let (conf, _, _) = config(
         &data.0,
@@ -347,6 +355,18 @@ fn reset_shares_must_leave_room_for_other_mail() {
     let err = wasp::wire(&conf).err().expect("refused");
     assert!(
         err.contains("so sign-ups and other mail have room"),
+        "{err}"
+    );
+    let (conf, _, _) = config(
+        &data.0,
+        "per_hour = 100\nreset_per_hour = 10\nreset_most_per_hour = 55\nreset_known_per_hour = 10\n",
+    );
+    let err = wasp::wire(&conf).err().expect("refused");
+    assert!(err.contains("mail.reset_most_per_hour (55)"), "{err}");
+    let (conf, _, _) = config(&data.0, "reset_per_hour = 10\nreset_most_per_hour = 5\n");
+    let err = wasp::wire(&conf).err().expect("refused");
+    assert!(
+        err.contains("mail.reset_most_per_hour is mail.reset_per_hour (10)"),
         "{err}"
     );
 }
