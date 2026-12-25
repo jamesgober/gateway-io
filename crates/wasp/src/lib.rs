@@ -1887,7 +1887,18 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("jobs", &["queue", "threads"]),
-    ("mail", &["from", "sendmail", "bounces"]),
+    (
+        "mail",
+        &[
+            "bounces",
+            "from",
+            "per_hour",
+            "reset_known_per_hour",
+            "reset_most_per_hour",
+            "reset_per_hour",
+            "sendmail",
+        ],
+    ),
     ("hello", &["slow_route"]),
 ];
 
@@ -2867,6 +2878,13 @@ mod tests {
         assert!(
             check_keys(&conf(
                 "[log]\nlevel = \"info\"\n[site]\nhosts = [\"example.com\"]\n[gateway]\naccess_log = true\n[door]\nban = []\n[nex]\npath = \"data/nex\"\n"
+            ))
+            .is_ok()
+        );
+        // The mail budgets are known keys on every system.
+        assert!(
+            check_keys(&conf(
+                "[mail]\nfrom = \"a@example.com\"\nper_hour = 1000\nreset_per_hour = 60\nreset_most_per_hour = 240\nreset_known_per_hour = 20\n"
             ))
             .is_ok()
         );

@@ -10,7 +10,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gateway_io::{Door, Settings, WebServices};
+use gateway_io::{Door, IngressMode, Settings, WebServices};
 use wasp::nex::{MEMBER_ROLE, NexAuth};
 use wasp_core::suite::config::Config;
 use wasp_core::suite::kernel::UrgentLine;
@@ -97,7 +97,13 @@ fn open(conf: &Config) -> (Door, SocketAddr, NexAuth) {
         listen: "127.0.0.1:0".into(),
         workers: 4,
         passports: 64,
-        exempt: vec![std::net::IpAddr::from([127, 0, 0, 1])],
+        // The client is the address each request names: a site allows five
+        // reset requests an hour from one address, and these tests ask more
+        // often than that, each time from another one.
+        ingress: IngressMode::Proxy {
+            trusted: vec!["127.0.0.1".into()],
+            forwarded_proto: false,
+        },
         ..Settings::default()
     };
     let door = Door::open(wiring.core, &settings, UrgentLine::detached(), web).expect("opens");
@@ -160,11 +166,28 @@ fn send(addr: SocketAddr, request: &str) -> Got {
     }
 }
 
+std::thread_local! {
+    /// The client this test's requests come from (see [`next_client`]).
+    static CLIENT: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+}
+
+/// The address requests name as their client now.
+fn client() -> String {
+    let n = CLIENT.with(std::cell::Cell::get);
+    format!("10.77.{}.{}", (n >> 8) & 0xff, n & 0xff)
+}
+
+/// Requests from here on come from another address.
+fn next_client() {
+    CLIENT.with(|c| c.set(c.get() + 1));
+}
+
 fn get(addr: SocketAddr, target: &str, cookies: &[&str]) -> Got {
     send(
         addr,
         &format!(
-            "GET {target} HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nConnection: close\r\n\r\n",
+            "GET {target} HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {}\r\nCookie: {}\r\nConnection: close\r\n\r\n",
+            client(),
             cookies.join("; ")
         ),
     )
@@ -174,7 +197,8 @@ fn post(addr: SocketAddr, target: &str, cookies: &[&str], body: &str) -> Got {
     send(
         addr,
         &format!(
-            "POST {target} HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST {target} HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {}\r\nCookie: {}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            client(),
             cookies.join("; "),
             body.len()
         ),
@@ -231,6 +255,7 @@ fn mails(outbox: &Path, count: usize) -> usize {
 
 /// Asks for a reset link for `email`, the browser sending `extra`.
 fn ask(addr: SocketAddr, email: &str, extra: &[&str]) -> Got {
+    next_client();
     let first = get(addr, "/sign-in", extra);
     let pre = first.cookie("__Host-nexpre").expect("pre-session cookie");
     let mut cookies = vec![pre.as_str()];
