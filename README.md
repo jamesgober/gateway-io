@@ -674,7 +674,7 @@ Every key here is read again on a reload. A value under its floor stops the boot
 | `auth.session.page_sessions` | 100 | the most sessions the security page lists, newest first, then how many more there are (1 to 1000) |
 | `auth.session.page_keys` | 100 | the most API keys the security page lists, then how many more there are (1 to 1000) |
 | `auth.hash_memory` | 268435456 (256 MiB) | the memory password checks may hold at once, in bytes (one check's worth to 16 GiB). Each check (Argon2id) holds its memory cost and a little more, about 20 MiB, so this and `gateway.cpu_threads` together set how many run at once: the pool's threads less a quarter kept for saves, and no more than this holds. A sign-in past the limit is answered 503 at once, and a `warn` line says how many were, once a minute while it lasts |
-| `auth.lockout.attempts` | 10 | wrong passwords or codes for one account within `window` that lock it (1 to 20; never off) |
+| `auth.lockout.attempts` | 10 | wrong passwords or codes for one account within `window` that lock it (1 to 20; never off). From 3 up, wrong passwords are counted per email first: browsers that haven't signed in to the account share one count, a browser that has signed in before keeps its own, and the two together stay one short of `attempts`. Past its count a password is answered as a wrong one, so wrong passwords alone don't lock the account |
 | `auth.lockout.window` | `15m` | the window `attempts` are counted in (at least `1m`) |
 | `auth.lockout.duration` | `15m` | how long a lockout lasts (at least `1m`) |
 | `auth.lockout.address_attempts` | 10 | sign-in attempts (and password changes) one address may make within `address_window`; an IPv6 address counts by its /64 |
@@ -684,6 +684,8 @@ Every key here is read again on a reload. A value under its floor stops the boot
 | `auth.lockout.password_changes` | 5 | password changes one account may try within `password_window` (1 to 1000); each one counts toward `address_attempts` too. A change answered busy, or refused while sign-in to the account is locked, doesn't count |
 | `auth.lockout.password_window` | `1h` | the window `password_changes` are counted in (`1m` to `1d`) |
 | `auth.lockout.security_loads` | 20 | loads of the security page (which lists the sessions and API keys) one account may make a minute (1 to 10000); past it, a load is answered 429 |
+
+A browser remembers which accounts it has signed in to (at most four) in a sealed cookie, `__Host-nexseen`. It only picks which count a wrong password goes to, and never skips a password or a code. An entry stops counting once the account's password, two-step setting or sessions change elsewhere (a password change, a reset, signing out everywhere), and the browser that made the change gets a fresh one.
 
 The counts behind these limits are kept in memory, so a restart starts them again. A lockout already in force stays through a restart, and ends when its time is up or when the account's password is set (a reset, or `wasp password`).
 

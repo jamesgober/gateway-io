@@ -38,8 +38,7 @@ fn config(data: &Path) -> Config {
     config_with(data, "")
 }
 
-/// As [`config`], three wrong passwords within a minute locking an account
-/// for a minute.
+/// As [`config`], with a lockout of three wrong passwords within a minute.
 fn lockout_config(data: &Path) -> Config {
     config_with(data, "attempts = 3\nwindow = \"1m\"\nduration = \"1m\"\n")
 }
@@ -340,58 +339,35 @@ fn change(addr: SocketAddr, session: &str, current: &str, new: &str) -> Got {
 }
 
 #[test]
-fn a_lockout_ends_after_its_duration() {
+fn wrong_passwords_use_none_of_the_accounts_sign_ins() {
     let data = data_dir("lockout-ends");
     let (door, addr, _) = open(&lockout_config(&data.0));
-
+    let first = sign_in(addr, EMAIL, PASSWORD, &[]);
+    assert_eq!(first.status, 303, "{first:?}");
+    let seen = first.cookie("__Host-nexseen").expect("has signed in here");
+    // Three wrong passwords: one for other browsers' count, then the
+    // others are answered as wrong without being checked.
     for _ in 0..3 {
         assert_eq!(sign_in(addr, EMAIL, "not it", &[]).status, 401);
     }
-    let locked_at = Instant::now();
-    // The owner's right password is refused while the lockout lasts.
+    // The right password from another browser is held back with them.
     let refused = sign_in(addr, EMAIL, PASSWORD, &[]);
     assert!(refused.cookie("__Host-nex").is_none(), "{refused:?}");
-    assert_ne!(refused.status, 303, "{refused:?}");
-
-    // Once `duration` has passed, the owner signs in.
-    std::thread::sleep(Duration::from_secs(62).saturating_sub(locked_at.elapsed()));
-    let back = sign_in(addr, EMAIL, PASSWORD, &[]);
-    assert_eq!(back.status, 303, "{back:?}");
-    // The wrong passwords used none of the account's three sign-ins: the
-    // owner has two more.
+    assert_eq!(refused.status, 401, "{refused:?}");
+    // The browser that signed in before has its own count, and the wrong
+    // passwords used none of the account's three sign-ins.
     for n in 0..2 {
-        let more = sign_in(addr, EMAIL, PASSWORD, &[]);
+        let more = sign_in(addr, EMAIL, PASSWORD, &[&seen]);
         assert_eq!(more.status, 303, "sign-in {}: {more:?}", n + 2);
     }
-    assert_eq!(sign_in(addr, EMAIL, PASSWORD, &[]).status, 429);
-    let _ = door.close(Duration::from_secs(2));
-}
-
-#[test]
-fn a_password_reset_ends_a_lockout() {
-    let data = data_dir("lockout-reset");
-    let (door, addr, auth) = open(&lockout_config(&data.0));
-    for _ in 0..3 {
-        assert_eq!(sign_in(addr, EMAIL, "not it", &[]).status, 401);
-    }
-    assert!(
-        sign_in(addr, EMAIL, PASSWORD, &[])
-            .cookie("__Host-nex")
-            .is_none()
-    );
-    let new = "a brand new long password";
-    auth.reset_password(EMAIL, new)
-        .expect("no error")
-        .expect("reset");
-    let back = sign_in(addr, EMAIL, new, &[]);
-    assert_eq!(back.status, 303, "{back:?}");
+    assert_eq!(sign_in(addr, EMAIL, PASSWORD, &[&seen]).status, 429);
     let _ = door.close(Duration::from_secs(2));
 }
 
 /// The counts behind these limits are kept in memory, so a restart starts
-/// them again. A lockout in force is kept by nex-db across the restart.
+/// them again.
 #[test]
-fn after_a_restart_the_counts_start_again_and_a_lockout_holds() {
+fn after_a_restart_the_counts_start_again() {
     let data = data_dir("limits-restart");
     let conf = lockout_config(&data.0);
     let (door, addr, _) = open(&conf);
@@ -399,10 +375,7 @@ fn after_a_restart_the_counts_start_again_and_a_lockout_holds() {
         assert_eq!(sign_in(addr, EMAIL, PASSWORD, &[]).status, 303);
     }
     assert_eq!(sign_in(addr, EMAIL, PASSWORD, &[]).status, 429);
-    for _ in 0..3 {
-        assert_eq!(sign_in(addr, OTHER, "not it", &[]).status, 401);
-    }
-    let locked_at = Instant::now();
+    assert_eq!(sign_in(addr, OTHER, "not it", &[]).status, 401);
     assert!(
         sign_in(addr, OTHER, PASSWORD, &[])
             .cookie("__Host-nex")
@@ -410,26 +383,16 @@ fn after_a_restart_the_counts_start_again_and_a_lockout_holds() {
     );
     let _ = door.close(Duration::from_secs(2));
 
-    let (door, addr, auth) = open(&conf);
+    let (door, addr, _) = open(&conf);
     let again = sign_in(addr, EMAIL, PASSWORD, &[]);
     assert_eq!(
         again.status, 303,
         "the account's count started again: {again:?}"
     );
     let other = sign_in(addr, OTHER, PASSWORD, &[]);
-    assert!(
-        other.cookie("__Host-nex").is_none(),
-        "the lockout held across the restart: {other:?}"
+    assert_eq!(
+        other.status, 303,
+        "the count of wrong passwords started again: {other:?}"
     );
-    assert!(
-        locked_at.elapsed() < Duration::from_secs(60),
-        "checked within the lockout"
-    );
-    // A reset still ends it.
-    let new = "a brand new long password";
-    auth.reset_password(OTHER, new)
-        .expect("no error")
-        .expect("reset");
-    assert_eq!(sign_in(addr, OTHER, new, &[]).status, 303);
     let _ = door.close(Duration::from_secs(2));
 }

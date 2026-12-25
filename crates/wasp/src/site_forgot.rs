@@ -457,6 +457,8 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             );
         }
         crate::events::audit(s.auth.realm(), &from, "password_reset", &email);
+        // The browser that opened the link signs in as one that has before.
+        crate::site_seen::remember(&s, cx, user);
         let to = format!(
             "/sign-in?reset=1&next={}",
             query_value(&cx.url(&s.welcome)?)

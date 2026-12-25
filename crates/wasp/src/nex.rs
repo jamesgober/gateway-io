@@ -34,6 +34,7 @@ use crate::content::{
 use crate::policy::{MfaMode, Policy, PolicyCell, Rules};
 
 mod accounts;
+mod gate;
 
 /// The time now, in Unix milliseconds: read before a password is checked,
 /// for [`NexAuth::open_session_since`] and the like.
@@ -177,6 +178,7 @@ pub use accounts::{
     LEVELS, PasswordChecked, REMOVAL_BATCH, Removed, SessionRow, SignInFrom, level_of,
 };
 pub use contact::{CONTACT_MAX, ContactMessage};
+pub use gate::Class;
 pub use keys::{
     DEFAULT_EXPIRY, EXPIRIES, KeyRow, MAX_KEYS, MAX_LABEL, NewKey, SCOPES, SESSION, Scope, Scopes,
 };
@@ -1602,6 +1604,11 @@ pub struct NexAuth {
     owners: Arc<devices::Owners>,
     /// The accounts the last listing left out because they can't be read.
     damaged: Arc<Damaged>,
+    /// The realm's counts of wrong passwords, kept in front of nex-db's.
+    gate: Arc<gate::Gate>,
+    /// Every realm's counts, shared by every clone of this authenticator:
+    /// one count per realm, however many authenticators sign in there.
+    gates: Arc<gate::Gates>,
 }
 
 /// Logs that a sign-in was refused because nex-db answered `Corrupt`, with
@@ -1758,7 +1765,15 @@ impl NexAuth {
             #[cfg(feature = "devices")]
             owners: Arc::default(),
             damaged: Arc::default(),
+            gate: Arc::default(),
+            gates: Arc::default(),
         }
+        .with_gate()
+    }
+
+    fn with_gate(mut self) -> NexAuth {
+        self.gate = self.gates.of(&self.realm);
+        self
     }
 
     /// The same authenticator over the realm `name` (made when it is not
@@ -1784,6 +1799,7 @@ impl NexAuth {
         self.picture_files = pictures::PictureFiles::default();
         self.sweep = Arc::default();
         self.damaged = Arc::default();
+        self.gate = self.gates.of(name);
         // Every call goes through `auth`, which fails rather than fall back
         // to another realm.
         let _ = self.auth()?;
@@ -2059,7 +2075,7 @@ impl NexAuth {
             // never left stuck. Anyone else is told it is taken.
             let account = account_of(user);
             if self.auth()?.roles(account).map_err(nex)?.is_empty()
-                && self.password_is(user, password)?
+                && self.password_is_as(user, password, Class::Unknown)?
             {
                 if hold {
                     self.hold_new(user)?;
@@ -2185,6 +2201,7 @@ impl NexAuth {
             .site(self.directory.as_ref())
             .path(path)
             .field("identifier", identifier.trim().to_lowercase());
+        self.gate.add_real(identifier);
         let entity = match name {
             Some(n) => entity.field("name", n.to_owned()),
             None => entity,
@@ -2299,13 +2316,80 @@ impl NexAuth {
         identifier: &str,
         password: &str,
     ) -> Result<PasswordStep, StoreError> {
-        self.check_password_marked(identifier, password)
+        self.check_password_marked(identifier, password, Class::Unknown)
             .map(|(step, _)| step)
     }
 
-    /// As [`check_password`](Self::check_password), with nex-db's mark of
-    /// the check when the password matched.
+    /// Runs `check`, a check of `password` for `identifier` by `class`,
+    /// through the realm's counts of wrong passwords (see
+    /// `auth.lockout.attempts`): past its class's count, `refused` after the
+    /// same work as a check, and nex-db isn't asked. A place is kept only
+    /// when `wrong` says the check failed.
+    pub(crate) fn gated<R>(
+        &self,
+        identifier: &str,
+        password: &str,
+        class: Class,
+        check: impl FnOnce() -> Result<R, StoreError>,
+        wrong: impl FnOnce(&R) -> bool,
+        refused: impl FnOnce() -> R,
+    ) -> Result<R, StoreError> {
+        let lockout = self.policy().lockout.clone();
+        let Some((unknown, known)) = gate::shares(lockout.attempts) else {
+            return check();
+        };
+        if !self.gate.has_real() {
+            self.read_real();
+        }
+        let limit = match class {
+            Class::Unknown => unknown,
+            Class::Known => known,
+        };
+        let Some(slot) = self.gate.reserve(identifier, class, limit, lockout.window) else {
+            // The work of a check: one hash, under the realm's policy.
+            let _ = self.auth()?.hash_password(password);
+            return Ok(refused());
+        };
+        let found = check()?;
+        if wrong(&found) {
+            slot.keep();
+        }
+        Ok(found)
+    }
+
+    /// Reads the realm's account emails into its counts, once.
+    fn read_real(&self) {
+        match self.accounts() {
+            Ok(all) => self.gate.set_real(all.iter().map(|(i, _)| i.as_str())),
+            Err(e) => {
+                // Counted as other emails until they sign in or change.
+                crate::events::warn_always(format!(
+                    "the account emails could not be read for the sign-in counts: {e}"
+                ));
+                self.gate.set_real(std::iter::empty());
+            }
+        }
+    }
+
+    /// As [`check_password`](Self::check_password), by `class`, with
+    /// nex-db's mark of the check when the password matched.
     fn check_password_marked(
+        &self,
+        identifier: &str,
+        password: &str,
+        class: Class,
+    ) -> Result<(PasswordStep, Option<nex_db::PasswordMark>), StoreError> {
+        self.gated(
+            identifier,
+            password,
+            class,
+            || self.check_password_ungated(identifier, password),
+            |(step, _)| *step == PasswordStep::Refused,
+            || (PasswordStep::Refused, None),
+        )
+    }
+
+    fn check_password_ungated(
         &self,
         identifier: &str,
         password: &str,
@@ -2369,8 +2453,19 @@ impl NexAuth {
         identifier: &str,
         password: &str,
     ) -> Result<(PasswordStep, PasswordChecked), StoreError> {
+        self.check_password_seen_as(identifier, password, Class::Unknown)
+    }
+
+    /// As [`check_password_seen`](Self::check_password_seen), counted for
+    /// `class`.
+    pub fn check_password_seen_as(
+        &self,
+        identifier: &str,
+        password: &str,
+        class: Class,
+    ) -> Result<(PasswordStep, PasswordChecked), StoreError> {
         let started = accounts::now_ms();
-        let (step, mark) = self.check_password_marked(identifier, password)?;
+        let (step, mark) = self.check_password_marked(identifier, password, class)?;
         #[cfg(test)]
         if let Some(hook) = PASSWORD_CHECKED.with(|h| h.borrow_mut().take()) {
             hook();
@@ -2384,7 +2479,7 @@ impl NexAuth {
             return Ok((step, PasswordChecked(seen, mark)));
         }
         let seen = self.secrets_changed_ms(user)?;
-        let (again, mark) = self.check_password_marked(identifier, password)?;
+        let (again, mark) = self.check_password_marked(identifier, password, class)?;
         let same = match again {
             PasswordStep::Done(u) | PasswordStep::Code(u) | PasswordStep::Setup(u) => u == user,
             PasswordStep::Refused => false,

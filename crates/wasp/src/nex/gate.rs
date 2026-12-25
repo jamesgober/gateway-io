@@ -1,0 +1,490 @@
+//! The count of wrong passwords kept in front of nex-db's own.
+//!
+//! nex-db locks an account after `auth.lockout.attempts` wrong passwords
+//! within `window`. Here every check of a password first takes a place in
+//! a rolling count of its email, kept apart for browsers that have signed
+//! in to that account before (and signed-in pages) and for every other
+//! one, the two together one short of `attempts`. A right password gives
+//! its place back. Past its count a check is answered as a wrong password
+//! after the same work, and nex-db is not asked.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+/// The most emails each count holds: real accounts' emails in one, every
+/// other email in another, so made-up ones never push out a real one.
+pub(crate) const MAX_TRACKED: usize = 100_000;
+
+/// Added to `window`: nex-db counts by the wall clock, which may step back.
+const MARGIN: Duration = Duration::from_secs(60);
+
+/// Every realm's [`Gate`], by realm name.
+#[derive(Debug, Default)]
+pub(crate) struct Gates(Mutex<HashMap<String, Arc<Gate>>>);
+
+impl Gates {
+    /// `realm`'s gate, made the first time it is asked for.
+    pub(crate) fn of(&self, realm: &str) -> Arc<Gate> {
+        Arc::clone(
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(realm.to_owned())
+                .or_default(),
+        )
+    }
+}
+
+/// Whose check of a password it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// A browser that hasn't signed in to the account before, or can't
+    /// show it.
+    Unknown,
+    /// A browser that has signed in to the account before, since its
+    /// password last changed, or a signed-in page.
+    Known,
+}
+
+/// How many wrong passwords each class may have within the window, for
+/// `attempts`: `None` below 3, where there is no room to split them.
+#[must_use]
+pub(crate) fn shares(attempts: u32) -> Option<(u32, u32)> {
+    if attempts < 3 {
+        return None;
+    }
+    let known = (attempts - 1) / 2;
+    Some((attempts - 1 - known, known))
+}
+
+#[derive(Debug, Default)]
+struct Logs {
+    unknown: Vec<u32>,
+    known: Vec<u32>,
+}
+
+impl Logs {
+    fn of(&mut self, class: Class) -> &mut Vec<u32> {
+        match class {
+            Class::Unknown => &mut self.unknown,
+            Class::Known => &mut self.known,
+        }
+    }
+
+    fn live(&self, now: u32, window: u32) -> bool {
+        self.unknown
+            .iter()
+            .chain(&self.known)
+            .any(|t| now.saturating_sub(*t) < window)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Map {
+    logs: HashMap<u64, Logs>,
+    /// When stale entries were last dropped (seconds), so a full map isn't
+    /// walked on every check.
+    tidied: Option<u32>,
+}
+
+/// The counts of one realm.
+#[derive(Debug)]
+pub(crate) struct Gate {
+    start: Instant,
+    hasher: std::hash::RandomState,
+    /// The emails of the realm's accounts, by digest; `None` until first
+    /// read from the directory.
+    real: RwLock<Option<HashSet<u64>>>,
+    accounts: Mutex<Map>,
+    others: Mutex<Map>,
+    cap: usize,
+}
+
+impl Default for Gate {
+    fn default() -> Gate {
+        Gate::with_cap(MAX_TRACKED)
+    }
+}
+
+/// The same normal form nex-db gives an identifier.
+#[must_use]
+pub(crate) fn normal(identifier: &str) -> String {
+    identifier.trim().to_lowercase()
+}
+
+impl Gate {
+    pub(crate) fn with_cap(cap: usize) -> Gate {
+        Gate {
+            start: Instant::now(),
+            hasher: std::hash::RandomState::new(),
+            real: RwLock::new(None),
+            accounts: Mutex::default(),
+            others: Mutex::default(),
+            cap,
+        }
+    }
+
+    /// The digest `identifier` is counted by.
+    pub(crate) fn key(&self, identifier: &str) -> u64 {
+        self.hasher.hash_one(normal(identifier))
+    }
+
+    fn now(&self) -> u32 {
+        u32::try_from(self.start.elapsed().as_secs()).unwrap_or(u32::MAX)
+    }
+
+    /// Whether the account emails have been read in.
+    pub(crate) fn has_real(&self) -> bool {
+        self.real
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// The account emails, read from the directory.
+    pub(crate) fn set_real<'a>(&self, emails: impl Iterator<Item = &'a str>) {
+        let set = emails.map(|e| self.key(e)).collect();
+        *self.real.write().unwrap_or_else(PoisonError::into_inner) = Some(set);
+    }
+
+    /// One more account email (a new account, or a changed email).
+    pub(crate) fn add_real(&self, identifier: &str) {
+        let key = self.key(identifier);
+        if let Some(set) = self
+            .real
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            set.insert(key);
+        }
+    }
+
+    fn is_real(&self, key: u64) -> bool {
+        self.real
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|set| set.contains(&key))
+    }
+
+    fn map(&self, real: bool) -> &Mutex<Map> {
+        if real { &self.accounts } else { &self.others }
+    }
+
+    /// Takes a place in `identifier`'s count for `class`, or `None` when its
+    /// `limit` places within `window` are taken. The place is given back
+    /// when the [`Slot`] is dropped, unless it is [kept](Slot::keep).
+    pub(crate) fn reserve(
+        &self,
+        identifier: &str,
+        class: Class,
+        limit: u32,
+        window: Duration,
+    ) -> Option<Slot<'_>> {
+        self.reserve_at(identifier, class, limit, window, self.now())
+    }
+
+    /// As [`reserve`](Self::reserve), at `now` seconds from the gate's start.
+    fn reserve_at(
+        &self,
+        identifier: &str,
+        class: Class,
+        limit: u32,
+        window: Duration,
+        now: u32,
+    ) -> Option<Slot<'_>> {
+        let key = self.key(identifier);
+        let real = self.is_real(key);
+        let span = u32::try_from((window + MARGIN).as_secs()).unwrap_or(u32::MAX);
+        let mut map = self
+            .map(real)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.logs.len() >= self.cap && !map.logs.contains_key(&key) {
+            if map.tidied.is_none_or(|t| now.saturating_sub(t) >= 1) {
+                map.tidied = Some(now);
+                map.logs.retain(|_, l| l.live(now, span));
+            }
+            if map.logs.len() >= self.cap {
+                // Still full of live counts: one goes, whichever.
+                if let Some(k) = map.logs.keys().next().copied() {
+                    map.logs.remove(&k);
+                }
+            }
+        }
+        let log = map.logs.entry(key).or_default().of(class);
+        log.retain(|t| now.saturating_sub(*t) < span);
+        if log.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
+            return None;
+        }
+        log.push(now);
+        Some(Slot {
+            gate: self,
+            real,
+            key,
+            class,
+            at: now,
+            kept: false,
+        })
+    }
+
+    /// Forgets `identifier`'s counts: its account's password was set, which
+    /// clears nex-db's too.
+    pub(crate) fn forget(&self, identifier: &str) {
+        let key = self.key(identifier);
+        for real in [true, false] {
+            self.map(real)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .logs
+                .remove(&key);
+        }
+    }
+
+    /// Moves `old`'s counts to `new`: the account's email changed, and
+    /// nex-db goes on counting against the account.
+    pub(crate) fn rename(&self, old: &str, new: &str) {
+        let (from, to) = (self.key(old), self.key(new));
+        if from == to {
+            return;
+        }
+        let mut moved = Logs::default();
+        for real in [true, false] {
+            if let Some(l) = self
+                .map(real)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .logs
+                .remove(&from)
+            {
+                moved.unknown.extend(l.unknown);
+                moved.known.extend(l.known);
+            }
+        }
+        if moved.unknown.is_empty() && moved.known.is_empty() {
+            return;
+        }
+        let real = self.is_real(to);
+        let mut map = self
+            .map(real)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let logs = map.logs.entry(to).or_default();
+        logs.unknown.extend(moved.unknown);
+        logs.known.extend(moved.known);
+    }
+
+    fn give_back(&self, real: bool, key: u64, class: Class, at: u32) {
+        let mut map = self
+            .map(real)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(logs) = map.logs.get_mut(&key) {
+            let log = logs.of(class);
+            if let Some(i) = log.iter().rposition(|t| *t == at) {
+                log.swap_remove(i);
+            }
+        }
+    }
+
+    /// How many places `identifier`'s count for `class` holds now.
+    #[cfg(test)]
+    pub(crate) fn held(&self, identifier: &str, class: Class) -> usize {
+        let key = self.key(identifier);
+        let real = self.is_real(key);
+        self.map(real)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .logs
+            .get_mut(&key)
+            .map_or(0, |l| l.of(class).len())
+    }
+
+    /// How many emails each map holds: (accounts, others).
+    #[cfg(test)]
+    pub(crate) fn sizes(&self) -> (usize, usize) {
+        let n = |m: &Mutex<Map>| m.lock().unwrap_or_else(PoisonError::into_inner).logs.len();
+        (n(&self.accounts), n(&self.others))
+    }
+}
+
+/// A place taken in a count: given back when dropped (a right password, an
+/// error, a panic, a request dropped partway), unless kept.
+#[derive(Debug)]
+pub(crate) struct Slot<'g> {
+    gate: &'g Gate,
+    real: bool,
+    key: u64,
+    class: Class,
+    at: u32,
+    kept: bool,
+}
+
+impl Slot<'_> {
+    /// Keeps the place: the password was wrong.
+    pub(crate) fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.gate
+                .give_back(self.real, self.key, self.class, self.at);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: Duration = Duration::from_secs(900);
+
+    #[test]
+    fn the_shares_follow_attempts_and_stay_one_short() {
+        assert_eq!(shares(10), Some((5, 4)));
+        assert_eq!(shares(3), Some((1, 1)));
+        assert_eq!(shares(4), Some((2, 1)));
+        assert_eq!(shares(20), Some((10, 9)));
+        assert_eq!(shares(2), None);
+        assert_eq!(shares(1), None);
+        for n in 3..=20 {
+            let (u, k) = shares(n).expect("split");
+            assert_eq!(u + k, n - 1, "{n}");
+            assert!(k >= 1 && u >= k, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_kept_place_counts_and_a_dropped_one_is_given_back() {
+        let g = Gate::default();
+        for _ in 0..5 {
+            g.reserve("ann@example.com", Class::Unknown, 5, WINDOW)
+                .expect("a place")
+                .keep();
+        }
+        assert!(
+            g.reserve("ann@example.com", Class::Unknown, 5, WINDOW)
+                .is_none()
+        );
+        // The other class has its own.
+        let right = g
+            .reserve("ann@example.com", Class::Known, 4, WINDOW)
+            .expect("known");
+        drop(right);
+        assert_eq!(g.held("ann@example.com", Class::Known), 0, "given back");
+        assert_eq!(g.held("ann@example.com", Class::Unknown), 5);
+    }
+
+    #[test]
+    fn spellings_of_one_email_share_a_count() {
+        let g = Gate::default();
+        for e in ["Ann@Example.com", " ann@example.com ", "ANN@EXAMPLE.COM"] {
+            g.reserve(e, Class::Unknown, 3, WINDOW)
+                .expect("place")
+                .keep();
+        }
+        assert!(
+            g.reserve("ann@example.com", Class::Unknown, 3, WINDOW)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_panic_gives_the_place_back() {
+        let g = Gate::default();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _slot = g.reserve("ann@example.com", Class::Unknown, 5, WINDOW);
+            panic!("in the check");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(g.held("ann@example.com", Class::Unknown), 0);
+    }
+
+    #[test]
+    fn made_up_emails_never_push_out_an_accounts_count() {
+        let g = Gate::with_cap(50);
+        g.set_real(["ann@example.com"].into_iter());
+        for _ in 0..4 {
+            g.reserve("ann@example.com", Class::Unknown, 5, WINDOW)
+                .expect("place")
+                .keep();
+        }
+        for n in 0..500 {
+            g.reserve(
+                &format!("made-up-{n}@example.com"),
+                Class::Unknown,
+                5,
+                WINDOW,
+            )
+            .expect("place")
+            .keep();
+        }
+        assert_eq!(g.held("ann@example.com", Class::Unknown), 4);
+        let (accounts, others) = g.sizes();
+        assert_eq!(accounts, 1);
+        assert!(others <= 50, "{others}");
+    }
+
+    #[test]
+    fn the_window_rolls() {
+        let g = Gate::default();
+        let span = u32::try_from((WINDOW + MARGIN).as_secs()).expect("span");
+        for at in [0, 100, 200, 300, 400] {
+            g.reserve_at("ann@example.com", Class::Unknown, 5, WINDOW, at)
+                .expect("place")
+                .keep();
+        }
+        // Half a window on: none of the five has rolled off.
+        assert!(
+            g.reserve_at("ann@example.com", Class::Unknown, 5, WINDOW, span / 2)
+                .is_none()
+        );
+        // The first has: one place, and only one.
+        g.reserve_at("ann@example.com", Class::Unknown, 5, WINDOW, span)
+            .expect("the first rolled off")
+            .keep();
+        assert!(
+            g.reserve_at("ann@example.com", Class::Unknown, 5, WINDOW, span + 50)
+                .is_none()
+        );
+        assert!(
+            g.reserve_at("ann@example.com", Class::Unknown, 5, WINDOW, span + 100)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_changed_email_keeps_the_accounts_count() {
+        let g = Gate::default();
+        g.set_real(["ann@example.com"].into_iter());
+        for _ in 0..3 {
+            g.reserve("ann@example.com", Class::Unknown, 5, WINDOW)
+                .expect("u")
+                .keep();
+        }
+        g.add_real("ann.new@example.com");
+        g.rename("ann@example.com", "ann.new@example.com");
+        assert_eq!(g.held("ann.new@example.com", Class::Unknown), 3);
+        assert_eq!(g.held("ann@example.com", Class::Unknown), 0);
+    }
+
+    #[test]
+    fn forgetting_clears_both_classes() {
+        let g = Gate::default();
+        g.reserve("ann@example.com", Class::Unknown, 5, WINDOW)
+            .expect("u")
+            .keep();
+        g.reserve("ann@example.com", Class::Known, 4, WINDOW)
+            .expect("k")
+            .keep();
+        g.forget("Ann@example.com");
+        assert_eq!(g.held("ann@example.com", Class::Unknown), 0);
+        assert_eq!(g.held("ann@example.com", Class::Known), 0);
+    }
+}

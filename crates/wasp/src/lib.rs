@@ -57,6 +57,8 @@ mod site_forms;
 mod site_open;
 #[cfg(feature = "store-nex")]
 mod site_register;
+#[cfg(feature = "store-nex")]
+mod site_seen;
 pub mod status;
 #[cfg(all(unix, feature = "store-nex"))]
 pub mod whm;
@@ -229,6 +231,7 @@ fn site_keys(
         cookies: site_account::CookieKeys::new(
             secret::derive(&master, "wasp sign-in step v1")?,
             secret::derive(&master, "wasp device v1")?,
+            secret::derive(&master, "wasp signed in here v1")?,
         ),
         boot,
     })
