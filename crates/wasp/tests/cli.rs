@@ -530,3 +530,45 @@ fn a_check_waits_for_a_backup_pass_in_another_process() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("restores and opens"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// A check run under a strict umask (root's 077, say) makes the backup
+// folder's lock file readable by every account, so the site's passes can
+// still lock it.
+#[cfg(all(unix, feature = "store-nex"))]
+#[test]
+fn a_check_under_a_strict_umask_leaves_a_lock_file_every_account_can_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Duration;
+    let dir = std::env::temp_dir().join(format!("wasp-cli-umask-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let backups = dir.join("backups");
+    {
+        let db =
+            wasp::nex::NexDb::open_keyed(&dir.join("nex"), Duration::ZERO, None).expect("open");
+        wasp::nex::NexAuth::new(db.clone())
+            .ensure_account("one@example.com", "a long password here", &["member"])
+            .expect("account");
+        wasp::backup::make(&db, &backups).expect("backup");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let lock = backups.join(wasp::backup::LOCK);
+    let _ = std::fs::remove_file(&lock);
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("umask 077 && exec \"$0\" restore --verify \"$1\"")
+        .arg(env!("CARGO_BIN_EXE_wasp"))
+        .arg(&backups)
+        .env("HOME", &dir)
+        .output()
+        .expect("run wasp");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mode = std::fs::metadata(&lock).expect("made").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+    let _ = std::fs::remove_dir_all(&dir);
+}

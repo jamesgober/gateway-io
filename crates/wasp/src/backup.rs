@@ -2966,6 +2966,36 @@ fn lock_unsupported(to: &Path) -> Option<String> {
     }
 }
 
+/// The lock file `path` opened for a restore or check: read-only when it's
+/// there, made when it isn't. One it makes can be read by every account
+/// (0644 on Unix, whatever the umask), so a check run as root never leaves a
+/// file the site's own passes can't lock; a file already there keeps its
+/// mode.
+fn open_lock_for_reading(path: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        opened => return opened,
+    }
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+            }
+            Ok(file)
+        }
+        // Made by a pass or another check meanwhile.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::fs::File::open(path),
+        Err(e) => Err(e),
+    }
+}
+
 /// The lock of the backup folder holding the backup `backup` (itself, or
 /// the folder around a copy set aside in it), for a restore or check that
 /// reads it: waited for while a pass runs, then refused. `None` when there
@@ -2974,22 +3004,7 @@ fn lock_unsupported(to: &Path) -> Option<String> {
 fn lock_for_reading(backup: &Path, kind: Kind) -> Result<Option<std::fs::File>, String> {
     let folder = beside(backup, kind);
     let path = folder.join(LOCK);
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .open(&path)
-        .or_else(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&path)
-            } else {
-                Err(e)
-            }
-        });
-    let file = match opened {
+    let file = match open_lock_for_reading(&path) {
         Ok(f) => f,
         Err(e) => {
             crate::events::warn_always(format!(
@@ -6981,6 +6996,26 @@ mod tests {
         let refused = newest_position(&to, None).expect_err("needs the secret");
         let refused_copy = newest_position_from_copy(&to, None, &work).expect_err("same");
         assert!(refused.contains("did not open") && refused_copy.contains("did not open"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_a_check_makes_can_be_read_by_every_account() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("wasp-lock-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+        let made = dir.join("made");
+        drop(open_lock_for_reading(&made).expect("made"));
+        assert_eq!(mode(&made), 0o644, "whatever the umask");
+        // A file already there keeps its mode.
+        let there = dir.join("there");
+        std::fs::write(&there, b"").expect("file");
+        std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        drop(open_lock_for_reading(&there).expect("opened"));
+        assert_eq!(mode(&there), 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
