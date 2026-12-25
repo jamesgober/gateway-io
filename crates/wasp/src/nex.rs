@@ -2334,7 +2334,7 @@ impl NexAuth {
         wrong: impl FnOnce(&R) -> bool,
         refused: impl FnOnce() -> R,
     ) -> Result<R, StoreError> {
-        let lockout = self.policy().lockout.clone();
+        let lockout = self.policy().lockout;
         let Some((unknown, known)) = gate::shares(lockout.attempts) else {
             return check();
         };

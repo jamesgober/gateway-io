@@ -41,7 +41,9 @@ fn decode(plain: &[u8]) -> Vec<(UserId, u64)> {
         return Vec::new();
     }
     plain
-        .chunks_exact(ENTRY)
+        .as_chunks::<ENTRY>()
+        .0
+        .iter()
         .filter_map(|c| {
             let user = u128::from_be_bytes(c.get(..16)?.try_into().ok()?);
             let at = u64::from_be_bytes(c.get(16..24)?.try_into().ok()?);
