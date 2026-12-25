@@ -236,6 +236,28 @@ impl Group {
     fn taken(&self) -> u64 {
         (self.members.len() + self.invited.len()) as u64
     }
+
+    /// Takes `account` out of the members. When it was the owner, its place
+    /// goes to the longest-standing moderator, else the longest-standing
+    /// member: the new owner, when there is one left to take it.
+    pub(super) fn drop_member(&mut self, account: u128) -> Option<u128> {
+        let was = self.member(account).map(|m| m.role);
+        self.members.retain(|m| m.account != account);
+        if was != Some(GroupRole::Owner) {
+            return None;
+        }
+        let next = self
+            .members
+            .iter()
+            .position(|m| m.role == GroupRole::Moderator)
+            .or(if self.members.is_empty() {
+                None
+            } else {
+                Some(0)
+            })?;
+        self.members[next].role = GroupRole::Owner;
+        Some(self.members[next].account)
+    }
 }
 
 /// A group name as given: trimmed, 1 to [`NAME_MAX`] characters, no
@@ -412,9 +434,11 @@ impl ChatConn {
             Ok(_) => return Err(not_a_member()),
             Err(_) => return Err(unavailable()),
         };
-        let Some(mut g) = chat.store.group(id).map_err(|_| unavailable())? else {
+        let Some(g) = chat.store.group(id).map_err(|_| unavailable())? else {
             return Err(not_a_member());
         };
+        // As every reader sees it: without removed accounts.
+        let mut g = chat.present(g);
         if member && g.member(self.account).is_none() {
             return Err(not_a_member());
         }
@@ -630,25 +654,7 @@ impl ChatConn {
     fn leave(&self, v: &Value) -> Result<String, String> {
         let id = conv_of(v).ok_or_else(bad_conversation)?;
         let me = self.account;
-        let ((owner, last), g) = self.change(&id, true, |g, c| {
-            let was = g.member(me).map(|m| m.role);
-            g.members.retain(|m| m.account != me);
-            // The owner's place goes to the longest-standing moderator, else
-            // the longest-standing member.
-            let mut owner = None;
-            if was == Some(GroupRole::Owner) {
-                let next = g
-                    .members
-                    .iter()
-                    .position(|m| m.role == GroupRole::Moderator)
-                    .or(if g.members.is_empty() { None } else { Some(0) });
-                if let Some(i) = next {
-                    g.members[i].role = GroupRole::Owner;
-                    owner = Some(g.members[i].account);
-                }
-            }
-            Ok((owner, c.last))
-        })?;
+        let ((owner, last), g) = self.change(&id, true, |g, c| Ok((g.drop_member(me), c.last)))?;
         let chat = &self.chat;
         let _ = chat.store.unindex(me, &id);
         if g.members.is_empty() {

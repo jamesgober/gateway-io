@@ -35,18 +35,36 @@ fn slash(p: &Path) -> String {
 }
 
 fn config(data: &Path) -> Config {
+    config_with(data, "")
+}
+
+/// As [`config`], three wrong passwords within a minute locking an account
+/// for a minute.
+fn lockout_config(data: &Path) -> Config {
+    config_with(data, "attempts = 3\nwindow = \"1m\"\nduration = \"1m\"\n")
+}
+
+fn config_with(data: &Path, lockout: &str) -> Config {
     let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
     // Many attempts from one address: the address limit is not what this
     // checks. Small account limits, so few sign-ins reach them.
     Config::from_text(&format!(
-        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[auth]\nstore = \"nex\"\n\n[auth.lockout]\naddress_attempts = 1000\naccount_sign_ins = 3\npassword_changes = 2\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n",
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[auth]\nstore = \"nex\"\n\n[auth.lockout]\naddress_attempts = 1000\naccount_sign_ins = 3\npassword_changes = 2\n{lockout}\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n",
         slash(&theme),
         slash(&data.join("nex"))
     ))
     .expect("config")
 }
 
-fn open(conf: &Config) -> (Door, SocketAddr) {
+/// A fresh data folder for test `name`.
+fn data_dir(name: &str) -> TempDir {
+    let dir = std::env::temp_dir().join(format!("wasp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    TempDir(dir)
+}
+
+fn open(conf: &Config) -> (Door, SocketAddr, NexAuth) {
     let t = Instant::now();
     let wiring = loop {
         match wasp::wire(conf) {
@@ -76,7 +94,7 @@ fn open(conf: &Config) -> (Door, SocketAddr) {
     };
     let door = Door::open(wiring.core, &settings, UrgentLine::detached(), web).expect("opens");
     let addr = door.local_addr().expect("addr");
-    (door, addr)
+    (door, addr, auth)
 }
 
 #[derive(Debug)]
@@ -218,7 +236,7 @@ fn sign_ins_and_password_changes_are_limited_per_account() {
     std::fs::create_dir_all(&dir).expect("dir");
     let data = TempDir(dir);
     let conf = config(&data.0);
-    let (door, addr) = open(&conf);
+    let (door, addr, _) = open(&conf);
     let _ = lines(&rx);
 
     // Wrong passwords don't use up the account's three.
@@ -319,4 +337,102 @@ fn change(addr: SocketAddr, session: &str, current: &str, new: &str) -> Got {
             encode(&page.csrf())
         ),
     )
+}
+
+#[test]
+fn a_lockout_from_wrong_passwords_ends_once_they_stop() {
+    let data = data_dir("lockout-ends");
+    let (door, addr, _) = open(&lockout_config(&data.0));
+
+    // A stranger who knows the email, not the password: three wrong ones
+    // lock the account.
+    for _ in 0..3 {
+        assert_eq!(sign_in(addr, EMAIL, "not it", &[]).status, 401);
+    }
+    let locked_at = Instant::now();
+    // The owner's right password is refused while the lockout lasts.
+    let refused = sign_in(addr, EMAIL, PASSWORD, &[]);
+    assert!(refused.cookie("__Host-nex").is_none(), "{refused:?}");
+    assert_ne!(refused.status, 303, "{refused:?}");
+
+    // Once `duration` has passed with no more wrong passwords, the owner
+    // signs in. One try only: each refused try counts against the email.
+    std::thread::sleep(Duration::from_secs(62).saturating_sub(locked_at.elapsed()));
+    let back = sign_in(addr, EMAIL, PASSWORD, &[]);
+    assert_eq!(back.status, 303, "{back:?}");
+    // The wrong passwords used none of the account's three sign-ins: the
+    // owner has two more.
+    for n in 0..2 {
+        let more = sign_in(addr, EMAIL, PASSWORD, &[]);
+        assert_eq!(more.status, 303, "sign-in {}: {more:?}", n + 2);
+    }
+    assert_eq!(sign_in(addr, EMAIL, PASSWORD, &[]).status, 429);
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn a_password_reset_ends_a_lockout() {
+    let data = data_dir("lockout-reset");
+    let (door, addr, auth) = open(&lockout_config(&data.0));
+    for _ in 0..3 {
+        assert_eq!(sign_in(addr, EMAIL, "not it", &[]).status, 401);
+    }
+    assert!(
+        sign_in(addr, EMAIL, PASSWORD, &[])
+            .cookie("__Host-nex")
+            .is_none()
+    );
+    let new = "a brand new long password";
+    auth.reset_password(EMAIL, new)
+        .expect("no error")
+        .expect("reset");
+    let back = sign_in(addr, EMAIL, new, &[]);
+    assert_eq!(back.status, 303, "{back:?}");
+    let _ = door.close(Duration::from_secs(2));
+}
+
+/// The counts behind these limits are kept in memory, so a restart starts
+/// them again. A lockout in force is kept by nex-db across the restart.
+#[test]
+fn after_a_restart_the_counts_start_again_and_a_lockout_holds() {
+    let data = data_dir("limits-restart");
+    let conf = lockout_config(&data.0);
+    let (door, addr, _) = open(&conf);
+    for _ in 0..3 {
+        assert_eq!(sign_in(addr, EMAIL, PASSWORD, &[]).status, 303);
+    }
+    assert_eq!(sign_in(addr, EMAIL, PASSWORD, &[]).status, 429);
+    for _ in 0..3 {
+        assert_eq!(sign_in(addr, OTHER, "not it", &[]).status, 401);
+    }
+    let locked_at = Instant::now();
+    assert!(
+        sign_in(addr, OTHER, PASSWORD, &[])
+            .cookie("__Host-nex")
+            .is_none()
+    );
+    let _ = door.close(Duration::from_secs(2));
+
+    let (door, addr, auth) = open(&conf);
+    let again = sign_in(addr, EMAIL, PASSWORD, &[]);
+    assert_eq!(
+        again.status, 303,
+        "the account's count started again: {again:?}"
+    );
+    let other = sign_in(addr, OTHER, PASSWORD, &[]);
+    assert!(
+        other.cookie("__Host-nex").is_none(),
+        "the lockout held across the restart: {other:?}"
+    );
+    assert!(
+        locked_at.elapsed() < Duration::from_secs(60),
+        "checked within the lockout"
+    );
+    // A reset still ends it.
+    let new = "a brand new long password";
+    auth.reset_password(OTHER, new)
+        .expect("no error")
+        .expect("reset");
+    assert_eq!(sign_in(addr, OTHER, new, &[]).status, 303);
+    let _ = door.close(Duration::from_secs(2));
 }

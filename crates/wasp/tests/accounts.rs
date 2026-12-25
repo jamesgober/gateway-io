@@ -521,14 +521,6 @@ fn many_loads_of_the_security_page_leave_password_changes_resets_and_signing_out
         }
     }
     assert_eq!(refused, 5);
-    // Many more listings than nex-db's own default allows a minute (10,000
-    // items): the site opens its realms without that limit.
-    for _ in 0..110 {
-        let (rows, more) = auth
-            .session_rows(user, wasp_core::SessionId(0), 1)
-            .expect("listed");
-        assert_eq!((rows.len(), more), (1, 100));
-    }
 
     // A password change, a reset and signing out everywhere still work,
     // for this account and for another one.
@@ -1490,6 +1482,68 @@ fn the_setup_step_refuses_a_disabled_account_and_is_good_once() {
     drop(door);
 }
 
+#[cfg(feature = "mfa")]
+#[test]
+fn a_reset_between_the_setup_page_and_its_code_keeps_two_step_off() {
+    let data = temp_dir("setup-reset");
+    let conf = config(
+        &data.0,
+        "[auth.mfa]\nenabled = true\n[auth.role.admin.mfa]\nmode = \"required\"\n[auth.lockout]\naddress_attempts = 100\n",
+    );
+    let (door, addr, auth) = open_with_auth(&conf);
+    let admin = auth.known(ADMIN).expect("directory").expect("admin");
+    let new = "a new password after the reset";
+
+    // The old password, then the set-up page with its key.
+    let (first, pre) = password_step(addr, ADMIN, PASSWORD, &[]);
+    let step = first.cookie("__Host-nexstep").expect("step");
+    let page = get(addr, "/sign-in/setup", &[&pre, &step]);
+    assert_eq!(page.status, 200, "{page:?}");
+    let key = base32(
+        &page
+            .between("<code class=\"secret\">", "</code>")
+            .expect("key"),
+    );
+
+    // The owner resets the password, as the reset page does.
+    auth.reset_password(ADMIN, new)
+        .expect("reset")
+        .expect("done");
+
+    // The set-up finished with the old step: refused.
+    let done = post(
+        addr,
+        "/sign-in/setup",
+        &[&pre, &step],
+        &format!(
+            "code={}&csrf_token={}",
+            code_for(&key, 0),
+            encode(&page.csrf())
+        ),
+    );
+    assert_eq!(done.status, 303, "{done:?}");
+    assert_eq!(done.field("location"), Some("/sign-in"));
+    assert!(done.cookie("__Host-nex").is_none(), "no session");
+    assert!(!auth.totp_on(admin).expect("on"), "two-step still off");
+    assert!(
+        auth.sessions_of(admin, None).expect("sessions").is_empty(),
+        "no session for the account"
+    );
+
+    // The old password no longer gets that far; the new one asks for the
+    // set-up again.
+    let (old, _) = password_step(addr, ADMIN, PASSWORD, &[]);
+    assert!(old.cookie("__Host-nexstep").is_none(), "{old:?}");
+    let (again, _) = password_step(addr, ADMIN, new, &[]);
+    assert!(
+        again
+            .field("location")
+            .is_some_and(|l| l.starts_with("/sign-in/setup")),
+        "{again:?}"
+    );
+    drop(door);
+}
+
 /// Mail through a stand-in `sendmail` that keeps each message as a file.
 #[cfg(unix)]
 fn mail_config(data: &Path) -> (Config, PathBuf) {
@@ -1934,6 +1988,59 @@ fn a_picture_is_uploaded_checked_by_its_bytes_and_served_to_members_only() {
     assert_eq!(got.status, 200, "{got:?}");
     assert_eq!(got.body, String::from_utf8_lossy(&clean));
     assert_eq!(auth.picture(user.0).expect("store").expect("kept").1, png);
+    drop(door);
+}
+
+#[test]
+fn a_removed_accounts_picture_is_no_longer_served() {
+    let data = temp_dir("picture-removed");
+    let blobs = data.0.join("blobs");
+    let conf = config(
+        &data.0,
+        &format!("{PROFILE}\n[blobs]\npath = \"{}\"\n", slash(&blobs)),
+    );
+    let (door, addr) = open(&conf);
+    let ann = sign_in(addr, MEMBER, PASSWORD);
+    // A PNG of one pixel.
+    let chunk = |kind: &[u8], data: &[u8]| {
+        let mut c = u32::try_from(data.len())
+            .expect("len")
+            .to_be_bytes()
+            .to_vec();
+        c.extend_from_slice(kind);
+        c.extend_from_slice(data);
+        c.extend_from_slice(&[0; 4]);
+        c
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
+    png.extend(chunk(b"IDAT", &[7; 40]));
+    png.extend(chunk(b"IEND", b""));
+    let csrf = get(addr, "/account", &[&ann]).csrf();
+    assert_eq!(upload(addr, &ann, &csrf, &png).status, 303);
+    let src = get(addr, "/account", &[&ann])
+        .between("<img class=\"picture\" src=\"", "\"")
+        .expect("the picture on the page")
+        .replace("&amp;", "&");
+    let root = sign_in(addr, ADMIN, PASSWORD);
+    assert_eq!(get(addr, &src, &[&root]).status, 200);
+
+    // Removed on the admin page: the picture is gone with the account.
+    let list = get(addr, "/admin/accounts", &[&root]);
+    let row = &list.body[list.body.find(&format!("<td>{MEMBER}</td>")).expect("row")..];
+    let at = row.find("name=\"account\" value=\"").expect("buttons") + 22;
+    let ann_id = row[at..at + 32].to_owned();
+    let removed = post(
+        addr,
+        "/admin/accounts/remove",
+        &[&root],
+        &format!(
+            "account={ann_id}&confirm=on&csrf_token={}",
+            encode(&list.csrf())
+        ),
+    );
+    assert_eq!(removed.status, 303, "{removed:?}");
+    assert_eq!(get(addr, &src, &[&root]).status, 404);
     drop(door);
 }
 

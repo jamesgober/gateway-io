@@ -51,8 +51,8 @@ use web_net::form_net::{self, Secret};
 use web_net::{get, post};
 
 use crate::nex::{
-    Added, CodeCheck, EmailChange, LEVELS, NexAuth, PRE_COOKIE, PasswordStep, SESSION,
-    SESSION_COOKIE, SignInFrom, cookie, level_of,
+    Added, CodeCheck, EmailChange, LEVELS, NexAuth, PRE_COOKIE, PasswordChecked, PasswordStep,
+    SESSION, SESSION_COOKIE, SignInFrom, cookie, level_of,
 };
 use crate::policy::{Lockout, MfaMode};
 use crate::site::{Pages, address_key, query_value};
@@ -195,12 +195,31 @@ impl Spent {
     }
 }
 
-fn step_cookie(keys: &CookieKeys, step: Step, user: UserId, binding: &[u8]) -> Option<String> {
+/// nex-db's id for the session the request's cookie names, read from the
+/// session itself: `this one` in the account's session list.
+fn this_session(
+    auth: &NexAuth,
+    cx: &NexCx<'_>,
+) -> Result<Option<nex_db::SessionId>, web_net::Error> {
+    match cx.header("cookie").and_then(|h| cookie(h, SESSION_COOKIE)) {
+        Some(token) => auth.session_of(token).map_err(store),
+        None => Ok(None),
+    }
+}
+
+fn step_cookie(
+    keys: &CookieKeys,
+    step: Step,
+    user: UserId,
+    seen: PasswordChecked,
+    binding: &[u8],
+) -> Option<String> {
     let random = crypt_io::generate_key().ok()?;
-    let mut plain = Vec::with_capacity(41 + binding.len());
+    let mut plain = Vec::with_capacity(49 + binding.len());
     plain.push(step as u8);
     plain.extend_from_slice(&user.0.to_be_bytes());
     plain.extend_from_slice(&(now_secs() + STEP_TTL.as_secs()).to_be_bytes());
+    plain.extend_from_slice(&seen.0.to_be_bytes());
     plain.extend_from_slice(&random[..16]);
     plain.extend_from_slice(binding);
     let value = seal(&keys.step, STEP_AAD, &plain)?;
@@ -215,22 +234,25 @@ fn clear(name: &str) -> String {
 }
 
 /// The half-done sign-in this visitor holds at `want`, when it is still
-/// good, not spent, and bound to the visitor's pre-session cookie.
+/// good, not spent, and bound to the visitor's pre-session cookie: its
+/// account, its nonce, and the account's secrets mark its password step
+/// saw.
 fn read_step(
     cx: &NexCx<'_>,
     keys: &CookieKeys,
     spent: &Spent,
     want: Step,
-) -> Option<(UserId, Nonce)> {
+) -> Option<(UserId, Nonce, PasswordChecked)> {
     let binding = web_net::Identity::csrf_binding(cx.identity())?;
     let value = cx.header("cookie").and_then(|h| cookie(h, STEP_COOKIE))?;
     let plain = open(&keys.step, STEP_AAD, value)?;
-    let (head, rest) = plain.split_at_checked(41)?;
+    let (head, rest) = plain.split_at_checked(49)?;
     let user = UserId(u128::from_be_bytes(head.get(1..17)?.try_into().ok()?));
     let until = u64::from_be_bytes(head.get(17..25)?.try_into().ok()?);
-    let nonce: Nonce = head.get(25..41)?.try_into().ok()?;
+    let seen = PasswordChecked::at(u64::from_be_bytes(head.get(25..33)?.try_into().ok()?));
+    let nonce: Nonce = head.get(33..49)?.try_into().ok()?;
     (head[0] == want as u8 && rest == binding && now_secs() < until && !spent.is_spent(&nonce))
-        .then_some((user, nonce))
+        .then_some((user, nonce, seen))
 }
 
 fn device_cookie(keys: &CookieKeys, user: UserId, remember: Duration) -> Option<String> {
@@ -605,11 +627,7 @@ impl Accounts {
                 ..view
             });
         }
-        let this = cx
-            .identity()
-            .identity
-            .session()
-            .unwrap_or(wasp_core::SessionId(0));
+        let this = this_session(&self.auth, cx)?;
         let (sessions, sessions_more) = self
             .auth
             .session_rows(user, this, policy.page_sessions)
@@ -819,13 +837,16 @@ impl Accounts {
     /// The end of a sign-in: the session (bound to this browser's key when
     /// devices are on here and it sent one), the half-done sign-in and the
     /// pre-session cookies cleared, the device remembered when asked. What
-    /// the session is bound to, for [`crate::site_device::go_on`].
+    /// the session is bound to, for [`crate::site_device::go_on`]. With
+    /// `checked`, when the password was checked: `None`, and no session,
+    /// when the password changed since then.
     pub(crate) fn finish(
         &self,
         cx: &mut NexCx<'_>,
         user: UserId,
         remember: bool,
-    ) -> Result<crate::nex::BoundTo, web_net::Error> {
+        checked: Option<crate::nex::PasswordChecked>,
+    ) -> Result<Option<crate::nex::BoundTo>, web_net::Error> {
         let found = crate::site_device::sign_in_device(&self.auth, cx, user);
         let device = found.bound;
         let who = self.who(user);
@@ -841,10 +862,22 @@ impl Accounts {
         if found.made {
             self.audit_here(cx, &who, "device_bound", &who, "a new device, at sign-in");
         }
-        let set = self
-            .auth
-            .open_session_on(user, &from(cx), device)
-            .map_err(store)?;
+        let set = match checked {
+            Some(at) => self
+                .auth
+                .open_session_since(user, &from(cx), device, at)
+                .map_err(store)?,
+            None => Some(
+                self.auth
+                    .open_session_on(user, &from(cx), device)
+                    .map_err(store)?,
+            ),
+        };
+        let Some(set) = set else {
+            // The password changed after it was checked here: sign in again.
+            cx.set_header("set-cookie", clear(STEP_COOKIE));
+            return Ok(None);
+        };
         self.audit_here(
             cx,
             &who,
@@ -872,7 +905,7 @@ impl Accounts {
                 cx.set_header("set-cookie", c);
             }
         }
-        Ok(device)
+        Ok(Some(device))
     }
 
     /// `path`, keeping this request's `next`.
@@ -1131,17 +1164,20 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
         let binding = web_net::Identity::csrf_binding(cx.identity())
             .map(<[u8]>::to_vec)
             .unwrap_or_default();
-        match s
+        let (step, seen) = s
             .auth
-            .check_password(&form.email, form.password.expose())
-            .map_err(store)?
-        {
+            .check_password_seen(&form.email, form.password.expose())
+            .map_err(store)?;
+        match step {
             PasswordStep::Done(user) => {
                 if let Err(wait) = s.count_sign_in(user) {
                     let why = s.too_many_sign_ins(cx, user, wait);
                     return (s.show)(cx, why, &form.email);
                 }
-                let device = s.finish(cx, user, false)?;
+                let Some(device) = s.finish(cx, user, false, Some(seen))? else {
+                    s.uncount_sign_in(user);
+                    return cx.redirect(303, "/sign-in");
+                };
                 crate::site_device::go_on(cx, &device, &next)
             }
             PasswordStep::Code(user) => {
@@ -1154,7 +1190,10 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
                         let why = s.too_many_sign_ins(cx, user, wait);
                         return (s.show)(cx, why, &form.email);
                     }
-                    let device = s.finish(cx, user, false)?;
+                    let Some(device) = s.finish(cx, user, false, Some(seen))? else {
+                        s.uncount_sign_in(user);
+                        return cx.redirect(303, "/sign-in");
+                    };
                     return crate::site_device::go_on(cx, &device, &next);
                 }
                 // No second step for an account that can't complete one.
@@ -1162,7 +1201,7 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
                     let why = s.too_many_sign_ins(cx, user, wait);
                     return (s.show)(cx, why, &form.email);
                 }
-                let set = step_cookie(&s.keys, Step::Code, user, &binding)
+                let set = step_cookie(&s.keys, Step::Code, user, seen, &binding)
                     .ok_or_else(|| web_net::Error::internal("sign_in.seal"))?;
                 cx.set_header("set-cookie", set);
                 let to = Accounts::with_next(cx, "/sign-in/code")?;
@@ -1173,7 +1212,7 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
                     let why = s.too_many_sign_ins(cx, user, wait);
                     return (s.show)(cx, why, &form.email);
                 }
-                let set = step_cookie(&s.keys, Step::Setup, user, &binding)
+                let set = step_cookie(&s.keys, Step::Setup, user, seen, &binding)
                     .ok_or_else(|| web_net::Error::internal("sign_in.seal"))?;
                 cx.set_header("set-cookie", set);
                 let to = Accounts::with_next(cx, "/sign-in/setup")?;
@@ -1216,7 +1255,7 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
 
     let s = acc.clone();
     let code_get: NexRoute = get("/sign-in/code", move |cx: &mut NexCx<'_>| {
-        let Some((user, _)) = read_step(cx, &s.keys, &s.spent, Step::Code) else {
+        let Some((user, _, _)) = read_step(cx, &s.keys, &s.spent, Step::Code) else {
             return cx.redirect(303, "/sign-in");
         };
         code_page(&s, cx, user, "")
@@ -1227,7 +1266,7 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
 
     let s = acc.clone();
     let code_post: NexRoute = post("/sign-in/code", move |cx: &mut NexCx<'_>| {
-        let Some((user, nonce)) = read_step(cx, &s.keys, &s.spent, Step::Code) else {
+        let Some((user, nonce, seen)) = read_step(cx, &s.keys, &s.spent, Step::Code) else {
             return cx.redirect(303, "/sign-in");
         };
         let form: CodeForm = cx.form()?;
@@ -1277,12 +1316,18 @@ fn sign_in_routes(acc: &Accounts) -> Vec<NexRoute> {
         }
         match check {
             CodeCheck::Code => {
-                let device = s.finish(cx, user, form.remember)?;
+                let Some(device) = s.finish(cx, user, form.remember, Some(seen))? else {
+                    s.uncount_sign_in(user);
+                    return cx.redirect(303, "/sign-in");
+                };
                 let next = cx.next_path()?.unwrap_or_else(|| "/account".to_owned());
                 crate::site_device::go_on(cx, &device, &next)
             }
             CodeCheck::Recovery => {
-                let device = s.finish(cx, user, form.remember)?;
+                let Some(device) = s.finish(cx, user, form.remember, Some(seen))? else {
+                    s.uncount_sign_in(user);
+                    return cx.redirect(303, "/sign-in");
+                };
                 let who = s.who(user);
                 crate::events::audit(s.auth.realm(), &who, "recovery_code_used", &who);
                 crate::site_device::go_on(cx, &device, "/account/security?used=recovery")
@@ -1360,7 +1405,7 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
 
     let s = acc.clone();
     let get_setup: NexRoute = get("/sign-in/setup", move |cx: &mut NexCx<'_>| {
-        let Some((user, _)) = read_step(cx, &s.keys, &s.spent, Step::Setup) else {
+        let Some((user, _, _)) = read_step(cx, &s.keys, &s.spent, Step::Setup) else {
             return cx.redirect(303, "/sign-in");
         };
         if !s.setup_allowed(user)? {
@@ -1375,7 +1420,7 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
 
     let s = acc.clone();
     let post_setup: NexRoute = post("/sign-in/setup", move |cx: &mut NexCx<'_>| {
-        let Some((user, nonce)) = read_step(cx, &s.keys, &s.spent, Step::Setup) else {
+        let Some((user, nonce, seen)) = read_step(cx, &s.keys, &s.spent, Step::Setup) else {
             return cx.redirect(303, "/sign-in");
         };
         if !s.setup_allowed(user)? {
@@ -1398,7 +1443,7 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
             let why = s.too_many_sign_ins(cx, user, wait);
             return setup_page(&s, cx, user, false, why);
         }
-        let confirmed = match s.auth.confirm_totp(user, &form.code) {
+        let confirmed = match s.auth.confirm_totp_at(user, &form.code, Some(seen)) {
             Ok(c) => c,
             Err(e) => {
                 s.uncount_sign_in(user);
@@ -1406,12 +1451,25 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
             }
         };
         match confirmed {
-            Some(codes) => {
+            // The password changed since it was checked: sign in again.
+            crate::nex::TotpOn::Moved => {
+                s.uncount_sign_in(user);
+                cx.set_header("set-cookie", clear(STEP_COOKIE));
+                cx.redirect(303, "/sign-in")
+            }
+            crate::nex::TotpOn::On(codes, wrote) => {
                 if !s.spent.spend(nonce) {
                     s.uncount_sign_in(user);
                     return cx.redirect(303, "/sign-in");
                 }
-                s.finish(cx, user, false)?;
+                // Turning two-step on moved the account's cut-off itself:
+                // only a change after that one refuses the session.
+                if s.finish(cx, user, false, Some(PasswordChecked::at(wrote)))?
+                    .is_none()
+                {
+                    s.uncount_sign_in(user);
+                    return cx.redirect(303, "/sign-in");
+                }
                 let who = s.who(user);
                 crate::events::audit(s.auth.realm(), &who, "two_step_on", &who);
                 let next = cx.next_path()?.unwrap_or_else(|| "/account".to_owned());
@@ -1427,7 +1485,7 @@ fn setup_routes(acc: &Accounts) -> Vec<NexRoute> {
                     &s.pages.security_page("Your recovery codes", view),
                 )
             }
-            None => {
+            crate::nex::TotpOn::WrongCode => {
                 s.uncount_sign_in(user);
                 cx.status(422);
                 setup_page(
@@ -1604,10 +1662,7 @@ fn own_routes(acc: &Accounts) -> Vec<NexRoute> {
         "/account/sessions/revoke-others",
         move |cx: &mut NexCx<'_>| {
             let user = me(cx)?;
-            let this = cx
-                .identity()
-                .identity
-                .session()
+            let this = this_session(&s.auth, cx)?
                 .ok_or_else(|| web_net::Error::forbidden("account.no_session"))?;
             let n = s.auth.revoke_others(user, this).map_err(store)?;
             let who = s.who(user);
@@ -1655,12 +1710,13 @@ fn key_routes(acc: &Accounts) -> Vec<NexRoute> {
             cx.set_header("retry-after", "2");
             return Err(web_net::Error::unavailable("auth.busy"));
         };
+        let seen = s.auth.secrets_changed_ms(user).map_err(store)?;
         if form.password.is_empty() || !s.auth.password_is(user, &form.password).map_err(store)? {
             return refused(cx, "The password is not right.");
         }
         match s
             .auth
-            .create_api_key(user, &form.label, scopes, days)
+            .create_api_key_after(user, &form.label, scopes, days, Some(seen))
             .map_err(store)?
         {
             Ok(new) => {
@@ -2025,6 +2081,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                 String::new()
             },
             account_q: q,
+            account_damaged: s.auth.damaged_accounts(),
             filter,
             mail: s.mail.is_some(),
             ..s.view(cx, user)?
@@ -2082,6 +2139,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                 Ok(t) => t,
                 Err(page) => return page,
             };
+            let mut removed = crate::nex::Removed::default();
             let notice = match what {
                 "disable" => {
                     s.auth.disable(target, user).map_err(store)?;
@@ -2109,10 +2167,28 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                         cx.status(422);
                         return list(&s, cx, user, "Tick the box to confirm the removal.", "");
                     }
-                    s.auth.remove(target).map_err(store)?;
+                    removed = s.auth.remove(target).map_err(store)?;
                     "account_removed"
                 }
             };
+            if let Some(words) = removed.words() {
+                // Said on the page rather than after a redirect: the
+                // administrator sees what is left to clear.
+                crate::events::audit_with(
+                    s.auth.realm(),
+                    &s.who(user),
+                    notice,
+                    &identifier,
+                    &format!("{} session records left", removed.left),
+                );
+                return list(
+                    &s,
+                    cx,
+                    user,
+                    "",
+                    &format!("{identifier} is removed. {words}."),
+                );
+            }
             crate::events::audit(s.auth.realm(), &s.who(user), notice, &identifier);
             cx.redirect(303, "/admin/accounts")
         })

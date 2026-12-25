@@ -376,6 +376,7 @@ impl NexChat {
                 for r in also {
                     c.delete(*r)?;
                 }
+                super::stop_point("chat: old bucket gone, new one not yet written")?;
                 for e in &big {
                     c.put(e.clone())?;
                 }
@@ -781,6 +782,32 @@ impl ChatStore for NexChat {
         Ok(true)
     }
 
+    fn replace_dropping(&self, m: &Message, files: &[u128]) -> Result<bool, StoreError> {
+        let (id, k) = (m.conversation, m.number / BUCKET);
+        let _held = self.stripe(&id);
+        let b = self.bucket(&id, k)?;
+        let was_big = match b.records.get(&m.number) {
+            None => return Ok(false),
+            Some(r) => r == BIG,
+        };
+        // The message and its files' records in one commit: the bucket's
+        // write deletes the records with the old bucket.
+        let mut also: Vec<_> = if was_big {
+            self.big_entity(&id, m.number)?.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        for f in files {
+            if let Some((rid, _)) = self.entry(&format!("/f/{}", hex(*f)))? {
+                also.push(rid);
+            }
+        }
+        let mut records = b.records.clone();
+        let big = self.place(&id, &mut records, m.number, record(m));
+        self.write_bucket(&id, k, b.rid, records, &also, big.into_iter().collect())?;
+        Ok(true)
+    }
+
     fn set_last(&self, id: &ConvId, number: u64, at_ms: u64) -> Result<(), StoreError> {
         let Some((_, e)) = self.entry(&format!("/c/{id}"))? else {
             return Ok(());
@@ -1077,9 +1104,34 @@ impl ChatStore for NexChat {
     }
 
     fn delete_conversation(&self, id: &ConvId) -> Result<(), StoreError> {
-        self.remove(&format!("/c/{id}"))?;
-        self.remove(&format!("/c/{id}/g"))?;
-        self.remove(&format!("/c/{id}/room"))
+        // The conversation and its group or room record in one commit: a
+        // room is never listed whose conversation is gone.
+        let mut gone = Vec::new();
+        for path in [
+            format!("/c/{id}"),
+            format!("/c/{id}/g"),
+            format!("/c/{id}/room"),
+        ] {
+            if let Some((rid, _)) = self.entry(&path)? {
+                gone.push(rid);
+            }
+        }
+        if gone.is_empty() {
+            return Ok(());
+        }
+        self.db
+            .db()
+            .commit(|tx| {
+                let mut c = tx.content();
+                for (n, rid) in gone.iter().enumerate() {
+                    if n == 1 {
+                        super::stop_point("chat: conversation gone, its record not yet")?;
+                    }
+                    c.delete(*rid)?;
+                }
+                Ok(())
+            })
+            .map_err(nex)
     }
 
     fn forget_member(&self, id: &ConvId, account: u128) -> Result<(), StoreError> {
@@ -1958,6 +2010,82 @@ mod tests {
         assert_eq!(chat.file_bytes(0xd1d).expect("read"), Some(b"old".to_vec()));
         chat.delete_file(0xd1d).expect("delete");
         assert_eq!(chat.file_bytes(0xd1d).expect("read"), None);
+    }
+
+    #[test]
+    fn a_message_deleted_takes_its_files_records_in_the_same_commit() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        let id = ConvId([7; 16]);
+        let file = ChatFile {
+            id: 0xf11e,
+            owner: 0xa11,
+            conversation: id,
+            name: "notes.txt".to_owned(),
+            media: "text/plain; charset=utf-8".to_owned(),
+            size: 3,
+            at_ms: 1,
+            blob: None,
+        };
+        chat.put_file(&file, b"hey").expect("put");
+        let mut m = msg(id, 1, "here");
+        m.body.push(crate::chat::Span {
+            text: "notes.txt".to_owned(),
+            marks: 256, // a file span
+            file: Some(0xf11e),
+            ..crate::chat::Span::default()
+        });
+        assert!(chat.append(&m).expect("append"));
+        lock(&chat.cache).forget(&(id, 0));
+        let m = chat.message(&id, 1).expect("read").expect("kept");
+        assert!(m.body.iter().any(|s| s.file == Some(0xf11e)), "{m:?}");
+        let mut gone = m.clone();
+        gone.body.clear();
+        gone.deleted_by = Some(0xa11);
+        // Stopped inside the commit: the message and its file as they were.
+        super::super::stop_at(Some("chat: old bucket gone, new one not yet written"));
+        assert!(chat.replace_dropping(&gone, &[0xf11e]).is_err());
+        super::super::stop_at(None);
+        lock(&chat.cache).forget(&(id, 0));
+        assert_eq!(chat.message(&id, 1).expect("read"), Some(m));
+        assert!(chat.file(0xf11e).expect("file").is_some());
+        // Whole: the message gone and the record with it, so the file is
+        // never served again; its bytes wait to be let go.
+        assert!(chat.replace_dropping(&gone, &[0xf11e]).expect("replace"));
+        lock(&chat.cache).forget(&(id, 0));
+        assert_eq!(chat.message(&id, 1).expect("read"), Some(gone));
+        assert_eq!(chat.file(0xf11e).expect("file"), None);
+        assert_eq!(
+            chat.file_bytes(0xf11e).expect("bytes"),
+            Some(b"hey".to_vec())
+        );
+        chat.delete_file(0xf11e).expect("let go");
+        assert_eq!(chat.file_bytes(0xf11e).expect("bytes"), None);
+    }
+
+    #[test]
+    fn a_group_deleted_goes_with_its_conversation_in_one_commit() {
+        let db = NexDb::open_temporary().expect("db");
+        let chat = NexChat::new(db, super::super::DEFAULT_REALM);
+        let id = ConvId([5; 16]);
+        let c = crate::chat::Conversation {
+            id,
+            kind: crate::chat::ConvKind::Group,
+            members: vec![1, 2],
+            last: 0,
+            at_ms: 0,
+        };
+        assert!(chat.create(&c).expect("create"));
+        chat.put_group(&id, &group("Crew", Vec::new()))
+            .expect("group");
+        super::super::stop_at(Some("chat: conversation gone, its record not yet"));
+        assert!(chat.delete_conversation(&id).is_err());
+        super::super::stop_at(None);
+        assert!(chat.conversation(&id).expect("read").is_some());
+        assert!(chat.group(&id).expect("group").is_some());
+        chat.delete_conversation(&id).expect("delete");
+        assert!(chat.conversation(&id).expect("read").is_none());
+        assert!(chat.group(&id).expect("group").is_none());
     }
 
     fn msg(id: ConvId, number: u64, text: &str) -> Message {

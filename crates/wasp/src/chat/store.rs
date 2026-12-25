@@ -128,6 +128,25 @@ pub trait ChatStore: Send + Sync + 'static {
     /// Writes `message` over the one kept with its number, keeping nothing
     /// of the old one: `false` when there is none (nothing is written then).
     fn replace(&self, message: &Message) -> Result<bool, StoreError>;
+    /// [`replace`](Self::replace), and the records of `files` deleted with
+    /// it, so a file is never fetched once the message that sent it is
+    /// gone. A store that can do both in one commit should; this default
+    /// deletes the records first, so a stop between leaves the message
+    /// naming files that are gone, never a gone message's file. Their
+    /// bytes, and the room they took, are let go after, with
+    /// [`delete_file`](Self::delete_file).
+    fn replace_dropping(&self, message: &Message, files: &[u128]) -> Result<bool, StoreError> {
+        if self
+            .message(&message.conversation, message.number)?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        for f in files {
+            self.delete_file(*f)?;
+        }
+        self.replace(message)
+    }
     /// The last message `account` read there; 0 for none.
     fn read_marker(&self, id: &ConvId, account: u128) -> Result<u64, StoreError>;
     /// `account` read up to `number` there.

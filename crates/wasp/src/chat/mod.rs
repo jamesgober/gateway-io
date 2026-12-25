@@ -770,6 +770,11 @@ pub trait Directory: Send + Sync + 'static {
     fn gone(&self, _account: u128) -> bool {
         false
     }
+    /// A number that changes each time an account is removed here: the
+    /// messenger reads its groups again when it does.
+    fn removed(&self) -> u64 {
+        0
+    }
     /// Whether `account` may post: not held after sign-up, waiting for its
     /// email or an administrator.
     fn may_post(&self, _account: u128) -> bool {
@@ -808,6 +813,10 @@ impl Directory for crate::nex::NexAuth {
     fn gone(&self, account: u128) -> bool {
         self.exists(wasp_core::UserId(account))
             .is_ok_and(|here| !here)
+    }
+
+    fn removed(&self) -> u64 {
+        self.removals()
     }
 
     fn may_post(&self, account: u128) -> bool {
@@ -947,6 +956,8 @@ pub struct Chat {
     last_sweep: AtomicU64,
     /// Group records read or written in this process.
     groups: Mutex<HashMap<ConvId, Arc<Group>>>,
+    /// The directory's count of removals when the groups were last read.
+    removed_seen: AtomicU64,
     budgets: Mutex<HashMap<u128, Budget>>,
     /// Who is in each room now (G-85): never stored.
     presence: Mutex<room::Presence>,
@@ -1097,6 +1108,7 @@ impl Chat {
         settings: ChatSettings,
     ) -> Arc<Chat> {
         Arc::new(Chat {
+            removed_seen: AtomicU64::new(directory.removed()),
             store,
             directory,
             realm: realm.to_owned(),
@@ -1274,22 +1286,29 @@ impl Chat {
         read
     }
 
-    /// Deletes messages `from` to `to` of conversation `id`, and forgets
-    /// what `members` kept there, on a thread of its own: no lock is held
-    /// and the frame that asked is answered at once.
-    fn purge(&self, id: ConvId, from: u64, to: u64, members: Vec<u128>) {
+    /// Deletes messages `from` to `to` of conversation `id`, with the files
+    /// they sent (their bytes left for the sweep), and forgets what
+    /// `members` kept there, on a thread of its own: no lock is held and the
+    /// frame that asked is answered at once.
+    fn purge(self: &Arc<Self>, id: ConvId, from: u64, to: u64, members: Vec<u128>) {
         if from > to && members.is_empty() {
             return;
         }
-        let store = Arc::clone(&self.store);
+        let chat = Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("wasp-chat-purge".into())
             .spawn(move || {
+                let store = &chat.store;
                 // In batches, so one large conversation is never one long
                 // write.
                 let mut at = from;
                 while at <= to {
                     let end = to.min(at.saturating_add(PURGE_BATCH - 1));
+                    for n in at..=end {
+                        if let Ok(Some(m)) = store.message(&id, n) {
+                            chat.let_go_files(&m);
+                        }
+                    }
                     if store.delete_messages(&id, at, end).is_err() {
                         return;
                     }
@@ -1298,6 +1317,7 @@ impl Chat {
                 for m in members {
                     let _ = store.forget_member(&id, m);
                 }
+                chat.sweep_blobs();
             });
     }
 
@@ -1366,21 +1386,52 @@ impl Chat {
         Ok(())
     }
 
-    /// The record of group `id`, when there is one.
+    /// The record of group `id`, when there is one, without removed
+    /// accounts.
     fn group(&self, id: &ConvId) -> Result<Option<Arc<Group>>, String> {
+        // An account removed since the groups were read: read them again.
+        let removed = self.directory.removed();
+        if self.removed_seen.load(Ordering::Relaxed) != removed {
+            self.removed_seen.store(removed, Ordering::Relaxed);
+            lock(&self.groups).clear();
+        }
         if let Some(g) = lock(&self.groups).get(id) {
             return Ok(Some(Arc::clone(g)));
         }
         let Some(g) = self.store.group(id).map_err(|_| unavailable())? else {
             return Ok(None);
         };
-        let g = Arc::new(g);
-        let mut cache = lock(&self.groups);
-        if cache.len() >= GROUP_CACHE {
-            cache.clear();
+        let g = Arc::new(self.present(g));
+        // Not kept when an account was removed meanwhile: it may be in it.
+        if self.directory.removed() == removed {
+            let mut cache = lock(&self.groups);
+            if cache.len() >= GROUP_CACHE {
+                cache.clear();
+            }
+            cache.insert(*id, Arc::clone(&g));
         }
-        cache.insert(*id, Arc::clone(&g));
         Ok(Some(g))
+    }
+
+    /// `g` as every reader sees it: a member or invitee whose account was
+    /// removed is not there, as if it had left. A removed owner's place
+    /// goes on by the rule for an owner who leaves (the longest-standing
+    /// moderator, else member). A group left with no members is reached by
+    /// no one; its record and messages stay, as a removed account's
+    /// messages do. The record is written without them at the group's next
+    /// change.
+    fn present(&self, mut g: Group) -> Group {
+        let gone: Vec<u128> = g
+            .members
+            .iter()
+            .map(|m| m.account)
+            .filter(|a| self.directory.gone(*a))
+            .collect();
+        for account in gone {
+            let _ = g.drop_member(account);
+        }
+        g.invited.retain(|i| !self.directory.gone(i.account));
+        g
     }
 
     /// Keeps group `id`'s record; nothing is written when it did not
@@ -3600,6 +3651,131 @@ mod tests {
             !names.contains("00000000000000000000000000000005"),
             "{names}"
         );
+    }
+
+    /// A directory where accounts are removed as the test goes.
+    #[derive(Default)]
+    struct Removing {
+        gone: Mutex<std::collections::HashSet<u128>>,
+        removed: AtomicU64,
+    }
+    impl Removing {
+        fn remove(&self, account: u128) {
+            lock(&self.gone).insert(account);
+            self.removed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    impl Directory for Removing {
+        fn reachable(&self, account: u128) -> bool {
+            !self.gone(account)
+        }
+        fn gone(&self, account: u128) -> bool {
+            lock(&self.gone).contains(&account)
+        }
+        fn removed(&self) -> u64 {
+            self.removed.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn a_removed_member_is_no_longer_in_its_groups() {
+        let directory = Arc::new(Removing::default());
+        let chat = Chat::new(
+            Arc::new(MemoryChat::new()),
+            directory.clone(),
+            "users",
+            ChatSettings::default(),
+        );
+        let ann = member(&chat, 1);
+        let bob = member(&chat, 2);
+        let cara = member(&chat, 3);
+        let made = ann.handle(r#"{"op":"create","name":"Team"}"#);
+        let id = id_of(&made);
+        for (n, who) in [(2u128, &bob), (3, &cara)] {
+            ann.handle(&format!(
+                r#"{{"op":"invite","conversation":"{id}","account":"{n:032x}"}}"#
+            ));
+            assert_eq!(
+                op(&who.handle(&format!(r#"{{"op":"join","conversation":"{id}"}}"#))),
+                "group"
+            );
+        }
+        // Cara is a moderator, so the owner's place is hers by the rule.
+        ann.handle(&format!(
+            r#"{{"op":"role","conversation":"{id}","account":"{:032x}","role":"moderator"}}"#,
+            3
+        ));
+        // Dan holds an open invite.
+        ann.handle(&format!(
+            r#"{{"op":"invite","conversation":"{id}","account":"{:032x}"}}"#,
+            4
+        ));
+        let sent = ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"hello"}}]}}"#
+        ));
+        assert_eq!(op(&sent), "sent", "{sent}");
+        let g = bob.handle(&format!(r#"{{"op":"group","conversation":"{id}"}}"#));
+        assert!(g.contains("\"count\":3"), "{g}");
+
+        // Ann, the owner, and Dan are removed.
+        directory.remove(1);
+        directory.remove(4);
+        let g = bob.handle(&format!(r#"{{"op":"group","conversation":"{id}"}}"#));
+        assert!(g.contains("\"count\":2"), "{g}");
+        assert!(g.contains(&format!("\"owner\":\"{:032x}\"", 3)), "{g}");
+        let members = bob.handle(&format!(r#"{{"op":"members","conversation":"{id}"}}"#));
+        assert!(!members.contains(&format!("{:032x}", 1)), "{members}");
+        let conv: ConvId = id.parse().expect("id");
+        let read = chat.group(&conv).expect("read").expect("there");
+        assert!(read.invited.is_empty(), "{read:?}");
+        // What Ann wrote stays.
+        assert_eq!(
+            texts(&bob.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#))),
+            ["hello"]
+        );
+        // The new owner runs it, and the record is written without them.
+        assert_eq!(
+            op(&cara.handle(&format!(
+                r#"{{"op":"settings","conversation":"{id}","name":"Crew"}}"#
+            ))),
+            "group"
+        );
+        let kept = chat.store.group(&conv).expect("read").expect("there");
+        assert_eq!(
+            kept.members.iter().map(|m| m.account).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert_eq!(kept.owner(), Some(3));
+        assert!(kept.invited.is_empty());
+    }
+
+    #[test]
+    fn a_group_whose_only_member_is_removed_is_left_to_no_one() {
+        let directory = Arc::new(Removing::default());
+        let chat = Chat::new(
+            Arc::new(MemoryChat::new()),
+            directory.clone(),
+            "users",
+            ChatSettings::default(),
+        );
+        let ann = member(&chat, 1);
+        let id = id_of(&ann.handle(r#"{"op":"create","name":"Mine"}"#));
+        let sent = ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"note"}}]}}"#
+        ));
+        assert_eq!(op(&sent), "sent", "{sent}");
+        directory.remove(1);
+        let conv: ConvId = id.parse().expect("id");
+        let g = chat.group(&conv).expect("read").expect("there");
+        assert!(g.members.is_empty() && g.owner().is_none(), "{g:?}");
+        // No one reaches it; its record and messages stay.
+        let bob = member(&chat, 2);
+        assert_eq!(
+            code(&bob.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#))),
+            "chat.not_a_member"
+        );
+        assert!(chat.store.conversation(&conv).expect("read").is_some());
+        assert!(chat.store.message(&conv, 1).expect("read").is_some());
     }
 
     /// A directory that holds account 2 until `confirmed`.
@@ -5948,6 +6124,58 @@ mod tests {
         assert!(chat.store.unreferenced_blobs().expect("list").is_empty());
         assert!(blobs.exists(&old_blob).expect("exists"), "still sent");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_in_purged_messages_are_let_go_for_the_sweep() {
+        use crate::blob::{BlobStore, MemoryObjects, PlainBlobs};
+        use files::{FileKind, FileSettings};
+        let blobs: Arc<dyn BlobStore> =
+            Arc::new(PlainBlobs::new(Arc::new(MemoryObjects::default())));
+        let chat = chat(ChatSettings {
+            files: FileSettings {
+                max_bytes: 4096,
+                quota_bytes: 1 << 20,
+                types: vec![FileKind::Text],
+            },
+            ..ChatSettings::default()
+        });
+        chat.use_blobs(blobs.clone());
+        let m = crate::site_nex::MEMBER;
+        let ann = member(&chat, 1);
+        let made = ann.handle(r#"{"op":"create","name":"Alone"}"#);
+        assert_eq!(op(&made), "group", "{made}");
+        let id = id_of(&made);
+        let file = chat
+            .upload(1, m, &id, "notes.txt", b"only mine")
+            .expect("kept");
+        let blob = file.blob.expect("a blob");
+        let sent = ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"notes.txt","marks":["file"],"file":"{:032x}"}}]}}"#,
+            file.id
+        ));
+        assert_eq!(op(&sent), "sent", "{sent}");
+        assert_eq!(chat.store.files_used(1).expect("used"), 9);
+
+        // The last one out: the group and its messages go, and the file
+        // with them, its bytes left for the sweep.
+        assert_eq!(
+            op(&ann.handle(&format!(r#"{{"op":"leave","conversation":"{id}"}}"#))),
+            "left"
+        );
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while chat.store.file(file.id).expect("store").is_some()
+            && std::time::Instant::now() < until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(chat.store.file(file.id).expect("store"), None);
+        assert_eq!(chat.store.blob_refs(&blob).expect("refs"), 0);
+        assert_eq!(chat.store.files_used(1).expect("used"), 0);
+        chat.store.set_blob_refs(&blob, 0, 1).expect("refs");
+        chat.last_sweep.store(0, Ordering::Relaxed);
+        chat.sweep_blobs();
+        assert!(!blobs.exists(&blob).expect("exists"), "swept");
     }
 
     #[test]

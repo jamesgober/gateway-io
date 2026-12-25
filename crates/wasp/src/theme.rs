@@ -597,6 +597,9 @@ pub struct Security {
     pub account_prev: String,
     /// The address of the page after, or empty.
     pub account_next: String,
+    /// The emails of accounts that can't be read and are left out of the
+    /// list (administrator only).
+    pub account_damaged: Vec<String>,
     /// The levels, the shown one selected (administrator only).
     pub levels: Arc<Vec<Arc<Choice>>>,
     /// The site has mail: a new account may get a set-password link, and
@@ -1058,6 +1061,7 @@ luminess::view!(Security as "security" {
     account_pages: text,
     account_prev: text,
     account_next: text,
+    account_damaged: list(text),
     levels: list(object(Choice)),
     mail: bool,
     email_change: text,
