@@ -294,6 +294,31 @@ mod stop_tests {
     }
 
     #[test]
+    fn an_enable_after_a_disable_stopped_early_forgets_the_devices() {
+        let (auth, user) = auth_with("eleven@example.com", "the first long password");
+        let before = auth.secrets_changed_ms(user).expect("mark");
+        // A disable stopped after its suspension, before the rest.
+        auth.auth()
+            .expect("auth")
+            .set_standing(
+                super::super::account_of(user),
+                nex_db::Standing::Suspended {
+                    until: None,
+                    reason: super::DISABLED,
+                },
+                None,
+            )
+            .expect("suspended");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(auth.enable(user, user).expect("enable"));
+        assert!(
+            auth.secrets_changed_ms(user).expect("mark") > before,
+            "every remembered device asks for a code again"
+        );
+        assert!(auth.may_sign_in(user).expect("standing"));
+    }
+
+    #[test]
     fn fifty_checks_at_once_from_both_classes_stay_under_the_lockout() {
         use super::super::Class;
         let (auth, _) = auth_with("race@example.com", "the first long password");
@@ -2204,15 +2229,16 @@ impl NexAuth {
 
     /// Lets `user` sign in again after a disable or a lockout: `false`, and
     /// nothing changed, for any other standing (a ban, an unverified account
-    /// stay as they are).
+    /// stay as they are). Coming back from a disable, every device it
+    /// remembered asks for a code again, first: a disable stopped after its
+    /// suspension may not have forgotten them.
     pub fn enable(&self, user: UserId, by: UserId) -> Result<bool, StoreError> {
         let auth = self.auth()?;
         let account = account_of(user);
-        if !matches!(
-            auth.standing(account).map_err(nex)?,
-            Some(nex_db::Standing::Suspended { .. } | nex_db::Standing::LockedOut { .. })
-        ) {
-            return Ok(false);
+        match auth.standing(account).map_err(nex)? {
+            Some(nex_db::Standing::Suspended { .. }) => self.forget_devices(user)?,
+            Some(nex_db::Standing::LockedOut { .. }) => {}
+            _ => return Ok(false),
         }
         self.failures.clear(user);
         auth.set_standing(account, nex_db::Standing::Active, Some(account_of(by)))
