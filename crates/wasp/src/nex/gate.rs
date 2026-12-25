@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 pub(crate) const MAX_TRACKED: usize = 100_000;
 
 /// Added to `window`: nex-db counts by the wall clock, which may step back.
-const MARGIN: Duration = Duration::from_secs(60);
+pub(crate) const MARGIN: Duration = Duration::from_secs(60);
 
 /// Every realm's [`Gate`], by realm name.
 #[derive(Debug, Default)]
@@ -59,14 +59,23 @@ pub(crate) fn shares(attempts: u32) -> Option<(u32, u32)> {
     Some((attempts - 1 - known, known))
 }
 
+/// One place in a count: when it was taken (seconds from the gate's
+/// start), and whether its check has finished wrong. A place whose check is
+/// still running counts as well.
+#[derive(Clone, Copy, Debug)]
+struct Mark {
+    at: u32,
+    kept: bool,
+}
+
 #[derive(Debug, Default)]
 struct Logs {
-    unknown: Vec<u32>,
-    known: Vec<u32>,
+    unknown: Vec<Mark>,
+    known: Vec<Mark>,
 }
 
 impl Logs {
-    fn of(&mut self, class: Class) -> &mut Vec<u32> {
+    fn of(&mut self, class: Class) -> &mut Vec<Mark> {
         match class {
             Class::Unknown => &mut self.unknown,
             Class::Known => &mut self.known,
@@ -77,7 +86,16 @@ impl Logs {
         self.unknown
             .iter()
             .chain(&self.known)
-            .any(|t| now.saturating_sub(*t) < window)
+            .any(|m| now.saturating_sub(m.at) < window)
+    }
+
+    fn join(&mut self, other: Logs) {
+        self.unknown.extend(other.unknown);
+        self.known.extend(other.known);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.unknown.is_empty() && self.known.is_empty()
     }
 }
 
@@ -149,16 +167,33 @@ impl Gate {
         *self.real.write().unwrap_or_else(PoisonError::into_inner) = Some(set);
     }
 
-    /// One more account email (a new account, or a changed email).
+    /// One more account email (a new account, or a changed email). What
+    /// the email already holds among other emails comes with it: nex-db
+    /// counted those tries against the email too.
     pub(crate) fn add_real(&self, identifier: &str) {
         let key = self.key(identifier);
-        if let Some(set) = self
-            .real
-            .write()
+        let mut real = self.real.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(set) = real.as_mut() else {
+            return;
+        };
+        if !set.insert(key) {
+            return;
+        }
+        // Moved while the set is held, so no check counts in between.
+        let held = self
+            .others
+            .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-        {
-            set.insert(key);
+            .logs
+            .remove(&key);
+        if let Some(held) = held {
+            self.accounts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .logs
+                .entry(key)
+                .or_default()
+                .join(held);
         }
     }
 
@@ -216,11 +251,14 @@ impl Gate {
             }
         }
         let log = map.logs.entry(key).or_default().of(class);
-        log.retain(|t| now.saturating_sub(*t) < span);
+        log.retain(|m| now.saturating_sub(m.at) < span);
         if log.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
             return None;
         }
-        log.push(now);
+        log.push(Mark {
+            at: now,
+            kept: false,
+        });
         Some(Slot {
             gate: self,
             real,
@@ -231,26 +269,36 @@ impl Gate {
         })
     }
 
-    /// Forgets `identifier`'s counts: its account's password was set, which
-    /// clears nex-db's too.
+    /// Forgets `identifier`'s finished counts: its account's password was
+    /// set, which clears nex-db's too. A check still running keeps its
+    /// place, since nex-db counts it if it ends wrong.
     pub(crate) fn forget(&self, identifier: &str) {
         let key = self.key(identifier);
         for real in [true, false] {
-            self.map(real)
+            let mut map = self
+                .map(real)
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .logs
-                .remove(&key);
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(logs) = map.logs.get_mut(&key) {
+                logs.unknown.retain(|m| !m.kept);
+                logs.known.retain(|m| !m.kept);
+                if logs.is_empty() {
+                    map.logs.remove(&key);
+                }
+            }
         }
     }
 
-    /// Moves `old`'s counts to `new`: the account's email changed, and
-    /// nex-db goes on counting against the account.
+    /// Moves `old`'s counts to `new`, joined to what `new` already held:
+    /// the account's email changed, and nex-db goes on counting against the
+    /// new email, tries made at it before included.
     pub(crate) fn rename(&self, old: &str, new: &str) {
         let (from, to) = (self.key(old), self.key(new));
         if from == to {
             return;
         }
+        // `new` becomes an account's email, bringing what it held.
+        self.add_real(new);
         let mut moved = Logs::default();
         for real in [true, false] {
             if let Some(l) = self
@@ -260,32 +308,41 @@ impl Gate {
                 .logs
                 .remove(&from)
             {
-                moved.unknown.extend(l.unknown);
-                moved.known.extend(l.known);
+                moved.join(l);
             }
         }
-        if moved.unknown.is_empty() && moved.known.is_empty() {
+        if moved.is_empty() {
             return;
         }
         let real = self.is_real(to);
-        let mut map = self
-            .map(real)
+        self.map(real)
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let logs = map.logs.entry(to).or_default();
-        logs.unknown.extend(moved.unknown);
-        logs.known.extend(moved.known);
+            .unwrap_or_else(PoisonError::into_inner)
+            .logs
+            .entry(to)
+            .or_default()
+            .join(moved);
     }
 
-    fn give_back(&self, real: bool, key: u64, class: Class, at: u32) {
-        let mut map = self
-            .map(real)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(logs) = map.logs.get_mut(&key) {
+    /// Finds the place a [`Slot`] took, in the map it was taken in or, moved
+    /// since, the other one, and keeps it (`keep`) or gives it back.
+    fn settle(&self, real: bool, key: u64, class: Class, at: u32, keep: bool) {
+        for real in [real, !real] {
+            let mut map = self
+                .map(real)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(logs) = map.logs.get_mut(&key) else {
+                continue;
+            };
             let log = logs.of(class);
-            if let Some(i) = log.iter().rposition(|t| *t == at) {
-                log.swap_remove(i);
+            if let Some(i) = log.iter().rposition(|m| m.at == at && !m.kept) {
+                if keep {
+                    log[i].kept = true;
+                } else {
+                    log.swap_remove(i);
+                }
+                return;
             }
         }
     }
@@ -327,6 +384,8 @@ impl Slot<'_> {
     /// Keeps the place: the password was wrong.
     pub(crate) fn keep(mut self) {
         self.kept = true;
+        self.gate
+            .settle(self.real, self.key, self.class, self.at, true);
     }
 }
 
@@ -334,7 +393,7 @@ impl Drop for Slot<'_> {
     fn drop(&mut self) {
         if !self.kept {
             self.gate
-                .give_back(self.real, self.key, self.class, self.at);
+                .settle(self.real, self.key, self.class, self.at, false);
         }
     }
 }
@@ -472,6 +531,73 @@ mod tests {
         g.rename("ann@example.com", "ann.new@example.com");
         assert_eq!(g.held("ann.new@example.com", Class::Unknown), 3);
         assert_eq!(g.held("ann@example.com", Class::Unknown), 0);
+    }
+
+    #[test]
+    fn a_new_email_brings_the_tries_made_at_it_before() {
+        let g = Gate::default();
+        g.set_real(["ann@example.com"].into_iter());
+        for _ in 0..5 {
+            g.reserve("taken.next@example.com", Class::Unknown, 5, WINDOW)
+                .expect("u")
+                .keep();
+        }
+        g.reserve("ann@example.com", Class::Unknown, 5, WINDOW)
+            .expect("u")
+            .keep();
+        g.rename("ann@example.com", "taken.next@example.com");
+        // Six tries nex-db counts against the new email, and none left.
+        assert_eq!(g.held("taken.next@example.com", Class::Unknown), 6);
+        assert!(
+            g.reserve("taken.next@example.com", Class::Unknown, 5, WINDOW)
+                .is_none()
+        );
+        let (accounts, others) = g.sizes();
+        assert_eq!((accounts, others), (1, 0));
+    }
+
+    #[test]
+    fn a_new_account_brings_the_tries_made_at_its_email_before() {
+        let g = Gate::default();
+        g.set_real(std::iter::empty());
+        for _ in 0..3 {
+            g.reserve("new@example.com", Class::Unknown, 5, WINDOW)
+                .expect("u")
+                .keep();
+        }
+        g.add_real("New@example.com");
+        assert_eq!(g.held("new@example.com", Class::Unknown), 3);
+        assert_eq!(g.sizes(), (1, 0));
+        // A place taken before, settled after, finds where it went.
+        let slot = g
+            .reserve("later@example.com", Class::Unknown, 5, WINDOW)
+            .expect("u");
+        g.add_real("later@example.com");
+        drop(slot);
+        assert_eq!(g.held("later@example.com", Class::Unknown), 0);
+    }
+
+    #[test]
+    fn a_check_running_while_the_password_is_set_keeps_its_place() {
+        let g = Gate::default();
+        g.reserve("ann@example.com", Class::Unknown, 5, WINDOW)
+            .expect("u")
+            .keep();
+        let running = g
+            .reserve("ann@example.com", Class::Unknown, 5, WINDOW)
+            .expect("u");
+        g.forget("ann@example.com");
+        assert_eq!(g.held("ann@example.com", Class::Unknown), 1);
+        // It ends wrong: nex-db counts it, and so does the gate.
+        running.keep();
+        assert_eq!(g.held("ann@example.com", Class::Unknown), 1);
+        // Another that ends right gives its place back.
+        let right = g
+            .reserve("ann@example.com", Class::Known, 4, WINDOW)
+            .expect("k");
+        g.forget("ann@example.com");
+        drop(right);
+        assert_eq!(g.held("ann@example.com", Class::Known), 0);
     }
 
     #[test]

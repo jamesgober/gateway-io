@@ -232,7 +232,7 @@ fn browser(addr: SocketAddr, email: &str, password: &str) -> (String, String) {
 }
 
 #[test]
-fn wrong_passwords_from_other_browsers_never_lock_the_owner_out() {
+fn a_known_browser_keeps_its_own_count() {
     let data = data_dir("strangers");
     let (door, addr, auth) = open(&config(&data.0));
     let (_, seen) = browser(addr, EMAIL, PASSWORD);
@@ -253,6 +253,45 @@ fn wrong_passwords_from_other_browsers_never_lock_the_owner_out() {
     assert!(back.signed_in(), "{back:?}");
     // Another account is untouched.
     assert!(sign_in(addr, OTHER, PASSWORD, &[]).signed_in());
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn a_session_without_an_entry_gets_one_from_its_account_page() {
+    let data = data_dir("catch-up");
+    let (door, addr, _auth) = open(&config(&data.0));
+    // A session from before entries were written: its browser has none.
+    let (session, _) = browser(addr, EMAIL, PASSWORD);
+    for page in ["/account", "/account/security"] {
+        let got = get(addr, page, &[&session]);
+        assert_eq!(got.status, 200, "{page}: {got:?}");
+        assert!(got.cookie(SEEN).is_some(), "{page}");
+        assert!(
+            got.fields
+                .iter()
+                .any(|(n, v)| n.eq_ignore_ascii_case("cache-control") && v == "no-store"),
+            "{page}: never cached"
+        );
+    }
+    let seen = get(addr, "/account", &[&session])
+        .cookie(SEEN)
+        .expect("entry");
+    // With a valid entry, none is written again.
+    assert!(
+        get(addr, "/account", &[&session, &seen])
+            .cookie(SEEN)
+            .is_none()
+    );
+    // It counts like one from a sign-in.
+    for n in 0..20 {
+        assert_eq!(
+            sign_in(addr, EMAIL, &format!("not it {n}"), &[]).status,
+            401
+        );
+    }
+    assert!(sign_in(addr, EMAIL, PASSWORD, &[&seen]).signed_in());
+    // No session, no entry.
+    assert!(get(addr, "/account", &[]).cookie(SEEN).is_none());
     let _ = door.close(Duration::from_secs(2));
 }
 
@@ -278,7 +317,7 @@ fn past_the_count_every_answer_is_a_wrong_passwords_answer() {
     }
     let words = plain(&under.body, OTHER);
     assert!(
-        words.contains("After several wrong tries, wait 15 minutes"),
+        words.contains("After several wrong tries, wait 16 minutes"),
         "every refusal says it: {}",
         under.body
     );
@@ -420,7 +459,30 @@ fn signed_in_pages_take_the_known_count() {
         );
         assert_eq!(tried.status, 422, "{tried:?}");
         assert!(tried.body.contains("The current password is not right."));
+        assert!(
+            tried
+                .body
+                .contains("After several wrong tries, wait 16 minutes")
+        );
     }
+    // Past the count, the right password gets the same answer and words.
+    let page = get(addr, "/account/security", &[&session]);
+    let right = post(
+        addr,
+        "/account/password",
+        &[&session],
+        &format!(
+            "current={}&new=a+new+long+password&again=a+new+long+password&csrf_token={}",
+            encode(PASSWORD),
+            encode(&page.csrf())
+        ),
+    );
+    assert_eq!(right.status, 422, "{right:?}");
+    assert!(
+        right
+            .body
+            .contains("After several wrong tries, wait 16 minutes")
+    );
     assert!(nex_db_lets_in(&auth, EMAIL, PASSWORD));
     // Another browser's count is apart.
     assert!(sign_in(addr, EMAIL, PASSWORD, &[]).signed_in());
