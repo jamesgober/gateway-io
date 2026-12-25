@@ -132,10 +132,6 @@ impl Got {
         let rest = &self.body[at..];
         rest[..rest.find('"').expect("end")].to_owned()
     }
-
-    fn signed_in(&self) -> bool {
-        self.status == 303 && self.cookie(SESSION).is_some()
-    }
 }
 
 fn send(addr: SocketAddr, request: &str) -> Got {
@@ -386,7 +382,9 @@ fn reset_budgets_must_leave_room_for_other_mail() {
         &data.0,
         "per_hour = 100\nreset_per_hour = 55\nreset_known_per_hour = 10\n",
     );
-    let err = wasp::wire(&conf).err().expect("refused");
+    let Err(err) = wasp::wire(&conf) else {
+        panic!("refused");
+    };
     assert!(
         err.contains("so sign-ups and other mail have room"),
         "{err}"
@@ -395,10 +393,14 @@ fn reset_budgets_must_leave_room_for_other_mail() {
         &data.0,
         "per_hour = 100\nreset_per_hour = 10\nreset_most_per_hour = 55\nreset_known_per_hour = 10\n",
     );
-    let err = wasp::wire(&conf).err().expect("refused");
+    let Err(err) = wasp::wire(&conf) else {
+        panic!("refused");
+    };
     assert!(err.contains("mail.reset_most_per_hour (55)"), "{err}");
     let (conf, _, _) = config(&data.0, "reset_per_hour = 10\nreset_most_per_hour = 5\n");
-    let err = wasp::wire(&conf).err().expect("refused");
+    let Err(err) = wasp::wire(&conf) else {
+        panic!("refused");
+    };
     assert!(
         err.contains("mail.reset_most_per_hour is mail.reset_per_hour (10)"),
         "{err}"
