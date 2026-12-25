@@ -1623,7 +1623,7 @@ impl NexAuth {
     /// `this`, nex-db's id for the session that asked (see
     /// [`session_of`](Self::session_of)). It reads the records of `user`'s
     /// live sessions only, and moves the sweep of records whose sessions
-    /// ended on by one step (see [`sweep_records`](Self::sweep_records)).
+    /// ended on by one step.
     pub fn sessions_of(
         &self,
         user: UserId,
