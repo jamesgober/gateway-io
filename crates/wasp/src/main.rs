@@ -970,20 +970,23 @@ fn owner_of_this_install() -> String {
 const REFUSED: u8 = 78;
 
 /// `wasp restore`'s exit code when the database is restored but originals
-/// it names have no file in the backup.
+/// it names have no file in the backup, or couldn't be checked.
 const RESTORED_SHORT: u8 = 65;
 
 /// What `wasp restore` says and exits with, for a restore that ran.
 fn restored(done: &wasp::backup::Restored) -> ExitCode {
     wasp::outln!("{}", done.said);
-    if done.missing.is_empty() {
+    if done.whole() {
         return ExitCode::SUCCESS;
     }
     for m in &done.missing {
         wasp::errln!("missing: {m}");
     }
+    if let Some(why) = &done.unchecked {
+        wasp::errln!("the originals were not checked: {why}");
+    }
     wasp::errln!(
-        "the database is restored, but the files above are not in the backup: restore them from another copy, or remove those originals"
+        "the restore is in place but incomplete: bring the originals named above back from another copy, or remove them"
     );
     ExitCode::from(RESTORED_SHORT)
 }

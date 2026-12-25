@@ -1258,8 +1258,8 @@ pub fn restore(backup: &Path, data: &Path, secret: Option<&Path>) -> Result<Rest
 
 /// What a restore did: what it says, and each original the restored
 /// database names whose file the backup doesn't hold (empty when there's
-/// none). A restore with originals missing is not a clean one: `wasp
-/// restore` exits with its own code.
+/// none). A restore with originals missing, or not checked, is not a clean
+/// one: `wasp restore` exits with its own code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restored {
     /// What the restore did, in a line.
@@ -1267,6 +1267,17 @@ pub struct Restored {
     /// The originals without their files, by realm, as the backup check
     /// names them.
     pub missing: Vec<String>,
+    /// Why the originals weren't checked, when they weren't (the restored
+    /// database didn't open for the check).
+    pub unchecked: Option<String>,
+}
+
+impl Restored {
+    /// Whether the restore is in place and whole, as far as it checked.
+    #[must_use]
+    pub fn whole(&self) -> bool {
+        self.missing.is_empty() && self.unchecked.is_none()
+    }
 }
 
 impl std::fmt::Display for Restored {
@@ -1274,6 +1285,9 @@ impl std::fmt::Display for Restored {
         f.write_str(&self.said)?;
         for m in &self.missing {
             write!(f, "\nmissing: {m}")?;
+        }
+        if let Some(why) = &self.unchecked {
+            write!(f, "\nthe originals were not checked: {why}")?;
         }
         Ok(())
     }
@@ -1309,15 +1323,7 @@ fn restore_into(
 ) -> Result<Restored, String> {
     let (from, kind) = database_in(backup)?;
     let into = data.join("nex");
-    // Made beside it and moved into place last: a restore that fails or
-    // is stopped part way leaves no `nex` a start could open.
-    let staging = data.join(format!("nex.restoring-{}", std::process::id()));
-    if into.read_dir().is_ok_and(|mut d| d.next().is_some()) {
-        return Err(format!(
-            "{} is not empty: restore into a new folder, never over a database",
-            into.display()
-        ));
-    }
+    empty_or_none(&into)?;
     let key = match secret {
         Some(s) if !s.is_file() => return Err(format!("{}: no such file", s.display())),
         Some(s) => Some(s.to_path_buf()),
@@ -1349,97 +1355,237 @@ fn restore_into(
     let point = point_of(backup, kind)?;
     std::fs::create_dir_all(data).map_err(|e| format!("{}: {e}", data.display()))?;
     private(data);
-    let _ = std::fs::remove_dir_all(&staging);
-    let staged = Staged(staging.clone());
-    if let Err(e) = crate::nex::restore_at(&from, &staging, point.upto) {
-        return Err(format!("{e} (nothing was left in {})", into.display()));
-    }
-    // A database whose key comes from the master secret opens with nothing
-    // else: without it the restore is no use.
-    if key.is_none() && !key_to.exists() && !staging.join("auth").join("keys").exists() {
-        return Err(
-            "this backup's database opens only with its master secret: run again with --secret <the file `wasp secret export` wrote>"
-                .to_owned(),
-        );
-    }
-    let said = match &key {
-        Some(key) if in_place => {
-            opens_with(&staging, key)?;
-            "opened with the master secret where it is (no copy written: set [auth] secret to it)"
-        }
-        Some(key) => {
-            crate::secret::copy(key, &key_to)?;
-            "and its master secret"
-        }
-        None if key_to.exists() => "with the master secret already there",
-        None => {
-            "without a master secret (none was given: open forms and remembered devices start again)"
-        }
+    // Everything is made in a folder of the restore's own beside `nex` and
+    // moved in last, the database after the rest: a restore that fails or
+    // is stopped part way leaves no `nex`, and a start refuses to open a
+    // new one while this folder is there. Made here, so it is ours to
+    // remove.
+    let staging = data.join(format!("{RESTORING}{}", now_millis()));
+    std::fs::create_dir(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+    private(&staging);
+    let staged = Staged {
+        backup,
+        from: &from,
+        kind,
+        point: &point,
+        key: key.as_deref(),
+        key_to: &key_to,
+        in_place,
     };
-    // A backup put aside before a one-way change holds the database only,
-    // or the files sent in chat with it: the audit files, and the files
-    // when it has none, come from the backups beside it, which the change
-    // did not touch.
-    let beside = beside(backup, kind);
-    let audit = crate::audit::restore(beside, data)?;
-    let blobs = if backup.join("blobs").exists() {
-        restore_blobs(backup, data)?
-    } else {
-        restore_blobs(beside, data)?
-    };
-    let cut = if point.cut_short || point.unsure || !point.missing.is_empty() {
-        format!(" ({})", point.describe())
-    } else {
-        String::new()
-    };
-    let since = if kind == Kind::Folder {
-        String::new()
-    } else {
-        format!("; {}", set_aside_since(point.made_at))
-    };
-    let master = key
-        .clone()
-        .or_else(|| key_to.exists().then(|| key_to.clone()));
-    let missing = originals_missing(backup, &staging, master.as_deref(), &point.missing)?;
-    if into.exists() {
-        // Empty, as checked above: a folder can't be renamed over one
-        // everywhere.
-        std::fs::remove_dir(&into).map_err(|e| format!("{}: {e}", into.display()))?;
-    }
-    std::fs::rename(&staging, &into).map_err(|e| {
-        format!(
-            "{} could not be moved into place as {}: {e}",
-            staging.display(),
-            into.display()
-        )
-    })?;
-    staged.keep();
-    sync_parent(data);
-    Ok(Restored {
-        said: format!(
-            "restored {} into {}{cut}, {said}, with {audit} audit file(s) and {blobs} file(s) sent in chat{since}",
-            backup.display(),
-            into.display()
-        ),
-        missing,
-    })
-}
-
-/// A restore's database while it is made, removed unless kept.
-struct Staged(PathBuf);
-
-impl Staged {
-    fn keep(mut self) {
-        self.0 = PathBuf::new();
+    match staged.restore(&staging, data, &into) {
+        Ok(done) => Ok(done),
+        Err(why) => Err(match std::fs::remove_dir_all(&staging) {
+            Ok(()) => format!("{why} (nothing was left)"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                format!("{why} (nothing was left)")
+            }
+            Err(e) => format!(
+                "{why} ({} is left, and could not be removed: {e}; delete it before a restore into this folder or a start of it)",
+                staging.display()
+            ),
+        }),
     }
 }
 
-impl Drop for Staged {
-    fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+/// The start of the name of a restore's own folder beside `nex`.
+pub(crate) const RESTORING: &str = "nex.restoring-";
+
+/// Fine when `dir` is not there or is empty; anything else, a folder that
+/// can't be read included, is refused.
+fn empty_or_none(dir: &Path) -> Result<(), String> {
+    match dir.read_dir() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "{} can't be read ({e}): restore into a new folder, never over a database",
+            dir.display()
+        )),
+        Ok(mut d) => match d.next() {
+            None => Ok(()),
+            Some(_) => Err(format!(
+                "{} is not empty: restore into a new folder, never over a database",
+                dir.display()
+            )),
+        },
     }
+}
+
+fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run just before a restore moves its folder into place.
+    static BEFORE_MOVE: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+/// What a restore works from.
+struct Staged<'a> {
+    backup: &'a Path,
+    from: &'a Path,
+    kind: Kind,
+    point: &'a RestorePoint,
+    key: Option<&'a Path>,
+    key_to: &'a Path,
+    in_place: bool,
+}
+
+impl Staged<'_> {
+    /// Makes the restore in `staging` (the database in `nex`, the master
+    /// secret, the audit files and the files sent in chat beside it), then
+    /// moves it into `data`, the database last as `into`.
+    fn restore(&self, staging: &Path, data: &Path, into: &Path) -> Result<Restored, String> {
+        let db = staging.join("nex");
+        crate::nex::restore_at(self.from, &db, self.point.upto).map_err(|e| e.to_string())?;
+        // A database whose key comes from the master secret opens with
+        // nothing else: without it the restore is no use.
+        if self.key.is_none() && !self.key_to.exists() && !db.join("auth").join("keys").exists() {
+            return Err(
+                "this backup's database opens only with its master secret: run again with --secret <the file `wasp secret export` wrote>"
+                    .to_owned(),
+            );
+        }
+        let said = match self.key {
+            Some(key) if self.in_place => {
+                opens_with(&db, key)?;
+                "opened with the master secret where it is (no copy written: set [auth] secret to it)"
+            }
+            Some(_) if self.key_to.exists() => "with the master secret already there",
+            Some(key) => {
+                crate::secret::copy(key, &staging.join("gate.key"))?;
+                "and its master secret"
+            }
+            None if self.key_to.exists() => "with the master secret already there",
+            None => {
+                "without a master secret (none was given: open forms and remembered devices start again)"
+            }
+        };
+        // A backup put aside before a one-way change holds the database
+        // only, or the files sent in chat with it: the audit files, and the
+        // files when it has none, come from the backups beside it, which
+        // the change did not touch.
+        let beside = beside(self.backup, self.kind);
+        let audit = crate::audit::restore(beside, staging)?;
+        let blobs = if self.backup.join("blobs").exists() {
+            restore_blobs(self.backup, staging)?
+        } else {
+            restore_blobs(beside, staging)?
+        };
+        let master = self
+            .key
+            .map(Path::to_path_buf)
+            .or_else(|| self.key_to.exists().then(|| self.key_to.to_path_buf()));
+        let checked = originals_missing(self.backup, &db, master.as_deref(), &self.point.missing);
+        sync_parent(&db);
+        sync_parent(staging);
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_MOVE.with(std::cell::Cell::get) {
+            hook(into);
+        }
+        // Nothing may have come into `nex` since the first look: if it has,
+        // it is left alone.
+        empty_or_none(into)?;
+        move_beside(staging, data)?;
+        if into.exists() {
+            // Empty: a folder can't be renamed over one everywhere.
+            std::fs::remove_dir(into).map_err(|e| format!("{}: {e}", into.display()))?;
+        }
+        std::fs::rename(&db, into).map_err(|e| {
+            format!(
+                "{} could not be moved into place as {}: {e}",
+                db.display(),
+                into.display()
+            )
+        })?;
+        sync_parent(data);
+        // Only what `data` had already is left in it.
+        let _ = std::fs::remove_dir_all(staging);
+        let point = self.point;
+        let cut = if point.cut_short || point.unsure || !point.missing.is_empty() {
+            format!(" ({})", point.describe())
+        } else {
+            String::new()
+        };
+        let since = if self.kind == Kind::Folder {
+            String::new()
+        } else {
+            format!("; {}", set_aside_since(point.made_at))
+        };
+        let (missing, unchecked) = match checked {
+            Ok(missing) => (missing, None),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+        Ok(Restored {
+            said: format!(
+                "restored {} into {}{cut}, {said}, with {audit} audit file(s) and {blobs} file(s) sent in chat{since}",
+                self.backup.display(),
+                into.display()
+            ),
+            missing,
+            unchecked,
+        })
+    }
+}
+
+/// Moves what a restore made in `staging`, but its database, into `data`:
+/// a file `data` has already stays as it is, and the files sent in chat go
+/// into a store's folder already there.
+fn move_beside(staging: &Path, data: &Path) -> Result<(), String> {
+    let entries = std::fs::read_dir(staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == "nex" {
+            continue;
+        }
+        let to = data.join(&name);
+        if name == "blobs" && to.is_dir() {
+            for realm in std::fs::read_dir(entry.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let realm_to = to.join(realm.file_name());
+                if realm_to.exists() {
+                    let from =
+                        crate::blob::LocalFiles::open(&realm.path()).map_err(|e| e.to_string())?;
+                    let into =
+                        crate::blob::LocalFiles::open(&realm_to).map_err(|e| e.to_string())?;
+                    crate::blob::mirror_files(&from, &into).map_err(|e| e.to_string())?;
+                } else {
+                    std::fs::rename(realm.path(), &realm_to)
+                        .map_err(|e| format!("{}: {e}", realm_to.display()))?;
+                }
+            }
+            continue;
+        }
+        if to.exists() {
+            continue;
+        }
+        std::fs::rename(entry.path(), &to).map_err(|e| format!("{}: {e}", to.display()))?;
+    }
+    Ok(())
+}
+
+/// When `dir` (a database's folder) is not there and a restore into it
+/// didn't finish, why it mustn't be made anew.
+pub(crate) fn unfinished_restore(dir: &Path) -> Option<String> {
+    if dir.exists() {
+        return None;
+    }
+    let parent = dir.parent()?;
+    let name = dir.file_name()?.to_string_lossy();
+    let start = format!("{name}.restoring-");
+    let left = std::fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with(&start))?;
+    Some(format!(
+        "{} is not there, and a restore into it didn't finish ({} is left): delete that folder and run the restore again",
+        dir.display(),
+        left.path().display()
+    ))
 }
 
 /// The originals the restored database in `db` names whose file the
@@ -3656,6 +3802,103 @@ mod tests {
         let refused = restore(&to, &into, None).expect_err("a file missing");
         assert!(refused.contains("nothing was left"), "{refused}");
         assert!(!into.join("nex").exists(), "no half-restored database");
+        assert!(!left_restoring(&into), "its own folder removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn left_restoring(data: &Path) -> bool {
+        std::fs::read_dir(data)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(RESTORING))
+    }
+
+    fn one_backup(dir: &Path) -> PathBuf {
+        let to = dir.join("backup");
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        crate::nex::NexAuth::new(db.clone())
+            .add_account(
+                "one@example.com",
+                "One",
+                "member",
+                Some("a long password here"),
+            )
+            .expect("account");
+        make(&db, &to).expect("backup");
+        db.close(Duration::from_secs(5)).expect("closed");
+        to
+    }
+
+    #[test]
+    fn a_restore_leaves_alone_what_came_into_nex_while_it_ran() {
+        let dir = std::env::temp_dir().join(format!("wasp-restore-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let to = one_backup(&dir);
+        let into = dir.join("restored");
+        fn fill(nex: &Path) {
+            std::fs::create_dir_all(nex).expect("nex");
+            std::fs::write(nex.join("theirs"), b"a database's own bytes").expect("theirs");
+        }
+        BEFORE_MOVE.with(|h| h.set(Some(fill)));
+        let refused = restore(&to, &into, None);
+        BEFORE_MOVE.with(|h| h.set(None));
+        let refused = refused.expect_err("something came into nex");
+        assert!(refused.contains("is not empty"), "{refused}");
+        assert_eq!(
+            std::fs::read(into.join("nex/theirs")).expect("kept"),
+            b"a database's own bytes"
+        );
+        assert_eq!(std::fs::read_dir(into.join("nex")).expect("nex").count(), 1);
+        assert!(!left_restoring(&into), "only its own folder removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_refuses_a_nex_it_cant_read_and_keeps_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("wasp-restore-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let to = one_backup(&dir);
+        let nex = dir.join("restored/nex");
+        std::fs::create_dir_all(&nex).expect("nex");
+        std::fs::write(nex.join("theirs"), b"kept").expect("theirs");
+        std::fs::set_permissions(&nex, std::fs::Permissions::from_mode(0o000)).expect("mode");
+        if std::fs::read_dir(&nex).is_ok() {
+            // Run as root: every folder reads.
+            std::fs::set_permissions(&nex, std::fs::Permissions::from_mode(0o700)).expect("mode");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let refused = restore(&to, &dir.join("restored"), None).expect_err("unreadable");
+        assert!(refused.contains("can't be read"), "{refused}");
+        std::fs::set_permissions(&nex, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        assert_eq!(std::fs::read(nex.join("theirs")).expect("kept"), b"kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_start_refuses_while_a_restore_into_its_folder_didnt_finish() {
+        let dir = std::env::temp_dir().join(format!("wasp-restore-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let to = one_backup(&dir);
+        let data = dir.join("restored");
+        // As a stop before the move leaves it: the restore's own folder,
+        // and no `nex`.
+        let staging = data.join(format!("{RESTORING}1"));
+        crate::nex::restore_at(&to.join("nex"), &staging.join("nex"), None).expect("restore");
+        assert!(!data.join("nex").exists());
+        let refused = NexDb::open(&data.join("nex")).expect_err("a restore didn't finish");
+        assert!(
+            refused
+                .message()
+                .contains("a restore into it didn't finish"),
+            "{refused}"
+        );
+        assert!(!data.join("nex").exists(), "no new database made");
+        std::fs::remove_dir_all(&staging).expect("rm");
+        drop(NexDb::open(&data.join("nex")).expect("opens once it's gone"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

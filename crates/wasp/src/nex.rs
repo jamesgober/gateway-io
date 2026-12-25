@@ -784,6 +784,9 @@ impl NexDb {
         wait: Duration,
         key: Option<&[u8; 32]>,
     ) -> Result<NexDb, StoreError> {
+        if let Some(why) = crate::backup::unfinished_restore(dir) {
+            return Err(StoreError::unavailable(why));
+        }
         match NexDb::open_with(dir, wait, key) {
             Err(e)
                 if key.is_some()

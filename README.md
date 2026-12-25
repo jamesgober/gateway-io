@@ -1162,7 +1162,7 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `chat.role.<role>.page` | 50 (100 for `editor` and `admin`) | messages in one page of history, 1 to 500 |
 | `chat.role.<role>.history` | 1000 (all for `editor` and `admin`) | how many messages back a role can page; `0` for all |
 | `site.ws_echo` | none | the echo WebSocket route's path (a build with the `ws-echo` feature; for tests and trials) |
-| `backup.path` | none | where the running site backs itself up (nex-db's online backup and the master secret): at start, every `backup.every`, and at a clean stop. `wasp restore <backup> <new data folder>` makes a data folder from it; see `deploy/BACKUP.md` |
+| `backup.path` | none | where the running site backs itself up (nex-db's online backup and the master secret): at start, every `backup.every`, and at a clean stop. `wasp restore <backup> <new data folder>` makes a data folder from it, in a folder of its own beside `nex` that it moves in last, and exits 65 with a `missing:` line for each original whose file the backup lacks (the restore is in place but incomplete); see `deploy/BACKUP.md` |
 | `backup.every` | `1h` | how often a running site backs up (1m to 7d) |
 | `blobs.path` | `blobs` beside the database | where files sent in chat are kept, one folder per realm, the pictures in posts, in `<realm>.pictures`, and originals, in `<realm>.originals`, sealed under the master secret. A database kept only in memory keeps them in itself |
 | `jobs.threads` | 2 | threads of the in-process job runner |
