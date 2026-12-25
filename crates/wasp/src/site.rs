@@ -191,6 +191,53 @@ pub struct Mail {
     /// `~/mail` when it is one, as on cPanel; empty turns it off), read for
     /// the admin status page.
     pub bounces: Option<PathBuf>,
+    /// Password reset mails an hour for browsers that haven't signed in to
+    /// the account before (`mail.reset_per_hour`).
+    pub reset_per_hour: usize,
+    /// Password reset mails an hour for browsers that have, apart from
+    /// `reset_per_hour` (`mail.reset_known_per_hour`).
+    pub reset_known_per_hour: usize,
+}
+
+/// The mail the server takes from the site's account an hour, unless
+/// `mail.per_hour` says otherwise.
+pub const MAIL_PER_HOUR: u64 = 200;
+
+/// `mail.per_hour`'s share for password reset mail from other browsers,
+/// and from browsers that signed in before, in percent; the rest is left
+/// for sign-ups and other mail.
+const RESET_SHARE: (u64, u64) = (50, 10);
+
+/// The most both reset shares together may take of `mail.per_hour`, in
+/// percent.
+const RESET_MOST: u64 = 60;
+
+/// `mail.reset_per_hour` and `mail.reset_known_per_hour`, each at least 1,
+/// together never more than [`RESET_MOST`] percent of `mail.per_hour`.
+fn reset_budget(config: &Config) -> Result<(usize, usize), String> {
+    let e = |e: wasp_core::suite::Error| e.to_string();
+    let per_hour: u64 = config.get_or("mail.per_hour", MAIL_PER_HOUR).map_err(e)?;
+    if !(2..=10_000_000).contains(&per_hour) {
+        return Err(format!("mail.per_hour is 2 to 10000000, not {per_hour}"));
+    }
+    let share = |p: u64| (per_hour * p / 100).max(1);
+    let others: u64 = config
+        .get_or("mail.reset_per_hour", share(RESET_SHARE.0))
+        .map_err(e)?;
+    let known: u64 = config
+        .get_or("mail.reset_known_per_hour", share(RESET_SHARE.1))
+        .map_err(e)?;
+    if others == 0 || known == 0 {
+        return Err("mail.reset_per_hour and mail.reset_known_per_hour are at least 1".to_owned());
+    }
+    let most = (per_hour * RESET_MOST / 100).max(2);
+    if others.saturating_add(known) > most {
+        return Err(format!(
+            "mail.reset_per_hour ({others}) and mail.reset_known_per_hour ({known}) together are at most {most}, {RESET_MOST}% of mail.per_hour ({per_hour}), so sign-ups and other mail have room"
+        ));
+    }
+    let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    Ok((size(others), size(known)))
 }
 
 /// `[mail]`, when `mail.from` is set.
@@ -215,10 +262,13 @@ fn mail(config: &Config) -> Result<Option<Mail>, String> {
             .map(|h| PathBuf::from(h).join("mail"))
             .filter(|d| d.join("new").is_dir()),
     };
+    let (reset_per_hour, reset_known_per_hour) = reset_budget(config)?;
     Ok(Some(Mail {
         sendmail,
         from,
         bounces,
+        reset_per_hour,
+        reset_known_per_hour,
     }))
 }
 

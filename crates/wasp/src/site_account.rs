@@ -561,13 +561,14 @@ pub(crate) struct Accounts {
     pub(crate) pace: Arc<crate::site_nex::Pace>,
     /// Sign-ups per client address and per email (`/register`).
     pub(crate) signups: Arc<Attempts>,
-    /// Password reset requests per client address and per email
-    /// (`/forgot`).
+    /// Password reset requests per client address (`/forgot`).
     pub(crate) resets: Arc<Attempts>,
     /// Picture uploads per account (`/account/picture`).
     pub(crate) pictures: Arc<Attempts>,
     /// How the site sends mail; `/forgot` is on with this.
     pub(crate) mail: Option<crate::site::Mail>,
+    /// Password reset mail sent, per email and for the whole site.
+    pub(crate) reset_mail: Arc<crate::site_reset_mail::ResetMail>,
     /// Where a new account goes after signing in: the messenger, when the
     /// site has it, else the account page.
     pub(crate) welcome: String,
@@ -2338,7 +2339,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
         let by = s.who(user);
         crate::events::audit_with(s.auth.realm(), &by, "account_added", &email, form.level.trim());
         let notice = if link {
-            if crate::site_forgot::mail_link(&s, cx, new, &email, true)? {
+            if crate::site_forgot::mail_link(&s, cx, new, &email, true, None)? {
                 crate::events::audit(s.auth.realm(), &by, "set_password_link_sent", &email);
                 "The account is made, and a link to choose its password is on its way to it."
             } else {
