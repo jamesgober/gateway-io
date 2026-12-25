@@ -323,7 +323,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
         let from = client.map_or_else(|| "-".to_owned(), |a| a.to_string());
         let email = form.email.trim().to_lowercase();
         let now = Instant::now();
-        if let Some(c) = client
+        if let Some(c) = client.map(crate::site::address_key)
             && !s
                 .resets
                 .admit(c, now, PER_ADDRESS, Duration::from_secs(3600))

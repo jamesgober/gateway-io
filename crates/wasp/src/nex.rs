@@ -173,8 +173,8 @@ const SYNC_FAILED: &str = "SYNC_FAILED";
 #[cfg(feature = "mfa")]
 pub use accounts::TotpOn;
 pub use accounts::{
-    AccountRow, Added, CLEANUP_FEW, CLEANUP_MAX, Cleanup, CodeCheck, EmailChange, LEVELS,
-    PasswordChecked, REMOVAL_BATCH, Removed, SessionRow, SignInFrom, level_of,
+    AccountRow, Added, CLEANUP_FEW, CLEANUP_MAX, ChangeRefused, Cleanup, CodeCheck, EmailChange,
+    LEVELS, PasswordChecked, REMOVAL_BATCH, Removed, SessionRow, SignInFrom, level_of,
 };
 pub use contact::{CONTACT_MAX, ContactMessage};
 pub use keys::{
@@ -1631,6 +1631,8 @@ pub struct NexAuth {
     profile: Arc<crate::profile::ProfileFields>,
     /// The realm's picture store, once the site has given it one.
     picture_files: pictures::PictureFiles,
+    /// Where the sweep of the realm's session records is.
+    sweep: Arc<accounts::Sweep>,
     /// Accounts removed in this process, every realm counted: the
     /// messenger reads its groups again when it changes.
     removals: Arc<std::sync::atomic::AtomicU64>,
@@ -1792,6 +1794,7 @@ impl NexAuth {
             revoker: gateway_io::Revoker::new(),
             profile: Arc::default(),
             picture_files: pictures::PictureFiles::default(),
+            sweep: Arc::default(),
             removals: Arc::default(),
             #[cfg(feature = "devices")]
             owners: Arc::default(),
@@ -1804,7 +1807,11 @@ impl NexAuth {
     /// apart from every other realm's. `users` is nex-db's default realm.
     pub fn in_realm(mut self, name: &str) -> Result<NexAuth, StoreError> {
         if name != DEFAULT_REALM {
-            match self.db.db().define_realm(name, nex_db::RealmPolicy::new()) {
+            match self
+                .db
+                .db()
+                .define_realm(name, realm_policy(&self.policy().lockout))
+            {
                 Ok(()) | Err(nex_db::Error::AlreadyExists { .. }) => {}
                 Err(e) => return Err(nex(e)),
             }
@@ -1813,8 +1820,10 @@ impl NexAuth {
             self.directory = Arc::from(DIRECTORY);
         }
         self.realm = Arc::from(name);
-        // A realm has its own pictures, and its own damaged accounts.
+        // A realm has its own pictures, its own session records and its
+        // own damaged accounts.
         self.picture_files = pictures::PictureFiles::default();
+        self.sweep = Arc::default();
         self.damaged = Arc::default();
         // Every call goes through `auth`, which fails rather than fall back
         // to another realm.
@@ -1906,13 +1915,9 @@ impl NexAuth {
     /// Writes the lockout settings into the database (they apply to every
     /// sign-in from now on).
     pub fn apply_lockout(&self) -> Result<(), StoreError> {
-        let l = self.policy().lockout;
         self.db
             .db()
-            .set_realm_policy(
-                &self.realm,
-                nex_db::RealmPolicy::new().lockout(l.attempts, l.window, l.duration),
-            )
+            .set_realm_policy(&self.realm, realm_policy(&self.policy().lockout))
             .map_err(nex)
     }
 
@@ -2582,11 +2587,45 @@ impl NexAuth {
         }
     }
 
-    /// Ends the session `token` names; the cookie value that clears it.
+    /// nex-db's id for the session `token` names, when it is live and
+    /// proved: how the account's session list knows `this one`, from the
+    /// session itself rather than wasp's record of it, which a stop can
+    /// leave missing.
+    pub fn session_of(&self, token: &str) -> Result<Option<nex_db::SessionId>, StoreError> {
+        match self.auth()?.validate(token).map_err(nex)? {
+            Validation::Valid(s) => Ok(Some(s.id())),
+            _ => Ok(None),
+        }
+    }
+
+    /// Ends the session `token` names and deletes wasp's record of it, in
+    /// one commit; the cookie value that clears it.
     pub fn sign_out(&self, token: &str) -> Result<String, StoreError> {
-        let _ = self.auth()?.revoke(token).map_err(nex)?;
+        let auth = self.auth()?;
+        // The session's id names its record. Validating first raises
+        // nex-db's alarm for a decoy, as its own revoke would.
+        match auth.validate(token).map_err(nex)? {
+            Validation::Valid(s) => {
+                let _ = self.revoke_with_record(token, &s)?;
+            }
+            // Live, but not proved here: ended, and its record goes in the
+            // sweep.
+            Validation::ProofNeeded => {
+                let _ = auth.revoke(token).map_err(nex)?;
+            }
+            // Nothing live to end.
+            _ => {}
+        }
         Ok(clear_cookie())
     }
+}
+
+/// What a realm is opened with: the lockout `l` sets, and nex-db's own
+/// limit on listing sessions and keys, which counts each account apart.
+/// The security page has its own limits on top (`auth.lockout.security_loads`,
+/// `auth.session.page_sessions`, `page_keys`).
+fn realm_policy(l: &crate::policy::Lockout) -> nex_db::RealmPolicy {
+    nex_db::RealmPolicy::new().lockout(l.attempts, l.window, l.duration)
 }
 
 /// The value that clears the session cookie.
