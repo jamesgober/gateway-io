@@ -392,6 +392,35 @@ mod stop_tests {
         );
     }
 
+    #[cfg(feature = "mfa")]
+    #[test]
+    fn a_code_check_first_after_a_start_counts_with_the_account() {
+        use super::super::Class;
+        let pw = "the first long password";
+        let (mut auth, user) = auth_with("first@example.com", pw);
+        let (secret, _) = auth.start_totp(user, "test").expect("start");
+        assert!(
+            auth.confirm_totp(user, &code_now(&secret))
+                .expect("confirm")
+                .is_some()
+        );
+        // As after a start: counts empty, the account emails not read yet.
+        auth.gate = std::sync::Arc::default();
+        assert!(!auth.gate.has_real());
+        let wrong = if code_now(&secret) == "000000" {
+            "111111"
+        } else {
+            "000000"
+        };
+        assert_eq!(
+            auth.check_code(user, wrong).expect("code"),
+            super::CodeCheck::Wrong
+        );
+        assert!(auth.gate.has_real(), "the emails were read first");
+        assert_eq!(auth.gate.held("first@example.com", Class::Known), 1);
+        assert_eq!(auth.gate.held("first@example.com", Class::Unknown), 0);
+    }
+
     #[test]
     fn every_authenticator_for_a_realm_shares_its_counts() {
         let (auth, _) = auth_with("ten@example.com", "the first long password");
@@ -1566,6 +1595,9 @@ impl NexAuth {
         let Some((_, known)) = super::gate::shares(lockout.attempts) else {
             return Some(None);
         };
+        if !self.gate.has_real() {
+            self.read_real();
+        }
         self.gate
             .reserve(identifier, super::Class::Known, known, lockout.window)
             .map(Some)
