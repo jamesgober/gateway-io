@@ -2351,8 +2351,9 @@ impl NexAuth {
             Class::Known => known,
         };
         let Some(slot) = self.gate.reserve(identifier, class, limit, lockout.window) else {
-            // The work of a check: one hash, under the realm's policy.
-            let _ = self.auth()?.hash_password(password);
+            // The work of a check: one hash, under the realm's policy, and
+            // the same answer as a check when hashing is full.
+            self.auth()?.hash_password(password).map_err(nex)?;
             return Ok(refused());
         };
         let found = check()?;

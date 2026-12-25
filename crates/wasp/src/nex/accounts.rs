@@ -331,9 +331,26 @@ mod stop_tests {
                     } else {
                         Class::Unknown
                     };
-                    let (step, _) = auth
-                        .check_password_seen_as("race@example.com", &format!("not it {n}"), class)
-                        .expect("check");
+                    // A small machine has fewer hashing places than fifty:
+                    // a busy answer gives its place back, and is asked again.
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    let step = loop {
+                        match auth.check_password_seen_as(
+                            "race@example.com",
+                            &format!("not it {n}"),
+                            class,
+                        ) {
+                            Ok((step, _)) => break step,
+                            Err(e) if e.kind() == crate::content::StoreErrorKind::Unavailable => {
+                                assert!(
+                                    std::time::Instant::now() < until,
+                                    "busy for a minute: {e}"
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            Err(e) => panic!("check: {e}"),
+                        }
+                    };
                     assert_eq!(step, super::super::PasswordStep::Refused);
                 });
             }
