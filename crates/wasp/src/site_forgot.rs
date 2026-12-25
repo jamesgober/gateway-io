@@ -240,9 +240,13 @@ fn hand_over(mail: &Mail, text: &str) -> Result<(), String> {
 /// mail counted as not sent.
 pub(crate) const SEND_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How much of what `sendmail` writes to stderr is kept for the log.
+const STDERR_KEPT: usize = 4096;
+
 fn hand_over_within(mail: &Mail, text: &str, limit: std::time::Duration) -> Result<(), String> {
     use std::io::{Read as _, Write as _};
     use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex, PoisonError};
     let mut child = Command::new(&mail.sendmail)
         .args(["-t", "-i"])
         .stdin(Stdio::piped())
@@ -250,11 +254,24 @@ fn hand_over_within(mail: &Mail, text: &str, limit: std::time::Duration) -> Resu
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{}: {e}", mail.sendmail.display()))?;
-    // Written on its own thread, so a sendmail that never reads can't hold
-    // this one past the limit.
-    let writer = child.stdin.take().map(|mut stdin| {
+    // Written, and its errors read, on threads of their own, so a sendmail
+    // that never reads, or writes a lot, or leaves a child holding a pipe,
+    // can't hold this one past the limit. Neither is waited for.
+    if let Some(mut stdin) = child.stdin.take() {
         let text = text.to_owned();
-        std::thread::spawn(move || stdin.write_all(text.as_bytes()).map_err(|e| e.to_string()))
+        std::thread::spawn(move || stdin.write_all(text.as_bytes()));
+    }
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let reader = child.stderr.take().map(|mut err| {
+        let said = Arc::clone(&said);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            while let Ok(n @ 1..) = err.read(&mut chunk) {
+                let mut kept = said.lock().unwrap_or_else(PoisonError::into_inner);
+                let room = STDERR_KEPT.saturating_sub(kept.len()).min(n);
+                kept.extend_from_slice(&chunk[..room]);
+            }
+        })
     });
     let deadline = std::time::Instant::now() + limit;
     let status = loop {
@@ -273,23 +290,23 @@ fn hand_over_within(mail: &Mail, text: &str, limit: std::time::Duration) -> Resu
             Err(e) => return Err(e.to_string()),
         }
     };
-    if let Some(w) = writer {
-        w.join()
-            .map_err(|_| "writing the mail stopped".to_owned())??;
-    }
     if status.success() {
-        Ok(())
-    } else {
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut err);
-        }
-        Err(format!(
-            "{} exited with {status}: {}",
-            mail.sendmail.display(),
-            err.trim()
-        ))
+        return Ok(());
     }
+    // What it said, once its stderr closes or a moment passes.
+    if let Some(r) = reader {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while !r.is_finished() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let err =
+        String::from_utf8_lossy(&said.lock().unwrap_or_else(PoisonError::into_inner)).into_owned();
+    Err(format!(
+        "{} exited with {status}: {}",
+        mail.sendmail.display(),
+        err.trim()
+    ))
 }
 
 /// A page with the form (or only a message), after the pre-session cookie
@@ -578,6 +595,43 @@ mod tests {
         assert!(began.elapsed() < std::time::Duration::from_secs(10));
         let why = got.expect_err("stopped");
         assert!(why.contains("did not take the mail within 1 s"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sendmail_that_says_a_lot_and_fails_is_answered_at_once() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("wasp-loud-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let script = dir.join("sendmail");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncat > /dev/null\nhead -c 300000 /dev/zero | tr '\\0' x >&2\nexit 3\n",
+        )
+        .expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let mail = Mail {
+            sendmail: script,
+            bounces: None,
+            reset_per_hour: 100,
+            reset_most_per_hour: 400,
+            reset_known_per_hour: 20,
+            from: "wchat <no-reply@example.com>".to_owned(),
+        };
+        let began = std::time::Instant::now();
+        let why = hand_over_within(
+            &mail,
+            "To: a@example.com\n\nhi\n",
+            std::time::Duration::from_secs(20),
+        )
+        .expect_err("it failed");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(10),
+            "not held to the limit"
+        );
+        assert!(why.contains("exited with"), "{why}");
+        assert!(why.len() < STDERR_KEPT + 200, "kept short");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

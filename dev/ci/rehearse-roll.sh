@@ -150,7 +150,7 @@ mkdir -p "$T/real"
 cp -a "$T/alpha/opt/wasp/previous/wasp" "$T/real/wasp"
 cat > "$T/alpha/opt/wasp/previous/wasp" << 'X'
 #!/bin/bash
-if [ "${1:-}" = check ] && grep -q 'reset_' "${WASP_CONFIG:-wasp.conf}"; then
+if [ "${1:-}" = check ] && grep -q 'reset_\|rehearsal-refuse' "${WASP_CONFIG:-wasp.conf}"; then
   echo "unknown key mail.reset_per_hour" >&2; exit 1
 fi
 exec /srv/wasp-roll-test/real/wasp "$@"
@@ -159,7 +159,17 @@ chmod --reference="$T/real/wasp" "$T/alpha/opt/wasp/previous/wasp"
 ACONF="$T/alpha/etc/wasp/wasp.conf"
 cp -a "$ACONF" "$T/alpha-conf-before"
 printf '\n[mail]\nreset_per_hour = 10\nreset_most_per_hour = 40\n' >> "$ACONF"
+cp -a "$ACONF" "$T/alpha-conf-keys"
 MODE="$(stat -c '%a %U %G' "$ACONF")"
+# Something else previous/ refuses as well: the keys alone don't fix it.
+echo "# rehearsal-refuse" >> "$ACONF"
+SUM="$(sha256sum < "$ACONF")"
+OUT="$(roll back alpha)"; rc=$?; echo "$OUT"; want 1 $rc
+check "a refused rollback stops" 'echo "$OUT" | grep -q "STOP: the build in previous/ refuses"'
+check "and leaves the configuration as it was" '[ "$(sha256sum < "$ACONF")" = "$SUM" ]'
+check "with no copy made" '! ls "$ACONF".before-back-* > /dev/null 2>&1'
+check "no back line" '! tail -1 "$T/roll/records/alpha.log" | grep -q " back to "'
+cat "$T/alpha-conf-keys" > "$ACONF"
 roll back alpha; want 0 $?
 check "back line" 'tail -1 "$T/roll/records/alpha.log" | grep -q " back to $C from $C$"'
 check "the new keys taken out" '! grep -q "reset_" "$ACONF"'
