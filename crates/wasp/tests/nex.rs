@@ -648,6 +648,11 @@ fn a_database_on_its_own_key_file_moves_to_the_master_secret_once() {
     // The first start moves it to the key derived from the master secret.
     drop(wire_again(&conf).expect("the first start"));
     assert!(!keys.exists(), "the key file is gone");
+    // It was closed cleanly: the move copies nothing aside.
+    assert!(
+        !data.0.join("nex.crash-copies").exists(),
+        "no copy of a database that was closed cleanly"
+    );
     let secret = data.0.join("gate.key");
     assert!(secret.is_file(), "the master secret beside the database");
     {
