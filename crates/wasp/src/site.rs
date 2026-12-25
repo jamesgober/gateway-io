@@ -199,42 +199,44 @@ pub struct Mail {
     pub reset_known_per_hour: usize,
 }
 
-/// The mail the server takes from the site's account an hour, unless
-/// `mail.per_hour` says otherwise.
-pub const MAIL_PER_HOUR: u64 = 200;
+/// Password reset mails an hour for browsers that haven't signed in to the
+/// account before, unless `mail.reset_per_hour` says otherwise.
+pub const RESET_PER_HOUR: u64 = 60;
 
-/// `mail.per_hour`'s share for password reset mail from other browsers,
-/// and from browsers that signed in before, in percent; the rest is left
-/// for sign-ups and other mail.
-const RESET_SHARE: (u64, u64) = (50, 10);
+/// Password reset mails an hour for browsers that have, apart from the
+/// others, unless `mail.reset_known_per_hour` says otherwise.
+pub const RESET_KNOWN_PER_HOUR: u64 = 20;
 
-/// The most both reset shares together may take of `mail.per_hour`, in
-/// percent.
+/// The most both reset budgets together may take of `mail.per_hour`, in
+/// percent, so sign-ups and other mail have room.
 const RESET_MOST: u64 = 60;
 
-/// `mail.reset_per_hour` and `mail.reset_known_per_hour`, each at least 1,
-/// together never more than [`RESET_MOST`] percent of `mail.per_hour`.
+/// `mail.reset_per_hour` and `mail.reset_known_per_hour`, each 1 to
+/// 1000000. With `mail.per_hour` (the host's limit) set, the two together
+/// may take at most [`RESET_MOST`] percent of it.
 fn reset_budget(config: &Config) -> Result<(usize, usize), String> {
     let e = |e: wasp_core::suite::Error| e.to_string();
-    let per_hour: u64 = config.get_or("mail.per_hour", MAIL_PER_HOUR).map_err(e)?;
-    if !(2..=10_000_000).contains(&per_hour) {
-        return Err(format!("mail.per_hour is 2 to 10000000, not {per_hour}"));
-    }
-    let share = |p: u64| (per_hour * p / 100).max(1);
     let others: u64 = config
-        .get_or("mail.reset_per_hour", share(RESET_SHARE.0))
+        .get_or("mail.reset_per_hour", RESET_PER_HOUR)
         .map_err(e)?;
     let known: u64 = config
-        .get_or("mail.reset_known_per_hour", share(RESET_SHARE.1))
+        .get_or("mail.reset_known_per_hour", RESET_KNOWN_PER_HOUR)
         .map_err(e)?;
-    if others == 0 || known == 0 {
-        return Err("mail.reset_per_hour and mail.reset_known_per_hour are at least 1".to_owned());
+    for (key, n) in [
+        ("mail.reset_per_hour", others),
+        ("mail.reset_known_per_hour", known),
+    ] {
+        if !(1..=1_000_000).contains(&n) {
+            return Err(format!("{key} is 1 to 1000000, not {n}"));
+        }
     }
-    let most = (per_hour * RESET_MOST / 100).max(2);
-    if others.saturating_add(known) > most {
-        return Err(format!(
-            "mail.reset_per_hour ({others}) and mail.reset_known_per_hour ({known}) together are at most {most}, {RESET_MOST}% of mail.per_hour ({per_hour}), so sign-ups and other mail have room"
-        ));
+    if let Some(per_hour) = config.get::<u64>("mail.per_hour").map_err(e)? {
+        let most = per_hour.saturating_mul(RESET_MOST) / 100;
+        if others.saturating_add(known) > most {
+            return Err(format!(
+                "mail.reset_per_hour ({others}) and mail.reset_known_per_hour ({known}) together are at most {most}, {RESET_MOST}% of mail.per_hour ({per_hour}), so sign-ups and other mail have room"
+            ));
+        }
     }
     let size = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
     Ok((size(others), size(known)))

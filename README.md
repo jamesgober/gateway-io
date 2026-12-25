@@ -1135,9 +1135,9 @@ A key wasp does not know, in any section, refuses the boot with its name, so a t
 | `mail.from` | none | the sender of the site's mail (password reset links), like `Chat <no-reply@chat.example.com>`; without it there is no `/forgot` |
 | `mail.sendmail` | `/usr/sbin/sendmail` | the program the mail is handed to (`-t -i`, the message on standard input) |
 | `mail.bounces` | `$HOME/mail` when it is a Maildir | the Maildir bounced mail comes back to, read for `/admin/status`; `""` turns it off |
-| `mail.per_hour` | 200 | the mail the server takes from this account an hour (2 to 10000000): set it to your host's limit. The reset budgets come from it |
-| `mail.reset_per_hour` | half of `mail.per_hour` | password reset mails an hour for browsers that haven't signed in to the account before |
-| `mail.reset_known_per_hour` | a tenth of `mail.per_hour` | password reset mails an hour for browsers that have, apart from `reset_per_hour`. The two together are at most 60% of `mail.per_hour`, so sign-ups and other mail have room |
+| `mail.reset_per_hour` | 60 | password reset mails an hour for browsers that haven't signed in to the account before (1 to 1000000) |
+| `mail.reset_known_per_hour` | 20 | password reset mails an hour for browsers that have, apart from `reset_per_hour` (1 to 1000000) |
+| `mail.per_hour` | none | your host's limit on mail an hour, when you know it: the two reset budgets together may then take at most 60% of it, so sign-ups and other mail have room |
 | `chat.enabled` | false | the messenger, with nex-db accounts |
 | `chat.path` | `/ws/chat` | the messenger's WebSocket route, under `site.base` |
 | `chat.max_length` | 4000 | characters in one message |

@@ -1250,9 +1250,8 @@ pub fn build(
         resets: Arc::new(Attempts::default()),
         pictures: Arc::new(Attempts::default()),
         mail: settings.mail.clone(),
-        reset_mail: Arc::new(crate::site_reset_mail::ResetMail::new(
-            settings.mail.as_ref().map_or(1, |m| m.reset_per_hour),
-            settings.mail.as_ref().map_or(1, |m| m.reset_known_per_hour),
+        reset_mail: Arc::new(crate::site_reset_mail::ResetMail::for_site(
+            settings.mail.as_ref(),
         )),
         welcome: if settings.chat.is_some() && chat_page {
             "/chat".to_owned()

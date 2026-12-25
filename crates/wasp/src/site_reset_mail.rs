@@ -122,6 +122,23 @@ impl ResetMail {
         }
     }
 
+    /// The counts for a site with `mail`, its budgets in the start log once
+    /// per process.
+    pub(crate) fn for_site(mail: Option<&crate::site::Mail>) -> ResetMail {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        let Some(m) = mail else {
+            return ResetMail::new(1, 1);
+        };
+        SAID.call_once(|| {
+            crate::outln!(
+                "mail: password reset mail at most {} an hour (mail.reset_per_hour), and {} for browsers that signed in before (mail.reset_known_per_hour)",
+                m.reset_per_hour,
+                m.reset_known_per_hour
+            );
+        });
+        ResetMail::new(m.reset_per_hour, m.reset_known_per_hour)
+    }
+
     fn site(&self, asker: Asker) -> (&Mutex<VecDeque<Instant>>, usize) {
         match asker {
             Asker::Other => (&self.others, self.others_budget),
