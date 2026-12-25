@@ -300,7 +300,12 @@ fn three_mails_an_email_and_a_known_browser_has_its_own() {
     ask(addr, EMAIL, &[]);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(mails(&outbox, 4), 3, "the fourth sends nothing");
-    let page = get(addr, "/forgot?sent=1", &[]);
+    // The page a request goes to, with the browser's pre-session cookie
+    // (without one, any form page first sets it and comes back).
+    let pre = get(addr, "/sign-in", &[])
+        .cookie("__Host-nexpre")
+        .expect("pre-session cookie");
+    let page = get(addr, "/forgot?sent=1", &[pre.as_str()]);
     assert!(
         page.body
             .contains("A link from an earlier mail sent in the last hour works too.")
