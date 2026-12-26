@@ -22,7 +22,12 @@
 //! a banned address reads nothing, and the authentication cookie still goes
 //! out. A query string never hits or is kept, so random queries cannot push
 //! real pages out. [`GuestPages::purge`] drops everything (the site calls it
-//! when content changes).
+//! when content changes, after the new content is in place).
+//!
+//! A page is kept only if no purge came between its request's miss and its
+//! answer. A page made from the old content was made after its miss and
+//! before the new content went in, so its purge falls between the two: it
+//! is refused, never kept to be served after the change.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -107,6 +112,8 @@ pub struct CacheStats {
     pub stored: u64,
     /// Pages held now (fresh or not yet replaced).
     pub entries: u64,
+    /// Pages refused because the content changed while they were made.
+    pub stale: u64,
     /// Bytes held now.
     pub bytes: u64,
 }
@@ -135,6 +142,9 @@ struct Inner {
     /// Keys in the order they were first kept: the oldest goes first.
     order: VecDeque<Key>,
     bytes: usize,
+    /// Purges so far: a page whose request missed before the last one is
+    /// not kept.
+    purges: u64,
 }
 
 /// The guest output cache: whole replies in memory, bounded by
@@ -146,6 +156,7 @@ pub struct GuestPages {
     hits: AtomicU64,
     misses: AtomicU64,
     stored: AtomicU64,
+    stale: AtomicU64,
 }
 
 impl Default for GuestPages {
@@ -196,6 +207,7 @@ impl GuestPages {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             stored: AtomicU64::new(0),
+            stale: AtomicU64::new(0),
         }
     }
 
@@ -205,6 +217,7 @@ impl GuestPages {
         inner.pages.clear();
         inner.order.clear();
         inner.bytes = 0;
+        inner.purges += 1;
     }
 
     /// The counters and what is held.
@@ -217,11 +230,19 @@ impl GuestPages {
             stored: self.stored.load(Ordering::Relaxed),
             entries: inner.pages.len() as u64,
             bytes: inner.bytes as u64,
+            stale: self.stale.load(Ordering::Relaxed),
         }
     }
 
-    fn keep(&self, key: Key, page: Page) {
+    /// Keeps `page`, unless a purge came after its request's miss (`mark`,
+    /// the purge count then): checked under the same lock purge takes.
+    fn keep(&self, key: Key, page: Page, mark: u64) {
         let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        if inner.purges != mark {
+            drop(inner);
+            self.stale.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let size = page.size;
         match inner.pages.insert(key.clone(), Arc::new(page)) {
             Some(old) => inner.bytes -= old.size,
@@ -241,22 +262,20 @@ impl GuestPages {
 }
 
 impl GuestCache for GuestPages {
-    fn guest_hit(&self, p: Passport<Identified>) -> Result<Exit, Passport<Identified>> {
+    fn guest_hit(&self, mut p: Passport<Identified>) -> Result<Exit, Passport<Identified>> {
         if !p.identity().is_guest() {
             return Err(p);
         }
         let Some(key) = key_of(p.trip(), p.head()) else {
             return Err(p);
         };
-        let page = self
-            .inner
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pages
-            .get(&key)
-            .cloned();
+        let (page, purges) = {
+            let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+            (inner.pages.get(&key).cloned(), inner.purges)
+        };
         let Some(page) = page.filter(|page| Instant::now() < page.expires) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
+            p.mark_cache_miss(purges);
             return Err(p);
         };
         self.hits.fetch_add(1, Ordering::Relaxed);
@@ -296,6 +315,11 @@ impl GuestCache for GuestPages {
         let Some(key) = key_of(exit.trip(), exit.head()) else {
             return;
         };
+        // A request that never missed here (no mark) has nothing to say when
+        // its page was made: not kept.
+        let Some(mark) = exit.cache_mark() else {
+            return;
+        };
         let mut fields = Vec::with_capacity(reply.fields().len());
         let mut size = reply.body_bytes().len();
         for (name, value) in reply.fields() {
@@ -317,6 +341,7 @@ impl GuestCache for GuestPages {
                 expires: Instant::now() + ttl,
                 size,
             },
+            mark,
         );
     }
 }
