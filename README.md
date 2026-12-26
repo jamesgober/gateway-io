@@ -385,10 +385,30 @@ required = true
 | `path` | `/<name>/` | where its entries are: `/boat/<slug>`. Lower case letters, digits, `-` and `/`, starting and ending with `/`, and not under the site's own paths (`/posts/`, `/admin/`, `/account/` and the like) |
 | `template` | the name | the theme template its entries use. The site won't start if the theme doesn't have it |
 | `slug` | none | fields whose values make a new entry's slug when the editor leaves it empty: `2021-cigarette-racing-nighthawk`, with `-2`, `-3` and on when one is taken |
+| `owners` | `false` | entries record the account that made them and have a status in place of draft or published (below) |
 
 A name is lower case letters, digits and `_`, not `post` or `page`. A site declares up to 8 kinds. Its fields are declared like the others, under `[content.fields.<name>]`.
 
 The editor's list has a **New** link for each kind. An entry of a declared kind has drafts, publish times and previews like a post. It is in search and the sitemap, but not on the home page, in the feed or in the API. Slugs are shared by every kind, so no two entries have the same one. Stores keep an entry under its kind. A store holding entries of a kind that is no longer declared won't open until the declaration is back, so nothing is dropped by mistake.
+
+A kind with `owners = true` gives each entry a status in place of draft or published:
+
+| Status | On the site | Meaning |
+|---|---|---|
+| `draft` | no | its owner's, still being written |
+| `review` | no | waiting for an editor to make it live |
+| `live` | yes | |
+| `pending` | yes | under contract, still listed |
+| `sold` | yes | the page stays up |
+| `removed` | no | the address answers 410 Gone |
+
+The editor picks the status from a list, and the list of entries shows it. A theme reads it in `page.entry.status`. A save that names no status keeps the entry's, and a new entry starts as a draft. A word that isn't one of the six is refused, and so is any of them but draft and published on a kind without owners.
+
+Each entry records the account that made it. Edits never change that, and an entry from before owners were on stays without one. It isn't shown to anyone yet.
+
+Owners and statuses need `content.store = "nex"`: with the bison store, wasp won't start. Taking `owners = true` out leaves each entry's status and owner where they are, and they come back when it is set again. A custom admin theme has to offer the whole list of statuses; one with only Published and Draft would turn every entry it saves into one of those.
+
+This isn't ready for a live site yet: there are no rules for owners or admins, so any editor can change any entry and its status. wasp warns at start for each kind with `owners = true`. Owners editing their own entries, and those rules, come next.
 
 ### Older posts
 

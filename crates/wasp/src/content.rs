@@ -61,6 +61,26 @@ pub struct KindDecl {
     /// The fields whose values make a new entry's slug when the editor
     /// leaves it empty, in order (`slug`, such as `["year", "make"]`).
     pub slug_from: Vec<String>,
+    /// Entries record the account that made them and have a status
+    /// ([`STATUSES`]) in place of draft or published (`owners`).
+    pub owners: bool,
+}
+
+/// The statuses of an entry whose kind has owners, in order: a `draft` is
+/// its owner's, `review` waits for an admin, `live`, `pending` (under
+/// contract) and `sold` are on the site, and `removed` answers 410.
+pub const STATUSES: [&str; 6] = ["draft", "review", "live", "pending", "sold", "removed"];
+
+/// Whether entries of `kind` have owners and statuses.
+#[must_use]
+pub fn owned(kind: Kind) -> bool {
+    matches!(kind, Kind::Declared(d) if d.owners)
+}
+
+/// Whether an entry with `status` is on the public site.
+#[must_use]
+pub fn status_public(status: &str) -> bool {
+    matches!(status, "live" | "pending" | "sold")
 }
 
 /// The most kinds a site declares.
@@ -121,6 +141,11 @@ pub struct Entry {
     /// The editor's label for it: empty when it is live, `draft`, or
     /// `scheduled`. Set only on the editor's own pages.
     pub state: String,
+    /// The account that made it, for a kind with owners; empty otherwise.
+    /// Never given to a template.
+    pub owner: String,
+    /// One of [`STATUSES`] for a kind with owners; empty otherwise.
+    pub status: String,
 }
 
 /// One declared field's value on an entry (`page.entry.fields`).
@@ -392,6 +417,14 @@ impl Fields {
         }
     }
 
+    /// The names of the kinds with owners (`owners = true`).
+    pub fn owned_kinds(&self) -> impl Iterator<Item = &str> + '_ {
+        self.declared
+            .iter()
+            .filter(|(k, _)| k.owners)
+            .map(|(k, _)| k.name.as_str())
+    }
+
     /// The kinds the site declares, in name order.
     pub fn declared(&self) -> impl Iterator<Item = Kind> + '_ {
         self.declared.iter().map(|(k, _)| Kind::Declared(k))
@@ -537,7 +570,7 @@ fn kind_decl(config: &Config, name: &str) -> Result<KindDecl, String> {
             "{at}: a kind's name is lower case letters, digits and `_`, starting with a letter, at most {MAX_FIELD_NAME} characters, and not `post` or `page`"
         ));
     }
-    const KEYS: [&str; 4] = ["label", "path", "slug", "template"];
+    const KEYS: [&str; 5] = ["label", "owners", "path", "slug", "template"];
     if let Some(k) = config.keys(&at).into_iter().find(|k| !KEYS.contains(k)) {
         return Err(format!(
             "unknown key `{at}.{k}`: the keys of a kind are {}",
@@ -588,6 +621,7 @@ fn kind_decl(config: &Config, name: &str) -> Result<KindDecl, String> {
         slug_from: config
             .get_or(&format!("{at}.slug"), Vec::new())
             .map_err(e)?,
+        owners: config.get_or(&format!("{at}.owners"), false).map_err(e)?,
     })
 }
 
@@ -1202,14 +1236,23 @@ pub struct Draft<'a> {
     pub publish: Publish,
 }
 
-/// Whether an entry is a draft, and when a live one goes up (G-151).
+/// Whether an entry is a draft, and when a live one goes up (G-151); for a
+/// kind with owners, whose it is and its status.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Publish {
-    /// A draft: editors see it, the public site never does.
+    /// A draft: editors see it, the public site never does. For a kind with
+    /// owners it follows the status: a draft unless `live`, `pending` or
+    /// `sold`.
     pub draft: bool,
     /// When it goes live, `YYYY-MM-DDTHH:MM` in UTC (seconds may follow and
     /// are dropped); empty for at once.
     pub at: String,
+    /// The account that made it (its id), for a kind with owners; empty
+    /// otherwise, or for the site's own.
+    pub owner: String,
+    /// One of [`STATUSES`], for a kind with owners; empty otherwise (and in
+    /// an older record: `draft` or `live` from [`draft`](Self::draft)).
+    pub status: String,
 }
 
 /// `at` (`YYYY-MM-DDTHH:MM`, optionally `:SS`, UTC) as seconds since 1970,
@@ -1335,6 +1378,9 @@ impl std::fmt::Debug for dyn ContentStore {
 struct Staged {
     entry: Arc<Entry>,
     stored: Stored,
+    /// The status and owner the save asked for, for a kind with owners:
+    /// [`Manifest::settle`] makes them final in the save's turn.
+    asked: (String, String),
 }
 
 impl Staged {
@@ -1780,6 +1826,7 @@ mod bison_store {
                     publish: Publish {
                         draft: text("status") == "draft",
                         at: text("publish_at"),
+                        ..Publish::default()
                     },
                 });
             }
@@ -1921,7 +1968,8 @@ impl Manifest {
     /// `seed` (the sample content a first run gets knows no field the site
     /// declares).
     fn save_checked(&mut self, draft: &Draft<'_>, seed: bool) -> Result<(), SaveError> {
-        let staged = self.stage(draft, seed)?;
+        let mut staged = self.stage(draft, seed)?;
+        self.settle(&mut staged, None);
         if let Some(store) = &self.store {
             store.put(&staged.stored).map_err(SaveError::Store)?;
         }
@@ -1929,11 +1977,58 @@ impl Manifest {
         Ok(())
     }
 
+    /// For a kind with owners, the owner and a status left out come from
+    /// the entry the save replaces (`replaces`, else its slug) as it is now,
+    /// read in the save's turn, never before it (G-183). An entry keeps the
+    /// owner it has, none included; a new one is the owner the save asked
+    /// for. A save that names no status keeps the entry's, and a new entry
+    /// is a draft. So a form without a status never publishes anything.
+    fn settle(&self, staged: &mut Staged, replaces: Option<&str>) {
+        if !self.fields.kind(&staged.entry.kind).is_some_and(owned) {
+            return;
+        }
+        let (asked_status, asked_owner) = &staged.asked;
+        let before = self.entries.get(replaces.unwrap_or(&staged.entry.slug));
+        let owner = before.map_or_else(|| asked_owner.clone(), |b| b.owner.clone());
+        let status = if asked_status.is_empty() {
+            before
+                .map(|b| b.status.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("draft")
+                .to_owned()
+        } else {
+            asked_status.clone()
+        };
+        let draft = !status_public(&status);
+        let e = &staged.entry;
+        if e.owner != owner || e.status != status || e.draft != draft {
+            let e = Arc::make_mut(&mut staged.entry);
+            e.owner.clone_from(&owner);
+            e.status.clone_from(&status);
+            e.draft = draft;
+        }
+        let p = &mut staged.stored.publish;
+        p.owner = owner;
+        p.status = status;
+        p.draft = draft;
+    }
+
     /// Checks and prepares a draft: what [`save`](Self::save) stores and
     /// then shows. It reads only the site's address and declared fields,
     /// which never change, so any copy of the manifest stages alike.
     fn stage(&self, draft: &Draft<'_>, seed: bool) -> Result<Staged, SaveError> {
         self.validate(draft, seed)?;
+        // A kind without owners is draft or published: a status of a kind
+        // with owners (an editor's tab opened before `owners` went off) is
+        // refused, never taken as published.
+        if !owned(draft.kind) && !matches!(draft.publish.status.as_str(), "" | "draft" | "live") {
+            return Err(SaveError::Invalid(Invalid(format!(
+                "`{}`: a {} is a draft or published; `{}` is a status of a kind with owners",
+                draft.slug,
+                draft.kind.as_str(),
+                draft.publish.status
+            ))));
+        }
         let entry = Arc::new(self.prepare(draft));
         // The author's text is what is stored; the HTML is made again
         // from it at every load, never trusted from the store.
@@ -1955,9 +2050,16 @@ impl Manifest {
             publish: Publish {
                 draft: entry.draft,
                 at: entry.publish_at.clone(),
+                owner: entry.owner.clone(),
+                status: entry.status.clone(),
             },
         };
-        Ok(Staged { entry, stored })
+        let asked = (draft.publish.status.clone(), draft.publish.owner.clone());
+        Ok(Staged {
+            entry,
+            stored,
+            asked,
+        })
     }
 
     /// Shows a staged entry, once the store has it.
@@ -2002,6 +2104,16 @@ impl Manifest {
             .meta
             .check()
             .map_err(|e| Invalid(format!("`{}`: {}", draft.slug, e.0)))?;
+        if owned(draft.kind) {
+            let status = draft.publish.status.as_str();
+            if !status.is_empty() && !STATUSES.contains(&status) {
+                return Err(Invalid(format!(
+                    "`{}`: the status is one of {}",
+                    draft.slug,
+                    STATUSES.join(", ")
+                )));
+            }
+        }
         if !draft.publish.at.trim().is_empty() && publish_time(&draft.publish.at).is_none() {
             return Err(Invalid(format!(
                 "`{}`: the publish time is a date and time, YYYY-MM-DDTHH:MM, in UTC",
@@ -2045,6 +2157,14 @@ impl Manifest {
     /// A draft that passed validation, prepared: the body escaped and split
     /// into paragraphs, the URL made for this site's base.
     pub(crate) fn prepare(&self, draft: &Draft<'_>) -> Entry {
+        // A kind with owners has a status; an older record or a form without
+        // one reads it from the draft mark.
+        let status = match (owned(draft.kind), draft.publish.status.as_str()) {
+            (false, _) => String::new(),
+            (true, "") if draft.publish.draft => "draft".to_owned(),
+            (true, "") => "live".to_owned(),
+            (true, s) => s.to_owned(),
+        };
         // A browser sends a textarea's line breaks as CRLF.
         let text = unix_newlines(draft.body);
         let mut body = String::with_capacity(text.len() + 32);
@@ -2104,7 +2224,17 @@ impl Manifest {
             date: draft.date.to_owned(),
             text: text.into_owned(),
             meta: draft.meta.cleaned(),
-            draft: draft.publish.draft,
+            draft: if owned(draft.kind) {
+                !status_public(&status)
+            } else {
+                draft.publish.draft
+            },
+            owner: if owned(draft.kind) {
+                draft.publish.owner.clone()
+            } else {
+                String::new()
+            },
+            status,
             publish_at: publish_time(&draft.publish.at)
                 .map(|(_, at)| at)
                 .unwrap_or_default(),
@@ -2938,7 +3068,10 @@ impl Content {
             // A slug another entry has is refused before anything is
             // stored.
             let mut ready = Vec::with_capacity(batch.len());
-            for job in batch {
+            for mut job in batch {
+                // The owner and a status left out, from the entry as it is
+                // now that the save has its turn.
+                head.settle(&mut job.staged, job.replaces.as_deref());
                 let slug = job.staged.entry.slug.as_str();
                 if job.replaces.as_deref() != Some(slug) && head.contains(slug) {
                     out.push((
@@ -3666,6 +3799,91 @@ mod tests {
     }
 
     #[test]
+    fn a_kind_with_owners_has_statuses_and_keeps_its_owner() {
+        let declared = fields("[content.kind.listing]\nowners = true\n").expect("fields");
+        let kind = declared.kind("listing").expect("kind");
+        assert!(owned(kind) && !owned(Kind::Post));
+        assert!(
+            fields("[content.kind.listing]\nowners = \"yes\"\n").is_err(),
+            "owners is true or false"
+        );
+        let draft = |slug, status: &str, owner: &str| Draft {
+            kind,
+            slug,
+            title: "T",
+            summary: "",
+            body: "x",
+            date: "",
+            meta: Meta::default(),
+            fields: Vec::new(),
+            publish: Publish {
+                status: status.to_owned(),
+                owner: owner.to_owned(),
+                ..Publish::default()
+            },
+        };
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryStore::new());
+        let mut m = Manifest::open_with(store.clone(), "", false, declared.clone()).expect("open");
+        for (slug, status) in STATUSES.iter().map(|s| (*s, *s)) {
+            m.save(&draft(slug, status, "42")).expect(status);
+        }
+        let e = m
+            .save(&draft("odd", "archived", "42"))
+            .expect_err("not a status");
+        assert!(format!("{e:?}").contains("the status is one of"), "{e:?}");
+        // Only live, pending and sold are on the site; each keeps its owner.
+        let public: Vec<&str> = STATUSES
+            .iter()
+            .copied()
+            .filter(|s| m.get(kind, s).is_some())
+            .collect();
+        assert_eq!(public, ["live", "pending", "sold"]);
+        let e = m.find_any("review").expect("review");
+        assert!(e.draft && e.status == "review" && e.owner == "42", "{e:?}");
+        // Kept whole by a store: the draft mark stays set for anything off
+        // the site, so a build that knows no status hides it too.
+        let stored = store.load().expect("load");
+        for s in &stored {
+            assert_eq!(s.publish.draft, !status_public(&s.slug), "{s:?}");
+            assert_eq!(
+                (s.publish.status.as_str(), s.publish.owner.as_str()),
+                (s.slug.as_str(), "42")
+            );
+        }
+        let again = Manifest::open_with(store, "", false, declared.clone()).expect("again");
+        assert_eq!(again.find_any("sold").expect("sold").status, "sold");
+        // An older record (no status) reads its status from the draft mark;
+        // a kind without owners keeps neither.
+        let mut m = Manifest::new().with_fields(declared);
+        let mut old = draft("old", "", "");
+        old.publish.draft = true;
+        m.save(&old).expect("old");
+        assert_eq!(m.find_any("old").expect("old").status, "draft");
+        // A post with a status of a kind with owners is refused; with none,
+        // the owner it names is dropped.
+        let refused = m.save(&Draft {
+            kind: Kind::Post,
+            date: "2026-11-20",
+            ..draft("post", "sold", "42")
+        });
+        assert!(
+            format!("{refused:?}").contains("a post is a draft or published"),
+            "{refused:?}"
+        );
+        m.save(&Draft {
+            kind: Kind::Post,
+            date: "2026-11-20",
+            ..draft("post", "", "42")
+        })
+        .expect("post");
+        let e = m.find_any("post").expect("post");
+        assert!(
+            e.status.is_empty() && e.owner.is_empty() && !e.draft,
+            "{e:?}"
+        );
+    }
+
+    #[test]
     fn a_slug_is_made_from_the_kinds_fields() {
         let kind = KindDecl {
             name: "listing".into(),
@@ -3673,6 +3891,7 @@ mod tests {
             path: "/boat/".into(),
             template: "listing".into(),
             slug_from: vec!["year".into(), "make".into(), "model".into()],
+            owners: false,
         };
         let values = |y: &str, m: &str, o: &str| {
             vec![
@@ -4084,6 +4303,7 @@ mod tests {
             publish: Publish {
                 draft,
                 at: at.to_owned(),
+                ..Publish::default()
             },
         }
     }
@@ -4271,14 +4491,16 @@ mod tests {
             of("draft"),
             Publish {
                 draft: true,
-                at: String::new()
+                at: String::new(),
+                ..Publish::default()
             }
         );
         assert_eq!(
             of("later"),
             Publish {
                 draft: false,
-                at: "2099-01-01T09:30".into()
+                at: "2099-01-01T09:30".into(),
+                ..Publish::default()
             }
         );
         assert_eq!(of("live"), Publish::default(), "a live record is as before");
@@ -4505,6 +4727,170 @@ mod tests {
         assert_eq!(gated.writes(), [1, 3, 1, 2]);
         assert!(content.snapshot().find_any("old").is_none());
         agree(&content, store);
+    }
+
+    #[test]
+    fn a_status_and_owner_are_stored_with_their_save_when_a_neighbour_in_its_batch_is_refused() {
+        let declared = fields("[content.kind.listing]\nowners = true\n").expect("fields");
+        let kind = declared.kind("listing").expect("kind");
+        let draft = |slug, body, status: &str, owner: &str| Draft {
+            kind,
+            slug,
+            title: "Boat",
+            summary: "",
+            body,
+            date: "",
+            meta: Meta::default(),
+            fields: Vec::new(),
+            publish: Publish {
+                status: status.to_owned(),
+                owner: owner.to_owned(),
+                ..Publish::default()
+            },
+        };
+        let gated = Arc::new(Gated::new("bad"));
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let content = Content::new(
+            Manifest::open_with(store.clone(), "", false, declared.clone()).expect("open"),
+        );
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || content.save(&draft("first", "f", "live", "1"), None));
+            queued(content, 0);
+            std::thread::sleep(Duration::from_millis(30));
+            let a = scope.spawn(move || content.save(&draft("a", "a review", "review", "7"), None));
+            queued(content, 1);
+            let bad = scope.spawn(move || content.save(&draft("bad", "x", "live", "9"), None));
+            queued(content, 2);
+            let b = scope.spawn(move || content.save(&draft("b", "b sold", "sold", "8"), None));
+            queued(content, 3);
+            gated.open();
+            first.join().expect("first").expect("first saved");
+            assert!(bad.join().expect("bad").is_err(), "refused alone");
+            a.join().expect("a").expect("a saved");
+            b.join().expect("b").expect("b saved");
+        });
+        // The batch (a, bad, b) refused whole; then each alone.
+        assert_eq!(gated.writes(), [1, 3, 1, 1, 1]);
+        let mut held: Vec<(String, String, bool, String, String)> = store
+            .load()
+            .expect("load")
+            .into_iter()
+            .map(|s| {
+                (
+                    s.slug,
+                    s.body,
+                    s.publish.draft,
+                    s.publish.status,
+                    s.publish.owner,
+                )
+            })
+            .collect();
+        held.sort();
+        // Each save's text, draft mark, status and owner are one record.
+        assert_eq!(
+            held,
+            [
+                (
+                    "a".into(),
+                    "a review".into(),
+                    true,
+                    "review".into(),
+                    "7".into()
+                ),
+                (
+                    "b".into(),
+                    "b sold".into(),
+                    false,
+                    "sold".into(),
+                    "8".into()
+                ),
+                ("first".into(), "f".into(), false, "live".into(), "1".into()),
+            ]
+        );
+        let again = Manifest::open_with(store, "", false, declared).expect("again");
+        let snap = content.snapshot();
+        for slug in ["a", "b", "first"] {
+            let (live, stored) = (
+                snap.find_any(slug).expect("live"),
+                again.find_any(slug).expect("stored"),
+            );
+            assert_eq!(
+                (&live.status, &live.owner, live.draft),
+                (&stored.status, &stored.owner, stored.draft),
+                "`{slug}`: live and the store"
+            );
+        }
+    }
+
+    #[test]
+    fn the_owner_is_read_in_the_saves_turn_when_its_slug_was_freed_and_used_again() {
+        let declared = fields("[content.kind.listing]\nowners = true\n").expect("fields");
+        let kind = declared.kind("listing").expect("kind");
+        let draft = |owner: &str, status: &str| Draft {
+            kind,
+            slug: "boat",
+            title: "Boat",
+            summary: "",
+            body: "x",
+            date: "",
+            meta: Meta::default(),
+            fields: Vec::new(),
+            publish: Publish {
+                status: status.to_owned(),
+                owner: owner.to_owned(),
+                ..Publish::default()
+            },
+        };
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryStore::new());
+        let content = Content::new(
+            Manifest::open_with(store.clone(), "", false, declared.clone()).expect("open"),
+        );
+        content.save(&draft("ann", "live"), None).expect("ann's");
+        // Bob's editor opened Ann's entry: the save is checked and prepared
+        // against that copy, then waits for its turn.
+        let staged = content
+            .snapshot()
+            .stage(&draft("bob", ""), false)
+            .expect("staged");
+        let turn = |staged| {
+            let job = Job {
+                ticket: u64::MAX,
+                staged,
+                replaces: Some("boat".to_owned()),
+                asked: std::time::Instant::now(),
+            };
+            let (results, n) = content.store_batch(vec![job]);
+            content.publish_through(Some(n));
+            results.into_iter().for_each(|(_, r)| r.expect("stored"));
+        };
+        // Meanwhile the entry is deleted and Cay makes one with its slug.
+        content.remove("boat").expect("removed");
+        content.save(&draft("cay", "sold"), None).expect("cay's");
+        turn(staged);
+        // Bob's save took the entry as it was at its turn: Cay's, sold.
+        let e = content.snapshot().find_any("boat").expect("boat");
+        assert_eq!(
+            (e.owner.as_str(), e.status.as_str(), e.draft),
+            ("cay", "sold", false)
+        );
+        // Deleted and not made again: Bob's save makes a new entry, his and
+        // a draft, whatever the copy he opened said.
+        let staged = content
+            .snapshot()
+            .stage(&draft("bob", ""), false)
+            .expect("staged");
+        content.remove("boat").expect("removed");
+        turn(staged);
+        let e = content.snapshot().find_any("boat").expect("boat");
+        assert_eq!(
+            (e.owner.as_str(), e.status.as_str(), e.draft),
+            ("bob", "draft", true)
+        );
+        // What is live is what is stored.
+        let again = Manifest::open_with(store, "", false, declared).expect("again");
+        let s = again.find_any("boat").expect("stored");
+        assert_eq!((s.owner.as_str(), s.status.as_str()), ("bob", "draft"));
     }
 
     #[test]
@@ -4801,10 +5187,12 @@ mod tests {
                     0 => Publish {
                         draft: true,
                         at: String::new(),
+                        ..Publish::default()
                     },
                     1 => Publish {
                         draft: false,
                         at: "2099-01-01T00:00".into(),
+                        ..Publish::default()
                     },
                     _ => Publish::default(),
                 };

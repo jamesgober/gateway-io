@@ -1508,6 +1508,24 @@ pub fn content_store_named(label: &str) -> Option<NexStore> {
     })
 }
 
+/// The status an entry of a kind with owners is read with. Every save
+/// writes it beside the draft mark and keeps the two in step: a draft
+/// unless the status is public. When they disagree, the draft mark was
+/// written later by a build that keeps no status (one rolled back to), so
+/// the mark wins: the status is left empty and read from it, and an entry
+/// that build took off the site stays off. A status this build doesn't know
+/// (one a later build added, rolled back from) is read from the mark too,
+/// which that build wrote with it, so one entry never stops the site from
+/// starting; the record keeps it until the entry is saved.
+fn status_read(draft: bool, state: String) -> String {
+    let known = crate::content::STATUSES.contains(&state.as_str());
+    if !state.is_empty() && (!known || crate::content::status_public(&state) == draft) {
+        String::new()
+    } else {
+        state
+    }
+}
+
 fn path_of(kind: &str, slug: &str) -> String {
     match kind {
         "post" => format!("/posts/{slug}"),
@@ -1574,6 +1592,8 @@ impl ContentStore for NexStore {
                         publish: Publish {
                             draft: text("status") == "draft",
                             at: text("publish_at"),
+                            owner: text("owner"),
+                            status: status_read(text("status") == "draft", text("state")),
                         },
                     };
                     let at = e.updated_at();
@@ -1658,6 +1678,16 @@ impl NexStore {
         }
         // Always written, so taking a draft live clears the mark (G-151).
         fields.push(("status", if entry.publish.draft { "draft" } else { "" }));
+        // A kind with owners: its whole status beside the draft mark above,
+        // which stays `draft` for anything off the site, so a build that
+        // reads only `status` hides exactly what it should. A save of a kind
+        // with owners always has a status; a kind without (`owners` taken
+        // out, or never set) leaves a stored status and owner as they are,
+        // for when `owners` comes back.
+        if !entry.publish.status.is_empty() {
+            fields.push(("state", &entry.publish.status));
+            fields.push(("owner", &entry.publish.owner));
+        }
         fields.push(("publish_at", &entry.publish.at));
         let custom: Vec<(String, &str)> = entry
             .fields
@@ -3381,6 +3411,140 @@ mod tests {
             2,
             "one post under two slugs"
         );
+    }
+
+    /// A listing's record as a build before owners and statuses writes it:
+    /// every field but `state` and `owner`.
+    fn put_as_an_older_build(content: &nex_db::Content<'_>, slug: &str, draft: bool) {
+        content
+            .put(
+                nex_db::Entity::new("listing")
+                    .site(super::SITE)
+                    .path(format!("/listing/{slug}"))
+                    .field("slug", slug)
+                    .field("title", "Boat")
+                    .field("body", "Body.")
+                    .field("status", if draft { "draft" } else { "" }),
+            )
+            .expect("put");
+    }
+
+    fn listing(slug: &str, status: &str) -> crate::content::Stored {
+        crate::content::Stored {
+            kind: "listing".into(),
+            slug: slug.into(),
+            title: "Boat".into(),
+            summary: String::new(),
+            body: "Body.".into(),
+            date: String::new(),
+            meta: crate::content::Meta::default(),
+            fields: Vec::new(),
+            publish: crate::content::Publish {
+                draft: !crate::content::status_public(status),
+                owner: "42".into(),
+                status: status.into(),
+                ..crate::content::Publish::default()
+            },
+        }
+    }
+
+    fn read(store: &super::NexStore) -> Vec<(String, bool, String, String)> {
+        use crate::content::ContentStore as _;
+        let mut got: Vec<_> = store
+            .load()
+            .expect("load")
+            .into_iter()
+            .map(|s| (s.slug, s.publish.draft, s.publish.status, s.publish.owner))
+            .collect();
+        got.sort();
+        got
+    }
+
+    #[test]
+    fn a_listing_from_before_statuses_reads_its_status_from_its_draft_mark() {
+        let db = NexDb::open_temporary().expect("open");
+        let store = super::NexStore::new(db.clone()).with_kinds(vec!["listing".into()]);
+        let content = db.db().content();
+        put_as_an_older_build(&content, "hidden", true);
+        put_as_an_older_build(&content, "shown", false);
+        // No status and no owner: the status comes from the draft mark
+        // (draft or live, when the entry is prepared), the owner is none.
+        assert_eq!(
+            read(&store),
+            [
+                ("hidden".into(), true, String::new(), String::new()),
+                ("shown".into(), false, String::new(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_older_builds_draft_mark_wins_over_the_status_after_a_rollback() {
+        use crate::content::ContentStore as _;
+        let db = NexDb::open_temporary().expect("open");
+        let store = super::NexStore::new(db.clone()).with_kinds(vec!["listing".into()]);
+        for (slug, status) in [
+            ("sold", "sold"),
+            ("review", "review"),
+            ("pending", "pending"),
+            ("removed", "removed"),
+        ] {
+            store.put(&listing(slug, status)).expect(slug);
+        }
+        // Rolled back: the older build edits by its draft mark alone and
+        // leaves `state` and `owner` as they were.
+        let content = db.db().content();
+        let edit = |slug: &str, draft: bool| {
+            let rid = content
+                .resolve(super::SITE, &format!("/listing/{slug}"))
+                .expect("resolve")
+                .expect("there")
+                .entity();
+            super::update_now(
+                db.db(),
+                rid,
+                &nex_db::Patch::new()
+                    .set("title", "Boat, edited")
+                    .set("status", if draft { "draft" } else { "" }),
+            )
+            .expect("edit");
+        };
+        edit("sold", true); // taken off the site
+        edit("review", false); // put on the site
+        edit("pending", false); // edited, still on the site
+        edit("removed", true); // edited, still off
+        // Back on this build: an entry whose draft mark disagrees with its
+        // status reads by the mark; one that agrees keeps its status.
+        assert_eq!(
+            read(&store),
+            [
+                ("pending".into(), false, "pending".into(), "42".into()),
+                ("removed".into(), true, "removed".into(), "42".into()),
+                ("review".into(), false, String::new(), "42".into()),
+                ("sold".into(), true, String::new(), "42".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_status_a_later_build_wrote_keeps_its_entry_off_and_the_site_up() {
+        use crate::content::{ContentStore as _, Fields, Manifest};
+        let db = NexDb::open_temporary().expect("open");
+        let store = super::NexStore::new(db).with_kinds(vec!["listing".into()]);
+        store.put(&listing("fine", "live")).expect("fine");
+        store.put(&listing("later", "expired")).expect("later");
+        let conf =
+            wasp_core::suite::config::Config::from_text("[content.kind.listing]\nowners = true\n")
+                .expect("toml");
+        let m = Manifest::open_with(
+            std::sync::Arc::new(store),
+            "",
+            false,
+            Fields::from_config(&conf).expect("fields"),
+        )
+        .expect("the site opens");
+        assert!(m.find("fine").is_some());
+        assert!(m.find("later").is_none() && m.find_any("later").is_some_and(|e| e.draft));
     }
 
     #[test]
