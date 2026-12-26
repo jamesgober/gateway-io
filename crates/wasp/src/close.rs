@@ -325,6 +325,75 @@ mod tests {
         }
     }
 
+    /// A backup field in the status.
+    fn field(name: &str) -> Option<u64> {
+        crate::backup::status_fields()
+            .into_iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v)
+    }
+
+    #[test]
+    fn a_pass_cut_short_at_every_stop_is_no_failure_but_the_restore_age_keeps_growing() {
+        use crate::blob::Objects as _;
+        use std::io::Write as _;
+        let _one = crate::backup::tests::VERIFYING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = folder("every-stop");
+        let to = dir.join("backups");
+        let none = crate::originals::OriginalStores::default();
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        let site =
+            Arc::new(crate::blob::LocalFiles::open(&dir.join("data/blobs/w")).expect("files"));
+        let fast: crate::backup::Blobs = vec![("w".to_owned(), site.clone())];
+        let slow: crate::backup::Blobs = vec![(
+            "w".to_owned(),
+            Arc::new(Slow(site.clone(), Duration::from_millis(100))),
+        )];
+        assert!(crate::backup::back_up_once(&db, &to, None, &fast, &none).finished);
+        // That finished backup was three hours ago.
+        let hours = Duration::from_secs(3 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(to.join("nex").join(crate::backup::GOOD))
+            .expect("good mark")
+            .set_modified(std::time::SystemTime::now() - hours)
+            .expect("age it");
+        let mut last = 0;
+        for round in 0..3u32 {
+            for i in 0..30u32 {
+                let mut name = [9u8; 32];
+                name[..4].copy_from_slice(&(round * 100 + i).to_le_bytes());
+                let mut w = site.create().expect("create");
+                w.write_all(&[2u8; 64]).expect("write");
+                w.keep(&crate::blob::Name(name)).expect("keep");
+            }
+            // A stop that comes while it copies.
+            let cut = crate::backup::Cut::default();
+            cut.at(Instant::now() + Duration::from_millis(250));
+            let pass = crate::backup::back_up_once_cut(&db, &to, None, &slow, &none, &cut);
+            assert!(pass.cut_short, "round {round}: {:?}", pass.made);
+            assert!(!pass.finished);
+            assert!(to.join(crate::backup::RUNNING).exists());
+            // The database's copy is fresh each time, the restore point is not.
+            let copy = std::fs::metadata(to.join("nex/BACKUP"))
+                .and_then(|m| m.modified())
+                .expect("backup time");
+            assert!(copy.elapsed().unwrap_or_default() < Duration::from_secs(60));
+            assert_eq!(field("backup_failures"), Some(0), "round {round}");
+            assert_eq!(field("backup_restore_cut_short"), Some(1));
+            let age = field("backup_restore_age_s").expect("age");
+            assert!(
+                age >= hours.as_secs() && age >= last,
+                "round {round}: {age} s"
+            );
+            last = age;
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The Passenger shim's SIGKILL, `WASP_STOP_TIMEOUT` (20 s by default)
     /// after its SIGTERM.
     const SHIM_KILL: Duration = Duration::from_secs(20);
@@ -399,6 +468,16 @@ mod tests {
             "the pass ran until its time: {took:?}"
         );
         assert!(dir.join("backups/BACKUP-RUNNING").exists(), "cut short");
+        // Cut short by the stop is not a failure.
+        let failures = crate::backup::status_fields()
+            .into_iter()
+            .find(|(k, _)| *k == "backup_failures")
+            .map(|(_, v)| v);
+        assert_eq!(failures, Some(0));
+        // But the status shows it: a restore goes to the start pass, as
+        // old as the stop took at least.
+        assert_eq!(field("backup_restore_cut_short"), Some(1));
+        assert!(field("backup_restore_age_s").is_some_and(|age| age >= 7));
         let copied = crate::blob::LocalFiles::open(&dir.join("backups/blobs/w"))
             .expect("copy")
             .list()

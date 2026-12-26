@@ -1138,6 +1138,13 @@ static NEEDS_PERSON: AtomicBool = AtomicBool::new(false);
 /// Where a restore of the site's backup folder goes, after the last pass.
 static POINT: std::sync::Mutex<Option<RestorePoint>> = std::sync::Mutex::new(None);
 
+/// Puts where a restore goes in the status.
+fn set_point(point: Option<RestorePoint>) {
+    *POINT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = point;
+}
+
 /// In the backup folder while a backup fails in a way only a person can
 /// clear; it says why. Removed by the next backup that works once no
 /// backup set aside as `nex.<time>.unreadable` is left in the folder.
@@ -2582,6 +2589,9 @@ pub struct Pass {
     /// Not run: a restore or check held the folder ([`LOCK`]), and this one
     /// isn't counted as a failure yet (`made` says why).
     pub skipped: bool,
+    /// Cut short by the stop ([`Cut`]): not a failure. Its running mark
+    /// stays, and the next pass, after the next start, finishes the copy.
+    pub cut_short: bool,
 }
 
 /// One backup into `to`, as the running site makes them, without the log:
@@ -2608,7 +2618,7 @@ pub fn back_up_once(
 }
 
 /// [`back_up_once`] that stops at its next safe point once `cut` is due.
-fn back_up_once_cut(
+pub(crate) fn back_up_once_cut(
     db: &NexDb,
     to: &Path,
     audit: Option<&Path>,
@@ -2631,7 +2641,18 @@ fn back_up_once_at(
     cut: &Cut,
 ) -> Pass {
     if cut.due() {
-        return not_run(to, CUT_SHORT.to_owned(), true);
+        // The stop came first: nothing begun, nothing counted.
+        return Pass {
+            made: Err(CUT_SHORT.to_owned()),
+            audit: None,
+            blobs: Vec::new(),
+            finished: false,
+            point: restore_point(to),
+            held: Vec::new(),
+            kept: Vec::new(),
+            skipped: false,
+            cut_short: true,
+        };
     }
     // The folder's lock for the whole pass: no restore or check reads it
     // meanwhile.
@@ -2762,6 +2783,8 @@ fn back_up_once_at(
     // in. One that ran to its end with files it lacks names them, and
     // restores to its last commit; only one cut short leaves the running
     // mark, and a restore goes back to the last backup that ran to its end.
+    // Whether it failed for a reason of its own, before any cut.
+    let failed_itself = made.is_err() || !failed.is_empty();
     if cut_short {
         made = Err(match made {
             Ok(_) => CUT_SHORT.to_owned(),
@@ -2848,7 +2871,9 @@ fn back_up_once_at(
     if finished {
         LAST_FINISHED_AT.store(now_secs(), Ordering::Relaxed);
     }
-    if finished && held.is_empty() && waiting.is_empty() {
+    if cut_short && !failed_itself {
+        // Cut short by the stop, nothing else wrong: not a failure.
+    } else if finished && held.is_empty() && waiting.is_empty() {
         FAILURES.store(0, Ordering::Relaxed);
     } else {
         FAILURES.fetch_add(1, Ordering::Relaxed);
@@ -2891,9 +2916,7 @@ fn back_up_once_at(
         };
     }
     let point = restore_point(to);
-    *POINT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = point.as_ref().ok().cloned();
+    set_point(point.as_ref().ok().cloned());
     Pass {
         made,
         audit,
@@ -2903,6 +2926,7 @@ fn back_up_once_at(
         held,
         kept,
         skipped: false,
+        cut_short: cut_short && !failed_itself,
     }
 }
 
@@ -3270,6 +3294,7 @@ fn not_run(to: &Path, why: String, skipped: bool) -> Pass {
         held: Vec::new(),
         kept: Vec::new(),
         skipped,
+        cut_short: false,
     }
 }
 
@@ -4127,6 +4152,7 @@ impl Backups {
             held,
             kept,
             skipped,
+            cut_short,
         } = back_up_once_cut(db, to, audit, blobs, originals, cut);
         let Some(link) = link else {
             return;
@@ -4202,6 +4228,18 @@ impl Backups {
                 path = shown.as_str(),
                 reason = reason.as_str()
             );
+        }
+        if cut_short {
+            // Not a broken backup: the stop's time ran out mid-copy.
+            log::warn!(
+                log,
+                "backup cut short by the stop; the next backup finishes it",
+                when = when,
+                path = shown.as_str(),
+                restore = restore.as_str(),
+                restore_age_s = age_s
+            );
+            return;
         }
         match result {
             Ok(made) => {
@@ -4295,6 +4333,10 @@ impl Subsystem for Backups {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(std::time::Instant::now() + self.settings.prune_after_start);
+        // Where a restore goes, from the start, before the first pass ends:
+        // a first pass cut short at every stop never sets it otherwise, and
+        // the age of the newest finished backup must keep showing and grow.
+        set_point(restore_point(&self.settings.path).ok());
         let originals = self.originals.clone();
         let cut = self.cut.clone();
         let (db, to, audit, blobs, every, stop, link) = (
