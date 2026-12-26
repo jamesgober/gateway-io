@@ -801,7 +801,8 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
     [list, new_entry, edit, save, delete]
 }
 
-/// Client addresses tracked at once; past it the stalest entries go.
+/// Client addresses (or accounts) tracked at once; past it the stalest
+/// entries go.
 const TRACKED: usize = 10_000;
 
 /// The memory password hashing may hold at once by default
@@ -826,24 +827,48 @@ pub fn hash_memory_range() -> (u64, u64) {
 /// How often a note says sign-ins were answered busy.
 const BUSY_NOTE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Sign-in attempts per client address (`auth.lockout.address_attempts`
-/// per `address_window`): past it the address waits, before any password is
-/// hashed.
-#[derive(Debug, Default)]
-pub(crate) struct Attempts(
-    std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>,
+/// Attempts per key in a window, a client address by default: sign-in
+/// attempts per address (`auth.lockout.address_attempts` per
+/// `address_window`, past it the address waits before any password is
+/// hashed), or sign-ins and password changes per account.
+#[derive(Debug)]
+pub(crate) struct Attempts<K = std::net::IpAddr>(
+    std::sync::Mutex<std::collections::HashMap<K, (std::time::Instant, u32)>>,
 );
 
-impl Attempts {
-    /// Counts one attempt from `client`: `false` when it is over `limit`
-    /// within `window`.
+impl<K> Default for Attempts<K> {
+    fn default() -> Attempts<K> {
+        Attempts(std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+}
+
+/// The window an attempt was counted in, to give it back to that window
+/// only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Counted(std::time::Instant);
+
+impl<K: Copy + Eq + std::hash::Hash> Attempts<K> {
+    /// Counts one attempt from `client`: `false` when `limit` within
+    /// `window` is used up (and nothing is counted).
     pub(crate) fn admit(
         &self,
-        client: std::net::IpAddr,
+        client: K,
         now: std::time::Instant,
         limit: u32,
         window: std::time::Duration,
     ) -> bool {
+        self.count(client, now, limit, window).is_some()
+    }
+
+    /// As [`admit`](Self::admit): the window the attempt was counted in, or
+    /// `None` when `limit` is used up.
+    pub(crate) fn count(
+        &self,
+        client: K,
+        now: std::time::Instant,
+        limit: u32,
+        window: std::time::Duration,
+    ) -> Option<Counted> {
         let mut map = self
             .0
             .lock()
@@ -864,14 +889,48 @@ impl Attempts {
         if now.duration_since(entry.0) >= window {
             *entry = (now, 0);
         }
-        entry.1 = entry.1.saturating_add(1);
-        entry.1 <= limit
+        if entry.1 >= limit {
+            return None;
+        }
+        entry.1 += 1;
+        Some(Counted(entry.0))
+    }
+
+    /// Whether `client` has used all of `limit` within `window`, counting
+    /// nothing.
+    pub(crate) fn spent(
+        &self,
+        client: K,
+        now: std::time::Instant,
+        limit: u32,
+        window: std::time::Duration,
+    ) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&client)
+            .is_some_and(|(since, n)| now.duration_since(*since) < window && *n >= limit)
+    }
+
+    /// Takes back one attempt [`count`](Self::count) counted for `client`
+    /// (one that did not go through after all), while the window it was
+    /// counted in lasts: a later window keeps its own count.
+    pub(crate) fn give_back(&self, client: K, counted: Counted) {
+        let mut map = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((since, n)) = map.get_mut(&client)
+            && *since == counted.0
+        {
+            *n = n.saturating_sub(1);
+        }
     }
 
     /// How long until `client`'s count starts again, for `Retry-After`.
     pub(crate) fn wait(
         &self,
-        client: std::net::IpAddr,
+        client: K,
         now: std::time::Instant,
         window: std::time::Duration,
     ) -> std::time::Duration {
@@ -931,6 +990,10 @@ pub struct Hashing {
     refused: std::sync::atomic::AtomicU64,
     /// When the last note went out, and the count it gave.
     noted: std::sync::Mutex<(Option<std::time::Instant>, u64)>,
+    /// The process's password reset mail counts, shared by every host
+    /// profile like the hashing slots; made by the first site built with
+    /// mail, from its `[mail]`.
+    pub(crate) reset_mail: std::sync::OnceLock<Arc<crate::site_reset_mail::ResetMail>>,
 }
 
 impl Hashing {
@@ -946,6 +1009,7 @@ impl Hashing {
             limit: cpu.min(by_memory).max(1),
             refused: std::sync::atomic::AtomicU64::new(0),
             noted: std::sync::Mutex::new((None, 0)),
+            reset_mail: std::sync::OnceLock::new(),
         }
     }
 
@@ -1091,7 +1155,11 @@ pub fn build(
     let p = pages.clone();
     let a = auth.clone();
     let verify = settings.signup.verify;
+    let seen = *keys.cookies.seen_key();
     let account: NexRoute = get("/account", move |cx: &mut NexCx<'_>| {
+        if let wasp_core::Subject::User(user) = cx.identity().identity.subject() {
+            crate::site_seen::catch_up(&a, &seen, cx, user);
+        }
         let notice = if cx.query("saved")?.is_some() {
             "Your profile is saved."
         } else if cx.query("confirmed")?.is_some() {
@@ -1205,11 +1273,21 @@ pub fn build(
     .template("sign-in")
     .name("sign-in");
 
+    // One set of reset mail counts for the process, from the first site
+    // with mail; a site without mail sends none.
+    let reset_mail = match settings.mail.as_ref() {
+        Some(m) => Arc::clone(
+            hashing
+                .reset_mail
+                .get_or_init(|| Arc::new(crate::site_reset_mail::ResetMail::for_process(Some(m)))),
+        ),
+        None => Arc::new(crate::site_reset_mail::ResetMail::new(1, 1, 1)),
+    };
     let accounts = Accounts {
         auth: auth.clone(),
         pages: pages.clone(),
         keys: keys.cookies,
-        attempts: Arc::new(Attempts::default()),
+        limits: Arc::default(),
         failures: Arc::default(),
         hashing,
         boot,
@@ -1228,6 +1306,7 @@ pub fn build(
         resets: Arc::new(Attempts::default()),
         pictures: Arc::new(Attempts::default()),
         mail: settings.mail.clone(),
+        reset_mail,
         welcome: if settings.chat.is_some() && chat_page {
             "/chat".to_owned()
         } else {

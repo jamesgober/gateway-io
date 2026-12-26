@@ -208,7 +208,7 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             .map_err(store)?
         {
             cx.status(422);
-            return s.security_page(cx, user, "The password is not right.", "");
+            return s.security_page(cx, user, &s.wrong_password(), "");
         }
         let notice = format!(
             "A link to confirm is on its way to {new}. It works for an hour, and your email stays as it is until you follow it. If nothing comes, look in its spam folder, or the address may be in use here already."
@@ -324,6 +324,9 @@ mod tests {
         let mail = Mail {
             sendmail: "/usr/sbin/sendmail".into(),
             bounces: None,
+            reset_per_hour: 100,
+            reset_most_per_hour: 240,
+            reset_known_per_hour: 20,
             from: "site <no-reply@example.com>".to_owned(),
         };
         assert!(mail_text(&mail, "a@example.com\nBcc: b@example.com", "s", "b").is_none());

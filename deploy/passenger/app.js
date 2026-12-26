@@ -18,8 +18,9 @@
 // used, default https: the host's Force HTTPS Redirect sends every plain
 // request to https before it gets here). WASP_SHIM_MAX_REQUESTS (requests
 // passed to wasp at once, default 512) and WASP_SHIM_MAX_CONNECTIONS
-// (visitor connections held open, default 2048). Passenger sets PORT, for
-// this shim only.
+// (visitor connections held open, default 2048). WASP_SHIM_WS_TIMEOUT
+// (seconds the WebSocket socket below may fail before the shim says so on
+// every answer, default 30). Passenger sets PORT, for this shim only.
 //
 // Busy: a request over WASP_SHIM_MAX_REQUESTS is answered at once with 503
 // and Retry-After, and its connection closed, so the shim's memory stays
@@ -72,6 +73,7 @@ const socket = process.env.WASP_SOCKET || path.join(here, 'run', 'wasp.sock');
 const scheme = process.env.WASP_SCHEME === 'http' ? 'http' : 'https';
 const maxRequests = Number(process.env.WASP_SHIM_MAX_REQUESTS) || 512;
 const maxConnections = Number(process.env.WASP_SHIM_MAX_CONNECTIONS) || 2048;
+const wsTimeout = Number(process.env.WASP_SHIM_WS_TIMEOUT) || 30;
 
 const underPassenger = typeof PhusionPassenger !== 'undefined';
 const refusedFile = process.env.WASP_REFUSED_FILE || path.join(path.dirname(socket), 'wasp.refused');
@@ -239,6 +241,10 @@ async function main() {
   }
 
   let inFlight = 0;
+  // True while the WebSocket socket below has not been served for
+  // WASP_SHIM_WS_TIMEOUT seconds: every answer passed on from wasp then
+  // carries `x-wasp-ws: down` (see wsTrouble).
+  let wsDown = false;
   // Connections to wasp kept open for the next request, for requests with
   // no body only: one of those can be sent again if wasp closed the kept
   // connection just as it was taken. A request with a body has a
@@ -296,6 +302,7 @@ async function main() {
               fields.push(up.rawHeaders[i], up.rawHeaders[i + 1]);
             }
           }
+          if (wsDown) fields.push('x-wasp-ws', 'down');
           res.writeHead(up.statusCode || 502, fields);
           up.pipe(res);
         },
@@ -314,7 +321,9 @@ async function main() {
         }
         // wasp is stopped or failing: a plain 502, nothing else.
         if (!res.headersSent) {
-          res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
+          const fields = { 'content-type': 'text/plain; charset=utf-8' };
+          if (wsDown) fields['x-wasp-ws'] = 'down';
+          res.writeHead(502, fields);
         }
         res.end('502 Bad Gateway\n');
       });
@@ -337,25 +346,127 @@ async function main() {
   // may open that socket: the folder's access list says who (see
   // deploy/CPANEL.md), and the socket is made 0660. The front end names the
   // client in `x-wasp-client`, which it always sets, so a visitor cannot.
+  //
+  // A restart: Passenger may start the new process while the old one still
+  // runs, and the old one may stop first or last. So no process listens on
+  // ws.sock itself. Each listens on a name of its own, `ws.<pid>.sock`,
+  // and then puts a second name for that socket in place of ws.sock (a hard
+  // link under a temporary name, renamed onto ws.sock: one atomic step).
+  // The new process takes over new connections at once, without waiting
+  // for the old one to go, and the old one keeps the chats it carries
+  // until it stops. When a process closes its socket, Node removes the
+  // path it listened on, which is its own name, never ws.sock. The shim
+  // never removes ws.sock itself: a dead name left there is replaced by
+  // the next start's rename.
+  //
+  // Every 250 ms the shim checks that ws.sock is still there: if it is gone
+  // (a shim from before this change removes ws.sock when it stops), or
+  // names a socket nobody answers on, it puts its own back. A ws.sock that
+  // another live process answers on is left alone: that is a newer start.
+  //
+  // If the socket can't be listened on or put in place for
+  // WASP_SHIM_WS_TIMEOUT seconds, chat is down while pages still work. Then
+  // every answer passed on from wasp carries `x-wasp-ws: down`, so a check
+  // of /health sees it the way it sees x-wasp-refused, and the log says
+  // why. The shim keeps trying, and the field goes once ws.sock is served.
+  // Exiting instead would take the pages down too, and answering 503 would
+  // do the same.
   const wsDir = path.join(here, 'run-ws');
+  const wsSocket = path.join(wsDir, 'ws.sock');
+  const wsOwn = path.join(wsDir, `ws.${process.pid}.sock`);
+  const wsNew = path.join(wsDir, `ws.${process.pid}.new`);
   let front = null;
+  let wsTimer = null;
   if (fs.existsSync(wsDir)) {
-    const wsSocket = path.join(wsDir, 'ws.sock');
     front = http.createServer((req, res) => {
       res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('404 Not Found\n');
     });
     front.on('upgrade', (req, client, head) => tunnel(req, client, head, fromFront(req)));
-    front.on('error', (e) => console.error(`wasp shim: ${wsSocket}: ${e.message}`));
+    // A failed listen is handled by wsTick; this is for anything later.
+    front.on('error', (e) => {
+      if (front.listening) console.error(`wasp shim: ${wsOwn}: ${e.message}`);
+    });
     stopFront = () => {
+      clearInterval(wsTimer);
       if (front.listening) front.close();
     };
-    try {
-      fs.unlinkSync(wsSocket);
-    } catch (_) {
-      // Not there: nothing to clear.
-    }
+    clearStale(wsDir);
   }
+
+  let wsIno = -1; // this process's socket, once it listens
+  let wsClaimed = false; // ws.sock was put in place at least once
+  let wsBusy = false;
+  let wsSince = 0; // when the current trouble began, else 0
+  let wsLast = '';
+  const wsTrouble = (e) => {
+    const now = Date.now();
+    if (!wsSince) wsSince = now;
+    if (e.message !== wsLast) {
+      wsLast = e.message;
+      console.error(`wasp shim: ${wsSocket}: ${e.message}; trying again`);
+    }
+    if (!wsDown && now - wsSince >= wsTimeout * 1000) {
+      wsDown = true;
+      console.error(
+        `wasp shim: ${wsSocket} is not served after ${wsTimeout}s, so chat is down: ` +
+          'every answer carries x-wasp-ws: down until it is, and the shim keeps trying',
+      );
+    }
+  };
+  // Whether ws.sock is this process's socket, or one another process
+  // answers on. Gone, or nobody answering, is false.
+  const wsServed = async () => {
+    let ino;
+    try {
+      ino = fs.lstatSync(wsSocket).ino;
+    } catch (_) {
+      return false;
+    }
+    return ino === wsIno || answers(wsSocket);
+  };
+  const wsTick = async () => {
+    if (stopping || wsBusy) return;
+    wsBusy = true;
+    try {
+      if (!front.listening) {
+        try {
+          fs.unlinkSync(wsOwn);
+        } catch (_) {
+          // Not there.
+        }
+        await listenOn(front, wsOwn);
+        fs.chmodSync(wsOwn, 0o660);
+        wsIno = fs.statSync(wsOwn).ino;
+      }
+      if (stopping) {
+        // The stop came while it was listening: stopFront found nothing
+        // to close.
+        if (front.listening) front.close();
+        return;
+      }
+      if (!wsClaimed || !(await wsServed())) {
+        if (stopping) return;
+        try {
+          fs.unlinkSync(wsNew);
+        } catch (_) {
+          // Not there.
+        }
+        fs.linkSync(wsOwn, wsNew);
+        fs.renameSync(wsNew, wsSocket);
+        wsClaimed = true;
+      }
+      if (wsDown) console.error(`wasp shim: ${wsSocket} is served again`);
+      wsDown = false;
+      wsSince = 0;
+      wsLast = '';
+    } catch (e) {
+      wsTrouble(e);
+    } finally {
+      wsBusy = false;
+    }
+  };
+
   await Promise.race([accepting(Date.now() + startTimeout * 1000), refused]);
   if (stopping) return;
   if (refusal) {
@@ -365,8 +476,75 @@ async function main() {
   }
   server.listen(underPassenger ? 'passenger' : process.env.PORT || 3000);
   if (front) {
-    const wsSocket = path.join(wsDir, 'ws.sock');
-    front.listen(wsSocket, () => fs.chmodSync(wsSocket, 0o660));
+    wsTimer = setInterval(wsTick, 250);
+    wsTimer.unref();
+    wsTick();
+  }
+}
+
+// Listen on `where`; resolves once listening, rejects with the listen's
+// error.
+function listenOn(server, where) {
+  return new Promise((resolve, reject) => {
+    const failed = (e) => {
+      server.removeListener('listening', done);
+      reject(e);
+    };
+    const done = () => {
+      server.removeListener('error', failed);
+      resolve();
+    };
+    server.once('error', failed);
+    server.once('listening', done);
+    server.listen(where);
+  });
+}
+
+// Whether something accepts a connection on the Unix socket `where`. Only
+// a refusal or a missing file is false: a full backlog or a slow answer
+// still means someone listens.
+function answers(where) {
+  return new Promise((resolve) => {
+    const s = net.connect({ path: where });
+    const done = (yes) => {
+      s.destroy();
+      resolve(yes);
+    };
+    s.setTimeout(1000, () => done(true));
+    s.once('connect', () => done(true));
+    s.once('error', (e) => done(e.code === 'EAGAIN' || e.code === 'EMFILE' || e.code === 'ENFILE'));
+  });
+}
+
+// Remove the WebSocket socket names of processes that are gone
+// (`ws.<pid>.sock`, and `ws.<pid>.new` from a rename cut short). Names of
+// live processes stay, and so does ws.sock.
+function clearStale(dir) {
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch (_) {
+    return;
+  }
+  for (const name of names) {
+    const m = /^ws\.(\d+)\.(sock|new)$/.exec(name);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    if (pid !== process.pid && alive(pid)) continue;
+    try {
+      fs.unlinkSync(path.join(dir, name));
+    } catch (_) {
+      // Gone already, or not ours to remove.
+    }
+  }
+}
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
   }
 }
 

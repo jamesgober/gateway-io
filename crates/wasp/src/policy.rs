@@ -16,17 +16,40 @@
 //! | `auth.mfa.recovery_codes` | 10 | 0 to 10 |
 //! | `auth.session.idle` | `7d` | `0` (none) or at least `1m` |
 //! | `auth.session.absolute` | `30d` | `1m` to `400d` |
-//! | `auth.session.max_concurrent` | 0 (no cap) | |
+//! | `auth.session.max_concurrent` | 50 | `0` (no cap) or more |
 //! | `auth.session.recheck` | `1m` | `1s` to `1h` |
+//! | `auth.session.page_sessions` | 100 | 1 to 1000 |
+//! | `auth.session.page_keys` | 100 | 1 to 1000 |
 //! | `auth.lockout.attempts` | 10 | 1 to 20 |
 //! | `auth.lockout.window` | `15m` | at least `1m` |
 //! | `auth.lockout.duration` | `15m` | at least `1m` |
 //! | `auth.lockout.address_attempts` | 10 | 1 to 100000 |
 //! | `auth.lockout.address_window` | `10m` | at least `1s` |
+//! | `auth.lockout.account_sign_ins` | 30 | 1 to 100000 |
+//! | `auth.lockout.account_window` | `1h` | `1m` to `1d` |
+//! | `auth.lockout.password_changes` | 5 | 1 to 1000 |
+//! | `auth.lockout.password_window` | `1h` | `1m` to `1d` |
+//! | `auth.lockout.security_loads` | 20 | 1 to 10000 |
+//!
+//! `account_sign_ins` counts the sign-ins one account completes (the
+//! password right, and the code when it has one) within `account_window`:
+//! past it, a sign-in with the right password is answered 429 until the
+//! window ends. Wrong passwords never count toward it. `password_changes`
+//! counts the password changes one account tries within `password_window`,
+//! and each one also counts toward `address_attempts`, which counts an
+//! IPv6 address by its /64. These counts are kept in memory: a restart
+//! starts them again.
+//!
+//! The security page, the one page that lists an account's sessions and
+//! API keys, shows at most `page_sessions` sessions and `page_keys` keys,
+//! newest first, and says how many more there are. One account may load it
+//! `security_loads` times a minute: past it, a load is answered 429 with
+//! `Retry-After`, and a form on the page still does what it does, its
+//! answer leaving the lists out until the minute ends.
 //!
 //! A role table takes the `password` keys, `mfa.mode`,
 //! `mfa.remember_device`, `mfa.every_login`, and the `session` keys but
-//! `recheck`. An account with several roles gets the strictest of each.
+//! `recheck`, `page_sessions` and `page_keys`. An account with several roles gets the strictest of each.
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -121,7 +144,7 @@ impl Default for Rules {
             every_login: false,
             idle: Duration::from_secs(7 * 24 * 60 * 60),
             absolute: Duration::from_secs(30 * 24 * 60 * 60),
-            max_sessions: 0,
+            max_sessions: 50,
         }
     }
 }
@@ -210,6 +233,16 @@ pub struct Lockout {
     pub address_attempts: u32,
     /// The window `address_attempts` are counted in.
     pub address_window: Duration,
+    /// Sign-ins one account may complete per `account_window`.
+    pub account_sign_ins: u32,
+    /// The window `account_sign_ins` are counted in.
+    pub account_window: Duration,
+    /// Password changes one account may try per `password_window`.
+    pub password_changes: u32,
+    /// The window `password_changes` are counted in.
+    pub password_window: Duration,
+    /// Loads of the security page one account may make per minute.
+    pub security_loads: u32,
 }
 
 impl Default for Lockout {
@@ -220,6 +253,11 @@ impl Default for Lockout {
             duration: Duration::from_secs(15 * 60),
             address_attempts: 10,
             address_window: Duration::from_secs(10 * 60),
+            account_sign_ins: 30,
+            account_window: Duration::from_secs(60 * 60),
+            password_changes: 5,
+            password_window: Duration::from_secs(60 * 60),
+            security_loads: 20,
         }
     }
 }
@@ -233,6 +271,10 @@ pub struct Policy {
     pub recovery_codes: usize,
     /// How often a session's roles and standing are read again.
     pub recheck: Duration,
+    /// The most sessions one load of the security page shows.
+    pub page_sessions: usize,
+    /// The most API keys one load of the security page shows.
+    pub page_keys: usize,
     /// The lockout.
     pub lockout: Lockout,
     base: Rules,
@@ -245,6 +287,8 @@ impl Default for Policy {
             mfa_enabled: false,
             recovery_codes: RECOVERY_CAP,
             recheck: Duration::from_secs(60),
+            page_sessions: 100,
+            page_keys: 100,
             lockout: Lockout::default(),
             base: Rules::default(),
             roles: Vec::new(),
@@ -318,13 +362,25 @@ const MFA_KEYS: &[&str] = &[
     "remember_device",
 ];
 const MFA_ROLE_KEYS: &[&str] = &["every_login", "mode", "remember_device"];
-const SESSION_KEYS: &[&str] = &["absolute", "idle", "max_concurrent", "recheck"];
+const SESSION_KEYS: &[&str] = &[
+    "absolute",
+    "idle",
+    "max_concurrent",
+    "page_keys",
+    "page_sessions",
+    "recheck",
+];
 const SESSION_ROLE_KEYS: &[&str] = &["absolute", "idle", "max_concurrent"];
 const LOCKOUT_KEYS: &[&str] = &[
+    "account_sign_ins",
+    "account_window",
     "address_attempts",
     "address_window",
     "attempts",
     "duration",
+    "password_changes",
+    "password_window",
+    "security_loads",
     "window",
 ];
 
@@ -481,6 +537,18 @@ impl Policy {
         if recheck < Duration::from_secs(1) || recheck > Duration::from_secs(3600) {
             return Err("auth.session.recheck must be between `1s` and `1h`".to_owned());
         }
+        let mut shown = [0usize; 2];
+        for (i, key) in ["auth.session.page_sessions", "auth.session.page_keys"]
+            .into_iter()
+            .enumerate()
+        {
+            let n = r.count(key, 100)?;
+            if !(1..=1000).contains(&n) {
+                return Err(format!("{key} must be between 1 and 1000"));
+            }
+            shown[i] = usize::try_from(n).unwrap_or(1000);
+        }
+        let [page_sessions, page_keys] = shown;
         let lockout = Lockout {
             attempts: u32::try_from(r.count("auth.lockout.attempts", 10)?).unwrap_or(u32::MAX),
             window: r.duration("auth.lockout.window", Duration::from_secs(15 * 60))?,
@@ -488,6 +556,15 @@ impl Policy {
             address_attempts: u32::try_from(r.count("auth.lockout.address_attempts", 10)?)
                 .unwrap_or(u32::MAX),
             address_window: r.duration("auth.lockout.address_window", Duration::from_secs(600))?,
+            account_sign_ins: u32::try_from(r.count("auth.lockout.account_sign_ins", 30)?)
+                .unwrap_or(u32::MAX),
+            account_window: r.duration("auth.lockout.account_window", Duration::from_secs(3600))?,
+            password_changes: u32::try_from(r.count("auth.lockout.password_changes", 5)?)
+                .unwrap_or(u32::MAX),
+            password_window: r
+                .duration("auth.lockout.password_window", Duration::from_secs(3600))?,
+            security_loads: u32::try_from(r.count("auth.lockout.security_loads", 20)?)
+                .unwrap_or(u32::MAX),
         };
         if lockout.attempts == 0 || lockout.attempts > MAX_ATTEMPTS {
             return Err(format!(
@@ -505,6 +582,23 @@ impl Policy {
         }
         if lockout.address_attempts == 0 || lockout.address_attempts > 100_000 {
             return Err("auth.lockout.address_attempts must be between 1 and 100000".to_owned());
+        }
+        if lockout.account_sign_ins == 0 || lockout.account_sign_ins > 100_000 {
+            return Err("auth.lockout.account_sign_ins must be between 1 and 100000".to_owned());
+        }
+        if lockout.password_changes == 0 || lockout.password_changes > 1000 {
+            return Err("auth.lockout.password_changes must be between 1 and 1000".to_owned());
+        }
+        if lockout.security_loads == 0 || lockout.security_loads > 10_000 {
+            return Err("auth.lockout.security_loads must be between 1 and 10000".to_owned());
+        }
+        for (key, d) in [
+            ("auth.lockout.account_window", lockout.account_window),
+            ("auth.lockout.password_window", lockout.password_window),
+        ] {
+            if d < Duration::from_secs(60) || d > Duration::from_secs(86_400) {
+                return Err(format!("{key} must be between `1m` and `1d`"));
+            }
         }
         for (key, d) in [
             ("auth.lockout.window", lockout.window),
@@ -535,6 +629,8 @@ impl Policy {
             mfa_enabled,
             recovery_codes: usize::try_from(recovery).unwrap_or(RECOVERY_CAP),
             recheck,
+            page_sessions,
+            page_keys,
             lockout,
             base,
             roles,
@@ -660,6 +756,34 @@ mod tests {
         let r = p.rules_for(["member"]);
         assert_eq!(r.min_length, 12);
         assert_eq!(r.mfa, MfaMode::Off, "two-step is off until enabled");
+        assert_eq!(
+            r.max_sessions, 50,
+            "a default cap of 50 sessions per account"
+        );
+        let l = p.lockout;
+        assert_eq!(l.account_sign_ins, 30);
+        assert_eq!(l.account_window, Duration::from_secs(3600));
+        assert_eq!(l.password_changes, 5);
+        assert_eq!(l.password_window, Duration::from_secs(3600));
+        assert_eq!(l.security_loads, 20);
+        assert_eq!((p.page_sessions, p.page_keys), (100, 100));
+    }
+
+    #[test]
+    fn the_account_limits_are_read_and_zero_sessions_is_no_cap() {
+        let p = policy(
+            "[auth.lockout]\naccount_sign_ins = 3\naccount_window = \"10m\"\n\
+             password_changes = 2\npassword_window = \"1d\"\nsecurity_loads = 7\n\
+             [auth.session]\nmax_concurrent = 0\npage_sessions = 5\npage_keys = 6\n",
+        )
+        .expect("policy");
+        assert_eq!(p.lockout.account_sign_ins, 3);
+        assert_eq!(p.lockout.account_window, Duration::from_secs(600));
+        assert_eq!(p.lockout.password_changes, 2);
+        assert_eq!(p.lockout.password_window, Duration::from_secs(86_400));
+        assert_eq!(p.rules_for(["member"]).max_sessions, 0);
+        assert_eq!(p.lockout.security_loads, 7);
+        assert_eq!((p.page_sessions, p.page_keys), (5, 6));
     }
 
     #[test]
@@ -678,6 +802,54 @@ mod tests {
             ("[auth.lockout]\nwindow = \"30s\"\n", "at least `1m`"),
             ("[auth.lockout]\nduration = \"10s\"\n", "at least `1m`"),
             ("[auth.lockout]\nattempts = 21\n", "between 1 and 20"),
+            (
+                "[auth.lockout]\naccount_sign_ins = 0\n",
+                "account_sign_ins must be between 1 and 100000",
+            ),
+            (
+                "[auth.lockout]\naccount_sign_ins = 100001\n",
+                "account_sign_ins must be between 1 and 100000",
+            ),
+            (
+                "[auth.lockout]\npassword_changes = 0\n",
+                "password_changes must be between 1 and 1000",
+            ),
+            (
+                "[auth.lockout]\npassword_changes = 1001\n",
+                "password_changes must be between 1 and 1000",
+            ),
+            (
+                "[auth.lockout]\naccount_window = \"30s\"\n",
+                "account_window must be between `1m` and `1d`",
+            ),
+            (
+                "[auth.lockout]\naccount_window = \"2d\"\n",
+                "account_window must be between `1m` and `1d`",
+            ),
+            (
+                "[auth.lockout]\npassword_window = \"0\"\n",
+                "password_window must be between `1m` and `1d`",
+            ),
+            (
+                "[auth.lockout]\npassword_window = \"25h\"\n",
+                "password_window must be between `1m` and `1d`",
+            ),
+            (
+                "[auth.lockout]\nsecurity_loads = 0\n",
+                "security_loads must be between 1 and 10000",
+            ),
+            (
+                "[auth.lockout]\nsecurity_loads = 10001\n",
+                "security_loads must be between 1 and 10000",
+            ),
+            (
+                "[auth.session]\npage_sessions = 0\n",
+                "page_sessions must be between 1 and 1000",
+            ),
+            (
+                "[auth.session]\npage_keys = 1001\n",
+                "page_keys must be between 1 and 1000",
+            ),
             ("[auth.session]\nabsolute = \"401d\"\n", "400d"),
             ("[auth.session]\nidle = \"30s\"\n", "at least `1m`"),
             ("[auth.mfa]\nrecovery_codes = 11\n", "at most 10"),

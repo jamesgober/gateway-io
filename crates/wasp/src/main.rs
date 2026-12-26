@@ -83,7 +83,27 @@ fn main() -> ExitCode {
     // comes from the file `wasp secret export` wrote.
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("restore") {
-        let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        let mut rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        // `--up-to <commit>`: a backup whose log ends short of its mark is
+        // taken up to the commit it reaches, as the refusal names; never by
+        // default, and never for a check.
+        let up_to = match rest.iter().position(|a| *a == "--up-to") {
+            None => None,
+            Some(i) => match rest.get(i + 1).and_then(|n| n.parse::<u64>().ok()) {
+                Some(n) if !rest.contains(&"--verify") => {
+                    rest.drain(i..=i + 1);
+                    Some(n)
+                }
+                Some(_) => {
+                    wasp::errln!("--up-to is for a restore, not a check");
+                    return ExitCode::from(64);
+                }
+                None => {
+                    wasp::errln!("--up-to needs the commit the refusal named");
+                    return ExitCode::from(64);
+                }
+            },
+        };
         // `--verify`: restores into a temporary folder, opens and reads it,
         // and removes it; nothing is kept and no key is written.
         let check = match rest.as_slice() {
@@ -108,15 +128,17 @@ fn main() -> ExitCode {
         // `--secret-in-place`: the secret is read where it is and no copy
         // is written; the new folder opens with `[auth] secret` naming it.
         if let [from, into, "--secret-in-place", file] = rest.as_slice() {
-            return match wasp::backup::restore_secret_in_place(
+            let (from, into, file) = (
                 std::path::Path::new(from),
                 std::path::Path::new(into),
                 std::path::Path::new(file),
-            ) {
-                Ok(done) => {
-                    wasp::outln!("{done}");
-                    ExitCode::SUCCESS
-                }
+            );
+            let made = match up_to {
+                Some(n) => wasp::backup::restore_up_to(from, into, Some(file), true, n),
+                None => wasp::backup::restore_secret_in_place(from, into, file),
+            };
+            return match made {
+                Ok(done) => restored(&done),
                 Err(reason) => {
                     wasp::errln!("restore refused: {reason}");
                     ExitCode::from(REFUSED)
@@ -128,20 +150,18 @@ fn main() -> ExitCode {
             [from, into, "--secret", file] => (*from, *into, Some(std::path::Path::new(*file))),
             _ => {
                 wasp::errln!(
-                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>]\n       wasp restore <backup folder> <new data folder> --secret-in-place <master secret>\n       wasp restore --verify <backup folder> [--secret <master secret>]"
+                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>] [--up-to <commit>]\n       wasp restore <backup folder> <new data folder> --secret-in-place <master secret> [--up-to <commit>]\n       wasp restore --verify <backup folder> [--secret <master secret>]"
                 );
                 return ExitCode::from(64);
             }
         };
-        return match wasp::backup::restore(
-            std::path::Path::new(from),
-            std::path::Path::new(into),
-            secret,
-        ) {
-            Ok(done) => {
-                wasp::outln!("{done}");
-                ExitCode::SUCCESS
-            }
+        let (from, into) = (std::path::Path::new(from), std::path::Path::new(into));
+        let made = match up_to {
+            Some(n) => wasp::backup::restore_up_to(from, into, secret, false, n),
+            None => wasp::backup::restore(from, into, secret),
+        };
+        return match made {
+            Ok(done) => restored(&done),
             Err(reason) => {
                 wasp::errln!("restore refused: {reason}");
                 ExitCode::from(REFUSED)
@@ -231,7 +251,7 @@ fn main() -> ExitCode {
     if let Some(first) = args.first() {
         let mut commands = vec!["check", "import"];
         if cfg!(feature = "store-nex") {
-            commands.extend(["password", "account", "restore", "db", "secret"]);
+            commands.extend(["password", "account", "restore", "db", "secret", "backup"]);
         }
         if cfg!(all(unix, feature = "store-nex")) {
             commands.extend([
@@ -261,6 +281,9 @@ fn main() -> ExitCode {
     let mut boot = match System::builder("wasp")
         .build_info(wasp_core::suite::build_info!())
         .single_instance(false)
+        // The whole stop fits before the shim's SIGKILL (see `STOP_TIME`).
+        .shutdown_deadline(wasp::STOP_TIME)
+        .member_reserve(wasp::STOP_RESERVE)
         .boot()
     {
         Ok(boot) => boot,
@@ -269,6 +292,66 @@ fn main() -> ExitCode {
             return error.report();
         }
     };
+
+    // `wasp backup confirm-gone [<realm or store>...]`: files a backup held
+    // because many went from the site at once are confirmed gone; they then
+    // leave the backup a week after the next backup. Works with the site
+    // running or stopped: it writes a note the next backup reads.
+    #[cfg(feature = "store-nex")]
+    if args.first().map(String::as_str) == Some("backup") {
+        let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        let config = boot.foundation().config();
+        let settings = match wasp::backup::BackupSettings::from_config(&config) {
+            Ok(Some(settings)) => settings,
+            Ok(None) => {
+                wasp::errln!("backup.path is not set: there are no backups");
+                return ExitCode::from(REFUSED);
+            }
+            Err(why) => {
+                wasp::errln!("backup: {why}");
+                return ExitCode::from(REFUSED);
+            }
+        };
+        let done = match rest.as_slice() {
+            ["held"] => wasp::backup::held_stores(&settings.path).map(|held| {
+                if held.is_empty() {
+                    "no files are held".to_owned()
+                } else {
+                    held.iter()
+                        .map(|h| {
+                            let can = if h.named == 0 {
+                                "; nothing to confirm: it stays held until the site's files can be listed and their records read"
+                            } else {
+                                ""
+                            };
+                            format!("{}: {} files held ({}){can}", h.store, h.files, h.why)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            }),
+            ["confirm-gone", "--all"] => wasp::backup::confirm_gone(&settings.path, &[]),
+            ["confirm-gone", which @ ..] if !which.is_empty() => {
+                wasp::backup::confirm_gone(&settings.path, which)
+            }
+            _ => {
+                wasp::errln!(
+                    "usage: wasp backup held, or wasp backup confirm-gone <realm or store>... | --all"
+                );
+                return ExitCode::from(64);
+            }
+        };
+        return match done {
+            Ok(said) => {
+                wasp::outln!("{said}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                wasp::errln!("backup: {why}");
+                ExitCode::from(REFUSED)
+            }
+        };
+    }
 
     // `wasp db upgrade [--stop]`: the database opened and closed by this
     // build, offline (see `wasp::upgrade_database`); `wasp upgrade` runs it
@@ -543,17 +626,50 @@ fn main() -> ExitCode {
         return ExitCode::from(REFUSED);
     }
 
+    // `wasp content list [site]`: every entry the running site's content
+    // store keeps, read only, through its admin socket.
+    #[cfg(all(unix, feature = "store-nex"))]
+    if args.first().map(String::as_str) == Some("content")
+        && args.get(1).map(String::as_str) == Some("list")
+    {
+        let request = wasp::admin_socket::content_list_request(args.get(2).map(String::as_str));
+        if let Some(done) = ask_running(&boot.foundation().config(), &request, "no list") {
+            return done;
+        }
+        wasp::errln!("no list: no running site answered on its admin socket");
+        return ExitCode::from(REFUSED);
+    }
+
     // `wasp account add <email> [name] [realm] [level]`, `wasp account
-    // remove <email> [realm]`, `wasp account held [realm]` and `wasp account
-    // approve <email> [realm]`: on a running site, through its admin socket.
-    // The password is read as `wasp password` reads it.
+    // remove <email> [realm]`, `wasp account held [realm]`, `wasp account
+    // approve <email> [realm]` and `wasp account cleanup [realm] [--clear]
+    // [--many]`: on a running site, through its admin socket. The password
+    // is read as `wasp password` reads it.
     #[cfg(all(unix, feature = "store-nex"))]
     if args.first().map(String::as_str) == Some("account")
         && matches!(
             args.get(1).map(String::as_str),
-            Some("add" | "remove" | "list" | "held" | "approve")
+            Some("add" | "remove" | "list" | "held" | "approve" | "cleanup" | "repair")
         )
     {
+        if args.get(1).map(String::as_str) == Some("cleanup") {
+            let rest = &args[2..];
+            let clear = rest.iter().any(|a| a == "--clear");
+            let many = rest.iter().any(|a| a == "--many");
+            let mut realms = rest.iter().filter(|a| *a != "--clear" && *a != "--many");
+            let realm = realms.next();
+            if realm.is_some_and(|r| r.starts_with('-')) || realms.next().is_some() {
+                wasp::errln!("usage: wasp account cleanup [realm] [--clear] [--many]");
+                return ExitCode::from(64);
+            }
+            let request =
+                wasp::admin_socket::cleanup_request(realm.map(String::as_str), clear, many);
+            if let Some(done) = ask_running(&boot.foundation().config(), &request, "not cleared") {
+                return done;
+            }
+            wasp::errln!("not cleared: no running site answered on its admin socket");
+            return ExitCode::from(REFUSED);
+        }
         if args.get(1).map(String::as_str) == Some("held") {
             let request = wasp::admin_socket::held_request(args.get(2).map(String::as_str));
             if let Some(done) = ask_running(&boot.foundation().config(), &request, "no list") {
@@ -574,13 +690,19 @@ fn main() -> ExitCode {
         }
         let adding = args.get(1).map(String::as_str) == Some("add");
         let approving = args.get(1).map(String::as_str) == Some("approve");
+        let repairing = args.get(1).map(String::as_str) == Some("repair");
         let Some(account) = args.get(2) else {
             wasp::errln!(
-                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], wasp account approve <email> [realm], wasp account held [realm], or wasp account list <text> [realm]"
+                "usage: wasp account add <email> [name] [realm] [level], wasp account remove <email> [realm], wasp account approve <email> [realm], wasp account repair <email> [realm], wasp account held [realm], wasp account cleanup [realm] [--clear] [--many], or wasp account list <text> [realm]"
             );
             return ExitCode::from(64);
         };
-        let (refused, request) = if approving {
+        let (refused, request) = if repairing {
+            (
+                "account not repaired",
+                wasp::admin_socket::repair_request(account, args.get(3).map(String::as_str)),
+            )
+        } else if approving {
             (
                 "account not approved",
                 wasp::admin_socket::approve_request(account, args.get(3).map(String::as_str)),
@@ -697,10 +819,16 @@ fn main() -> ExitCode {
     #[cfg(not(feature = "store-nex"))]
     let kept = data.clone();
     wasp::status::began(&kept);
-    // Kept to close the database after the stop, once everything else let
-    // go of it.
+    // Started first, so it stops last: the database closes as the stop's
+    // last subsystem step, once everything else let go of it.
     #[cfg(feature = "store-nex")]
-    let nex = wiring.nex.take();
+    let closer = wasp::close::CloseAtStop::new(wiring.nex.take());
+    #[cfg(feature = "store-nex")]
+    let close_state = closer.state();
+    #[cfg(feature = "store-nex")]
+    if let Err(error) = boot.start(closer) {
+        return failed(boot.foundation(), &error);
+    }
     if let Err(error) = boot.start(CoreSubsystem::new(wiring.core.clone())) {
         return failed(boot.foundation(), &error);
     }
@@ -791,34 +919,13 @@ fn main() -> ExitCode {
     // the start order: gateway, core, members, kernel.
     let code = system.run();
     // The stop is clean only once the database has closed: a process killed
-    // while closing it says so at the next start.
+    // while closing it says so at the next start. It is noted where the
+    // close happens, in the stop or here.
     #[cfg(feature = "store-nex")]
-    let closed = nex.is_none_or(close_database);
+    close_state.after_run();
     #[cfg(not(feature = "store-nex"))]
-    let closed = true;
-    if closed {
-        wasp::status::stopped();
-    }
+    wasp::status::stopped();
     code
-}
-
-/// Closes the database after the stop: its checkpoint means the next start
-/// replays nothing. Said on standard error, since the log has stopped.
-/// `false` when it did not close.
-#[cfg(feature = "store-nex")]
-fn close_database(nex: wasp::nex::NexDb) -> bool {
-    match nex.close(std::time::Duration::from_secs(5)) {
-        Ok(()) => {
-            wasp::errln!("wasp: the database closed cleanly");
-            true
-        }
-        Err(held) => {
-            wasp::errln!(
-                "wasp: the database did not close: {held} handle(s) still held after the stop; the next start copies its folder and replays its log"
-            );
-            false
-        }
-    }
 }
 
 /// An audit line for a change made on a stopped site, by this command.
@@ -872,6 +979,56 @@ fn owner_of_this_install() -> String {
 /// The exit code when the configuration names something that cannot be
 /// loaded (`EX_CONFIG`).
 const REFUSED: u8 = 78;
+
+/// `wasp restore`'s exit code when the database is restored but originals
+/// it names have no file in the backup (whether or not its marks name
+/// them), or couldn't be checked.
+#[cfg(feature = "store-nex")]
+const RESTORED_SHORT: u8 = 65;
+
+/// What `wasp restore` says and exits with, for a restore that ran.
+#[cfg(feature = "store-nex")]
+fn restored(done: &wasp::backup::Restored) -> ExitCode {
+    wasp::outln!("{}", done.said);
+    if !done.kept.is_empty() {
+        wasp::outln!("kept as it was: {}", done.kept.join(", "));
+    }
+    if done.whole() {
+        return ExitCode::SUCCESS;
+    }
+    if let Some(why) = &done.not_opened {
+        wasp::errln!(
+            "the restored database did not open here, so nothing in it was checked: {why}"
+        );
+    }
+    for m in &done.missing {
+        wasp::errln!("missing: {m}");
+    }
+    for m in &done.named_missing {
+        wasp::errln!("missing, as the backup's marks say: {m}");
+    }
+    for why in &done.unchecked {
+        wasp::errln!("not checked: {why}");
+    }
+    if let Some(short) = &done.short {
+        wasp::errln!("not in it: {short}");
+    }
+    let what = if done.not_opened.is_some() {
+        "the database did not open here, so nothing in it was checked; run `wasp restore --verify` on the backup before the site starts on it"
+    } else if done.short.is_some()
+        && done.missing.is_empty()
+        && done.named_missing.is_empty()
+        && done.unchecked.is_empty()
+    {
+        "it stops short of the backup's last commits, as asked"
+    } else if done.missing.is_empty() && done.named_missing.is_empty() {
+        "the originals were not all checked"
+    } else {
+        "bring the files named above back from another copy"
+    };
+    wasp::errln!("the restore is in place but incomplete: {what}");
+    ExitCode::from(RESTORED_SHORT)
+}
 
 /// The record a refused start leaves for its front end, at the path in
 /// `WASP_REFUSED_FILE` (the Passenger start shim sets it): the kind of

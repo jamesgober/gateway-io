@@ -17,6 +17,8 @@ pub mod backup;
 pub mod chat;
 #[doc(hidden)]
 pub mod cli;
+#[cfg(feature = "store-nex")]
+pub mod close;
 pub mod content;
 #[cfg(all(unix, feature = "store-nex"))]
 pub mod cpanel;
@@ -57,6 +59,10 @@ mod site_forms;
 mod site_open;
 #[cfg(feature = "store-nex")]
 mod site_register;
+#[cfg(feature = "store-nex")]
+mod site_reset_mail;
+#[cfg(feature = "store-nex")]
+mod site_seen;
 pub mod status;
 #[cfg(all(unix, feature = "store-nex"))]
 pub mod whm;
@@ -106,6 +112,28 @@ pub mod theme;
 pub mod ws;
 
 use std::sync::Arc;
+
+// How a stop spends its time, counted from the first stop signal. The
+// Passenger shim (deploy/passenger/app.js) sends SIGKILL `WASP_STOP_TIMEOUT`
+// seconds after its SIGTERM, 20 s by default, so everything ends before that:
+//
+//   0 s   the stop signal; the gateway drains (up to `gateway.drain`)
+//   8 s   backups end: a running pass stops at its next safe point
+//  13 s   the database is closed (`STOP_TIME - STOP_RESERVE`)
+//  15 s   the last steps (audit sync, logging) are done: `STOP_TIME`
+//  20 s   the shim's SIGKILL, never reached by a stop that keeps to this
+
+/// How long a stop may take, from the first stop signal, in all.
+pub const STOP_TIME: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The end of [`STOP_TIME`] kept for the last steps after the subsystems
+/// (the audit sync, logging): the subsystems, the database's close among
+/// them, are done by `STOP_TIME - STOP_RESERVE`.
+pub const STOP_RESERVE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The end of the subsystems' part kept for closing the database: backups
+/// end by `STOP_TIME - STOP_RESERVE - CLOSE_RESERVE`.
+pub const CLOSE_RESERVE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The commit this binary was built from (`GIT_COMMIT` at build time, 7 to
 /// 40 hex digits), or empty when the build named none.
@@ -229,6 +257,7 @@ fn site_keys(
         cookies: site_account::CookieKeys::new(
             secret::derive(&master, "wasp sign-in step v1")?,
             secret::derive(&master, "wasp device v1")?,
+            secret::derive(&master, "wasp signed in here v1")?,
         ),
         boot,
     })
@@ -389,7 +418,7 @@ fn open_blob_files(
     dir: &std::path::Path,
     keys: Option<&Arc<blob::BlobKeys>>,
 ) -> Result<Arc<blob::LocalFiles>, String> {
-    use blob::Objects as _;
+    use blob::{Objects as _, ReadObjects as _};
     let files = blob::LocalFiles::open(dir).map_err(|e| e.to_string())?;
     if keys.is_some()
         && !files.sealed().map_err(|e| e.to_string())?
@@ -415,6 +444,16 @@ fn reseal_files(
         return Ok(None);
     }
     let (old, new) = (blob_keys_at(from)?, blob_keys_at(to)?);
+    // Each file takes a new name under the new secret: the next backup is
+    // told first, so it doesn't hold the copies under the old names as
+    // files gone at once. They leave the backup a week after it.
+    if let Some(settings) = backup::BackupSettings::from_config(config)? {
+        let names: Vec<String> = stores
+            .iter()
+            .filter_map(|s| Some(s.root().file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        backup::expect_renamed(&settings.path, &names)?;
+    }
     let mut n = 0;
     for store in &stores {
         n += blob::convert(store, Some(&old), &new, false)
@@ -756,7 +795,7 @@ fn finish_changes(
         && let Some(path) = master_secret_path(config, Some(dir))?
         && path.exists()
     {
-        use blob::Objects as _;
+        use blob::ReadObjects as _;
         let stores = blob_stores_in(&blob_root(config, dir)?)?;
         let unmarked = stores.iter().any(|s| !s.sealed().unwrap_or(false));
         let keys = blob_keys_at(&path)?;
@@ -1034,11 +1073,13 @@ fn open_store_for(
                     .map(String::from)
                     .collect(),
             );
-            Arc::new(if label == DEFAULT_CONTENT {
+            let store = if label == DEFAULT_CONTENT {
                 store
             } else {
                 store.on_site(label)
-            })
+            };
+            nex::register_content(label, &store);
+            Arc::new(store)
         }
         #[cfg(not(feature = "store-nex"))]
         "nex" => {
@@ -1339,11 +1380,11 @@ fn log_cut(
         None => said.push(
             "no backup to compare with: treat the cut as dropping saved commits, and restore instead".to_owned(),
         ),
-        Some(b) => match backup::newest_position(&b, secret.as_deref()) {
-            Ok(held) if kept >= held => said.push(format!(
-                "the newest backup holds commits up to {held}: the cut keeps all of them. Commits saved after that backup are lost only if the damage is to the files rather than a power cut"
+        Some(b) => match backup::newest_position_from_copy(&b, secret.as_deref(), scratch) {
+            Ok((held, how)) if kept >= held => said.push(format!(
+                "the newest backup ({how}) holds commits up to {held}: the cut keeps all of them. Commits saved after that backup are lost only if the damage is to the files rather than a power cut"
             )),
-            Ok(held) => {
+            Ok((held, _)) => {
                 backup_holds_more = true;
                 said.push(format!(
                     "the newest backup holds commits up to {held}, past what the cut keeps: do not cut, restore the newest backup instead"
@@ -1657,6 +1698,20 @@ fn boot_account(
         }
         return auth.grant_roles(user, &roles).map_err(e);
     }
+    // The boot account is there but can't be read (a damaged slot in the
+    // data key file): the site starts without it, and never makes another
+    // in its place unless the setting names a new email with a password.
+    if let Some(damaged) = auth.damaged_boot().map_err(e)?
+        && (damaged == setting || password.is_none())
+    {
+        notices.push(format!(
+            "the boot account {damaged} can't be read: the slot of its data key in the database's key file is damaged, so it can't sign in. \
+             The site starts without it and makes no other account in its place. Keep the site running and taking backups, and don't copy an older \
+             key file over the live one (nex-db's docs/RECOVERY.md). If it was your only admin: set {key} to another email you read mail at, \
+             put a password for it in {env}, and start the site once; that makes a new boot account"
+        ));
+        return Ok(());
+    }
     // The password is needed only to make the account: once it exists, a
     // boot without it starts as usual.
     match password {
@@ -1832,7 +1887,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ("api", &["burst", "enabled", "prefix", "rate"]),
     ("apps", &["keys"]),
     ("audit_log", &["keep", "max_size"]),
-    ("backup", &["every", "path"]),
+    ("backup", &["every", "path", "prune_after_start"]),
     ("blobs", &["path"]),
     (
         "chat",
@@ -1856,7 +1911,18 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     ("jobs", &["queue", "threads"]),
-    ("mail", &["from", "sendmail", "bounces"]),
+    (
+        "mail",
+        &[
+            "bounces",
+            "from",
+            "per_hour",
+            "reset_known_per_hour",
+            "reset_most_per_hour",
+            "reset_per_hour",
+            "sendmail",
+        ],
+    ),
     ("hello", &["slow_route"]),
 ];
 
@@ -2836,6 +2902,13 @@ mod tests {
         assert!(
             check_keys(&conf(
                 "[log]\nlevel = \"info\"\n[site]\nhosts = [\"example.com\"]\n[gateway]\naccess_log = true\n[door]\nban = []\n[nex]\npath = \"data/nex\"\n"
+            ))
+            .is_ok()
+        );
+        // The mail budgets are known keys on every system.
+        assert!(
+            check_keys(&conf(
+                "[mail]\nfrom = \"a@example.com\"\nper_hour = 1000\nreset_per_hour = 60\nreset_most_per_hour = 240\nreset_known_per_hour = 20\n"
             ))
             .is_ok()
         );

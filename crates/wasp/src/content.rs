@@ -8,7 +8,7 @@
 //! `Arc<Vec<Arc<Entry>>>`, so rendering a page copies no content.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use wasp_core::suite::config::Config;
@@ -1366,6 +1366,34 @@ impl std::fmt::Debug for dyn ContentStore {
     }
 }
 
+/// A draft checked and prepared, ready to store and then show.
+struct Staged {
+    entry: Arc<Entry>,
+    stored: Stored,
+}
+
+impl Staged {
+    /// About how many bytes it adds to a commit.
+    fn bytes(&self) -> usize {
+        let s = &self.stored;
+        s.kind.len()
+            + s.slug.len()
+            + s.title.len()
+            + s.summary.len()
+            + s.body.len()
+            + s.date.len()
+            + s.publish.at.len()
+            + Meta::FIELDS
+                .iter()
+                .map(|n| s.meta.get(n).map_or(0, str::len))
+                .sum::<usize>()
+            + s.fields
+                .iter()
+                .map(|(n, v)| n.len() + v.len())
+                .sum::<usize>()
+    }
+}
+
 /// An entry as stored: what was prepared when it was saved. The URL is not
 /// stored; it depends on where the site is installed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1417,6 +1445,7 @@ pub enum StoreErrorKind {
 pub struct StoreError {
     kind: StoreErrorKind,
     message: String,
+    damage: bool,
 }
 
 impl StoreError {
@@ -1425,7 +1454,24 @@ impl StoreError {
         StoreError {
             kind,
             message: message.into(),
+            damage: false,
         }
+    }
+
+    /// The same, saying whether the store found its data damaged
+    /// ([`is_damage`](Self::is_damage)).
+    #[must_use]
+    pub fn with_damage(mut self, damage: bool) -> StoreError {
+        self.damage = damage;
+        self
+    }
+
+    /// The store found its data damaged, or in a format this build doesn't
+    /// know: trying again won't help, and a backup that holds it doesn't
+    /// restore.
+    #[must_use]
+    pub fn is_damage(&self) -> bool {
+        self.damage
     }
 
     /// The store cannot answer now.
@@ -1497,6 +1543,24 @@ pub trait ContentStore: Provider {
     fn put(&self, entry: &Stored) -> Result<(), StoreError>;
     /// Removes the entry with this slug; `false` when there was none.
     fn remove(&self, slug: &str) -> Result<bool, StoreError>;
+    /// Makes every change in `changes` as one, all or nothing: when this
+    /// returns `Some(Ok)` every change is stored, and when it returns
+    /// `Some(Err)` none is. `None` when the store can't make them as one;
+    /// the caller then makes them one at a time. Saves that arrive
+    /// together are stored this way, in one commit (group commit).
+    fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
+        let _ = changes;
+        None
+    }
+}
+
+/// One change for [`ContentStore::apply_all`].
+#[derive(Clone, Copy, Debug)]
+pub enum StoreChange<'a> {
+    /// Store this entry, replacing the one with the same slug.
+    Put(&'a Stored),
+    /// Remove the entry with this slug, if there is one.
+    Remove(&'a str),
 }
 
 /// Content in memory: gone at a restart. For tests and a first run.
@@ -1544,6 +1608,22 @@ impl ContentStore for MemoryStore {
             .lock()
             .map_err(|_| StoreError::other("store lock poisoned"))?;
         Ok(entries.remove(slug).is_some())
+    }
+    fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
+        let Ok(mut entries) = self.entries.lock() else {
+            return Some(Err(StoreError::other("store lock poisoned")));
+        };
+        for change in changes {
+            match change {
+                StoreChange::Put(entry) => {
+                    entries.insert(entry.slug.clone(), (*entry).clone());
+                }
+                StoreChange::Remove(slug) => {
+                    entries.remove(*slug);
+                }
+            }
+        }
+        Some(Ok(()))
     }
 }
 
@@ -1877,36 +1957,49 @@ impl Manifest {
     /// `seed` (the sample content a first run gets knows no field the site
     /// declares).
     fn save_checked(&mut self, draft: &Draft<'_>, seed: bool) -> Result<(), SaveError> {
+        let staged = self.stage(draft, seed)?;
+        if let Some(store) = &self.store {
+            store.put(&staged.stored).map_err(SaveError::Store)?;
+        }
+        self.apply(staged.entry);
+        Ok(())
+    }
+
+    /// Checks and prepares a draft: what [`save`](Self::save) stores and
+    /// then shows. It reads only the site's address and declared fields,
+    /// which never change, so any copy of the manifest stages alike.
+    fn stage(&self, draft: &Draft<'_>, seed: bool) -> Result<Staged, SaveError> {
         self.validate(draft, seed)?;
         let entry = Arc::new(self.prepare(draft));
-        if let Some(store) = &self.store {
-            // The author's text is what is stored; the HTML is made again
-            // from it at every load, never trusted from the store.
-            store
-                .put(&Stored {
-                    kind: entry.kind.clone(),
-                    slug: entry.slug.clone(),
-                    title: entry.title.clone(),
-                    summary: entry.summary.clone(),
-                    body: draft.body.to_owned(),
-                    date: entry.date.clone(),
-                    meta: entry.meta.clone(),
-                    // Every field, owner-only ones too: the public list
-                    // leaves those out.
-                    fields: entry
-                        .all_fields
-                        .iter()
-                        .map(|f| (f.name.clone(), f.value.clone()))
-                        .collect(),
-                    publish: Publish {
-                        draft: entry.draft,
-                        at: entry.publish_at.clone(),
-                        owner: entry.owner.clone(),
-                        status: entry.status.clone(),
-                    },
-                })
-                .map_err(SaveError::Store)?;
-        }
+        // The author's text is what is stored; the HTML is made again
+        // from it at every load, never trusted from the store.
+        let stored = Stored {
+            kind: entry.kind.clone(),
+            slug: entry.slug.clone(),
+            title: entry.title.clone(),
+            summary: entry.summary.clone(),
+            body: draft.body.to_owned(),
+            date: entry.date.clone(),
+            meta: entry.meta.clone(),
+            // Every field, owner-only ones too: the public list
+            // leaves those out.
+            fields: entry
+                .all_fields
+                .iter()
+                .map(|f| (f.name.clone(), f.value.clone()))
+                .collect(),
+            publish: Publish {
+                draft: entry.draft,
+                at: entry.publish_at.clone(),
+                owner: entry.owner.clone(),
+                status: entry.status.clone(),
+            },
+        };
+        Ok(Staged { entry, stored })
+    }
+
+    /// Shows a staged entry, once the store has it.
+    fn apply(&mut self, entry: Arc<Entry>) {
         let slug = entry.slug.clone();
         self.entries.insert(slug.clone(), entry);
         // A manifest of its own takes the time at its first change; inside
@@ -1917,7 +2010,6 @@ impl Manifest {
         } else {
             self.repost(&slug);
         }
-        Ok(())
     }
 
     /// The rules a draft must meet, at save and at load (`load`: a required
@@ -2242,6 +2334,12 @@ impl Manifest {
         if let Some(store) = &self.store {
             store.remove(slug)?;
         }
+        Ok(self.forget(slug))
+    }
+
+    /// Stops showing the entry with this slug, once the store has removed
+    /// it; `false` when there was none.
+    fn forget(&mut self, slug: &str) -> bool {
         let gone = self.entries.remove(slug).is_some();
         if gone {
             let posts: Vec<Arc<Entry>> = self
@@ -2252,7 +2350,7 @@ impl Manifest {
                 .collect();
             self.posts = Arc::new(posts);
         }
-        Ok(gone)
+        gone
     }
 
     /// The live entry with this slug and kind: what the public site shows.
@@ -2424,6 +2522,11 @@ pub struct Content {
     /// How many saves are live (taken in order): one publish at a time,
     /// each taking every save made by then (G-166).
     published: Mutex<u64>,
+    /// Saves waiting to be stored: one stores all that are waiting in one
+    /// commit, the others wait for their results (group commit).
+    lane: Mutex<Lane>,
+    /// Woken when a batch is stored.
+    lane_turn: Condvar,
     /// Called with each next manifest before it goes live (to make the
     /// feed and sitemap again, G-150).
     built: Vec<OnPublish>,
@@ -2446,6 +2549,156 @@ struct Head {
     manifest: Manifest,
     touched: Vec<String>,
     saves: u64,
+}
+
+/// The most saves one commit takes.
+const BATCH_SAVES: usize = 64;
+/// About the most bytes one commit takes (a store's own limit is higher:
+/// nex-db's is 16 MiB). A save larger than this goes alone.
+const BATCH_BYTES: usize = 4 << 20;
+/// The most saves that wait at once. Past this, or past [`LANE_BYTES`], a
+/// save is refused as busy (a 503 the editor can retry) rather than wait
+/// without limit.
+const LANE_SAVES: usize = 512;
+/// About the most bytes of saves that wait at once.
+const LANE_BYTES: usize = 32 << 20;
+
+/// Saves waiting for the next commit, and the results of stored ones not
+/// yet picked up.
+#[derive(Default)]
+struct Lane {
+    waiting: std::collections::VecDeque<Job>,
+    /// About how many bytes the waiting saves hold.
+    bytes: usize,
+    /// A save is storing a batch.
+    leading: bool,
+    next: u64,
+    done: std::collections::HashMap<u64, Result<(), SaveError>>,
+}
+
+/// A save's ticket and its result.
+type Answer = (u64, Result<(), SaveError>);
+
+/// One save in the lane.
+struct Job {
+    ticket: u64,
+    staged: Staged,
+    replaces: Option<String>,
+    asked: std::time::Instant,
+}
+
+impl Lane {
+    /// The next batch, oldest first: up to [`BATCH_SAVES`] saves and about
+    /// [`BATCH_BYTES`], and never one slug twice, so each save is checked
+    /// against the content as it was before the batch.
+    fn take(&mut self) -> Vec<Job> {
+        let mut batch: Vec<Job> = Vec::new();
+        let mut bytes = 0;
+        let mut slugs: Vec<&str> = Vec::new();
+        let mut n = 0;
+        for job in &self.waiting {
+            let size = job.staged.bytes();
+            let slug = job.staged.entry.slug.as_str();
+            let clash = slugs.contains(&slug)
+                || job
+                    .replaces
+                    .as_deref()
+                    .is_some_and(|old| slugs.contains(&old));
+            if n > 0 && (n == BATCH_SAVES || bytes + size > BATCH_BYTES || clash) {
+                break;
+            }
+            bytes += size;
+            slugs.push(slug);
+            slugs.extend(job.replaces.as_deref());
+            n += 1;
+        }
+        batch.extend(self.waiting.drain(..n));
+        self.bytes -= bytes;
+        crate::save_stats::LANE_WAITING.store(
+            u64::try_from(self.waiting.len()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        batch
+    }
+
+    /// Adds a save, unless the lane is full; then the save gets a busy
+    /// error. A lone save larger than the byte limit still gets in.
+    fn join(&mut self, job: Job) -> Result<(), SaveError> {
+        let size = job.staged.bytes();
+        let full = self.waiting.len() >= LANE_SAVES
+            || (!self.waiting.is_empty() && self.bytes + size > LANE_BYTES);
+        if full {
+            crate::save_stats::LANE_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(SaveError::Store(StoreError::unavailable(
+                "too many saves are waiting; try again in a moment",
+            )));
+        }
+        self.bytes += size;
+        self.waiting.push_back(job);
+        let n = u64::try_from(self.waiting.len()).unwrap_or(u64::MAX);
+        crate::save_stats::LANE_WAITING.store(n, std::sync::atomic::Ordering::Relaxed);
+        crate::save_stats::LANE_WAITING_MAX.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Whether a store error is about one save's data (refused input, a value
+/// taken, a lost race), so storing each save alone can find the one.
+fn refused_data(e: &StoreError) -> bool {
+    matches!(e.kind(), StoreErrorKind::Invalid | StoreErrorKind::Conflict)
+}
+
+/// A batch in hand: the lead while it commits, then its saves until they
+/// are live. However it ends, the lead is handed on and every save in the
+/// batch gets a result: a save whose batch panicked gets an error, never a
+/// wait without end.
+struct Leading<'a> {
+    content: &'a Content,
+    tickets: Vec<u64>,
+    /// Still holds the lead (until its commit is done).
+    holds: bool,
+}
+
+impl Leading<'_> {
+    /// Hands the lead on once the batch is committed, so the next batch
+    /// commits while this one is made live.
+    fn hand_on(&mut self) {
+        if std::mem::take(&mut self.holds) {
+            let mut lane = self
+                .content
+                .lane
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            lane.leading = false;
+            drop(lane);
+            self.content.lane_turn.notify_all();
+        }
+    }
+}
+
+impl Drop for Leading<'_> {
+    fn drop(&mut self) {
+        let mut lane = self
+            .content
+            .lane
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for t in &self.tickets {
+            if !lane.done.contains_key(t) {
+                lane.done.insert(
+                    *t,
+                    Err(SaveError::Store(StoreError::other(
+                        "the save was cut short; try again",
+                    ))),
+                );
+            }
+        }
+        if self.holds {
+            lane.leading = false;
+        }
+        drop(lane);
+        self.content.lane_turn.notify_all();
+    }
 }
 
 /// The longest the schedule thread sleeps before it looks again.
@@ -2473,6 +2726,8 @@ impl Content {
                 saves: 0,
             }),
             published: Mutex::new(0),
+            lane: Mutex::new(Lane::default()),
+            lane_turn: Condvar::new(),
             live: RwLock::new(Arc::new(manifest)),
             built: Vec::new(),
             changed: Vec::new(),
@@ -2672,36 +2927,187 @@ impl Content {
     /// a renamed entry's old slug is removed. Returns once the save is
     /// live.
     pub fn save(&self, draft: &Draft<'_>, replaces: Option<&str>) -> Result<(), SaveError> {
-        let asked = std::time::Instant::now();
-        let (n, removed, stored) = {
-            let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-            crate::save_stats::LOCK_WAIT.add(asked.elapsed());
-            let storing = std::time::Instant::now();
-            let head = &mut w.manifest;
-            let renamed = replaces.filter(|old| *old != draft.slug && head.contains(old));
-            if replaces != Some(draft.slug) && head.contains(draft.slug) {
-                return Err(SaveError::Invalid(Invalid(format!(
-                    "slug `{}` is taken: another page or post has it",
-                    draft.slug
-                ))));
+        // Checked before it waits: the rules read nothing a save changes.
+        let staged = self.snapshot().stage(draft, false)?;
+        let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
+        let ticket = lane.next;
+        lane.next += 1;
+        lane.join(Job {
+            ticket,
+            staged,
+            replaces: replaces.map(str::to_owned),
+            asked: std::time::Instant::now(),
+        })?;
+        loop {
+            if let Some(result) = lane.done.remove(&ticket) {
+                return result;
             }
-            // Refused by the store: nothing changes.
-            head.save(draft)?;
-            crate::save_stats::STORE.add(storing.elapsed());
-            // What the store took is live, even when removing the old slug
-            // fails (both entries are then in the store and in memory).
-            let removed = match renamed {
-                Some(old) => head.remove(old).map(|_| ()),
-                None => Ok(()),
+            // Someone is committing, or this save is no longer waiting (its
+            // batch is committed and on its way live): wait. Only a save
+            // still waiting leads, so a stored one is never held back by
+            // the next batch; each waiting save has a thread of its own.
+            if lane.leading || !lane.waiting.iter().any(|j| j.ticket == ticket) {
+                lane = self
+                    .lane_turn
+                    .wait(lane)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            // No one is committing: this save commits every save waiting,
+            // its own among them or ahead of it.
+            lane.leading = true;
+            let batch = lane.take();
+            drop(lane);
+            let mut lead = Leading {
+                content: self,
+                tickets: batch.iter().map(|j| j.ticket).collect(),
+                holds: true,
             };
-            w.touched.push(draft.slug.to_owned());
-            w.touched.extend(renamed.map(str::to_owned));
-            w.saves += 1;
-            (w.saves, removed, std::time::Instant::now())
+            let (results, n) = self.store_batch(batch);
+            // Committed: the next batch may commit while this one goes
+            // live. No result is given before it is live.
+            lead.hand_on();
+            let live = std::time::Instant::now();
+            self.publish_through(Some(n));
+            let took = live.elapsed();
+            for _ in 0..results.len() {
+                crate::save_stats::LIVE.add(took);
+            }
+            lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
+            lane.done.extend(results);
+            // Answered under the same lock: a save may pick its answer up
+            // the moment the lock goes, and the lead's drop must not then
+            // answer it again with one nobody collects.
+            lead.tickets.clear();
+            drop(lane);
+            drop(lead);
+            lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Stores a batch of saves, in one commit when the store can, and
+    /// returns each save's result with how many saves the writer then
+    /// holds (to make live through). Each save gets its own result: when
+    /// the commit fails, the saves are stored again one at a time, so a
+    /// save the store refuses fails alone. The caller gives a result only
+    /// once its save is live.
+    fn store_batch(&self, batch: Vec<Job>) -> (Vec<Answer>, u64) {
+        let mut out = Vec::with_capacity(batch.len());
+        let n = {
+            let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let storing = std::time::Instant::now();
+            for job in &batch {
+                crate::save_stats::LOCK_WAIT.add(storing - job.asked);
+            }
+            let head = &mut w.manifest;
+            let store = head.store.clone();
+            // A slug another entry has is refused before anything is
+            // stored.
+            let mut ready = Vec::with_capacity(batch.len());
+            for job in batch {
+                let slug = job.staged.entry.slug.as_str();
+                if job.replaces.as_deref() != Some(slug) && head.contains(slug) {
+                    out.push((
+                        job.ticket,
+                        Err(SaveError::Invalid(Invalid(format!(
+                            "slug `{slug}` is taken: another page or post has it"
+                        )))),
+                    ));
+                    continue;
+                }
+                let renamed = job
+                    .replaces
+                    .clone()
+                    .filter(|old| old != slug && head.contains(old));
+                ready.push((job, renamed));
+            }
+            // Every save takes this one path, a batch of one included: a
+            // rename is the new entry and the old one's removal in one
+            // commit, so a stop never leaves both.
+            let batched = match &store {
+                Some(store) if !ready.is_empty() => {
+                    let changes: Vec<StoreChange<'_>> = ready
+                        .iter()
+                        .flat_map(|(job, renamed)| {
+                            std::iter::once(StoreChange::Put(&job.staged.stored))
+                                .chain(renamed.as_deref().map(StoreChange::Remove))
+                        })
+                        .collect();
+                    store.apply_all(&changes)
+                }
+                _ => None,
+            };
+            let together = matches!(batched, Some(Ok(())));
+            // Storing each save alone helps only when one save's data was
+            // refused. When the store itself failed (down, a disk error, a
+            // store refusing every commit), each would fail the same way:
+            // every save in the batch gets that error at once.
+            let mut failed = match batched {
+                Some(Err(e)) if !refused_data(&e) => Some(e),
+                _ => None,
+            };
+            let head = &mut w.manifest;
+            let mut touched = Vec::with_capacity(ready.len() * 2);
+            let mut applied: u64 = 0;
+            let in_batch = u64::try_from(ready.len()).unwrap_or(u64::MAX);
+            for (job, renamed) in ready {
+                if let Some(e) = &failed {
+                    out.push((job.ticket, Err(SaveError::Store(e.clone()))));
+                    continue;
+                }
+                // Whether the old slug's removal went in the same commit.
+                let mut one_commit = together;
+                if let (false, Some(store)) = (together, &store) {
+                    // Stored on its own after its batch was refused: still one
+                    // commit with its old slug's removal, where the store can;
+                    // else the put, and the removal after.
+                    let put = StoreChange::Put(&job.staged.stored);
+                    let alone = match renamed.as_deref() {
+                        Some(old) => store.apply_all(&[put, StoreChange::Remove(old)]),
+                        None => store.apply_all(&[put]),
+                    };
+                    one_commit = alone.is_some();
+                    // Refused by the store: nothing changes.
+                    if let Err(e) = alone.unwrap_or_else(|| store.put(&job.staged.stored)) {
+                        if !refused_data(&e) {
+                            failed = Some(e.clone());
+                        }
+                        out.push((job.ticket, Err(SaveError::Store(e))));
+                        continue;
+                    }
+                }
+                applied += 1;
+                let slug = job.staged.entry.slug.clone();
+                head.apply(job.staged.entry);
+                // What the store took is live, even when removing the old
+                // slug fails (both entries are then in the store and in
+                // memory).
+                let removed = match &renamed {
+                    Some(old) if one_commit => {
+                        head.forget(old);
+                        Ok(())
+                    }
+                    Some(old) => head.remove(old).map(|_| ()),
+                    None => Ok(()),
+                };
+                touched.push(slug);
+                touched.extend(renamed);
+                out.push((job.ticket, removed.map_err(SaveError::Store)));
+            }
+            let took = storing.elapsed();
+            for _ in 0..out.len() {
+                crate::save_stats::STORE.add(took);
+            }
+            crate::save_stats::BATCH.add(took);
+            crate::save_stats::BATCH_SAVES_TOTAL
+                .fetch_add(in_batch, std::sync::atomic::Ordering::Relaxed);
+            crate::save_stats::BATCH_SAVES
+                .fetch_max(in_batch, std::sync::atomic::Ordering::Relaxed);
+            w.touched.extend(touched);
+            w.saves += applied;
+            w.saves
         };
-        self.publish_through(Some(n));
-        crate::save_stats::LIVE.add(stored.elapsed());
-        removed.map_err(SaveError::Store)
+        (out, n)
     }
 
     /// Removes the entry with this slug; `false` when there was none.
@@ -3959,18 +4365,22 @@ mod tests {
             content.snapshot().find("soon").is_some(),
             "live at its time"
         );
-        assert!(
+        // The index and the changed hooks follow the swap on the schedule
+        // thread: wait for each, with a time limit, instead of looking once.
+        let searchable = || {
             !content
                 .search_index()
                 .search(&["soon".to_owned()])
                 .0
-                .is_empty(),
-            "searchable"
-        );
-        assert!(
-            changes.load(Ordering::SeqCst) > before.0,
-            "cached pages dropped"
-        );
+                .is_empty()
+        };
+        let dropped = || changes.load(Ordering::SeqCst) > before.0;
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !(searchable() && dropped()) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(searchable(), "searchable");
+        assert!(dropped(), "cached pages dropped");
         assert!(built.load(Ordering::SeqCst) > before.1, "feeds made again");
         assert_eq!(content.snapshot().next_due(), None);
     }
@@ -4045,13 +4455,343 @@ mod tests {
         }
         fn put(&self, entry: &Stored) -> Result<(), StoreError> {
             if entry.slug == self.refused {
-                return Err(StoreError::other("refused"));
+                return Err(StoreError::invalid("refused"));
             }
             self.inner.put(entry)
         }
         fn remove(&self, slug: &str) -> Result<bool, StoreError> {
             self.inner.remove(slug)
         }
+        // All or nothing, as a real store's commit.
+        fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
+            if changes
+                .iter()
+                .any(|c| matches!(c, StoreChange::Put(e) if e.slug == self.refused))
+            {
+                return Some(Err(StoreError::invalid("refused")));
+            }
+            self.inner.apply_all(changes)
+        }
+    }
+
+    /// A store that holds every write until the test opens it, refuses one
+    /// slug, and counts how it was asked.
+    struct Gated {
+        inner: MemoryStore,
+        refused: &'static str,
+        /// When set, every commit after the first fails this way (the
+        /// store itself, not one save's data).
+        fails: Option<StoreErrorKind>,
+        open: Mutex<bool>,
+        opened: Condvar,
+        /// Each write: 1 for a single put, the batch's size for apply_all.
+        writes: Mutex<Vec<usize>>,
+    }
+
+    impl Gated {
+        fn new(refused: &'static str) -> Gated {
+            Gated {
+                inner: MemoryStore::new(),
+                refused,
+                fails: None,
+                open: Mutex::new(false),
+                opened: Condvar::new(),
+                writes: Mutex::new(Vec::new()),
+            }
+        }
+        fn wait_open(&self, size: usize) {
+            let mut open = self.open.lock().expect("gate");
+            while !*open {
+                open = self.opened.wait(open).expect("gate");
+            }
+            drop(open);
+            self.writes.lock().expect("writes").push(size);
+        }
+        fn open(&self) {
+            *self.open.lock().expect("gate") = true;
+            self.opened.notify_all();
+        }
+        fn writes(&self) -> Vec<usize> {
+            self.writes.lock().expect("writes").clone()
+        }
+    }
+
+    impl Provider for Gated {
+        fn name(&self) -> &str {
+            "content-gated"
+        }
+        fn flush(&self) -> Result<(), wasp_core::ProviderError> {
+            Ok(())
+        }
+    }
+
+    impl ContentStore for Gated {
+        fn load(&self) -> Result<Vec<Stored>, StoreError> {
+            self.inner.load()
+        }
+        fn put(&self, entry: &Stored) -> Result<(), StoreError> {
+            self.wait_open(1);
+            if entry.slug == self.refused {
+                return Err(StoreError::invalid("refused"));
+            }
+            self.inner.put(entry)
+        }
+        fn remove(&self, slug: &str) -> Result<bool, StoreError> {
+            self.wait_open(1);
+            self.inner.remove(slug)
+        }
+        fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
+            self.wait_open(changes.len());
+            if let Some(kind) = self.fails
+                && self.writes().len() > 1
+            {
+                return Some(Err(StoreError::new(kind, "the disk failed")));
+            }
+            if changes
+                .iter()
+                .any(|c| matches!(c, StoreChange::Put(e) if e.slug == self.refused))
+            {
+                return Some(Err(StoreError::invalid("refused")));
+            }
+            self.inner.apply_all(changes)
+        }
+    }
+
+    /// Waits until `n` saves are in the lane behind the one storing.
+    fn queued(content: &Content, n: usize) {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while content.lane.lock().expect("lane").waiting.len() < n {
+            assert!(std::time::Instant::now() < until, "saves never queued");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn saves_that_arrive_together_are_stored_in_one_commit_and_a_refused_one_fails_alone() {
+        let gated = Arc::new(Gated::new("bad"));
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"));
+        let slugs = ["first", "a", "b", "bad", "c", "d"];
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || content.save(&listing("first", "Hull 1", "x"), None));
+            // The first save is storing: the gate holds it.
+            queued(content, 0);
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!first.is_finished(), "no answer before the store has it");
+            let rest: Vec<_> = slugs[1..]
+                .iter()
+                .map(|slug| {
+                    scope.spawn(move || (*slug, content.save(&listing(slug, "Hull", "x"), None)))
+                })
+                .collect();
+            queued(content, 5);
+            gated.open();
+            first.join().expect("first").expect("first saved");
+            for h in rest {
+                let (slug, r) = h.join().expect("save");
+                if slug == "bad" {
+                    assert!(matches!(r, Err(SaveError::Store(_))), "refused alone");
+                    assert!(content.snapshot().find_any(slug).is_none());
+                } else {
+                    r.expect("the others are stored");
+                    assert!(content.snapshot().find_any(slug).is_some(), "{slug} live");
+                }
+            }
+        });
+        // The first alone, the five as one commit that failed, then each
+        // of the five on its own.
+        assert_eq!(gated.writes(), [1, 5, 1, 1, 1, 1, 1]);
+        agree(&content, store);
+    }
+
+    #[test]
+    fn a_rename_saved_alone_is_one_commit() {
+        let gated = Arc::new(Gated::new("none"));
+        gated.open();
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"));
+        content
+            .save(&listing("old", "Hull", "x"), None)
+            .expect("old");
+        content
+            .save(&listing("new", "Hull", "x"), Some("old"))
+            .expect("renamed");
+        // The new entry and the old one's removal in one commit: a stop
+        // can't leave both.
+        assert_eq!(gated.writes(), [1, 2]);
+        assert!(content.snapshot().find_any("old").is_none());
+        assert!(content.snapshot().find_any("new").is_some());
+        agree(&content, store);
+    }
+
+    #[test]
+    fn a_rename_stored_alone_after_a_refused_batch_is_still_one_commit() {
+        let gated = Arc::new(Gated::new("bad"));
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"));
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || content.save(&listing("old", "Hull", "x"), None));
+            queued(content, 0);
+            std::thread::sleep(Duration::from_millis(30));
+            let bad = scope.spawn(move || content.save(&listing("bad", "Hull", "x"), None));
+            queued(content, 1);
+            let new = scope.spawn(move || content.save(&listing("new", "Hull", "x"), Some("old")));
+            queued(content, 2);
+            gated.open();
+            first.join().expect("first").expect("old saved");
+            assert!(bad.join().expect("bad").is_err(), "refused alone");
+            new.join().expect("new").expect("renamed");
+        });
+        // old; the batch (bad, new, old's removal) refused; bad alone;
+        // then new with old's removal, still one commit.
+        assert_eq!(gated.writes(), [1, 3, 1, 2]);
+        assert!(content.snapshot().find_any("old").is_none());
+        agree(&content, store);
+    }
+
+    #[test]
+    fn saves_in_one_commit_keep_their_order_and_a_slug_twice_goes_in_two() {
+        let gated = Arc::new(Gated::new("none"));
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"));
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || content.save(&listing("first", "Hull", "x"), None));
+            queued(content, 0);
+            std::thread::sleep(Duration::from_millis(30));
+            let mut hs = Vec::new();
+            for (i, (slug, title)) in [("x", "Hull one"), ("y", "Hull y"), ("x", "Hull two")]
+                .into_iter()
+                .enumerate()
+            {
+                let replaces = if slug == "x" && i > 0 {
+                    Some("x")
+                } else {
+                    None
+                };
+                hs.push(scope.spawn(move || content.save(&listing(slug, title, "x"), replaces)));
+                queued(content, i + 1);
+            }
+            gated.open();
+            first.join().expect("first").expect("first saved");
+            for h in hs {
+                h.join().expect("save").expect("saved");
+            }
+        });
+        // x and y together; the second x after them.
+        assert_eq!(gated.writes(), [1, 2, 1]);
+        let x = content.snapshot().find_any("x").expect("x");
+        assert_eq!(x.title, "Hull two", "the later save wins");
+        agree(&content, store);
+    }
+
+    #[test]
+    fn a_batch_stops_at_its_count_and_its_bytes() {
+        let manifest = Manifest::new();
+        let job = |ticket: u64, slug: &str, body: &str| Job {
+            ticket,
+            staged: manifest
+                .stage(&listing(slug, "Hull", body), false)
+                .expect("stage"),
+            replaces: None,
+            asked: std::time::Instant::now(),
+        };
+        let mut lane = Lane::default();
+        for t in 0..70 {
+            lane.join(job(t, &format!("s{t}"), "x")).expect("joined");
+        }
+        assert_eq!(lane.take().len(), BATCH_SAVES);
+        assert_eq!(lane.take().len(), 70 - BATCH_SAVES);
+        let big = "b".repeat(BATCH_BYTES / 2 - 1000);
+        for t in 0..5 {
+            lane.join(job(t, &format!("big{t}"), &big)).expect("joined");
+        }
+        assert_eq!(lane.take().len(), 2);
+        assert_eq!(lane.take().len(), 2);
+        assert_eq!(lane.take().len(), 1);
+        let huge = "h".repeat(BATCH_BYTES + 1);
+        lane.join(job(9, "huge", &huge)).expect("joined");
+        lane.join(job(10, "small", "x")).expect("joined");
+        assert_eq!(lane.take().len(), 1, "a save over the limit goes alone");
+        assert_eq!(lane.take().len(), 1);
+        assert_eq!(lane.bytes, 0, "every byte taken out again");
+    }
+
+    #[test]
+    fn a_full_lane_turns_a_save_away_as_busy() {
+        let manifest = Manifest::new();
+        let job = |ticket: u64, slug: &str, body: &str| Job {
+            ticket,
+            staged: manifest
+                .stage(&listing(slug, "Hull", body), false)
+                .expect("stage"),
+            replaces: None,
+            asked: std::time::Instant::now(),
+        };
+        let busy = |r: Result<(), SaveError>| matches!(r, Err(SaveError::Store(e)) if e.kind() == StoreErrorKind::Unavailable);
+        let mut lane = Lane::default();
+        for t in 0..LANE_SAVES {
+            lane.join(job(t as u64, &format!("s{t}"), "x"))
+                .expect("room");
+        }
+        assert!(
+            busy(lane.join(job(9999, "one-more", "x"))),
+            "past the count"
+        );
+        lane.take();
+        lane.join(job(9999, "one-more", "x")).expect("room again");
+        let mut lane = Lane::default();
+        let half = "b".repeat(LANE_BYTES / 2 + 1);
+        lane.join(job(1, "big-1", &half)).expect("room");
+        assert!(busy(lane.join(job(2, "big-2", &half))), "past the bytes");
+        let mut lane = Lane::default();
+        let huge = "h".repeat(LANE_BYTES + 1);
+        lane.join(job(3, "huge", &huge))
+            .expect("a lone save always gets in");
+    }
+
+    #[test]
+    fn a_store_that_fails_a_batch_fails_every_save_in_it_at_once() {
+        let mut gated = Gated::new("none");
+        gated.fails = Some(StoreErrorKind::Unavailable);
+        let gated = Arc::new(gated);
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"));
+        let slugs = ["a", "b", "c", "d", "e"];
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || content.save(&listing("first", "Hull 1", "x"), None));
+            queued(content, 0);
+            std::thread::sleep(Duration::from_millis(30));
+            let rest: Vec<_> = slugs
+                .iter()
+                .map(|slug| {
+                    scope.spawn(move || (*slug, content.save(&listing(slug, "Hull", "x"), None)))
+                })
+                .collect();
+            queued(content, 5);
+            gated.open();
+            first
+                .join()
+                .expect("first")
+                .expect("the first commit, before the disk failed");
+            for h in rest {
+                let (slug, r) = h.join().expect("save");
+                assert!(
+                    matches!(&r, Err(SaveError::Store(e)) if e.kind() == StoreErrorKind::Unavailable),
+                    "{slug}: {r:?}"
+                );
+                assert!(
+                    content.snapshot().find_any(slug).is_none(),
+                    "{slug} not live"
+                );
+            }
+        });
+        // The batch's commit failed: no save was tried again alone.
+        assert_eq!(gated.writes(), [1, 5]);
+        agree(&content, store);
     }
 
     fn listing<'d>(slug: &'d str, title: &'d str, body: &'d str) -> Draft<'d> {
@@ -4336,5 +5076,248 @@ mod tests {
         let live = content.snapshot();
         assert!(live.find("first").is_some() && live.find("second").is_some());
         agree(&content, store);
+    }
+
+    /// A store that counts its commits, each taking `pause`.
+    struct Counting {
+        inner: MemoryStore,
+        commits: Arc<std::sync::atomic::AtomicUsize>,
+        pause: Duration,
+    }
+
+    impl Provider for Counting {
+        fn name(&self) -> &str {
+            "content-counting"
+        }
+        fn flush(&self) -> Result<(), wasp_core::ProviderError> {
+            Ok(())
+        }
+    }
+
+    impl ContentStore for Counting {
+        fn load(&self) -> Result<Vec<Stored>, StoreError> {
+            self.inner.load()
+        }
+        fn put(&self, entry: &Stored) -> Result<(), StoreError> {
+            std::thread::sleep(self.pause);
+            self.inner.put(entry)?;
+            self.commits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn remove(&self, slug: &str) -> Result<bool, StoreError> {
+            self.inner.remove(slug)
+        }
+        fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
+            std::thread::sleep(self.pause);
+            let done = self.inner.apply_all(changes);
+            if matches!(done, Some(Ok(()))) {
+                self.commits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            done
+        }
+    }
+
+    fn counting(pause: Duration) -> (Arc<dyn ContentStore>, Arc<std::sync::atomic::AtomicUsize>) {
+        let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = Arc::new(Counting {
+            inner: MemoryStore::new(),
+            commits: commits.clone(),
+            pause,
+        });
+        (store, commits)
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn the_next_batch_commits_while_one_goes_live_and_none_answers_before_it_is_live() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (store, commits) = counting(Duration::ZERO);
+        let first_publish = Arc::new(AtomicBool::new(true));
+        let overlapped = Arc::new(AtomicBool::new(false));
+        let (c, f, o) = (commits.clone(), first_publish.clone(), overlapped.clone());
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"))
+            .on_publish(move |_, _| {
+                // The first publish waits for a second commit: one only
+                // comes while this publish runs if the lead was handed on.
+                if f.swap(false, Ordering::SeqCst) {
+                    let end = std::time::Instant::now() + Duration::from_secs(10);
+                    while c.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    o.store(c.load(Ordering::SeqCst) >= 2, Ordering::SeqCst);
+                }
+            });
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first =
+                scope.spawn(move || content.save(&listing("boat", "Hull first", "x"), None));
+            until("the first commit", || commits.load(Ordering::SeqCst) >= 1);
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(
+                !first.is_finished(),
+                "stored, but no answer before it is live"
+            );
+            // The same entry again: it commits while the first goes live,
+            // and lands after it.
+            let second = scope
+                .spawn(move || content.save(&listing("boat", "Hull second", "y"), Some("boat")));
+            first.join().expect("first").expect("first saved");
+            second.join().expect("second").expect("second saved");
+        });
+        assert!(
+            overlapped.load(Ordering::SeqCst),
+            "the second commit waited for the first publish"
+        );
+        assert_eq!(
+            content.snapshot().find("boat").map(|e| e.title.clone()),
+            Some("Hull second".to_owned()),
+            "the later save of an entry is the one live"
+        );
+        agree(&content, store);
+    }
+
+    #[test]
+    fn a_publish_that_panics_after_the_lead_is_handed_on_leaves_no_save_waiting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (store, commits) = counting(Duration::ZERO);
+        let trip = Arc::new(AtomicBool::new(true));
+        let (c, t) = (commits.clone(), trip.clone());
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"))
+            .on_publish(move |_, _| {
+                if t.swap(false, Ordering::SeqCst) {
+                    // Let a second save commit, then fail part way.
+                    let end = std::time::Instant::now() + Duration::from_secs(10);
+                    while c.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    panic!("the first publish fails part way");
+                }
+            });
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    content.save(&listing("first", "Hull first", "x"), None)
+                }))
+            });
+            until("the first commit", || commits.load(Ordering::SeqCst) >= 1);
+            let second =
+                scope.spawn(move || content.save(&listing("second", "Hull second", "y"), None));
+            assert!(
+                first.join().expect("first").is_err(),
+                "its publish panicked"
+            );
+            second
+                .join()
+                .expect("second")
+                .expect("second saved and live");
+        });
+        let live = content.snapshot();
+        assert!(live.find("first").is_some() && live.find("second").is_some());
+        agree(&content, store);
+    }
+
+    /// Saves per second from 1, 2, 4 and 16 threads when a commit and a
+    /// publish each take 5 ms. A measurement, run by hand:
+    /// `cargo test -p wasp --lib saves_from_a_few_threads -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing table, run by hand"]
+    fn saves_from_a_few_threads() {
+        for threads in [1usize, 2, 4, 16] {
+            let (store, _) = counting(Duration::from_millis(5));
+            let content = Content::new(Manifest::open(store, "", false).expect("open"))
+                .on_publish(|_, _| std::thread::sleep(Duration::from_millis(5)));
+            let content = &content;
+            let t = std::time::Instant::now();
+            std::thread::scope(|s| {
+                for n in 0..threads {
+                    s.spawn(move || {
+                        for i in 0..60 {
+                            let slug = format!("s{n}-{i}");
+                            content
+                                .save(&listing(&slug, "Hull", "x"), None)
+                                .expect("saved");
+                        }
+                    });
+                }
+            });
+            let e = t.elapsed();
+            println!(
+                "threads={threads} {:.1} ms a save (each thread), {:.0} saves/s",
+                e.as_secs_f64() * 1000.0 / 60.0,
+                (threads * 60) as f64 / e.as_secs_f64()
+            );
+        }
+    }
+
+    #[test]
+    fn no_save_in_a_batch_answers_before_the_batch_is_live() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gated = Arc::new(Gated::new("none"));
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let go = Arc::new(AtomicBool::new(false));
+        let g = go.clone();
+        let content = Content::new(Manifest::open(store.clone(), "", false).expect("open"))
+            .on_publish(move |next, _| {
+                if next.find_any("a").is_some() {
+                    until("the test lets it go live", || g.load(Ordering::SeqCst));
+                }
+            });
+        let early = std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || content.save(&listing("first", "Hull", "x"), None));
+            until("the first save leads", || {
+                content.lane.lock().expect("lane").leading
+            });
+            let rest: Vec<_> = ["a", "b", "c"]
+                .into_iter()
+                .map(|slug| scope.spawn(move || content.save(&listing(slug, "Hull", "x"), None)))
+                .collect();
+            queued(content, 3);
+            gated.open();
+            until("the batch's commit", || gated.writes().len() >= 2);
+            std::thread::sleep(Duration::from_millis(100));
+            let early = rest.iter().filter(|h| h.is_finished()).count();
+            // Let go before anything can fail, so no thread is left stuck.
+            go.store(true, Ordering::SeqCst);
+            first.join().expect("first").expect("first saved");
+            for h in rest {
+                h.join().expect("save").expect("saved");
+            }
+            early
+        });
+        assert_eq!(gated.writes(), [1, 3], "a, b and c in one commit");
+        assert_eq!(early, 0, "answered before it was live");
+        agree(&content, store);
+    }
+
+    #[test]
+    fn no_answer_is_left_in_the_lane_once_every_save_returned() {
+        let (store, _) = counting(Duration::ZERO);
+        let content = Content::new(Manifest::open(store, "", false).expect("open"));
+        std::thread::scope(|scope| {
+            let content = &content;
+            for n in 0..16 {
+                scope.spawn(move || {
+                    for i in 0..200 {
+                        let slug = format!("s{n}-{i}");
+                        content
+                            .save(&listing(&slug, "Hull", "x"), None)
+                            .expect("saved");
+                    }
+                });
+            }
+        });
+        let left = content.lane.lock().expect("lane").done.len();
+        assert_eq!(left, 0, "answers left behind after 3,200 saves");
     }
 }

@@ -260,9 +260,25 @@ pub fn seed(
             }
             text.push('\n');
         }
+        // Synced before it takes the old one's place: a marker lost to a
+        // power cut would seed again the pages an administrator deleted.
         let tmp = marker.with_extension("seeded-new");
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let write = || -> std::io::Result<()> {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        };
+        write().map_err(|e| format!("{}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, marker).map_err(|e| format!("{}: {e}", marker.display()))?;
+        // The rename on disk too: a sync that fails fails the seed, which
+        // runs again at the next start.
+        #[cfg(unix)]
+        if let Some(parent) = marker.parent() {
+            std::fs::File::open(parent)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
     }
     Ok(report)
 }

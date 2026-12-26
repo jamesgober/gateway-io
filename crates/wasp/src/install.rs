@@ -3168,7 +3168,9 @@ mod tests {
     #[cfg(feature = "store-nex")]
     #[test]
     fn a_failed_restart_after_sealing_the_files_unseals_them_and_loses_nothing() {
-        use crate::blob::{BlobKeys, BlobStore as _, LocalFiles, Objects as _, PlainBlobs};
+        use crate::blob::{
+            BlobKeys, BlobStore as _, LocalFiles, Objects as _, PlainBlobs, ReadObjects as _,
+        };
         use crate::content::ContentStore as _;
         use std::os::unix::fs::MetadataExt;
         let dir = std::env::temp_dir().join(format!("wasp-files-recover-{}", std::process::id()));

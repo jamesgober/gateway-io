@@ -605,6 +605,9 @@ pub struct Security {
     pub account_prev: String,
     /// The address of the page after, or empty.
     pub account_next: String,
+    /// The emails of accounts that can't be read and are left out of the
+    /// list (administrator only).
+    pub account_damaged: Vec<String>,
     /// The levels, the shown one selected (administrator only).
     pub levels: Arc<Vec<Arc<Choice>>>,
     /// The site has mail: a new account may get a set-password link, and
@@ -620,6 +623,11 @@ pub struct Security {
     pub token: String,
     /// The account's sessions, newest first.
     pub sessions: Arc<Vec<Arc<SessionView>>>,
+    /// Sessions the account has past the ones shown.
+    pub sessions_more: i64,
+    /// The sessions and keys are left out of this answer: the page was
+    /// loaded more times this minute than `auth.lockout.security_loads`.
+    pub unlisted: bool,
     /// The revoke-one button's address.
     pub revoke: String,
     /// The revoke-the-others button's address.
@@ -628,6 +636,8 @@ pub struct Security {
     pub api: bool,
     /// The account's API keys, newest first.
     pub keys: Arc<Vec<Arc<KeyView>>>,
+    /// Keys the account has past the ones shown.
+    pub keys_more: i64,
     /// A key just made: its text, shown this once.
     pub new_key: String,
     /// The make-a-key form's address.
@@ -1059,6 +1069,7 @@ luminess::view!(Security as "security" {
     account_pages: text,
     account_prev: text,
     account_next: text,
+    account_damaged: list(text),
     levels: list(object(Choice)),
     mail: bool,
     email_change: text,
@@ -1066,10 +1077,13 @@ luminess::view!(Security as "security" {
     pending: text,
     token: text,
     sessions: list(object(SessionView)),
+    sessions_more: int,
+    unlisted: bool,
     revoke: text,
     revoke_others: text,
     api: bool,
     keys: list(object(KeyView)),
+    keys_more: int,
     new_key: text,
     key_create: text,
     key_revoke: text,

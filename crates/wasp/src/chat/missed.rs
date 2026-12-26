@@ -7,7 +7,10 @@
 //!
 //! Nothing is mailed from a muted conversation, from someone they blocked
 //! or muted, or to an account that turned it off on its account page (the
-//! site's [`Mailer`] checks that). What waits is kept in memory: a restart
+//! site's [`Mailer`] checks that). Nothing is mailed or pushed to an
+//! account that no longer exists: a removed account's browsers are
+//! forgotten at the first push that would have gone to them. What waits is
+//! kept in memory: a restart
 //! forgets it, and they still see it all in the chat. Connections are this
 //! process's own, as for presence.
 
@@ -292,7 +295,8 @@ impl Chat {
 
     /// Pushes to every browser of `account`, if it is still away and still
     /// has something unread to be told about; how many pushes went. A
-    /// browser the push service says is gone is forgotten.
+    /// browser the push service says is gone is forgotten, and so is every
+    /// browser of an account that was removed: nothing is pushed to it.
     pub(crate) fn push_now(
         &self,
         pusher: &dyn Pusher,
@@ -306,6 +310,10 @@ impl Chat {
         let Ok(subs) = self.store.push_subs(account) else {
             return 0;
         };
+        if !subs.is_empty() && self.directory.gone(account) {
+            let _ = self.store.set_push_subs(account, &[]);
+            return 0;
+        }
         let current = key.public_key();
         let mut sent = 0;
         for sub in subs {
@@ -661,6 +669,72 @@ mod tests {
         let left = chat.push_subs(2).unwrap_or_default();
         assert_eq!(left.len(), 1, "the stale browser is dropped");
         assert_eq!(left[0].endpoint, one);
+    }
+
+    #[test]
+    fn nothing_is_pushed_or_mailed_to_a_removed_account() {
+        struct Key;
+        impl PushKey for Key {
+            fn public_key(&self) -> String {
+                String::new()
+            }
+            fn sign(&self, _: &[u8]) -> Option<[u8; 64]> {
+                Some([7; 64])
+            }
+        }
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<String>>);
+        impl Pusher for Seen {
+            fn push(&self, _: &dyn PushKey, endpoint: &str, _: Urgency) -> Sent {
+                lock(&self.0).push(endpoint.to_owned());
+                Sent::Done
+            }
+        }
+        /// Account 2 is removed once `gone` is set: as the site's directory
+        /// says of an account that no longer exists.
+        #[derive(Default)]
+        struct Removing(std::sync::atomic::AtomicBool);
+        impl Directory for Removing {
+            fn reachable(&self, account: u128) -> bool {
+                !self.gone(account)
+            }
+            fn gone(&self, account: u128) -> bool {
+                account == 2 && self.0.load(std::sync::atomic::Ordering::Relaxed)
+            }
+        }
+        let directory = Arc::new(Removing::default());
+        let chat = Chat::new(
+            Arc::new(MemoryChat::new()),
+            directory.clone(),
+            "users",
+            ChatSettings::default(),
+        );
+        let out = Arc::new(Outbox::default());
+        chat.mail_missed(out.clone());
+        let key = Key;
+        chat.use_push(Arc::new(Key));
+        let bob = member(&chat, 2);
+        let a =
+            bob.handle(r#"{"op":"push_on","endpoint":"https://fcm.googleapis.com/fcm/send/b"}"#);
+        assert_eq!(str_of(&a, "op"), "push_on", "{a}");
+        // Ann writes to Bob while he is away; then Bob's account is removed.
+        let ann = member(&chat, 1);
+        let to_bob = dm(&ann, 2);
+        let t = now_ms();
+        say(&ann, &to_bob);
+        directory
+            .0
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let seen = Seen::default();
+        assert_eq!(chat.push_now(&seen, &key, 2, Urgency::High), 0);
+        assert!(lock(&seen.0).is_empty(), "nothing pushed");
+        assert!(
+            chat.push_subs(2).unwrap_or_default().is_empty(),
+            "its browsers are forgotten"
+        );
+        assert_eq!(chat.mail_due(t + 20 * MIN), 0);
+        assert!(out.take().is_empty(), "nothing mailed");
     }
 
     #[test]

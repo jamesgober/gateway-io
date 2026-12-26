@@ -29,11 +29,70 @@ use wasp_core::{
 };
 
 use crate::content::{
-    ContentStore, FIELD_PREFIX, Meta, Publish, StoreError, StoreErrorKind, Stored,
+    ContentStore, FIELD_PREFIX, Meta, Publish, StoreChange, StoreError, StoreErrorKind, Stored,
 };
 use crate::policy::{MfaMode, Policy, PolicyCell, Rules};
 
 mod accounts;
+mod gate;
+
+/// The time now, in Unix milliseconds: read before a password is checked,
+/// for [`NexAuth::open_session_since`] and the like.
+#[must_use]
+pub fn now_ms() -> u64 {
+    accounts::now_ms()
+}
+
+/// Saves `patch` as entity `rid`'s draft and publishes it, inside the
+/// commit `tx`.
+fn update_in(
+    tx: &mut nex_db::Transaction<'_>,
+    rid: nex_db::EntityId,
+    patch: Patch,
+) -> nex_db::Result<()> {
+    let mut content = tx.content();
+    content.save_draft(rid, patch)?;
+    content.publish(rid).map(|_| ())
+}
+
+/// [`update_in`] as a commit of its own: a stop never leaves a draft that
+/// the entity's next change would publish.
+fn update_now(db: &nex_db::Database, rid: nex_db::EntityId, patch: &Patch) -> nex_db::Result<()> {
+    db.commit(|tx| update_in(tx, rid, patch.clone()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once by [`NexAuth::check_password_seen`] after its first password
+    /// check, before it reads the secrets mark (tests).
+    static PASSWORD_CHECKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A point inside a commit where a test can make the commit fail, as a stop
+/// there would: nothing in the commit lands. Nothing happens outside tests.
+fn stop_point(at: &'static str) -> nex_db::Result<()> {
+    #[cfg(test)]
+    if STOP_AT.with(std::cell::Cell::get) == Some(at) {
+        return Err(nex_db::Error::Invalid {
+            field: "test",
+            reason: "stopped here",
+        });
+    }
+    let _ = at;
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The stop point this thread's commits fail at, if any.
+    static STOP_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes this thread's commits fail at `at`, or at none.
+#[cfg(test)]
+fn stop_at(at: Option<&'static str>) {
+    STOP_AT.with(|s| s.set(at));
+}
 pub mod chat;
 mod contact;
 #[cfg(feature = "devices")]
@@ -53,6 +112,14 @@ static REFUSAL: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(N
 fn refused(class: &'static str) {
     if let Ok(mut r) = REFUSAL.lock() {
         *r = Some(class);
+    }
+}
+
+/// Clears the last refusal, for a test.
+#[cfg(test)]
+fn refused_none() {
+    if let Ok(mut r) = REFUSAL.lock() {
+        *r = None;
     }
 }
 
@@ -112,10 +179,14 @@ pub fn preview_log_cut(dir: &Path, scratch: &Path) -> Result<LogCutPreview, Stri
 /// What nex-db leaves in `<database>/core` when a sync to disk failed: every
 /// open refuses until a person copies the folder and removes it.
 const SYNC_FAILED: &str = "SYNC_FAILED";
+#[cfg(feature = "mfa")]
+pub use accounts::TotpOn;
 pub use accounts::{
-    AccountRow, Added, CodeCheck, EmailChange, LEVELS, SessionRow, SignInFrom, level_of,
+    AccountRow, Added, CLEANUP_FEW, CLEANUP_MAX, ChangeRefused, Cleanup, CodeCheck, EmailChange,
+    LEVELS, PasswordChecked, REMOVAL_BATCH, Removed, SessionRow, SignInFrom, level_of,
 };
 pub use contact::{CONTACT_MAX, ContactMessage};
+pub use gate::Class;
 pub use keys::{
     DEFAULT_EXPIRY, EXPIRIES, KeyRow, MAX_KEYS, MAX_LABEL, NewKey, SCOPES, SESSION, Scope, Scopes,
 };
@@ -450,7 +521,45 @@ fn private_folder(dir: &Path) -> std::io::Result<()> {
 }
 
 fn nex(e: nex_db::Error) -> StoreError {
-    StoreError::new(kind_of(&e), format!("nex-db: {e}"))
+    StoreError::new(kind_of(&e), format!("nex-db: {}", open_words(&e))).with_damage(is_damage(&e))
+}
+
+/// Whether nex-db's error `e` means the data is damaged, or in a format this
+/// build doesn't know, as against trouble that may pass (a full disk, a
+/// lock): a checksum or a check that failed, a damaged log or store, a newer
+/// format, or a file it needs that isn't there. The one place a backup, a
+/// restore and its check tell damage from other failures.
+pub(crate) fn is_damage(e: &nex_db::Error) -> bool {
+    match e {
+        nex_db::Error::Corrupt { .. }
+        | nex_db::Error::LogDamaged { .. }
+        | nex_db::Error::StoreDamaged { .. }
+        | nex_db::Error::NewerFormat { .. } => true,
+        nex_db::Error::Storage { source, .. } => source
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound),
+        _ => false,
+    }
+}
+
+/// What the site says after nex-db's error `e`, while the database is
+/// open. For `Corrupt` and `KeyUnavailable` nex-db's own text ends "the
+/// database stays closed. Restore it from a backup", which holds when it
+/// fails to open; read in a running site's log or alert mail, it would
+/// send someone to restore an old backup over a database that works. So
+/// for those, only what failed, and the site's own words.
+pub(crate) fn open_words(e: &nex_db::Error) -> String {
+    const KEEP: &str = "the site keeps running; don't restore a backup or copy the key file \
+                        because of this; see nex-db's docs/RECOVERY.md";
+    match e {
+        nex_db::Error::Corrupt { what, at } => {
+            format!("{}: {what} failed a check at {at}; {KEEP}", e.code())
+        }
+        nex_db::Error::KeyUnavailable => {
+            format!("{}: a database key can't be read; {KEEP}", e.code())
+        }
+        e => e.to_string(),
+    }
 }
 
 /// Issues a session, again after a short wait when another sign-in of the
@@ -514,6 +623,10 @@ pub struct NexDb {
 struct Held {
     db: nex_db::Database,
     _closed: unclean::CloseRecord,
+    /// The key it opens with now, when wasp holds it: the one it was opened
+    /// with, or the one a re-key moved it to. A restored copy of its backup
+    /// is opened with it to read it ([`NexDb::open_own_copy`]).
+    key: std::sync::Mutex<Option<crypt_io::Zeroizing<[u8; 32]>>>,
 }
 
 impl std::ops::Deref for Held {
@@ -703,18 +816,64 @@ impl NexDb {
         wait: Duration,
         key: Option<&[u8; 32]>,
     ) -> Result<NexDb, StoreError> {
-        match NexDb::open_with(dir, wait, key) {
+        NexDb::open_keyed_as(dir, wait, key, false)
+    }
+
+    /// [`open_keyed`](Self::open_keyed) for a database restored from a
+    /// backup into a folder of its own, to check it: never waits, and a
+    /// refusal is only an error ([`is_damage`](StoreError::is_damage) when
+    /// nex-db found it damaged), never the kind the site's start reports.
+    pub(crate) fn open_restored(dir: &Path, key: Option<&[u8; 32]>) -> Result<NexDb, StoreError> {
+        NexDb::open_keyed_as(dir, Duration::ZERO, key, true)
+    }
+
+    /// [`open_restored`](Self::open_restored) with the key this database
+    /// was opened with, which stays in memory: for a copy of its own backup.
+    pub(crate) fn open_own_copy(&self, dir: &Path) -> Result<NexDb, StoreError> {
+        let key = self
+            .db
+            .key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        NexDb::open_restored(dir, key.as_deref())
+    }
+
+    /// Notes that the database now opens with `key`.
+    fn keyed(&self, key: &[u8; 32]) {
+        *self
+            .db
+            .key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(crypt_io::Zeroizing::new(*key));
+    }
+
+    fn open_keyed_as(
+        dir: &Path,
+        wait: Duration,
+        key: Option<&[u8; 32]>,
+        copy: bool,
+    ) -> Result<NexDb, StoreError> {
+        if let Some(why) = crate::backup::unfinished_restore(dir) {
+            return Err(StoreError::unavailable(why));
+        }
+        match NexDb::open_with(dir, wait, key, copy) {
             Err(e)
                 if key.is_some()
                     && e.message().contains(KEY_REFUSED)
                     && dir.join("auth").join("keys").is_file() =>
             {
-                let db = NexDb::open_with(dir, wait, None)?;
+                let db = NexDb::open_with(dir, wait, None, copy)?;
+                // A copy made before the database moved to the master
+                // secret opens with its key file, and is read as it is.
+                if copy {
+                    return Ok(db);
+                }
                 let Some(key) = key else {
                     return Ok(db);
                 };
-                let mut copy = *key;
-                db.db.rekey(nex_db::Keys::secret(&mut copy)).map_err(nex)?;
+                db.rekey(key)?;
                 crate::events::warn(format!(
                     "{}: the database's key now comes from the master secret; its key file is gone",
                     dir.display()
@@ -731,7 +890,14 @@ impl NexDb {
         }
     }
 
-    fn open_with(dir: &Path, wait: Duration, key: Option<&[u8; 32]>) -> Result<NexDb, StoreError> {
+    /// `copy`: a restored copy, opened to check it (see
+    /// [`open_restored`](Self::open_restored)).
+    fn open_with(
+        dir: &Path,
+        wait: Duration,
+        key: Option<&[u8; 32]>,
+        copy: bool,
+    ) -> Result<NexDb, StoreError> {
         private_folder(dir)
             .map_err(|e| StoreError::unavailable(format!("nex-db {}: {e}", dir.display())))?;
         let until = std::time::Instant::now() + wait;
@@ -760,7 +926,13 @@ impl NexDb {
             }
             // Not closed cleanly on this boot: the folder is copied before
             // this open's recovery changes it.
-            match unclean::before_open(dir) {
+            // A restored copy is made new from a backup: there is no
+            // recovery to keep a copy from.
+            match if copy {
+                Ok(None)
+            } else {
+                unclean::before_open(dir)
+            } {
                 Ok(None) => {}
                 Ok(Some((copy, why))) => crate::events::warn_always(format!(
                     "{}: {why}; the folder was copied to {} before this open",
@@ -781,11 +953,16 @@ impl NexDb {
                 }
                 None => nex_db::Keys::in_directory(),
             };
-            match nex_db::Database::builder(dir)
-                .observer(crate::events::StoreEvents)
-                .keys(keys)
-                .open()
-            {
+            // A copy's events are not the site's: none of them may count in
+            // its status, its alerts or its audit trail. What failed comes
+            // back in the error.
+            let builder = nex_db::Database::builder(dir);
+            let builder = if copy {
+                builder
+            } else {
+                builder.observer(crate::events::StoreEvents)
+            };
+            match builder.keys(keys).open() {
                 Ok(db) => break db,
                 Err(nex_db::Error::Locked) if std::time::Instant::now() < until => {
                     if !warned {
@@ -820,31 +997,53 @@ impl NexDb {
                 }
                 // Never retried: a person copies the folder first.
                 Err(nex_db::Error::SyncFailed) => {
-                    refused("database-sync-failed");
+                    if !copy {
+                        refused("database-sync-failed");
+                    }
                     return Err(StoreError::unavailable(format!(
                         "the database {} stopped because writing it to disk failed, and it is not opened again until someone looks: copy the whole folder somewhere safe first, check the disk, then remove {} and start again",
                         dir.display(),
                         dir.join("core").join(SYNC_FAILED).display()
                     )));
                 }
+                Err(e @ nex_db::Error::LogDamaged { .. }) if copy => {
+                    return Err(StoreError::other(format!("nex-db {}: {e}", dir.display()))
+                        .with_damage(true));
+                }
                 Err(nex_db::Error::LogDamaged { at }) => {
                     refused("database-log-damaged");
                     return Err(StoreError::unavailable(format!(
                         "the database {} has a damaged record in its log at byte {at}, with good records after it, so it is not opened and nothing in it was changed: copy the whole folder, then see `wasp db log-cut` and the steps in BACKUP.md",
                         dir.display()
-                    )));
+                    ))
+                    .with_damage(true));
                 }
                 // A damaged store: never retried, a person copies the folder
                 // first. Every store that fails its check at open comes as
                 // NEX-1018, with nothing in it removed.
+                Err(e @ nex_db::Error::StoreDamaged { .. }) if copy => {
+                    return Err(StoreError::other(format!("nex-db {}: {e}", dir.display()))
+                        .with_damage(true));
+                }
                 Err(nex_db::Error::StoreDamaged { store, reason }) => {
-                    return Err(damaged(dir, &format!("{}: {reason}", store.display())));
+                    return Err(
+                        damaged(dir, &format!("{}: {reason}", store.display())).with_damage(true)
+                    );
                 }
                 Err(other) => {
+                    // A copy's refusal is read in a running site's log too:
+                    // nex-db's "restore it from a backup" is not for it.
+                    let says = match &other {
+                        nex_db::Error::Corrupt { what, at } if copy => {
+                            format!("{}: {what} failed a check at {at}", other.code())
+                        }
+                        _ => other.to_string(),
+                    };
                     return Err(StoreError::new(
                         kind_of(&other),
-                        format!("nex-db {}: {other}", dir.display()),
-                    ));
+                        format!("nex-db {}: {says}", dir.display()),
+                    )
+                    .with_damage(is_damage(&other)));
                 }
             }
         };
@@ -853,6 +1052,7 @@ impl NexDb {
                 db: Arc::new(Held {
                     db,
                     _closed: unclean::CloseRecord::new(dir),
+                    key: std::sync::Mutex::new(key.map(|k| crypt_io::Zeroizing::new(*k))),
                 }),
                 temporary: None,
             }),
@@ -885,7 +1085,17 @@ impl NexDb {
     /// with, or (after a crash) at the next open.
     pub fn rekey(&self, key: &[u8; 32]) -> Result<(), StoreError> {
         let mut copy = *key;
-        self.db.rekey(nex_db::Keys::secret(&mut copy)).map_err(nex)
+        self.db
+            .rekey(nex_db::Keys::secret(&mut copy))
+            .map_err(nex)?;
+        self.keyed(key);
+        Ok(())
+    }
+
+    /// Whether `e`, from opening a restored copy, is the copy refusing the
+    /// key it was opened with: that says nothing about the backup's data.
+    pub(crate) fn key_refused(e: &StoreError) -> bool {
+        e.message().contains(SECRET_REFUSED) || e.message().contains(KEY_REFUSED)
     }
 
     /// Seals, to the end now, the content stored in plaintext before
@@ -935,6 +1145,13 @@ impl NexDb {
         self.db.key_status().is_some_and(|s| s.content_sealing())
     }
 
+    /// How many other handles to the database are held: the close waits
+    /// for none.
+    #[must_use]
+    pub fn handles(&self) -> usize {
+        Arc::strong_count(&self.db) - 1
+    }
+
     /// Closes the database once this is its last handle, waiting at most
     /// `wait` for the others to be let go: the close writes a checkpoint, so
     /// the next start replays nothing and every realm's records are on
@@ -943,15 +1160,20 @@ impl NexDb {
     /// without that checkpoint).
     pub fn close(self, wait: Duration) -> Result<(), usize> {
         let until = std::time::Instant::now() + wait;
+        let NexDb { mut db, temporary } = self;
         loop {
-            // Only this handle: nothing else can clone it now.
-            let others = Arc::strong_count(&self.db) - 1;
-            if others == 0 {
-                drop(self);
-                return Ok(());
+            // Taken only when this is the last handle, in one step: a store
+            // looked up by name can't get the database back in between.
+            match Arc::try_unwrap(db) {
+                Ok(held) => {
+                    drop(held);
+                    drop(temporary);
+                    return Ok(());
+                }
+                Err(still) => db = still,
             }
             if std::time::Instant::now() >= until {
-                return Err(others);
+                return Err(Arc::strong_count(&db) - 1);
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1020,8 +1242,21 @@ impl NexDb {
     /// [`StoreErrorKind::Unavailable`] when another backup into `to` is
     /// running.
     pub fn backup(&self, to: &std::path::Path) -> Result<bool, StoreError> {
+        self.backup_at(to).map(|(incremental, _, _)| incremental)
+    }
+
+    /// As [`backup`](Self::backup), with how long commits waited for it
+    /// and the position of the last commit it holds, for [`restore_at`].
+    ///
+    /// # Errors
+    ///
+    /// As [`backup`](Self::backup).
+    pub fn backup_at(
+        &self,
+        to: &std::path::Path,
+    ) -> Result<(bool, std::time::Duration, u64), StoreError> {
         match self.db.backup(to) {
-            Ok(info) => Ok(info.incremental()),
+            Ok(info) => Ok((info.incremental(), info.held(), info.position().get())),
             Err(nex_db::Error::Locked) => Err(StoreError::new(
                 StoreErrorKind::Unavailable,
                 format!("a backup into {} is already running", to.display()),
@@ -1039,15 +1274,49 @@ impl NexDb {
 ///
 /// When `into` is not empty or the backup fails nex-db's checks.
 pub fn restore(backup: &std::path::Path, into: &std::path::Path) -> Result<(), StoreError> {
-    nex_db::restore(backup, into, nex_db::RestorePoint::Latest).map_err(nex)?;
+    restore_at(backup, into, None).map(|_| ())
+}
+
+/// As [`restore`], up to and including the commit at `position` when one
+/// is given (a position [`NexDb::backup_at`] gave), else the last: the
+/// position of the last commit restored.
+///
+/// # Errors
+///
+/// As [`restore`], and when `position` is outside what the backup holds.
+pub fn restore_at(
+    backup: &std::path::Path,
+    into: &std::path::Path,
+    position: Option<u64>,
+) -> Result<u64, StoreError> {
+    restore_or_damage(backup, into, position).map_err(|(e, _)| e)
+}
+
+/// As [`restore_at`], with whether a failure means the backup is damaged,
+/// or in a format this build doesn't know (`true`), as against trouble
+/// reading or writing it, a full disk say, that may pass (`false`).
+pub(crate) fn restore_or_damage(
+    backup: &std::path::Path,
+    into: &std::path::Path,
+    position: Option<u64>,
+) -> Result<u64, (StoreError, bool)> {
+    let point = position.map_or(nex_db::RestorePoint::Latest, |p| {
+        nex_db::RestorePoint::Position(nex_db::Position::from_u64(p))
+    });
+    let at = nex_db::restore(backup, into, point).map_err(|e| {
+        let damaged = is_damage(&e);
+        (nex(e), damaged)
+    })?;
     // A finished restore is a whole database, not one left by a crash: once
     // it is all on disk, its first open has nothing to copy.
     unclean::record_restored(into).map_err(|e| {
-        StoreError::other(format!(
+        let e = StoreError::other(format!(
             "the database was restored into {}, but it could not be written to disk: {e}",
             into.display()
-        ))
-    })
+        ));
+        (e, false)
+    })?;
+    Ok(at.get())
 }
 
 impl std::fmt::Debug for NexDb {
@@ -1120,6 +1389,117 @@ impl NexStore {
             .into_iter()
             .chain(self.kinds.iter().map(String::as_str))
     }
+
+    /// Every entry kept, read only: for the admin socket's `content_list`,
+    /// to find a post kept under two slugs or a draft never published.
+    pub fn listing(&self) -> Result<Vec<Listed>, StoreError> {
+        let content = self.db.db().content();
+        let mut out = Vec::new();
+        for kind in self.every_kind() {
+            let mut page = content
+                .list(&Listing::latest(kind).site(self.site.as_ref()).limit(1000))
+                .map_err(nex)?;
+            loop {
+                for e in page.items() {
+                    let text = |name: &str| {
+                        e.field(name)
+                            .and_then(nex_db::Value::as_text)
+                            .unwrap_or("")
+                            .to_owned()
+                    };
+                    // A working draft that differs from what is published:
+                    // saved, and never published.
+                    let draft_differs = match content.draft(e.id()).map_err(nex)? {
+                        Some(d) => d.route() != e.route() || d.fields().ne(e.fields()),
+                        None => false,
+                    };
+                    out.push(Listed {
+                        kind: kind.to_owned(),
+                        path: e.route().map(|(_, p)| p.to_owned()).unwrap_or_default(),
+                        slug: text("slug"),
+                        status: text("status"),
+                        title: text("title"),
+                        draft_differs,
+                    });
+                    if out.len() > MAX_ENTRIES {
+                        return Err(StoreError::other(format!(
+                            "more than {MAX_ENTRIES} entries"
+                        )));
+                    }
+                }
+                let next = match page.next() {
+                    Some(cursor) => content.next_page(cursor).map_err(nex)?,
+                    None => break,
+                };
+                page = next;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One entry in [`NexStore::listing`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// Its kind.
+    pub kind: String,
+    /// The path it is published at.
+    pub path: String,
+    /// Its slug field.
+    pub slug: String,
+    /// Its status field (`draft` for one kept unpublished by an editor).
+    pub status: String,
+    /// Its title.
+    pub title: String,
+    /// Whether its working draft differs from what is published.
+    pub draft_differs: bool,
+}
+
+/// The content stores the running site made, by label, for the admin
+/// socket's `content_list`. Held weakly: this list never keeps a database
+/// open, so a site that stops closes its database as before.
+static CONTENT_STORES: std::sync::Mutex<Vec<(String, WeakStore)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A [`NexStore`] that does not keep its database open.
+struct WeakStore {
+    db: std::sync::Weak<Held>,
+    site: Arc<str>,
+    kinds: Arc<[String]>,
+}
+
+/// Keeps `store`, the site's content store labelled `label`, for
+/// [`content_store_named`]; a reload's store replaces the one before.
+pub fn register_content(label: &str, store: &NexStore) {
+    let mut stores = CONTENT_STORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    stores.retain(|(l, s)| l != label && s.db.strong_count() > 0);
+    stores.push((
+        label.to_owned(),
+        WeakStore {
+            db: Arc::downgrade(&store.db.db),
+            site: store.site.clone(),
+            kinds: store.kinds.clone(),
+        },
+    ));
+}
+
+/// The content store labelled `label`, while the site that made it runs.
+#[must_use]
+pub fn content_store_named(label: &str) -> Option<NexStore> {
+    let stores = CONTENT_STORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, s) = stores.iter().find(|(l, _)| l == label)?;
+    Some(NexStore {
+        db: NexDb {
+            db: s.db.upgrade()?,
+            temporary: None,
+        },
+        site: s.site.clone(),
+        kinds: s.kinds.clone(),
+    })
 }
 
 fn path_of(kind: &str, slug: &str) -> String {
@@ -1222,6 +1602,44 @@ impl ContentStore for NexStore {
     }
 
     fn put(&self, entry: &Stored) -> Result<(), StoreError> {
+        let mut steps = Vec::new();
+        self.plan_put(entry, &mut steps)?;
+        self.commit(&steps)
+    }
+
+    fn remove(&self, slug: &str) -> Result<bool, StoreError> {
+        let mut steps = Vec::new();
+        let any = self.plan_remove(slug, &mut steps)?;
+        self.commit(&steps)?;
+        Ok(any)
+    }
+
+    /// Every change in one nex-db commit: all are stored, or none is.
+    fn apply_all(&self, changes: &[StoreChange<'_>]) -> Option<Result<(), StoreError>> {
+        let mut steps = Vec::new();
+        let planned = changes.iter().try_for_each(|change| match change {
+            StoreChange::Put(entry) => self.plan_put(entry, &mut steps),
+            StoreChange::Remove(slug) => self.plan_remove(slug, &mut steps).map(|_| ()),
+        });
+        Some(planned.and_then(|()| self.commit(&steps)))
+    }
+}
+
+/// One step of a content commit. Routes are found before the commit: a
+/// batch never holds one slug twice, and only the writer changes content,
+/// so what they point at can't change before it.
+enum Step {
+    /// Change an entry's draft and take it live.
+    Update(nex_db::EntityId, Patch),
+    /// Make an entry and take it live.
+    Create(Entity),
+    /// Remove an entry.
+    Delete(nex_db::EntityId),
+}
+
+impl NexStore {
+    /// The steps that store `entry`, replacing the one with its slug.
+    fn plan_put(&self, entry: &Stored, steps: &mut Vec<Step>) -> Result<(), StoreError> {
         let content = self.db.db().content();
         let path = path_of(&entry.kind, &entry.slug);
         let mut fields: Vec<(&str, &str)> = vec![
@@ -1254,8 +1672,7 @@ impl ContentStore for NexStore {
         match content.resolve(&self.site, &path).map_err(nex)? {
             Some(route) => {
                 let patch = fields.iter().fold(Patch::new(), |p, (k, v)| p.set(*k, *v));
-                content.save_draft(route.entity(), patch).map_err(nex)?;
-                content.publish(route.entity()).map_err(nex)?;
+                steps.push(Step::Update(route.entity(), patch));
             }
             None => {
                 let entity = fields
@@ -1265,7 +1682,7 @@ impl ContentStore for NexStore {
                     })
                     .site(self.site.as_ref())
                     .path(path);
-                content.put(entity).map_err(nex)?;
+                steps.push(Step::Create(entity));
             }
         }
         // A slug is one entry: when its kind changed, the other kinds'
@@ -1275,13 +1692,15 @@ impl ContentStore for NexStore {
                 .resolve(&self.site, &path_of(other, &entry.slug))
                 .map_err(nex)?
             {
-                content.delete(route.entity()).map_err(nex)?;
+                steps.push(Step::Delete(route.entity()));
             }
         }
         Ok(())
     }
 
-    fn remove(&self, slug: &str) -> Result<bool, StoreError> {
+    /// The steps that remove the entry with this slug; `false` when there
+    /// is none.
+    fn plan_remove(&self, slug: &str, steps: &mut Vec<Step>) -> Result<bool, StoreError> {
         let content = self.db.db().content();
         let mut any = false;
         for kind in self.every_kind() {
@@ -1289,11 +1708,37 @@ impl ContentStore for NexStore {
                 .resolve(&self.site, &path_of(kind, slug))
                 .map_err(nex)?
             {
-                content.delete(route.entity()).map_err(nex)?;
+                steps.push(Step::Delete(route.entity()));
                 any = true;
             }
         }
         Ok(any)
+    }
+
+    /// Makes the steps in one commit.
+    fn commit(&self, steps: &[Step]) -> Result<(), StoreError> {
+        if steps.is_empty() {
+            return Ok(());
+        }
+        self.db
+            .db()
+            .commit(|tx| {
+                let mut content = tx.content();
+                for step in steps {
+                    match step {
+                        Step::Update(id, patch) => {
+                            content.save_draft(*id, patch.clone())?;
+                            content.publish(*id)?;
+                        }
+                        Step::Create(entity) => {
+                            content.put(entity.clone())?;
+                        }
+                        Step::Delete(id) => content.delete(*id)?,
+                    }
+                }
+                Ok(())
+            })
+            .map_err(nex)
     }
 }
 
@@ -1329,11 +1774,92 @@ pub struct NexAuth {
     profile: Arc<crate::profile::ProfileFields>,
     /// The realm's picture store, once the site has given it one.
     picture_files: pictures::PictureFiles,
+    /// Where the sweep of the realm's session records is.
+    sweep: Arc<accounts::Sweep>,
+    /// Accounts removed in this process, every realm counted: the
+    /// messenger reads its groups again when it changes.
+    removals: Arc<std::sync::atomic::AtomicU64>,
     /// Whose bound sessions are open, by token, for the audit line of a
     /// failed proof (nex-db doesn't say whose a token is before it is
     /// proved).
     #[cfg(feature = "devices")]
     owners: Arc<devices::Owners>,
+    /// The accounts the last listing left out because they can't be read.
+    damaged: Arc<Damaged>,
+    /// The realm's counts of wrong passwords, kept in front of nex-db's.
+    gate: Arc<gate::Gate>,
+    /// Every realm's counts, shared by every clone of this authenticator:
+    /// one count per realm, however many authenticators sign in there.
+    gates: Arc<gate::Gates>,
+}
+
+/// Logs that a sign-in was refused because nex-db answered `Corrupt`, with
+/// its own words: at most once a minute, however many sign-ins it refuses.
+fn corrupt_sign_in(realm: &str, e: &nex_db::Error) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    drop(last);
+    crate::events::warn_always(corrupt_sign_in_line(realm, e));
+}
+
+fn damaged_line(identifier: &str, realm: &str, said: &str) -> String {
+    format!(
+        "account {identifier} in realm {realm} can't be read, so it is left out of account lists \
+         until it is repaired: {said}"
+    )
+}
+
+fn corrupt_sign_in_line(realm: &str, e: &nex_db::Error) -> String {
+    format!(
+        "a sign-in in realm {realm} was refused because nex-db can't read the account: {}",
+        open_words(e)
+    )
+}
+
+/// The identifiers of accounts whose data key slot is damaged: nex-db
+/// answers `Corrupt` for them, so listings leave them out rather than stop.
+/// Each is logged once per process, and the administrator's account list
+/// names them.
+#[derive(Debug, Default)]
+struct Damaged(std::sync::Mutex<std::collections::BTreeMap<String, (UserId, String)>>);
+
+impl Damaged {
+    /// The listing just made found `now`: keeps it, and logs those not
+    /// seen before.
+    fn found(&self, realm: &str, now: std::collections::BTreeMap<String, (UserId, String)>) {
+        // Logged once per process, whichever handle on the realm finds it.
+        static LOGGED: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let mut logged = LOGGED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (identifier, (_, said)) in &now {
+            if !logged.insert((realm.to_owned(), identifier.clone())) {
+                continue;
+            }
+            crate::events::warn_always(damaged_line(identifier, realm, said));
+        }
+        drop(logged);
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+    }
+
+    fn list(&self) -> Vec<(String, UserId)> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(i, (u, _))| (i.clone(), *u))
+            .collect()
+    }
 }
 
 /// What a session's last recheck read (its account's permissions and
@@ -1416,9 +1942,20 @@ impl NexAuth {
             revoker: gateway_io::Revoker::new(),
             profile: Arc::default(),
             picture_files: pictures::PictureFiles::default(),
+            sweep: Arc::default(),
+            removals: Arc::default(),
             #[cfg(feature = "devices")]
             owners: Arc::default(),
+            damaged: Arc::default(),
+            gate: Arc::default(),
+            gates: Arc::default(),
         }
+        .with_gate()
+    }
+
+    fn with_gate(mut self) -> NexAuth {
+        self.gate = self.gates.of(&self.realm);
+        self
     }
 
     /// The same authenticator over the realm `name` (made when it is not
@@ -1426,7 +1963,11 @@ impl NexAuth {
     /// apart from every other realm's. `users` is nex-db's default realm.
     pub fn in_realm(mut self, name: &str) -> Result<NexAuth, StoreError> {
         if name != DEFAULT_REALM {
-            match self.db.db().define_realm(name, nex_db::RealmPolicy::new()) {
+            match self
+                .db
+                .db()
+                .define_realm(name, realm_policy(&self.policy().lockout))
+            {
                 Ok(()) | Err(nex_db::Error::AlreadyExists { .. }) => {}
                 Err(e) => return Err(nex(e)),
             }
@@ -1435,8 +1976,12 @@ impl NexAuth {
             self.directory = Arc::from(DIRECTORY);
         }
         self.realm = Arc::from(name);
-        // A realm has its own pictures.
+        // A realm has its own pictures, its own session records and its
+        // own damaged accounts.
         self.picture_files = pictures::PictureFiles::default();
+        self.sweep = Arc::default();
+        self.damaged = Arc::default();
+        self.gate = self.gates.of(name);
         // Every call goes through `auth`, which fails rather than fall back
         // to another realm.
         let _ = self.auth()?;
@@ -1447,6 +1992,12 @@ impl NexAuth {
     #[must_use]
     pub fn realm(&self) -> &str {
         &self.realm
+    }
+
+    /// How many accounts were removed in this process, in any realm.
+    #[must_use]
+    pub fn removals(&self) -> u64 {
+        self.removals.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// What the whole database (every realm) holds in memory now.
@@ -1467,6 +2018,19 @@ impl NexAuth {
             Ok(self.db.db().auth())
         } else {
             self.db.db().auth_realm(&self.realm).map_err(nex)
+        }
+    }
+
+    /// This realm's account operations inside the transaction `tx`, for a
+    /// change that must land in one commit with others.
+    fn auth_in<'t, 'db>(
+        &self,
+        tx: &'t mut nex_db::Transaction<'db>,
+    ) -> nex_db::Result<nex_db::AuthTx<'t, 'db>> {
+        if &*self.realm == DEFAULT_REALM {
+            Ok(tx.auth())
+        } else {
+            tx.auth_realm(&self.realm)
         }
     }
 
@@ -1508,13 +2072,9 @@ impl NexAuth {
     /// Writes the lockout settings into the database (they apply to every
     /// sign-in from now on).
     pub fn apply_lockout(&self) -> Result<(), StoreError> {
-        let l = self.policy().lockout;
         self.db
             .db()
-            .set_realm_policy(
-                &self.realm,
-                nex_db::RealmPolicy::new().lockout(l.attempts, l.window, l.duration),
-            )
+            .set_realm_policy(&self.realm, realm_policy(&self.policy().lockout))
             .map_err(nex)
     }
 
@@ -1662,25 +2222,145 @@ impl NexAuth {
         name: &str,
         password: &str,
     ) -> Result<Registered, StoreError> {
+        self.make_member(identifier, name, password, false)
+    }
+
+    /// [`register`](Self::register), the account held until its email is
+    /// confirmed or an administrator approves it (see
+    /// [`hold_new`](Self::hold_new)). The hold comes before the member
+    /// role, so a stop partway leaves an account that may not post.
+    pub fn register_held(
+        &self,
+        identifier: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<Registered, StoreError> {
+        self.make_member(identifier, name, password, true)
+    }
+
+    fn make_member(
+        &self,
+        identifier: &str,
+        name: &str,
+        password: &str,
+        hold: bool,
+    ) -> Result<Registered, StoreError> {
         let identifier = identifier.trim().to_lowercase();
         if let Some(why) = self.policy().rules_for([MEMBER_ROLE]).refuse(password) {
             return Ok(Registered::Weak(why));
         }
         let ids = self.role_ids(&[MEMBER_ROLE])?;
-        let auth = self.auth()?;
-        let hashed = auth.hash_password(password).map_err(nex)?;
-        if self.known(&identifier)?.is_some() {
+        let hashed = self.auth()?.hash_password(password).map_err(nex)?;
+        if let Some(user) = self.known(&identifier)? {
+            // A sign-up stopped before its role, tried again by the same
+            // person (the same password): finished now, so the email is
+            // never left stuck. Anyone else is told it is taken.
+            let account = account_of(user);
+            if self.auth()?.roles(account).map_err(nex)?.is_empty()
+                && self.password_is_as(user, password, Class::Unknown)?
+            {
+                if hold {
+                    self.hold_new(user)?;
+                }
+                self.first_roles(account, &ids)?;
+                return Ok(Registered::Made(user));
+            }
             return Ok(Registered::Taken);
         }
-        match auth.create_account(&identifier, &hashed) {
+        let Some(account) = self.create_listed(&identifier, &hashed, Some(name))? else {
+            return Ok(Registered::Taken);
+        };
+        let user = user_of(account);
+        // Never left able to post: an account that can't be held goes
+        // again (it holds no role yet either way).
+        if hold && let Err(e) = self.hold_new(user) {
+            let _ = self.remove(user);
+            return Err(e);
+        }
+        self.first_roles(account, &ids)?;
+        Ok(Registered::Made(user))
+    }
+
+    /// In one commit: an account for `identifier` and its directory entry,
+    /// so an account is never made that the directory (and the admin page)
+    /// does not show. It holds no role yet, so it may not post: roles come
+    /// last, in [`first_roles`](Self::first_roles). `None` when another
+    /// account has `identifier`.
+    fn create_listed(
+        &self,
+        identifier: &str,
+        hashed: &nex_db::HashedPassword,
+        name: Option<&str>,
+    ) -> Result<Option<nex_db::AccountId>, StoreError> {
+        let made = self.db.db().commit(|tx| {
+            let account = self.auth_in(tx)?.create_account(identifier, hashed)?;
+            let entity = Entity::new(DIRECTORY_KIND)
+                .site(self.directory.as_ref())
+                .path(format!("/{}", hex_of(account)))
+                .field("identifier", identifier.to_owned());
+            let entity = match name {
+                Some(n) if !n.is_empty() => entity.field("name", n.to_owned()),
+                _ => entity,
+            };
+            stop_point("account: made, not yet listed")?;
+            tx.content().put(entity)?;
+            Ok(account)
+        });
+        match made {
             Ok(account) => {
-                auth.assign_roles(account, &ids).map_err(nex)?;
-                self.record_named(&identifier, account, Some(name))?;
-                Ok(Registered::Made(user_of(account)))
+                // An account's email from now on, with the tries made at
+                // it before.
+                self.gate.add_real(identifier);
+                Ok(Some(account))
             }
-            Err(nex_db::Error::AlreadyExists { .. }) => Ok(Registered::Taken),
+            Err(nex_db::Error::AlreadyExists { what: "identifier" }) => Ok(None),
             Err(e) => Err(nex(e)),
         }
+    }
+
+    /// Gives the new `account` its roles: the last step of making one, so a
+    /// stop before it leaves an account that may not post.
+    fn first_roles(
+        &self,
+        account: nex_db::AccountId,
+        ids: &[nex_db::RoleId],
+    ) -> Result<(), StoreError> {
+        stop_point("account: listed, no roles yet").map_err(nex)?;
+        self.auth()?.assign_roles(account, ids).map_err(nex)
+    }
+
+    /// Lists in the directory the account `identifier` names when nex-db
+    /// has it and the directory does not: an account made before account
+    /// and entry were one commit, by a run stopped between the two. Once
+    /// listed, the admin page and tool show it, and can remove it or set
+    /// its password. `None` when no account has `identifier`; `Some(false)`
+    /// when it was listed already.
+    pub fn list_unlisted(&self, identifier: &str) -> Result<Option<bool>, StoreError> {
+        let identifier = identifier.trim().to_lowercase();
+        if self.known(&identifier)?.is_some() {
+            return Ok(Some(false));
+        }
+        // A single-use token for the identifier, redeemed at once, names
+        // its account (nex-db keeps only a digest of the identifier).
+        let auth = self.auth()?;
+        let Some(token) = auth
+            .single_use_token_for(
+                &identifier,
+                nex_db::Purpose::Custom(0x7a),
+                Duration::from_secs(60),
+            )
+            .map_err(nex)?
+        else {
+            return Ok(None);
+        };
+        let Some(account) = auth
+            .redeem(&token, nex_db::Purpose::Custom(0x7a))
+            .map_err(nex)?
+        else {
+            return Ok(None);
+        };
+        self.record(&identifier, account)?;
+        Ok(Some(true))
     }
 
     /// Puts `identifier`'s account in the directory, when it is not there.
@@ -1708,6 +2388,7 @@ impl NexAuth {
             .site(self.directory.as_ref())
             .path(path)
             .field("identifier", identifier.trim().to_lowercase());
+        self.gate.add_real(identifier);
         let entity = match name {
             Some(n) => entity.field("name", n.to_owned()),
             None => entity,
@@ -1720,11 +2401,14 @@ impl NexAuth {
     }
 
     /// Every account in the directory that still exists, with its
-    /// identifier.
+    /// identifier. An account that can't be read (a damaged slot in the
+    /// data key file) is left out, so one such account never stops the
+    /// rest; [`NexAuth::damaged_accounts`] names those.
     pub fn accounts(&self) -> Result<Vec<(String, UserId)>, StoreError> {
         let content = self.db.db().content();
         let auth = self.auth()?;
         let mut out = Vec::new();
+        let mut damaged = std::collections::BTreeMap::new();
         let mut page = content
             .list(
                 &Listing::latest(DIRECTORY_KIND)
@@ -1744,8 +2428,13 @@ impl NexAuth {
                 else {
                     continue;
                 };
-                if auth.account(account).map_err(nex)?.is_some() {
-                    out.push((identifier.to_owned(), user_of(account)));
+                match auth.account(account) {
+                    Ok(Some(_)) => out.push((identifier.to_owned(), user_of(account))),
+                    Ok(None) => {}
+                    Err(e @ nex_db::Error::Corrupt { .. }) => {
+                        damaged.insert(identifier.to_owned(), (user_of(account), open_words(&e)));
+                    }
+                    Err(e) => return Err(nex(e)),
                 }
                 if out.len() > MAX_ENTRIES {
                     return Err(StoreError::other(format!(
@@ -1759,7 +2448,27 @@ impl NexAuth {
             };
             page = next;
         }
+        self.damaged.found(&self.realm, damaged);
         Ok(out)
+    }
+
+    /// The identifiers of the accounts the last listing left out because
+    /// they can't be read, sorted.
+    #[must_use]
+    pub fn damaged_accounts(&self) -> Vec<String> {
+        self.damaged.list().into_iter().map(|(i, _)| i).collect()
+    }
+
+    /// The identifier of the realm's boot account, when the last listing
+    /// left it out because it can't be read. Its directory entry, which
+    /// holds the boot mark, still reads.
+    pub fn damaged_boot(&self) -> Result<Option<String>, StoreError> {
+        for (identifier, user) in self.damaged.list() {
+            if self.is_boot(user)? {
+                return Ok(Some(identifier));
+            }
+        }
+        Ok(None)
     }
 
     /// The account `identifier` names, when the directory knows it and it
@@ -1794,24 +2503,186 @@ impl NexAuth {
         identifier: &str,
         password: &str,
     ) -> Result<PasswordStep, StoreError> {
+        self.check_password_marked(identifier, password, Class::Unknown)
+            .map(|(step, _)| step)
+    }
+
+    /// Runs `check`, a check of `password` for `identifier` by `class`,
+    /// through the realm's counts of wrong passwords (see
+    /// `auth.lockout.attempts`): past its class's count, `refused` after the
+    /// same work as a check, and nex-db isn't asked. A place is kept only
+    /// when `wrong` says the check failed.
+    pub(crate) fn gated<R>(
+        &self,
+        identifier: &str,
+        password: &str,
+        class: Class,
+        check: impl FnOnce() -> Result<R, StoreError>,
+        wrong: impl FnOnce(&R) -> bool,
+        refused: impl FnOnce() -> R,
+    ) -> Result<R, StoreError> {
+        let lockout = self.policy().lockout;
+        let Some((unknown, known)) = gate::shares(lockout.attempts) else {
+            return check();
+        };
+        if !self.gate.has_real() {
+            self.read_real();
+        }
+        let limit = match class {
+            Class::Unknown => unknown,
+            Class::Known => known,
+        };
+        let Some(slot) = self.gate.reserve(identifier, class, limit, lockout.window) else {
+            // The work of a check: one hash, under the realm's policy, and
+            // the same answer as a check when hashing is full.
+            self.auth()?.hash_password(password).map_err(nex)?;
+            return Ok(refused());
+        };
+        let found = check()?;
+        if wrong(&found) {
+            slot.keep();
+        }
+        Ok(found)
+    }
+
+    /// How long after a wrong password its place in a count comes back: the
+    /// lockout's window and the count's minute more.
+    #[must_use]
+    pub fn wrong_password_wait(&self) -> std::time::Duration {
+        self.policy().lockout.window + gate::MARGIN
+    }
+
+    /// Reads the realm's account emails into its counts, once.
+    fn read_real(&self) {
+        match self.accounts() {
+            Ok(all) => self.gate.set_real(all.iter().map(|(i, _)| i.as_str())),
+            Err(e) => {
+                // Counted as other emails until they sign in or change.
+                crate::events::warn_always(format!(
+                    "the account emails could not be read for the sign-in counts: {e}"
+                ));
+                self.gate.set_real(std::iter::empty());
+            }
+        }
+    }
+
+    /// As [`check_password`](Self::check_password), by `class`, with
+    /// nex-db's mark of the check when the password matched.
+    fn check_password_marked(
+        &self,
+        identifier: &str,
+        password: &str,
+        class: Class,
+    ) -> Result<(PasswordStep, Option<nex_db::PasswordMark>), StoreError> {
+        self.gated(
+            identifier,
+            password,
+            class,
+            || self.check_password_ungated(identifier, password),
+            |(step, _)| *step == PasswordStep::Refused,
+            || (PasswordStep::Refused, None),
+        )
+    }
+
+    fn check_password_ungated(
+        &self,
+        identifier: &str,
+        password: &str,
+    ) -> Result<(PasswordStep, Option<nex_db::PasswordMark>), StoreError> {
         let auth = self.auth()?;
-        match auth.verify_password(identifier, password).map_err(nex)? {
+        let (check, mark) = match auth.verify_password_marked(identifier, password) {
+            Ok(checked) => checked,
+            // An account nex-db can't read (a damaged slot in the data key
+            // file) can't sign in: the same answer as a wrong password. What
+            // nex-db said goes to the log, at most once a minute, so damage
+            // wider than one account is heard of.
+            Err(e @ nex_db::Error::Corrupt { .. }) => {
+                corrupt_sign_in(&self.realm, &e);
+                return Ok((PasswordStep::Refused, None));
+            }
+            Err(e) => return Err(nex(e)),
+        };
+        let step = match check {
             PasswordCheck::Verified(account) => {
                 // An account made before the directory, or by another tool,
                 // joins it the first time it signs in.
                 self.record(identifier, account)?;
                 let user = user_of(account);
-                if self.rules(user)?.mfa == MfaMode::Required && !self.totp_on(user)? {
-                    return Ok(PasswordStep::Setup(user));
+                // The directory says two-step is on and nex-db does not
+                // (left by an older version stopped while turning it off):
+                // the stricter side wins, and a code is asked for. A
+                // recovery code still signs in.
+                if self.totp_on(user)? {
+                    PasswordStep::Code(user)
+                } else if self.rules(user)?.mfa == MfaMode::Required {
+                    PasswordStep::Setup(user)
+                } else {
+                    PasswordStep::Done(user)
                 }
-                Ok(PasswordStep::Done(user))
             }
             PasswordCheck::NeedsSecondFactor { account } => {
                 self.record(identifier, account)?;
-                Ok(PasswordStep::Code(user_of(account)))
+                let user = user_of(account);
+                // nex-db asks for a code and the directory says two-step is
+                // off (left by an older version stopped while turning it
+                // on): the stricter side wins, and the directory is set to
+                // match, so the account page and role checks agree.
+                if !self.totp_on(user)? {
+                    self.set_field(user, "totp", "on")?;
+                }
+                PasswordStep::Code(user)
             }
-            _ => Ok(PasswordStep::Refused),
+            _ => PasswordStep::Refused,
+        };
+        Ok((step, mark))
+    }
+
+    /// As [`check_password`](Self::check_password), with the account's
+    /// secrets mark as it stood for the check, for
+    /// [`open_session_since`](Self::open_session_since). The mark is read
+    /// after the check; when it moved too close to the check's start to
+    /// tell which came first, the mark is read again and the password
+    /// checked once more against what is there now.
+    pub fn check_password_seen(
+        &self,
+        identifier: &str,
+        password: &str,
+    ) -> Result<(PasswordStep, PasswordChecked), StoreError> {
+        self.check_password_seen_as(identifier, password, Class::Unknown)
+    }
+
+    /// As [`check_password_seen`](Self::check_password_seen), counted for
+    /// `class`.
+    pub fn check_password_seen_as(
+        &self,
+        identifier: &str,
+        password: &str,
+        class: Class,
+    ) -> Result<(PasswordStep, PasswordChecked), StoreError> {
+        let started = accounts::now_ms();
+        let (step, mark) = self.check_password_marked(identifier, password, class)?;
+        #[cfg(test)]
+        if let Some(hook) = PASSWORD_CHECKED.with(|h| h.borrow_mut().take()) {
+            hook();
         }
+        let user = match step {
+            PasswordStep::Done(u) | PasswordStep::Code(u) | PasswordStep::Setup(u) => u,
+            PasswordStep::Refused => return Ok((step, PasswordChecked::at(0))),
+        };
+        let seen = self.secrets_changed_ms(user)?;
+        if seen < started.saturating_sub(accounts::SECRETS_SLACK_MS) {
+            return Ok((step, PasswordChecked(seen, mark)));
+        }
+        let seen = self.secrets_changed_ms(user)?;
+        let (again, mark) = self.check_password_marked(identifier, password, class)?;
+        let same = match again {
+            PasswordStep::Done(u) | PasswordStep::Code(u) | PasswordStep::Setup(u) => u == user,
+            PasswordStep::Refused => false,
+        };
+        if !same {
+            return Ok((PasswordStep::Refused, PasswordChecked::at(seen)));
+        }
+        Ok((again, PasswordChecked(seen, mark)))
     }
 
     /// Opens a session for `user` (its password, and its code when it needs
@@ -1836,6 +2707,49 @@ impl NexAuth {
         from: &SignInFrom,
         device: BoundTo,
     ) -> Result<String, StoreError> {
+        self.issue(user, from, device, None)?.ok_or_else(|| {
+            StoreError::new(StoreErrorKind::Unavailable, "the session was not issued")
+        })
+    }
+
+    /// Issues the session for [`open_session_on`](Self::open_session_on);
+    /// with `mark`, through nex-db's marked issue: `None`, and no session,
+    /// when the password or the account's sign-out epoch changed since the
+    /// check that made the mark.
+    fn issue(
+        &self,
+        user: UserId,
+        from: &SignInFrom,
+        device: BoundTo,
+        mark: Option<&nex_db::PasswordMark>,
+    ) -> Result<Option<String>, StoreError> {
+        let account = account_of(user);
+        let (spec, lasts) = self.session_spec(user, device)?;
+        let auth = self.auth()?;
+        let token = match mark {
+            Some(mark) => {
+                let issued = issue_retrying(|| {
+                    self.db
+                        .db()
+                        .commit(|tx| self.auth_in(tx)?.issue_session_marked(mark, spec))
+                })?;
+                let Some(token) = issued else {
+                    return Ok(None);
+                };
+                token
+            }
+            None => issue_retrying(|| auth.issue_session(account, spec))?,
+        };
+        self.issued(user, &token, from, device, lasts).map(Some)
+    }
+
+    /// The session `user` gets, bound to `device` when it names one: its
+    /// spec under the account's roles' rules, and how long it lasts.
+    fn session_spec(
+        &self,
+        user: UserId,
+        device: BoundTo,
+    ) -> Result<(SessionSpec, Duration), StoreError> {
         let account = account_of(user);
         let policy = self.policy();
         let (perms, names) = self.roles_of(account)?;
@@ -1856,33 +2770,111 @@ impl NexAuth {
         };
         #[cfg(not(feature = "devices"))]
         let _ = device;
-        let auth = self.auth()?;
-        let token = issue_retrying(|| auth.issue_session(account, spec))?;
+        Ok((spec, rules.absolute))
+    }
+
+    /// What follows a session issued for `user`: its owner kept when it is
+    /// bound, where it signed in from kept, and the session cookie's value.
+    fn issued(
+        &self,
+        user: UserId,
+        token: &nex_db::Token,
+        from: &SignInFrom,
+        device: BoundTo,
+        lasts: Duration,
+    ) -> Result<String, StoreError> {
         #[cfg(feature = "devices")]
         if device.is_some() {
             self.owners.put(session_id(token.as_str()), user);
         }
-        if let Validation::Valid(s) = auth.validate(token.as_str()).map_err(nex)? {
+        #[cfg(not(feature = "devices"))]
+        let _ = device;
+        if let Validation::Valid(s) = self.auth()?.validate(token.as_str()).map_err(nex)? {
             self.record_session(user, s.id(), identity_id(&s, token.as_str()), from)?;
         }
-        Ok(session_cookie(token.as_str(), rules.absolute))
+        Ok(session_cookie(token.as_str(), lasts))
+    }
+
+    /// As [`open_session_on`](Self::open_session_on), for a password
+    /// `checked` ([`check_password_seen`](Self::check_password_seen)):
+    /// `None`, with the new session ended again, when the password changed
+    /// or the devices were forgotten since then. A request that checked the
+    /// old password never leaves a session the change didn't end.
+    pub fn open_session_since(
+        &self,
+        user: UserId,
+        from: &SignInFrom,
+        device: BoundTo,
+        checked: PasswordChecked,
+    ) -> Result<Option<String>, StoreError> {
+        // nex-db's mark, when the check was made in this request: the
+        // session is issued only while that password still stands.
+        let mark = checked.1.filter(|m| m.account() == account_of(user));
+        let Some(cookie) = self.issue(user, from, device, mark.as_ref())? else {
+            return Ok(None);
+        };
+        if !self.secrets_moved(user, checked)? {
+            return Ok(Some(cookie));
+        }
+        let token = cookie
+            .split_once('=')
+            .and_then(|(_, rest)| rest.split(';').next())
+            .unwrap_or_default();
+        let _ = self.auth()?.revoke(token).map_err(nex)?;
+        Ok(None)
     }
 
     /// Signs `identifier` in with `password`, when no second step is
     /// needed: the session cookie's value. `None` for any refusal, and for
     /// an account that needs a code or two-step set-up first.
     pub fn sign_in(&self, identifier: &str, password: &str) -> Result<Option<String>, StoreError> {
-        match self.check_password(identifier, password)? {
-            PasswordStep::Done(user) => self.open_session(user, &SignInFrom::default()).map(Some),
+        match self.check_password_seen(identifier, password)? {
+            (PasswordStep::Done(user), seen) => {
+                self.open_session_since(user, &SignInFrom::default(), None, seen)
+            }
             _ => Ok(None),
         }
     }
 
-    /// Ends the session `token` names; the cookie value that clears it.
+    /// nex-db's id for the session `token` names, when it is live and
+    /// proved: how the account's session list knows `this one`, from the
+    /// session itself rather than wasp's record of it, which a stop can
+    /// leave missing.
+    pub fn session_of(&self, token: &str) -> Result<Option<nex_db::SessionId>, StoreError> {
+        match self.auth()?.validate(token).map_err(nex)? {
+            Validation::Valid(s) => Ok(Some(s.id())),
+            _ => Ok(None),
+        }
+    }
+
+    /// Ends the session `token` names and deletes wasp's record of it, in
+    /// one commit; the cookie value that clears it.
     pub fn sign_out(&self, token: &str) -> Result<String, StoreError> {
-        let _ = self.auth()?.revoke(token).map_err(nex)?;
+        let auth = self.auth()?;
+        // The session's id names its record. Validating first raises
+        // nex-db's alarm for a decoy, as its own revoke would.
+        match auth.validate(token).map_err(nex)? {
+            Validation::Valid(s) => {
+                let _ = self.revoke_with_record(token, &s)?;
+            }
+            // Live, but not proved here: ended, and its record goes in the
+            // sweep.
+            Validation::ProofNeeded => {
+                let _ = auth.revoke(token).map_err(nex)?;
+            }
+            // Nothing live to end.
+            _ => {}
+        }
         Ok(clear_cookie())
     }
+}
+
+/// What a realm is opened with: the lockout `l` sets, and nex-db's own
+/// limit on listing sessions and keys, which counts each account apart.
+/// The security page has its own limits on top (`auth.lockout.security_loads`,
+/// `auth.session.page_sessions`, `page_keys`).
+fn realm_policy(l: &crate::policy::Lockout) -> nex_db::RealmPolicy {
+    nex_db::RealmPolicy::new().lockout(l.attempts, l.window, l.duration)
 }
 
 /// The value that clears the session cookie.
@@ -2146,6 +3138,9 @@ impl NexAuth {
                 id,
                 scopes,
             }) => (account, id, Scopes::of_stored(&scopes)),
+            // A disabled or banned account: nex-db stops its keys itself
+            // and doesn't say which, so both get the disabled answer (403).
+            Ok(nex_db::ApiKeyCheck::Blocked) => return refused(out, Via::KeyRefused),
             Ok(_) => return refused(out, Via::BadKey),
             Err(_) => return Authentication::Unavailable,
         };
@@ -2177,9 +3172,230 @@ impl NexAuth {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_running_site_never_says_restore_a_backup_for_a_damaged_key() {
+        let damaged = nex_db::Error::Corrupt {
+            what: "an account record whose data key is missing (the data key file is damaged)",
+            at: 0,
+        };
+        assert!(
+            damaged.to_string().contains("Restore it"),
+            "nex-db's own text"
+        );
+        let lines = [
+            super::open_words(&damaged),
+            super::open_words(&nex_db::Error::KeyUnavailable),
+            super::nex(nex_db::Error::KeyUnavailable).to_string(),
+            super::corrupt_sign_in_line("users", &damaged),
+            super::damaged_line("bob@example.com", "users", &super::open_words(&damaged)),
+            super::nex(damaged).to_string(),
+        ];
+        for line in &lines {
+            assert!(!line.contains("Restore"), "{line}");
+            assert!(!line.contains("stays closed"), "{line}");
+            assert!(
+                line.contains("the site keeps running; don't restore a backup"),
+                "{line}"
+            );
+        }
+        assert!(lines[0].starts_with("NEX-1007: an account record whose data key is missing"));
+        assert!(lines[0].contains("failed a check at 0"));
+        assert!(lines[1].starts_with("NEX-1005: "));
+        // Every other error keeps nex-db's words.
+        let invalid = nex_db::Error::Invalid {
+            field: "f",
+            reason: "r",
+        };
+        assert_eq!(super::open_words(&invalid), invalid.to_string());
+    }
+
     use super::bearer;
     use super::{NexDb, Upgrading, upgrading};
     use std::time::Duration;
+
+    #[test]
+    fn a_damaged_copy_never_counts_as_the_site_refusing_to_start() {
+        let dir = std::env::temp_dir().join(format!("wasp-copy-refusal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nex = dir.join("nex");
+        let db = NexDb::open(&nex).expect("open");
+        let auth = super::NexAuth::new(db.clone());
+        for i in 0..20 {
+            auth.add_account(&format!("a{i}@example.com"), "A", "member", None)
+                .expect("account");
+        }
+        drop(auth);
+        db.close(Duration::from_secs(5)).expect("closed");
+        // A record three quarters into the log damaged, whole ones after it.
+        let mut segments: Vec<_> = std::fs::read_dir(nex.join("core/log"))
+            .expect("log")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && std::fs::metadata(p).map_or(0, |m| m.len()) > 4096)
+            .collect();
+        segments.sort();
+        let segment = segments.last().expect("a log segment").clone();
+        let mut bytes = std::fs::read(&segment).expect("segment");
+        let at = bytes.len() * 3 / 4;
+        bytes[at] ^= 0xff;
+        std::fs::write(&segment, &bytes).expect("damage");
+        super::refused_none();
+        let refused = NexDb::open_restored(&nex, None).expect_err("damaged");
+        assert!(refused.is_damage(), "{refused}");
+        assert_eq!(super::refusal(), None, "a copy's refusal");
+        let refused = NexDb::open_keyed(&nex, Duration::ZERO, None).expect_err("damaged");
+        assert!(refused.is_damage(), "{refused}");
+        assert_eq!(super::refusal(), Some("database-log-damaged"));
+        super::refused_none();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restore_to_before_an_account_was_removed_brings_back_none_of_its_access() {
+        #[cfg(feature = "devices")]
+        use super::account_of;
+        use super::{Added, NexAuth};
+        let dir = std::env::temp_dir().join(format!("wasp-nex-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        let auth = NexAuth::new(db.clone());
+        let (email, password) = ("gone@example.com", "a long password here");
+        let Added::Made(user) = auth
+            .add_account(email, "Gone", "member", Some(password))
+            .expect("add")
+        else {
+            panic!("not made");
+        };
+        let cookie = auth.sign_in(email, password).expect("sign in").expect("in");
+        let token = cookie
+            .split_once('=')
+            .and_then(|(_, rest)| rest.split(';').next())
+            .expect("token")
+            .to_owned();
+        let scopes = super::Scopes::parse(["account:read"]).expect("scopes");
+        let key = auth
+            .create_api_key(user, "key", scopes, 30)
+            .expect("key")
+            .expect("made")
+            .text
+            .clone();
+        #[cfg(feature = "devices")]
+        let device = nex_db::DeviceKey::ed25519(&[
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
+            0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68,
+            0xf7, 0x07, 0x51, 0x1a,
+        ])
+        .expect("device key");
+        #[cfg(feature = "devices")]
+        auth.auth()
+            .expect("auth")
+            .bind_device(account_of(user), &device)
+            .expect("bound");
+        // A backup that finishes, then the account goes, then a backup is
+        // cut short: a restore goes back to the one from before. Its passes
+        // run with the backup tests', one at a time.
+        let _one = crate::backup::tests::VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let to = dir.join("backup");
+        let none = crate::originals::OriginalStores::default();
+        assert!(crate::backup::back_up_once(&db, &to, None, &Vec::new(), &none).finished);
+        auth.remove(user).expect("removed");
+        crate::backup::make(&db, &to).expect("made");
+        std::fs::write(to.join(crate::backup::RUNNING), "1\n").expect("cut short");
+        let said = crate::backup::restore(&to, &dir.join("restored"), None)
+            .expect("restored")
+            .said;
+        assert!(said.contains("cut short"), "{said}");
+        let back =
+            NexDb::open_keyed(&dir.join("restored/nex"), Duration::ZERO, None).expect("reopen");
+        let restored = NexAuth::new(back.clone());
+        {
+            let a = restored.auth().expect("auth");
+            assert!(
+                !matches!(a.validate(&token), Ok(nex_db::Validation::Valid(_))),
+                "its session is gone"
+            );
+            assert!(
+                !matches!(
+                    a.validate_api_key(&key),
+                    Ok(nex_db::ApiKeyCheck::Valid { .. })
+                ),
+                "its key is gone"
+            );
+            #[cfg(feature = "devices")]
+            assert!(
+                a.devices(account_of(user)).map_or(true, |d| d.is_empty()),
+                "its device is gone"
+            );
+        }
+        assert!(
+            restored.known(email).expect("known").is_none(),
+            "email free"
+        );
+        assert!(matches!(
+            restored
+                .add_account(email, "New", "member", Some(password))
+                .expect("add"),
+            Added::Made(_)
+        ));
+        drop(restored);
+        drop(back);
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_content_listing_finds_a_post_under_two_slugs_and_a_draft_never_published() {
+        let db = NexDb::open_temporary().expect("open");
+        let store = super::NexStore::new(db.clone());
+        let content = db.db().content();
+        for slug in ["old-name", "new-name", "other"] {
+            let title = if slug == "other" { "Other" } else { "Hello" };
+            content
+                .put(
+                    nex_db::Entity::new("post")
+                        .site(super::SITE)
+                        .path(format!("/{slug}"))
+                        .field("slug", slug)
+                        .field("title", title),
+                )
+                .expect("put");
+        }
+        let listed = store.listing().expect("list");
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().all(|e| !e.draft_differs));
+        let rid = content
+            .resolve(super::SITE, "/other")
+            .expect("resolve")
+            .expect("there")
+            .entity();
+        content
+            .save_draft(rid, nex_db::Patch::new().set("title", "Other, edited"))
+            .expect("draft");
+        let listed = store.listing().expect("list");
+        let other = listed.iter().find(|e| e.slug == "other").expect("other");
+        assert!(other.draft_differs, "{other:?}");
+        assert_eq!(other.title, "Other", "what is published");
+        assert_eq!(
+            listed.iter().filter(|e| e.title == "Hello").count(),
+            2,
+            "one post under two slugs"
+        );
+    }
+
+    #[test]
+    fn the_content_list_registry_never_keeps_a_database_open() {
+        let db = NexDb::open_temporary().expect("open");
+        let store = super::NexStore::new(db.clone());
+        super::register_content("registry-test", &store);
+        assert!(super::content_store_named("registry-test").is_some());
+        drop(store);
+        db.close(Duration::from_secs(5))
+            .expect("closes with the store registered");
+        assert!(super::content_store_named("registry-test").is_none());
+    }
 
     #[test]
     fn a_damaged_store_is_refused_with_copy_first_steps() {

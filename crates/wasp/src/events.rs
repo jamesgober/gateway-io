@@ -633,9 +633,23 @@ impl web_net::Events for SiteEvents {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StoreEvents;
 
+#[cfg(all(test, feature = "store-nex"))]
+thread_local! {
+    /// The events [`StoreEvents`] was given on this thread.
+    static STORE_EVENTS_SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The events [`StoreEvents`] was given on this thread, for a test.
+#[cfg(all(test, feature = "store-nex"))]
+pub(crate) fn store_events_seen() -> u64 {
+    STORE_EVENTS_SEEN.with(std::cell::Cell::get)
+}
+
 #[cfg(feature = "store-nex")]
 impl nex_db::Observer for StoreEvents {
     fn on_security_event(&self, event: &nex_db::SecurityEvent) {
+        #[cfg(test)]
+        STORE_EVENTS_SEEN.with(|n| n.set(n.get() + 1));
         use nex_db::SecurityEvent as S;
         let what = match event {
             S::SignInFailed { .. } => "sign_in_failed",
@@ -655,6 +669,8 @@ impl nex_db::Observer for StoreEvents {
     /// count that keeps rising means the store can't compact (a full disk,
     /// a damaged run) and its reads grow.
     fn on_storage_event(&self, event: &nex_db::StorageEvent) {
+        #[cfg(test)]
+        STORE_EVENTS_SEEN.with(|n| n.set(n.get() + 1));
         if let nex_db::StorageEvent::CompactionFailed {
             store,
             failures,
