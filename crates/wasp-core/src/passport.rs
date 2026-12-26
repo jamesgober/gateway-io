@@ -310,14 +310,14 @@ impl Passport<Identified> {
 static GUEST: Identity = Identity::guest();
 
 impl Passport<Identified> {
-    /// Answers from the core's guest cache: `write` fills the reply, which
-    /// is then marked as cached. Only the core can do this.
     /// Notes the guest cache's purge count at a miss (see
     /// [`Exit::cache_mark`]).
     pub(crate) fn mark_cache_miss(&mut self, purges: u64) {
         self.slot.cache_mark = Some(purges);
     }
 
+    /// Answers from the core's guest cache: `write` fills the reply, which
+    /// is then marked as cached. Only the core can do this.
     pub(crate) fn answer_cached(mut self, write: impl FnOnce(&mut Reply)) -> Exit {
         write(&mut self.slot.reply);
         self.slot.reply.mark_cached();

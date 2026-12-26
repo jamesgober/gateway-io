@@ -2987,6 +2987,12 @@ impl Content {
         crate::save_stats::PUB_SWAP.add(swapping.elapsed());
         // Freed off this path, outside the lock (at most one waits).
         crate::drop_later::publishes().later(Box::new(old));
+        // The cached pages go before any save this publish covers is
+        // answered: a save that finds itself published returns at once.
+        let after = std::time::Instant::now();
+        for f in &self.changed {
+            f();
+        }
         crate::save_stats::PUBLISHED_SAVES.fetch_add(
             saves.saturating_sub(*published),
             std::sync::atomic::Ordering::Relaxed,
@@ -2994,10 +3000,6 @@ impl Content {
         *published = saves;
         drop(published);
         crate::save_stats::PUBLISH.add(began.elapsed());
-        let after = std::time::Instant::now();
-        for f in &self.changed {
-            f();
-        }
         self.wake();
         crate::save_stats::PUB_AFTER.add(after.elapsed());
     }
@@ -5577,5 +5579,94 @@ mod tests {
         });
         let left = content.lane.lock().expect("lane").done.len();
         assert_eq!(left, 0, "answers left behind after 3,200 saves");
+    }
+
+    /// A removal that another publish took live is answered only once the
+    /// cached pages were dropped.
+    #[test]
+    fn a_removal_is_answered_only_after_the_cached_pages_are_dropped() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let (hold, hold_built) = (
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (h, d, hb) = (hold.clone(), dropped.clone(), hold_built.clone());
+        let wait = |f: &AtomicBool| {
+            let t = std::time::Instant::now();
+            while f.load(SeqCst) && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let content = Arc::new(
+            Content::new(Manifest::sample())
+                .on_publish(move |_, _| wait(&hb))
+                .on_change(move || {
+                    wait(&h);
+                    d.fetch_add(1, SeqCst);
+                }),
+        );
+        let slugs: Vec<String> = content
+            .snapshot()
+            .all()
+            .iter()
+            .map(|e| e.slug.clone())
+            .collect();
+        let answered = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = slugs
+            .into_iter()
+            .take(3)
+            .map(|slug| {
+                let (c, a) = (content.clone(), answered.clone());
+                std::thread::spawn(move || {
+                    c.remove(&slug).expect("removed");
+                    a.fetch_add(1, SeqCst);
+                })
+            })
+            .collect();
+        // One publishes, held; the other two are stored and wait for it.
+        std::thread::sleep(Duration::from_millis(300));
+        hold_built.store(false, SeqCst);
+        std::thread::sleep(Duration::from_millis(500));
+        let early = (answered.load(SeqCst), dropped.load(SeqCst));
+        hold.store(false, SeqCst);
+        threads.into_iter().for_each(|t| t.join().expect("thread"));
+        assert_eq!(early, (0, 0), "(answered, times the pages were dropped)");
+    }
+
+    /// Every view a reader takes has its entries and its index from one
+    /// publish.
+    #[test]
+    fn a_view_never_mixes_two_publishes() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let content = Content::new(Manifest::new());
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            for _ in 0..3 {
+                sc.spawn(|| {
+                    while !stop.load(SeqCst) {
+                        let view = content.live.read().expect("live").clone();
+                        let found = !view.index.search(&["zebra".to_owned()]).0.is_empty();
+                        assert_eq!(view.manifest.find("z").is_some(), found, "one publish");
+                    }
+                });
+            }
+            for _ in 0..400 {
+                let d = Draft {
+                    kind: Kind::Page,
+                    slug: "z",
+                    title: "Zebra",
+                    summary: "",
+                    body: "zebra",
+                    date: "",
+                    meta: Meta::default(),
+                    fields: Vec::new(),
+                    publish: Publish::default(),
+                };
+                content.save(&d, None).expect("save");
+                content.remove("z").expect("remove");
+            }
+            stop.store(true, SeqCst);
+        });
     }
 }
