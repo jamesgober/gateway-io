@@ -4652,6 +4652,100 @@ mod tests {
     }
 
     #[test]
+    fn a_status_and_owner_are_stored_with_their_save_when_a_neighbour_in_its_batch_is_refused() {
+        let declared = fields("[content.kind.listing]\nowners = true\n").expect("fields");
+        let kind = declared.kind("listing").expect("kind");
+        let draft = |slug, body, status: &str, owner: &str| Draft {
+            kind,
+            slug,
+            title: "Boat",
+            summary: "",
+            body,
+            date: "",
+            meta: Meta::default(),
+            fields: Vec::new(),
+            publish: Publish {
+                status: status.to_owned(),
+                owner: owner.to_owned(),
+                ..Publish::default()
+            },
+        };
+        let gated = Arc::new(Gated::new("bad"));
+        let store: Arc<dyn ContentStore> = gated.clone();
+        let content = Content::new(
+            Manifest::open_with(store.clone(), "", false, declared.clone()).expect("open"),
+        );
+        std::thread::scope(|scope| {
+            let content = &content;
+            let first = scope.spawn(move || content.save(&draft("first", "f", "live", "1"), None));
+            queued(content, 0);
+            std::thread::sleep(Duration::from_millis(30));
+            let a = scope.spawn(move || content.save(&draft("a", "a review", "review", "7"), None));
+            queued(content, 1);
+            let bad = scope.spawn(move || content.save(&draft("bad", "x", "live", "9"), None));
+            queued(content, 2);
+            let b = scope.spawn(move || content.save(&draft("b", "b sold", "sold", "8"), None));
+            queued(content, 3);
+            gated.open();
+            first.join().expect("first").expect("first saved");
+            assert!(bad.join().expect("bad").is_err(), "refused alone");
+            a.join().expect("a").expect("a saved");
+            b.join().expect("b").expect("b saved");
+        });
+        // The batch (a, bad, b) refused whole; then each alone.
+        assert_eq!(gated.writes(), [1, 3, 1, 1, 1]);
+        let mut held: Vec<(String, String, bool, String, String)> = store
+            .load()
+            .expect("load")
+            .into_iter()
+            .map(|s| {
+                (
+                    s.slug,
+                    s.body,
+                    s.publish.draft,
+                    s.publish.status,
+                    s.publish.owner,
+                )
+            })
+            .collect();
+        held.sort();
+        // Each save's text, draft mark, status and owner are one record.
+        assert_eq!(
+            held,
+            [
+                (
+                    "a".into(),
+                    "a review".into(),
+                    true,
+                    "review".into(),
+                    "7".into()
+                ),
+                (
+                    "b".into(),
+                    "b sold".into(),
+                    false,
+                    "sold".into(),
+                    "8".into()
+                ),
+                ("first".into(), "f".into(), false, "live".into(), "1".into()),
+            ]
+        );
+        let again = Manifest::open_with(store, "", false, declared).expect("again");
+        let snap = content.snapshot();
+        for slug in ["a", "b", "first"] {
+            let (live, stored) = (
+                snap.find_any(slug).expect("live"),
+                again.find_any(slug).expect("stored"),
+            );
+            assert_eq!(
+                (&live.status, &live.owner, live.draft),
+                (&stored.status, &stored.owner, stored.draft),
+                "`{slug}`: live and the store"
+            );
+        }
+    }
+
+    #[test]
     fn saves_in_one_commit_keep_their_order_and_a_slug_twice_goes_in_two() {
         let gated = Arc::new(Gated::new("none"));
         let store: Arc<dyn ContentStore> = gated.clone();

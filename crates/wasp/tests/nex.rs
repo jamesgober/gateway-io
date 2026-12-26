@@ -1440,23 +1440,50 @@ fn several_saves_are_stored_in_one_commit_or_none_is() {
 #[test]
 fn kill_mid_batch_child() {
     use std::io::Write as _;
-    use wasp::content::{Content, Draft, Kind, Manifest, Meta, Publish};
+    use wasp::content::{Content, Draft, Fields, Kind, Manifest, Meta, Publish};
     let Some(dir) = std::env::var_os("WASP_KILL_CHILD_DIR") else {
         return;
     };
     let dir = PathBuf::from(dir);
+    // Listings with owners: each save also sets a status and an owner.
+    let owned = std::env::var_os("WASP_KILL_CHILD_OWNED").is_some();
+    let declared = if owned {
+        Fields::from_config(
+            &Config::from_text("[content.kind.listing]\nowners = true\n").expect("toml"),
+        )
+        .expect("fields")
+    } else {
+        Fields::default()
+    };
+    let kind = declared.kind("listing").unwrap_or(Kind::Post);
     let db = open_db(&dir).expect("open");
-    let store: Arc<dyn ContentStore> = Arc::new(NexStore::new(db.clone()));
-    let content = Content::new(Manifest::open(store, "", false).expect("manifest"));
+    let store: Arc<dyn ContentStore> = if owned {
+        Arc::new(NexStore::new(db.clone()).with_kinds(vec!["listing".into()]))
+    } else {
+        Arc::new(NexStore::new(db.clone()))
+    };
+    let content = Content::new(Manifest::open_with(store, "", false, declared).expect("manifest"));
     let out = std::sync::Mutex::new(std::io::stdout());
     let acked = |line: String| {
         let mut out = out.lock().expect("stdout");
         writeln!(out, "{line}").expect("write");
         out.flush().expect("flush");
     };
+    // The status and owner go with the save's title: one, two, moved.
+    let publish = |title: &str| {
+        if !owned {
+            return Publish::default();
+        }
+        let (status, owner) = owned_save(title.split(' ').next().unwrap_or(""));
+        Publish {
+            status: status.to_owned(),
+            owner: owner.to_owned(),
+            ..Publish::default()
+        }
+    };
     let draft = |slug: &str, title: &str, body: &str| -> Draft<'static> {
         Draft {
-            kind: Kind::Post,
+            kind,
             slug: Box::leak(slug.to_owned().into_boxed_str()),
             title: Box::leak(title.to_owned().into_boxed_str()),
             summary: "",
@@ -1464,7 +1491,7 @@ fn kill_mid_batch_child() {
             date: "2026-12-22",
             meta: Meta::default(),
             fields: Vec::new(),
-            publish: Publish::default(),
+            publish: publish(title),
         }
     };
     std::thread::scope(|scope| {
@@ -1495,14 +1522,34 @@ fn kill_mid_batch_child() {
     });
 }
 
+/// The status and owner each save of a listing sets, by its title's first
+/// word.
+fn owned_save(first: &str) -> (&'static str, &'static str) {
+    match first {
+        "One" => ("review", "o1"),
+        "Two" => ("sold", "o2"),
+        _ => ("pending", "o3"),
+    }
+}
+
 #[test]
 fn a_kill_mid_batch_leaves_each_save_whole_or_absent() {
     use std::collections::HashMap;
     use std::io::BufRead as _;
-    for (round, kill_after) in [(0, 150), (1, 600), (2, 1500)] {
+    for (round, kill_after, owned) in [
+        (0, 150, false),
+        (1, 600, false),
+        (2, 1500, false),
+        (3, 600, true),
+        (4, 1500, true),
+    ] {
         let tmp = temp_dir(&format!("kill-{round}"));
         let dir = tmp.0.join("nex");
-        let mut child = std::process::Command::new(std::env::current_exe().expect("exe"))
+        let mut child = std::process::Command::new(std::env::current_exe().expect("exe"));
+        if owned {
+            child.env("WASP_KILL_CHILD_OWNED", "1");
+        }
+        let mut child = child
             .args([
                 "kill_mid_batch_child",
                 "--exact",
@@ -1545,10 +1592,29 @@ fn a_kill_mid_batch_leaves_each_save_whole_or_absent() {
         reader.join().expect("reader");
         let acked = lines.lock().expect("lines").clone();
 
-        let store = NexStore::new(reopen(&dir));
-        let held: HashMap<String, (String, String)> = store
-            .load()
-            .expect("load")
+        let store = if owned {
+            NexStore::new(reopen(&dir)).with_kinds(vec!["listing".into()])
+        } else {
+            NexStore::new(reopen(&dir))
+        };
+        let stored = store.load().expect("load");
+        // A listing's status, owner and draft mark are from the same save as
+        // its title and text.
+        for s in stored.iter().filter(|_| owned) {
+            let (status, owner) = owned_save(s.title.split(' ').next().unwrap_or(""));
+            assert_eq!(
+                (
+                    s.publish.status.as_str(),
+                    s.publish.owner.as_str(),
+                    s.publish.draft
+                ),
+                (status, owner, status == "review"),
+                "round {round}: `{}` is part of a save: {:?}",
+                s.slug,
+                s.title
+            );
+        }
+        let held: HashMap<String, (String, String)> = stored
             .into_iter()
             .map(|s| (s.slug, (s.title, s.body)))
             .collect();
