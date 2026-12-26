@@ -10,6 +10,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -94,6 +95,17 @@ fn wasp(dir: &Folder, n: u8) -> Command {
 fn tail(log: &Path) -> String {
     let text = std::fs::read_to_string(log).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(40)..].join("\n")
+}
+
+/// The end of a process's standard error without the lines that only say
+/// a stop signal was ignored, for a failure message.
+fn quiet_tail(log: &Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.contains("stop signal ignored"))
+        .collect();
     lines[lines.len().saturating_sub(40)..].join("\n")
 }
 
@@ -451,6 +463,212 @@ fn a_process_killed_with_the_database_open_has_it_copied_before_the_next_start()
         tail(&log_of(&dir, 3))
     );
 }
+
+/// Asks wasp to stop as a front end does (its standard input closes, then
+/// SIGTERM), and then sends SIGTERM again every 2 ms until it ends, as a
+/// host's service manager stopping the web server does to every process
+/// left in its group a moment later.
+fn stop_under_signals(child: &mut Child, dir: &Folder) -> (std::process::ExitStatus, Duration) {
+    let pid = child.id().to_string();
+    let term = || {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid])
+            .stderr(Stdio::null())
+            .status();
+    };
+    drop(child.stdin.take());
+    term();
+    let began = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            return (status, began.elapsed());
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(30),
+            "it did not stop within 30 s\n{}",
+            quiet_tail(&log_of(dir, 1))
+        );
+        term();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The database closed before the process ended, and the stop was noted as
+/// clean: a signal after that may still end the process, which then loses
+/// nothing.
+fn closed_before_it_ended(dir: &Folder, status: std::process::ExitStatus, took: Duration) {
+    assert!(
+        closed_cleanly(dir) && logged(&log_of(dir, 1), &["the database closed cleanly"]),
+        "the database closed before it ended ({status}, after {took:?})\n{}",
+        quiet_tail(&log_of(dir, 1))
+    );
+    let record = std::fs::read_to_string(dir.0.join("data/last-run")).unwrap_or_default();
+    assert!(record.contains("stopped "), "{record}\n{status}");
+    assert!(
+        status.success() || status.signal() == Some(15),
+        "{status}\n{}",
+        quiet_tail(&log_of(dir, 1))
+    );
+}
+
+#[test]
+fn a_second_stop_signal_while_it_stops_still_closes_the_database() {
+    let dir = folder("sigterm-again");
+    let mut child = spawn(wasp(&dir, 1).stdin(Stdio::piped()));
+    wait_ready(&socket(&dir, 1), &mut child, &log_of(&dir, 1));
+    let (status, took) = stop_under_signals(&mut child, &dir);
+    closed_before_it_ended(&dir, status, took);
+}
+
+/// A member's session cookie, signed in through `socket`.
+fn sign_in(socket: &Path, email: &str, password: &str) -> String {
+    let get = |cookie: &str| {
+        ask(
+            socket,
+            &format!(
+                "GET /sign-in HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.11\r\nX-Forwarded-Proto: https\r\n{cookie}Connection: close\r\n\r\n"
+            ),
+        )
+    };
+    let cookie_named = |fields: &[(String, String)], name: &str| {
+        fields
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie"))
+            .find_map(|(_, v)| v.strip_prefix(&format!("{name}=")))
+            .map(|v| format!("{name}={}", v.split(';').next().unwrap_or_default()))
+    };
+    let (status, fields, body) = get("");
+    let pre = cookie_named(&fields, "__Host-nexpre")
+        .unwrap_or_else(|| panic!("no pre cookie: {status} {fields:?}\n{body}"));
+    let cookie = format!("Cookie: {pre}\r\n");
+    let (status, _, page) = get(&cookie);
+    assert_eq!(status, 200, "{page}");
+    let encode = |v: &str| -> String {
+        v.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    };
+    let body = format!(
+        "email={}&password={}&csrf_token={}",
+        encode(email),
+        encode(password),
+        encode(&field(&page, "csrf_token"))
+    );
+    let (status, fields, said) = ask(
+        socket,
+        &format!(
+            "POST /sign-in HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.11\r\nX-Forwarded-Proto: https\r\n{cookie}Sec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert_eq!(status, 303, "{said}");
+    cookie_named(&fields, "__Host-nex").expect("session")
+}
+
+/// An open chat connection through `socket`, for a member's `session`.
+fn chat_socket(socket: &Path, session: &str) -> UnixStream {
+    let mut s = start(|| UnixStream::connect(socket)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    s.write_all(
+        format!(
+            "GET /ws/chat HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.11\r\nX-Forwarded-Proto: https\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: {session}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .expect("write");
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match s.read(&mut byte) {
+            Ok(1) => head.push(byte[0]),
+            _ => break,
+        }
+    }
+    let head = String::from_utf8_lossy(&head);
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    s
+}
+
+#[test]
+fn a_stop_with_a_backup_running_and_chats_open_still_closes_the_database() {
+    const PASSWORD: &str = "a long password for the chat";
+    let dir = folder("sigterm-busy");
+    let backup = dir.0.join("backup");
+    let mut conf = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.0.join("wasp.conf"))
+        .expect("config");
+    write!(
+        conf,
+        "\n[chat]\nenabled = true\n\n[backup]\npath = \"{}\"\n",
+        backup.display()
+    )
+    .expect("config");
+    drop(conf);
+    // A first run makes the master secret and a backup.
+    let mut first = spawn(wasp(&dir, 1).stdin(Stdio::piped()));
+    wait_ready(&socket(&dir, 1), &mut first, &log_of(&dir, 1));
+    drop(first.stdin.take());
+    assert!(wait_exit(&mut first, Duration::from_secs(30)).is_some_and(|s| s.success()));
+    // A member, and enough posts that the next backup takes a while.
+    {
+        use wasp::content::ContentStore as _;
+        let db = wasp::nex::NexDb::open_beside_secret(&dir.0.join("data/nex")).expect("open");
+        wasp::nex::NexAuth::new(db.clone())
+            .add_account("member@example.com", "Member", "member", Some(PASSWORD))
+            .expect("account");
+        let store = wasp::nex::NexStore::new(db.clone());
+        let body = "a few words of a post ".repeat(12000);
+        for n in 0..BUSY_POSTS {
+            store
+                .put(&wasp::content::Stored {
+                    kind: "post".into(),
+                    slug: format!("post-{n}"),
+                    title: format!("Post {n}"),
+                    summary: String::new(),
+                    body: format!("{n} {body}"),
+                    date: "2026-12-26".into(),
+                    meta: wasp::content::Meta::default(),
+                    fields: Vec::new(),
+                    publish: wasp::content::Publish::default(),
+                })
+                .expect("post");
+        }
+        drop(store);
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    // A backup a stop cut short leaves its scratch folder: the next start
+    // backs up beside the start instead of before it.
+    std::fs::create_dir_all(backup.join("nex.reading/core")).expect("scratch");
+    std::fs::write(log_of(&dir, 1), b"").expect("log");
+    let mut child = spawn(wasp(&dir, 1).stdin(Stdio::piped()));
+    wait_ready(&socket(&dir, 1), &mut child, &log_of(&dir, 1));
+    let session =
+        std::panic::catch_unwind(|| sign_in(&socket(&dir, 1), "member@example.com", PASSWORD))
+            .unwrap_or_else(|_| panic!("sign-in\n{}", quiet_tail(&log_of(&dir, 1))));
+    let chats: Vec<UnixStream> = (0..3)
+        .map(|_| chat_socket(&socket(&dir, 1), &session))
+        .collect();
+    assert!(
+        backup.join("BACKUP-RUNNING").exists(),
+        "a backup runs at the stop\n{}",
+        quiet_tail(&log_of(&dir, 1))
+    );
+    let (status, took) = stop_under_signals(&mut child, &dir);
+    drop(chats);
+    closed_before_it_ended(&dir, status, took);
+}
+
+/// Posts written before [`a_stop_with_a_backup_running_and_chats_open_still_closes_the_database`]
+/// starts the site, so its first backup is still running at the stop.
+const BUSY_POSTS: usize = 30;
 
 #[test]
 fn a_parent_that_dies_takes_it_down() {

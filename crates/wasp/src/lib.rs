@@ -17,6 +17,8 @@ pub mod backup;
 pub mod chat;
 #[doc(hidden)]
 pub mod cli;
+#[cfg(feature = "store-nex")]
+pub mod close;
 pub mod content;
 #[cfg(all(unix, feature = "store-nex"))]
 pub mod cpanel;

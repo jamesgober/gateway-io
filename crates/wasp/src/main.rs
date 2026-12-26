@@ -816,10 +816,16 @@ fn main() -> ExitCode {
     #[cfg(not(feature = "store-nex"))]
     let kept = data.clone();
     wasp::status::began(&kept);
-    // Kept to close the database after the stop, once everything else let
-    // go of it.
+    // Started first, so it stops last: the database closes as the stop's
+    // last subsystem step, once everything else let go of it.
     #[cfg(feature = "store-nex")]
-    let nex = wiring.nex.take();
+    let closer = wasp::close::CloseAtStop::new(wiring.nex.take());
+    #[cfg(feature = "store-nex")]
+    let close_state = closer.state();
+    #[cfg(feature = "store-nex")]
+    if let Err(error) = boot.start(closer) {
+        return failed(boot.foundation(), &error);
+    }
     if let Err(error) = boot.start(CoreSubsystem::new(wiring.core.clone())) {
         return failed(boot.foundation(), &error);
     }
@@ -910,34 +916,13 @@ fn main() -> ExitCode {
     // the start order: gateway, core, members, kernel.
     let code = system.run();
     // The stop is clean only once the database has closed: a process killed
-    // while closing it says so at the next start.
+    // while closing it says so at the next start. It is noted where the
+    // close happens, in the stop or here.
     #[cfg(feature = "store-nex")]
-    let closed = nex.is_none_or(close_database);
+    close_state.after_run();
     #[cfg(not(feature = "store-nex"))]
-    let closed = true;
-    if closed {
-        wasp::status::stopped();
-    }
+    wasp::status::stopped();
     code
-}
-
-/// Closes the database after the stop: its checkpoint means the next start
-/// replays nothing. Said on standard error, since the log has stopped.
-/// `false` when it did not close.
-#[cfg(feature = "store-nex")]
-fn close_database(nex: wasp::nex::NexDb) -> bool {
-    match nex.close(std::time::Duration::from_secs(5)) {
-        Ok(()) => {
-            wasp::errln!("wasp: the database closed cleanly");
-            true
-        }
-        Err(held) => {
-            wasp::errln!(
-                "wasp: the database did not close: {held} handle(s) still held after the stop; the next start copies its folder and replays its log"
-            );
-            false
-        }
-    }
 }
 
 /// An audit line for a change made on a stopped site, by this command.

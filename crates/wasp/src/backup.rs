@@ -945,6 +945,11 @@ fn set_aside_point(old: &Path) -> RestorePoint {
 /// A backup that holds writes longer than this is a warning.
 const HELD_WARN_MS: u64 = 1000;
 
+/// The part of the stop's deadline kept for closing the database after the
+/// backups stop: a running pass is waited for, and the stop's own pass
+/// made, only before it.
+const CLOSE_RESERVE: Duration = Duration::from_secs(5);
+
 /// Makes one backup of `db` into `to`. A backup the database can no longer add to (its log
 /// moved past it) is put aside as `nex.<time>.old`, and a new one begun.
 ///
@@ -3696,11 +3701,33 @@ impl Subsystem for Backups {
         Ok(())
     }
 
-    fn stop(&mut self, _deadline: Deadline) -> Result<(), Failure> {
+    fn stop(&mut self, deadline: Deadline) -> Result<(), Failure> {
         self.stop.store(true, Ordering::Release);
+        // The database closes after this, within the same deadline: a
+        // running pass and the stop's own pass leave it its time.
+        let until = deadline
+            .instant()
+            .checked_sub(CLOSE_RESERVE)
+            .unwrap_or_else(std::time::Instant::now);
         if let Some(t) = self.thread.take() {
             t.thread().unpark();
+            while !t.is_finished() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !t.is_finished() {
+                // It holds the database: it closes after the stop instead.
+                crate::events::warn_always(
+                    "backup: a pass was still running when the stop's time for backups ran out; no stop backup is made, and the database closes once the pass ends".to_owned(),
+                );
+                return Ok(());
+            }
             let _ = t.join();
+        }
+        if std::time::Instant::now() >= until {
+            crate::events::warn_always(
+                "backup: no time left for the stop backup; the newest backup is the last one made before the stop".to_owned(),
+            );
+            return Ok(());
         }
         // The last one after the door closed: nothing more is written.
         Self::once(
