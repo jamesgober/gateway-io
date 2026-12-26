@@ -2406,3 +2406,57 @@ fn originals_are_kept_through_the_admin_socket() {
     #[cfg(not(unix))]
     let () = socket;
 }
+
+/// A lower level signs the account out at once: its open session reaches no
+/// admin page and makes no account.
+#[test]
+fn a_lower_level_takes_effect_at_once() {
+    let data = temp_dir("lower-level");
+    let conf = config(&data.0, "");
+    let (door, addr, auth) = open_with_auth(&conf);
+    let admin = sign_in(addr, ADMIN, PASSWORD);
+    let add = |by: &str, email: &str, level: &str| {
+        let csrf = get(addr, "/admin/accounts", &[by]).csrf();
+        post(
+            addr,
+            "/admin/accounts/add",
+            &[by],
+            &format!(
+                "email={}&name=Xena&level={level}&password={}&csrf_token={}",
+                encode(email),
+                encode(PASSWORD),
+                encode(&csrf)
+            ),
+        )
+    };
+    assert_eq!(add(&admin, "mallory@example.com", "admin").status, 200);
+    let mallory = sign_in(addr, "mallory@example.com", PASSWORD);
+    let csrf = get(addr, "/admin/accounts", &[&mallory]).csrf();
+    let who = auth
+        .known("mallory@example.com")
+        .expect("read")
+        .expect("there");
+    assert!(auth.set_level(who, "member").expect("level"));
+    assert_ne!(get(addr, "/admin/accounts", &[&mallory]).status, 200);
+    let made = post(
+        addr,
+        "/admin/accounts/add",
+        &[&mallory],
+        &format!(
+            "email={}&name=Xena&level=admin&password={}&csrf_token={}",
+            encode("accomplice@example.com"),
+            encode(PASSWORD),
+            encode(&csrf)
+        ),
+    );
+    assert_ne!(made.status, 200);
+    assert!(
+        auth.known("accomplice@example.com")
+            .expect("read")
+            .is_none()
+    );
+    // Signed in again, it is a member.
+    let again = sign_in(addr, "mallory@example.com", PASSWORD);
+    assert_ne!(get(addr, "/admin/accounts", &[&again]).status, 200);
+    drop(door);
+}

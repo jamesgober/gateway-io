@@ -644,6 +644,8 @@ fn add(
             "`{email}` is not an email address, or `{level}` is not a level ({})",
             LEVELS.join(", ")
         )),
+        // Only asked of an administrator on the admin page.
+        Added::Refused => Err("refused".to_owned()),
     }
 }
 

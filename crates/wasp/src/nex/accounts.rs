@@ -133,6 +133,8 @@ pub enum Added {
     Weak(String),
     /// Not an email address, or not a level.
     Invalid,
+    /// The administrator asking may no longer make accounts: nothing made.
+    Refused,
 }
 
 /// Where a sign-in came from: kept with its session for the account page.
@@ -1755,12 +1757,18 @@ impl NexAuth {
     /// one commit: how many sessions ended.
     fn end_sessions(&self, user: UserId, ids: &[nex_db::SessionId]) -> Result<u32, StoreError> {
         let account = account_of(user);
-        let records = self.records_at(
+        let records = self.session_records(user, ids);
+        self.with_records(&records, |auth| auth.revoke_all(account))
+    }
+
+    /// The records of `user`'s sessions `ids`, as many as one commit takes.
+    fn session_records(&self, user: UserId, ids: &[nex_db::SessionId]) -> Vec<nex_db::EntityId> {
+        let account = account_of(user);
+        self.records_at(
             ids.iter()
                 .take(RECORDS_PER_COMMIT)
                 .map(|id| format!("/{}/s/{id}", hex_of(account))),
-        );
-        self.with_records(&records, |auth| auth.revoke_all(account))
+        )
     }
 
     /// Commits what `change` does to the realm's sessions, with the session
@@ -2329,6 +2337,7 @@ impl NexAuth {
         // done whatever the records' commit says, and records it leaves go
         // in the sweep.
         let records = self.end_sessions(user, &ids);
+        self.checked.forget_all();
         self.revoker.account(user.0);
         let forgot = self.forget_devices(user);
         if let Err(e) = records {
@@ -2354,6 +2363,7 @@ impl NexAuth {
         self.failures.clear(user);
         auth.set_standing(account, nex_db::Standing::Active, Some(account_of(by)))
             .map_err(nex)?;
+        self.checked.forget_all();
         Ok(true)
     }
 
@@ -2425,6 +2435,21 @@ impl NexAuth {
         level: &str,
         password: Option<&str>,
     ) -> Result<Added, StoreError> {
+        self.add_account_by(None, email, name, level, password)
+    }
+
+    /// As [`add_account`](Self::add_account), for the administrator `by`
+    /// when there is one: asked again whether `by` may make accounts after
+    /// the password is hashed, just before the account is written
+    /// ([`Added::Refused`] when it no longer may).
+    pub fn add_account_by(
+        &self,
+        by: Option<UserId>,
+        email: &str,
+        name: &str,
+        level: &str,
+        password: Option<&str>,
+    ) -> Result<Added, StoreError> {
         let email = email.trim().to_lowercase();
         let Some(roles) = level_roles(level) else {
             return Ok(Added::Invalid);
@@ -2454,6 +2479,11 @@ impl NexAuth {
         }
         let ids = self.role_ids(roles)?;
         let hashed = self.auth()?.hash_password(password).map_err(nex)?;
+        if let Some(by) = by
+            && !self.may_admin(by)?
+        {
+            return Ok(Added::Refused);
+        }
         // The account and its directory entry in one commit, the roles last:
         // a stop partway leaves an account the admin page shows and can
         // remove, holding no role.
@@ -2465,26 +2495,37 @@ impl NexAuth {
     }
 
     /// Gives `user` the level `level`: that level's roles of the three, any
-    /// other role it holds kept. Its open WebSockets end at once; its
-    /// sessions take the new level at their next recheck. `false`, and
-    /// nothing changed, when `level` is not one.
+    /// other role it holds kept. A lower level ends every session the
+    /// account holds in the same commit, and its open WebSockets; a higher
+    /// one ends its WebSockets and holds for its sessions' next request.
+    /// `false`, and nothing changed, when `level` is not one.
     pub fn set_level(&self, user: UserId, level: &str) -> Result<bool, StoreError> {
         let Some(want) = level_roles(level) else {
             return Ok(false);
         };
         let every = self.role_ids(&LEVELS)?;
         let want = self.role_ids(want)?;
-        let auth = self.auth()?;
         let account = account_of(user);
-        let mut all: Vec<_> = auth
-            .roles(account)
-            .map_err(nex)?
-            .into_iter()
-            .filter(|id| !every.contains(id))
-            .collect();
+        let held = self.auth()?.roles(account).map_err(nex)?;
+        let lower = held
+            .iter()
+            .any(|id| every.contains(id) && !want.contains(id));
+        let mut all: Vec<_> = held.into_iter().filter(|id| !every.contains(id)).collect();
         all.extend(want);
-        auth.assign_roles(account, &all).map_err(nex)?;
-        self.revoker.account_sockets(user.0);
+        if lower {
+            let ids = self.live_ids(user)?;
+            let records = self.session_records(user, &ids);
+            self.with_records(&records, |auth| {
+                auth.assign_roles(account, &all)?;
+                auth.revoke_all(account)
+            })?;
+            self.checked.forget_all();
+            self.revoker.account(user.0);
+        } else {
+            self.auth()?.assign_roles(account, &all).map_err(nex)?;
+            self.checked.forget_all();
+            self.revoker.account_sockets(user.0);
+        }
         Ok(true)
     }
 

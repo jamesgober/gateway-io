@@ -386,6 +386,10 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             cx.status(422);
             return page(&s, &c, cx, user, "Tick the box to confirm the ban.", "");
         }
+        // Decided on the caller's rights as the store has them now.
+        if !s.auth.may_admin(user).map_err(store)? {
+            return Err(web_net::Error::forbidden("admin.not_allowed"));
+        }
         let error = match c.ban_reported(user.0, id).map_err(store)? {
             Banned::Done | Banned::NoReport => return cx.redirect(303, "/admin/reports"),
             Banned::Admin => "An admin is never banned from here.",

@@ -1893,37 +1893,77 @@ impl Damaged {
 /// What a session's last recheck read (its account's permissions and
 /// standing), so the store is read at most once per recheck per session.
 #[derive(Debug, Default)]
-struct Checked(
-    std::sync::Mutex<std::collections::HashMap<SessionId, (std::time::Instant, PermSet, Standing)>>,
-);
+struct Checked(std::sync::Mutex<CheckedInner>);
+
+#[derive(Debug, Default)]
+struct CheckedInner {
+    map: std::collections::HashMap<SessionId, (std::time::Instant, PermSet, Standing)>,
+    /// Moved on by every change of an account's roles or standing: a read
+    /// that began before one is not kept after it.
+    changes: u64,
+}
 
 /// Sessions whose last recheck is kept at once; past it, older ones go.
 const CHECKED: usize = 100_000;
 
 impl Checked {
-    fn get(&self, session: SessionId, recheck: Duration) -> Option<(PermSet, Standing)> {
-        let map = self
-            .0
+    fn lock(&self) -> std::sync::MutexGuard<'_, CheckedInner> {
+        self.0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.get(&session)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn get(&self, session: SessionId, recheck: Duration) -> Option<(PermSet, Standing)> {
+        self.lock()
+            .map
+            .get(&session)
             .filter(|(at, _, _)| at.elapsed() < recheck)
             .map(|(_, p, s)| (*p, *s))
     }
 
-    fn put(&self, session: SessionId, perms: PermSet, standing: Standing, recheck: Duration) {
-        let mut map = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map.len() >= CHECKED {
-            map.retain(|_, (at, _, _)| at.elapsed() < recheck);
-            if map.len() >= CHECKED {
-                map.clear();
+    /// The change count, taken before a read of the store.
+    fn mark(&self) -> u64 {
+        self.lock().changes
+    }
+
+    /// Keeps what a read that began at `mark` found, unless a change came
+    /// since.
+    fn put(
+        &self,
+        mark: u64,
+        session: SessionId,
+        perms: PermSet,
+        standing: Standing,
+        recheck: Duration,
+    ) {
+        let mut inner = self.lock();
+        if inner.changes != mark {
+            return;
+        }
+        if inner.map.len() >= CHECKED {
+            inner.map.retain(|_, (at, _, _)| at.elapsed() < recheck);
+            if inner.map.len() >= CHECKED {
+                inner.map.clear();
             }
         }
-        map.insert(session, (std::time::Instant::now(), perms, standing));
+        inner
+            .map
+            .insert(session, (std::time::Instant::now(), perms, standing));
     }
+
+    /// Called after an account's roles or standing changed in the store:
+    /// every session is read again at its next request.
+    fn forget_all(&self) {
+        let mut inner = self.lock();
+        inner.map.clear();
+        inner.changes = inner.changes.wrapping_add(1);
+    }
+}
+
+/// Rights beyond a member's: never taken from what a session found before,
+/// always read from the store.
+fn staff(perms: PermSet) -> bool {
+    perms.0 & (crate::site_nex::EDITOR.0 | crate::site_nex::ADMIN.0) != 0
 }
 
 /// The shortest boot account password made from `WASP_ADMIN_PASSWORD`, in
@@ -2166,6 +2206,7 @@ impl NexAuth {
                     .collect::<Vec<_>>(),
             );
             auth.assign_roles(account, &all).map_err(nex)?;
+            self.checked.forget_all();
         }
         Ok(())
     }
@@ -2519,8 +2560,24 @@ impl NexAuth {
                 None,
             )
             .map_err(nex)?;
+        self.checked.forget_all();
         self.revoker.account(user.0);
         Ok(())
+    }
+
+    /// Whether `user` may use the admin pages now, as the store says: an
+    /// account in good standing whose roles grant `admin`. Asked again in
+    /// the step that changes an account, so a request that began before
+    /// its caller lost the right changes nothing after.
+    pub fn may_admin(&self, user: UserId) -> Result<bool, StoreError> {
+        let account = account_of(user);
+        match self.auth()?.standing(account).map_err(nex)? {
+            None | Some(nex_db::Standing::Banned { .. } | nex_db::Standing::Suspended { .. }) => {
+                return Ok(false);
+            }
+            Some(_) => {}
+        }
+        Ok(self.roles_of(account)?.0.contains(crate::site_nex::ADMIN))
     }
 
     /// The first step of a sign-in: `identifier` and `password`. Every
@@ -3006,6 +3063,87 @@ fn unix(t: SystemTime) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
+/// What a session may do now, as [`NexAuth::rights`] found it.
+#[derive(Debug, PartialEq, Eq)]
+enum Rights {
+    /// Its permissions and standing.
+    Known(PermSet, Standing),
+    /// Its account is banned.
+    Banned,
+    /// Its account is gone, or it was just signed out.
+    Ended,
+    /// The store cannot answer: never the last answer instead.
+    Unavailable,
+}
+
+impl NexAuth {
+    /// What `session` (`id`, from `token`) may do now. A member's rights:
+    /// the permissions written at sign-in until the first recheck, then the
+    /// account's roles and standing as read at most one recheck ago, or
+    /// since its last change here. Rights beyond a member's are read from
+    /// the store on every request, so a lower level or a suspension holds
+    /// at the next one.
+    fn rights(
+        &self,
+        auth: &nex_db::Auth<'_>,
+        session: &nex_db::Session,
+        id: SessionId,
+        token: &str,
+    ) -> Rights {
+        let account = session.account();
+        let recheck = self.policy().recheck;
+        let due = session
+            .recheck_at()
+            .is_some_and(|at| SystemTime::now() >= at);
+        let known = if due {
+            self.checked.get(id, recheck)
+        } else {
+            let perms = session
+                .payload()
+                .get(..8)
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map_or(PermSet::NONE, |b| PermSet(u64::from_le_bytes(b)));
+            Some((perms, Standing::Good))
+        };
+        if let Some((perms, standing)) = known
+            && !staff(perms)
+        {
+            return Rights::Known(perms, standing);
+        }
+        let mark = self.checked.mark();
+        let standing = match auth.standing(account) {
+            Ok(Some(nex_db::Standing::Banned { .. })) => return Rights::Banned,
+            Ok(Some(nex_db::Standing::Suspended { until, .. })) => Standing::Suspended {
+                until: until.and_then(unix),
+            },
+            Ok(Some(_)) => Standing::Good,
+            Ok(None) => return Rights::Ended,
+            Err(_) => return Rights::Unavailable,
+        };
+        let Ok((perms, names)) = self.roles_of(account) else {
+            return Rights::Unavailable;
+        };
+        // Two-step sign-in now required of a role the account holds, and
+        // not set up: signed out at a recheck, to set it up at the next
+        // sign-in.
+        if due {
+            let rules = self.policy().rules_for(names.iter().map(String::as_str));
+            if rules.mfa == MfaMode::Required {
+                match self.totp_on(user_of(account)) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = auth.revoke(token);
+                        return Rights::Ended;
+                    }
+                    Err(_) => return Rights::Unavailable,
+                }
+            }
+            self.checked.put(mark, id, perms, standing, recheck);
+        }
+        Rights::Known(perms, standing)
+    }
+}
+
 impl Authenticator for NexAuth {
     fn authenticate(
         &self,
@@ -3066,64 +3204,18 @@ impl Authenticator for NexAuth {
         };
         let account = session.account();
         let id = identity_id(&session, token);
-        // The permissions written at sign-in, until the first recheck; from
-        // then on the account's roles and standing as read at most a minute
-        // ago, so a removed role or a suspension reaches open sessions.
-        let recheck = self.policy().recheck;
-        let (perms, standing) = if session
-            .recheck_at()
-            .is_some_and(|at| SystemTime::now() >= at)
-        {
-            if let Some(known) = self.checked.get(id, recheck) {
-                known
-            } else {
-                let standing = match auth.standing(account) {
-                    Ok(Some(nex_db::Standing::Banned { .. })) => {
-                        out.set_cookie(clear_cookie().as_bytes());
-                        return Authentication::Refused(wasp_core::Refusal::status(403));
-                    }
-                    Ok(Some(nex_db::Standing::Suspended { until, .. })) => Standing::Suspended {
-                        until: until.and_then(unix),
-                    },
-                    Ok(Some(_)) => Standing::Good,
-                    Ok(None) => {
-                        let a = guest(out);
-                        out.set_cookie(clear_cookie().as_bytes());
-                        return a;
-                    }
-                    // The store cannot answer: never let the request through
-                    // on what it last said.
-                    Err(_) => return Authentication::Unavailable,
-                };
-                let Ok((perms, names)) = self.roles_of(account) else {
-                    return Authentication::Unavailable;
-                };
-                // Two-step sign-in now required of a role the account holds,
-                // and not set up: signed out, to set it up at the next
-                // sign-in.
-                let rules = self.policy().rules_for(names.iter().map(String::as_str));
-                if rules.mfa == MfaMode::Required {
-                    match self.totp_on(user_of(account)) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            let _ = auth.revoke(token);
-                            let a = guest(out);
-                            out.set_cookie(clear_cookie().as_bytes());
-                            return a;
-                        }
-                        Err(_) => return Authentication::Unavailable,
-                    }
-                }
-                self.checked.put(id, perms, standing, recheck);
-                (perms, standing)
+        let (perms, standing) = match self.rights(&auth, &session, id, token) {
+            Rights::Known(perms, standing) => (perms, standing),
+            Rights::Banned => {
+                out.set_cookie(clear_cookie().as_bytes());
+                return Authentication::Refused(wasp_core::Refusal::status(403));
             }
-        } else {
-            let perms = session
-                .payload()
-                .get(..8)
-                .and_then(|b| <[u8; 8]>::try_from(b).ok())
-                .map_or(PermSet::NONE, |b| PermSet(u64::from_le_bytes(b)));
-            (perms, Standing::Good)
+            Rights::Ended => {
+                let a = guest(out);
+                out.set_cookie(clear_cookie().as_bytes());
+                return a;
+            }
+            Rights::Unavailable => return Authentication::Unavailable,
         };
         let user = user_of(account);
         let session = id;
@@ -3200,6 +3292,105 @@ impl NexAuth {
 
 #[cfg(test)]
 mod tests {
+    /// An administrator, signed in: the site, the account and its token.
+    fn signed_in_admin() -> (super::NexAuth, wasp_core::UserId, String) {
+        use super::{Added, NexAuth, NexDb};
+        let auth = NexAuth::new(NexDb::open_temporary().expect("db"));
+        let (email, password) = ("ann@example.com", "a long password here");
+        let Added::Made(user) = auth
+            .add_account(email, "Ann", "admin", Some(password))
+            .expect("add")
+        else {
+            panic!("not made");
+        };
+        let cookie = auth.sign_in(email, password).expect("sign in").expect("in");
+        let token = cookie
+            .split_once('=')
+            .and_then(|(_, rest)| rest.split(';').next())
+            .expect("token")
+            .to_owned();
+        (auth, user, token)
+    }
+
+    #[test]
+    fn admin_rights_are_read_at_every_request() {
+        use super::{Rights, account_of, identity_id};
+        let admin = crate::site_nex::ADMIN;
+        let (auth, user, token) = signed_in_admin();
+        let a = auth.auth().expect("auth");
+        let Ok(nex_db::Validation::Valid(session)) = a.validate(&token) else {
+            panic!("valid");
+        };
+        let id = identity_id(&session, &token);
+        let Rights::Known(perms, _) = auth.rights(&a, &session, id, &token) else {
+            panic!("known");
+        };
+        assert!(perms.contains(admin));
+        // Made a member by another tool: no session ended, nothing told.
+        let member = auth.role_ids(&[super::MEMBER_ROLE]).expect("role");
+        a.assign_roles(account_of(user), &member).expect("roles");
+        let Rights::Known(perms, _) = auth.rights(&a, &session, id, &token) else {
+            panic!("known");
+        };
+        assert!(!perms.contains(admin), "the next request has the new roles");
+        assert!(!auth.may_admin(user).expect("read"));
+        let refused = auth
+            .add_account_by(
+                Some(user),
+                "bo@example.com",
+                "Bo",
+                "admin",
+                Some("a long password here"),
+            )
+            .expect("add");
+        assert_eq!(refused, super::Added::Refused);
+        assert!(auth.known("bo@example.com").expect("read").is_none());
+    }
+
+    #[test]
+    fn a_suspension_holds_at_the_next_admin_request() {
+        use super::{Rights, account_of, identity_id};
+        let (auth, user, token) = signed_in_admin();
+        let a = auth.auth().expect("auth");
+        let Ok(nex_db::Validation::Valid(session)) = a.validate(&token) else {
+            panic!("valid");
+        };
+        let id = identity_id(&session, &token);
+        a.set_standing(
+            account_of(user),
+            nex_db::Standing::Suspended {
+                until: None,
+                reason: 7,
+            },
+            None,
+        )
+        .expect("suspended");
+        assert!(matches!(
+            auth.rights(&a, &session, id, &token),
+            Rights::Known(_, wasp_core::Standing::Suspended { .. })
+        ));
+        assert!(!auth.may_admin(user).expect("read"));
+    }
+
+    #[test]
+    fn a_read_from_before_a_change_is_not_kept() {
+        use super::{Checked, SessionId, Standing};
+        let checked = Checked::default();
+        let (id, wait) = (SessionId(7), std::time::Duration::from_secs(60));
+        let mark = checked.mark();
+        checked.forget_all();
+        checked.put(mark, id, crate::site_nex::ADMIN, Standing::Good, wait);
+        assert!(checked.get(id, wait).is_none());
+        let mark = checked.mark();
+        checked.put(mark, id, crate::site_nex::MEMBER, Standing::Good, wait);
+        assert!(checked.get(id, wait).is_some());
+        checked.forget_all();
+        assert!(
+            checked.get(id, wait).is_none(),
+            "a change clears what was kept"
+        );
+    }
+
     #[test]
     fn a_running_site_never_says_restore_a_backup_for_a_damaged_key() {
         let damaged = nex_db::Error::Corrupt {

@@ -2205,6 +2205,11 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                        user: UserId,
                        account: &str|
           -> Result<Result<(UserId, String), web_net::Result>, web_net::Error> {
+        // Decided on the caller's rights as the store has them now, in the
+        // step that makes the change.
+        if !s.auth.may_admin(user).map_err(store)? {
+            return Err(web_net::Error::forbidden("admin.not_allowed"));
+        }
         let target = u128::from_str_radix(account.trim(), 16)
             .ok()
             .filter(|_| account.trim().len() == 32)
@@ -2333,7 +2338,13 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
         };
         let made = s
             .auth
-            .add_account(&email, &name, form.level.trim(), (!link).then_some(password))
+            .add_account_by(
+                Some(user),
+                &email,
+                &name,
+                form.level.trim(),
+                (!link).then_some(password),
+            )
             .map_err(store)?;
         let new = match made {
             Added::Made(new) => new,
@@ -2355,6 +2366,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                     "",
                 );
             }
+            Added::Refused => return Err(web_net::Error::forbidden("admin.not_allowed")),
         };
         let by = s.who(user);
         crate::events::audit_with(s.auth.realm(), &by, "account_added", &email, form.level.trim());
