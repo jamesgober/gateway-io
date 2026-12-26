@@ -54,13 +54,13 @@
 //! - Every input is bounded ([`limits`]): a query past a bound is cut, and
 //!   reading one never fails.
 
-#![allow(dead_code)]
-
 mod bits;
 mod cursor;
+mod index;
 pub mod limits;
 mod query;
 mod schema;
 
+pub use index::{Answer, Doc, DocError, Index};
 pub use query::Query;
 pub use schema::{Filter, Range, Schema, SchemaBuilder, SchemaError, Sort, normalize};
