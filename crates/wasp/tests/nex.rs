@@ -676,6 +676,29 @@ fn wire_again(conf: &Config) -> Result<wasp::Wiring, String> {
 }
 
 #[test]
+fn a_database_not_closed_cleanly_is_copied_once_as_it_moves_to_the_master_secret() {
+    let data = temp_dir("rekey-unclean");
+    let dir = data.0.join("nex");
+    {
+        let db = NexDb::open(&dir).expect("a database as before");
+        NexAuth::new(db.clone())
+            .ensure_account("old@example.com", "a password from before", &["member"])
+            .expect("account");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    // No record of a clean close: as after a kill.
+    std::fs::remove_file(dir.join("CLOSED")).expect("a record to remove");
+    let conf = config(&data.0);
+    drop(wire_again(&conf).expect("the first start"));
+    assert!(!dir.join("auth").join("keys").exists(), "moved");
+    let copies: Vec<_> = std::fs::read_dir(data.0.join("nex.crash-copies"))
+        .expect("a copy")
+        .flatten()
+        .collect();
+    assert_eq!(copies.len(), 1, "exactly one copy, made before the move");
+}
+
+#[test]
 fn a_database_on_its_own_key_file_moves_to_the_master_secret_once() {
     let data = temp_dir("rekey");
     let dir = data.0.join("nex");
@@ -694,6 +717,11 @@ fn a_database_on_its_own_key_file_moves_to_the_master_secret_once() {
     // The first start moves it to the key derived from the master secret.
     drop(wire_again(&conf).expect("the first start"));
     assert!(!keys.exists(), "the key file is gone");
+    // It was closed cleanly: the move copies nothing aside.
+    assert!(
+        !data.0.join("nex.crash-copies").exists(),
+        "no copy of a database that was closed cleanly"
+    );
     let secret = data.0.join("gate.key");
     assert!(secret.is_file(), "the master secret beside the database");
     {

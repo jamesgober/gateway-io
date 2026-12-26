@@ -734,7 +734,7 @@ fn nex_db(
 
 /// Makes the one-way changes to the database's files its nex-db asks for,
 /// and to the files sent in chat and the pictures in `data_dir` (a site
-/// with a master secret), each to the end (see [`format`]): what was done,
+/// with a master secret), each to the end (see [`format`](mod@crate::format)): what was done,
 /// or `None` when there was nothing to do.
 #[cfg(feature = "store-nex")]
 fn finish_changes(

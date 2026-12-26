@@ -348,10 +348,6 @@ fn put_aside_unread(to: &Path, nex: &Path, tries: &Path, why: &str) -> Result<Pa
     Ok(old)
 }
 
-/// Restores the backup `nex` into `into` and opens it with `db`'s key, to
-/// read its last commit, with whether a failure means the backup is
-/// damaged. A restore that doesn't open counts as one that failed for
-/// another reason, so it is read again before it is put aside.
 /// How a first read failed ([`first_read`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadFailed {
@@ -364,6 +360,11 @@ enum ReadFailed {
     Other,
 }
 
+/// Restores the backup `nex` into `into` and opens it with `db`'s key, to
+/// read its last commit, or says how it failed: a copy nex-db finds damaged
+/// is [`ReadFailed::Damage`], one that refuses the key [`ReadFailed::Key`],
+/// and anything else [`ReadFailed::Other`], read again before it is put
+/// aside.
 fn first_read(
     db: &NexDb,
     nex: &Path,

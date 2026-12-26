@@ -858,13 +858,17 @@ impl NexDb {
         if let Some(why) = crate::backup::unfinished_restore(dir) {
             return Err(StoreError::unavailable(why));
         }
-        match NexDb::open_with(dir, wait, key, copy) {
+        match NexDb::open_with(dir, wait, key, copy, false) {
             Err(e)
                 if key.is_some()
                     && e.message().contains(KEY_REFUSED)
                     && dir.join("auth").join("keys").is_file() =>
             {
-                let db = NexDb::open_with(dir, wait, None, copy)?;
+                // The open just refused already checked for an unclean
+                // close (and copied the folder if it found one), and took
+                // the record of the clean one with it: checking again would
+                // copy a folder closed cleanly.
+                let db = NexDb::open_with(dir, wait, None, copy, true)?;
                 // A copy made before the database moved to the master
                 // secret opens with its key file, and is read as it is.
                 if copy {
@@ -891,12 +895,14 @@ impl NexDb {
     }
 
     /// `copy`: a restored copy, opened to check it (see
-    /// [`open_restored`](Self::open_restored)).
+    /// [`open_restored`](Self::open_restored)). `checked`: this open's
+    /// check for an unclean close has run already.
     fn open_with(
         dir: &Path,
         wait: Duration,
         key: Option<&[u8; 32]>,
         copy: bool,
+        checked: bool,
     ) -> Result<NexDb, StoreError> {
         private_folder(dir)
             .map_err(|e| StoreError::unavailable(format!("nex-db {}: {e}", dir.display())))?;
@@ -928,7 +934,7 @@ impl NexDb {
             // this open's recovery changes it.
             // A restored copy is made new from a backup: there is no
             // recovery to keep a copy from.
-            match if copy {
+            match if copy || checked {
                 Ok(None)
             } else {
                 unclean::before_open(dir)
