@@ -57,4 +57,10 @@
 #![allow(dead_code)]
 
 mod bits;
+mod cursor;
 pub mod limits;
+mod query;
+mod schema;
+
+pub use query::Query;
+pub use schema::{Filter, Range, Schema, SchemaBuilder, SchemaError, Sort, normalize};
