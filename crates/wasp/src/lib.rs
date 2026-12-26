@@ -17,6 +17,8 @@ pub mod backup;
 pub mod chat;
 #[doc(hidden)]
 pub mod cli;
+#[cfg(feature = "store-nex")]
+pub mod close;
 pub mod content;
 #[cfg(all(unix, feature = "store-nex"))]
 pub mod cpanel;
@@ -110,6 +112,28 @@ pub mod theme;
 pub mod ws;
 
 use std::sync::Arc;
+
+// How a stop spends its time, counted from the first stop signal. The
+// Passenger shim (deploy/passenger/app.js) sends SIGKILL `WASP_STOP_TIMEOUT`
+// seconds after its SIGTERM, 20 s by default, so everything ends before that:
+//
+//   0 s   the stop signal; the gateway drains (up to `gateway.drain`)
+//   8 s   backups end: a running pass stops at its next safe point
+//  13 s   the database is closed (`STOP_TIME - STOP_RESERVE`)
+//  15 s   the last steps (audit sync, logging) are done: `STOP_TIME`
+//  20 s   the shim's SIGKILL, never reached by a stop that keeps to this
+
+/// How long a stop may take, from the first stop signal, in all.
+pub const STOP_TIME: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The end of [`STOP_TIME`] kept for the last steps after the subsystems
+/// (the audit sync, logging): the subsystems, the database's close among
+/// them, are done by `STOP_TIME - STOP_RESERVE`.
+pub const STOP_RESERVE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The end of the subsystems' part kept for closing the database: backups
+/// end by `STOP_TIME - STOP_RESERVE - CLOSE_RESERVE`.
+pub const CLOSE_RESERVE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The commit this binary was built from (`GIT_COMMIT` at build time, 7 to
 /// 40 hex digits), or empty when the build named none.

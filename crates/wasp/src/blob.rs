@@ -447,6 +447,9 @@ pub struct Copied {
     pub copied: usize,
     /// Each file it could not copy, and why.
     pub failed: Vec<(Name, String)>,
+    /// Whether it stopped before the files it lacked were all copied
+    /// ([`copy_new_files_until`]).
+    pub cut_short: bool,
 }
 
 /// Copies into `to` each file of `from` it lacks, deleting nothing, and
@@ -457,7 +460,7 @@ pub struct Copied {
 ///
 /// When either store can't be listed, or `to` can't be marked.
 pub fn copy_new_files(from: &dyn ReadObjects, to: &dyn Objects) -> Result<Copied, BlobError> {
-    let (done, have, there) = copy_files_in(from, to, false)?;
+    let (done, have, there) = copy_files_in(from, to, false, &|| false)?;
     // The copy takes the site's mark, except from a store that lists none
     // of the copy's files: a folder emptied by accident has lost its mark
     // too.
@@ -479,7 +482,21 @@ pub fn copy_new_files_unmarked(
     from: &dyn ReadObjects,
     to: &dyn Objects,
 ) -> Result<Copied, BlobError> {
-    copy_files_in(from, to, true).map(|(done, _, _)| done)
+    copy_new_files_until(from, to, &|| false)
+}
+
+/// As [`copy_new_files_unmarked`], stopping before the next file once
+/// `stop` says so ([`Copied::cut_short`]).
+///
+/// # Errors
+///
+/// When either store can't be listed, or an empty `to` can't be marked.
+pub fn copy_new_files_until(
+    from: &dyn ReadObjects,
+    to: &dyn Objects,
+    stop: &dyn Fn() -> bool,
+) -> Result<Copied, BlobError> {
+    copy_files_in(from, to, true, stop).map(|(done, _, _)| done)
 }
 
 /// Copies into `to` each file of `from` it lacks, first giving `to` the
@@ -489,6 +506,7 @@ fn copy_files_in(
     from: &dyn ReadObjects,
     to: &dyn Objects,
     mark_empty: bool,
+    stop: &dyn Fn() -> bool,
 ) -> Result<(Copied, HashSet<Name>, HashSet<Name>), BlobError> {
     let have: HashSet<Name> = from.list()?.into_iter().collect();
     let there: HashSet<Name> = to.list()?.into_iter().collect();
@@ -499,6 +517,10 @@ fn copy_files_in(
     for name in &have {
         if there.contains(name) {
             continue;
+        }
+        if stop() {
+            done.cut_short = true;
+            break;
         }
         match copy_one(from, to, name) {
             Ok(true) => done.copied += 1,

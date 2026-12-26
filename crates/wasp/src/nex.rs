@@ -1145,6 +1145,13 @@ impl NexDb {
         self.db.key_status().is_some_and(|s| s.content_sealing())
     }
 
+    /// How many other handles to the database are held: the close waits
+    /// for none.
+    #[must_use]
+    pub fn handles(&self) -> usize {
+        Arc::strong_count(&self.db) - 1
+    }
+
     /// Closes the database once this is its last handle, waiting at most
     /// `wait` for the others to be let go: the close writes a checkpoint, so
     /// the next start replays nothing and every realm's records are on
@@ -1153,15 +1160,20 @@ impl NexDb {
     /// without that checkpoint).
     pub fn close(self, wait: Duration) -> Result<(), usize> {
         let until = std::time::Instant::now() + wait;
+        let NexDb { mut db, temporary } = self;
         loop {
-            // Only this handle: nothing else can clone it now.
-            let others = Arc::strong_count(&self.db) - 1;
-            if others == 0 {
-                drop(self);
-                return Ok(());
+            // Taken only when this is the last handle, in one step: a store
+            // looked up by name can't get the database back in between.
+            match Arc::try_unwrap(db) {
+                Ok(held) => {
+                    drop(held);
+                    drop(temporary);
+                    return Ok(());
+                }
+                Err(still) => db = still,
             }
             if std::time::Instant::now() >= until {
-                return Err(others);
+                return Err(Arc::strong_count(&db) - 1);
             }
             std::thread::sleep(Duration::from_millis(20));
         }
