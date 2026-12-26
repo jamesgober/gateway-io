@@ -205,16 +205,25 @@ A backup set aside as `nex.<time>.unreadable` is one nex-db found damaged, most 
 
    `--secret` is the file `wasp secret export` wrote: the copy has no secret beside it. If the check passes, restore it as in step 5. A damaged log refuses with nex-db's NEX-1016 and the byte where the damage starts (`stops at a damaged record at byte <n>`).
 
-3. Cut the copy's log at that byte. wasp has no command yet that cuts a backup's log, so this is done by hand, on the copy only. The log is in the copy's `log/` folder, in files of 16 MiB (16777216 bytes) numbered from 0: byte `<n>` is in file number `n / 16777216`, at `n % 16777216` in it. Cut that file there and move every file after it out of the folder:
+3. Cut the copy's log at that byte. wasp has no command yet that cuts a backup's log, so this is done by hand, on the copy only. The log is in the copy's `log/` folder, in files of 16 MiB (16777216 bytes) numbered from 0, and the byte the check names counts from the start of the first one: byte `<n>` is in file number `n / 16777216`, at `n % 16777216` in it. A record can start near the end of one file and go on into the next; the cut goes where it starts. The lines below cut that file there and move every file after it out of the folder. They stop without changing anything when `n` isn't a number or names a file that isn't there:
 
    ```bash
-   cd /home/you/damaged/nex.<time>.unreadable/log
-   n=<the byte the check named>
-   seg=$(printf '%020d.wal' $((n / 16777216)))
-   truncate -s $((n % 16777216)) "$seg"
-   mkdir /home/you/damaged/after-the-cut
-   for f in *.wal; do [[ "$f" > "$seg" ]] && mv -- "$f" /home/you/damaged/after-the-cut/; done
+   (
+     set -eu
+     cd /home/you/damaged/nex.<time>.unreadable/log
+     n=<the byte the check named>
+     case $n in '' | *[!0-9]*) echo "n is not a number: set it to the byte the check named"; exit 1 ;; esac
+     seg=$(printf '%020d.wal' $((n / 16777216)))
+     [ -f "$seg" ] || { echo "there is no $seg here: check n and the folder"; exit 1; }
+     mkdir /home/you/damaged/after-the-cut
+     for f in *.wal; do
+       if [[ "$f" > "$seg" ]]; then mv -- "$f" /home/you/damaged/after-the-cut/; fi
+     done
+     truncate -c -s $((n % 16777216)) "$seg"
+   )
    ```
+
+   When `n` falls exactly on the start of a file, that file is cut to 0 bytes. That is fine: the log ends where the file starts.
 
 4. Check the copy again. It now says the database restores only to commit `<a>`, while the last backup that ran to its end reached a later one: the commits after `<a>` were in the part of the log that was cut. A copy made by an older release has no marks: the check then passes, and says it isn't known how far its last backup got. Restore it without `--up-to`: it goes to the last commit before the damage, which may be part way through a backup that never finished, and it names every file it lacks.
 

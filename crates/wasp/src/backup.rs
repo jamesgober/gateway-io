@@ -483,13 +483,13 @@ fn read_restored(db: &NexDb) -> Result<ReadBack, String> {
 /// against ([`reached`]). A copy set aside to its finished mark whose log
 /// ends before that mark (nex-db refuses the mark as a point, with no
 /// damage found) is restored to its end instead, and checked as a backup
-/// short of its mark: refused with the commit it reaches, which `up_to`
-/// then takes it to. Never past the mark.
+/// short of its mark: refused with the commit it reaches, unless `--up-to`
+/// names exactly that commit. Never past the mark, and never to a commit
+/// before the one it reaches.
 fn restore_to(
     from: &Path,
     into: &Path,
     point: &RestorePoint,
-    up_to: Option<u64>,
     backup: &Path,
     kind: Kind,
 ) -> Result<(u64, RestorePoint), String> {
@@ -510,20 +510,11 @@ fn restore_to(
             }
         }
     };
-    match (point.upto, up_to) {
-        (Some(mark), Some(n)) if n < mark => {
-            match crate::nex::restore_or_damage(from, into, Some(n)) {
-                Ok(at) => Ok((at, short_of(mark))),
-                // Not a commit it holds: the check names the one it reaches.
-                Err((e, false)) => to_end(mark, e),
-                Err((e, true)) => Err(failed(e)),
-            }
-        }
-        (mark, _) => match (crate::nex::restore_or_damage(from, into, mark), mark) {
-            (Ok(at), _) => Ok((at, point.clone())),
-            (Err((e, false)), Some(mark)) => to_end(mark, e),
-            (Err((e, _)), _) => Err(failed(e)),
-        },
+    let mark = point.upto;
+    match (crate::nex::restore_or_damage(from, into, mark), mark) {
+        (Ok(at), _) => Ok((at, point.clone())),
+        (Err((e, false)), Some(mark)) => to_end(mark, e),
+        (Err((e, _)), _) => Err(failed(e)),
     }
 }
 
@@ -1841,6 +1832,9 @@ fn restore_into(
         }
     }
     let point = point_of(backup, kind)?;
+    // A data folder this restore makes, it removes again when it fails
+    // with nothing in it.
+    let made_data = !data.exists();
     std::fs::create_dir_all(data).map_err(|e| format!("{}: {e}", data.display()))?;
     private(data);
     // Everything is made in a folder of the restore's own beside `nex` and
@@ -1873,6 +1867,9 @@ fn restore_into(
                     staging.display()
                 )),
             };
+            if made_data && moved.is_empty() && removed.is_none() {
+                let _ = std::fs::remove_dir(data);
+            }
             let stays = if moved.is_empty() {
                 None
             } else {
@@ -1962,14 +1959,7 @@ impl Staged<'_> {
         moved: &mut Vec<String>,
     ) -> Result<Restored, String> {
         let db = staging.join("nex");
-        let (at, checked) = restore_to(
-            self.from,
-            &db,
-            self.point,
-            self.up_to,
-            self.backup,
-            self.kind,
-        )?;
+        let (at, checked) = restore_to(self.from, &db, self.point, self.backup, self.kind)?;
         let secret_arg = match (self.key, self.in_place) {
             (Some(k), true) => format!(" --secret-in-place {}", k.display()),
             (Some(k), false) => format!(" --secret {}", k.display()),
@@ -3272,7 +3262,7 @@ fn open_restored(
     std::fs::create_dir(&scratch.0).map_err(|e| format!("{}: {e}", scratch.0.display()))?;
     private(&scratch.0);
     let into = scratch.0.join("nex");
-    let (at, checked) = restore_to(&from, &into, &point, None, backup, kind)?;
+    let (at, checked) = restore_to(&from, &into, &point, backup, kind)?;
     reached(backup, &checked, at, None, None)?;
     let db = crate::nex::NexDb::open_restored(&into, key.as_deref()).map_err(|e| {
         if e.is_damage() {
@@ -6721,6 +6711,20 @@ pub(crate) mod tests {
         copy_folder(&aside, &copy).expect("copy");
         let (first, first_end) = ends[0];
         let (last, _) = ends[2];
+        // Whole, it goes to its mark: an --up-to before that is refused,
+        // naming the commit it reaches, and nothing is restored.
+        let whole = dir.join("whole").join("nex.1000.unreadable");
+        std::fs::create_dir_all(dir.join("whole")).expect("whole");
+        copy_folder(&aside, &whole).expect("copy");
+        let data = dir.join("restored");
+        let refused =
+            restore_up_to(&whole, &data, None, false, first).expect_err("before its mark");
+        assert!(
+            refused.contains(&format!("--up-to {first}"))
+                && refused.contains(&format!("restores to commit {last}")),
+            "{refused}"
+        );
+        assert!(!data.exists(), "nothing restored");
         std::fs::OpenOptions::new()
             .write(true)
             .open(copy.join("log/00000000000000000000.wal"))
@@ -6733,10 +6737,19 @@ pub(crate) mod tests {
                 && !checked.contains("--up-to"),
             "{checked}"
         );
-        let data = dir.join("restored");
         let refused = restore(&copy, &data, None).expect_err("short");
         assert!(refused.contains(&format!("--up-to {first}")), "{refused}");
-        assert!(!data.join("nex").exists());
+        assert!(!data.exists());
+        // Cut, it goes only to the commit it reaches: one before that is
+        // refused too, naming it.
+        let early =
+            restore_up_to(&copy, &data, None, false, first - 1).expect_err("before its reach");
+        assert!(
+            early.contains(&format!("restores only to commit {first}"))
+                && early.contains(&format!("--up-to {} is not that commit", first - 1)),
+            "{early}"
+        );
+        assert!(!data.exists(), "nothing restored");
         let wrong =
             restore_up_to(&copy, &data, None, false, first + 1).expect_err("not that commit");
         assert!(
