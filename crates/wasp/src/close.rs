@@ -270,4 +270,154 @@ mod tests {
         assert!(dir.join("data/nex/CLOSED").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The site's files, each read slowly: a backup of many of them
+    /// outlasts the stop's time for backups.
+    struct Slow(Arc<crate::blob::LocalFiles>, Duration);
+
+    impl crate::blob::ReadObjects for Slow {
+        fn open(
+            &self,
+            name: &crate::blob::Name,
+        ) -> Result<Option<Box<dyn crate::blob::ReadSeek>>, crate::blob::BlobError> {
+            std::thread::sleep(self.1);
+            self.0.open(name)
+        }
+        fn size(&self, name: &crate::blob::Name) -> Result<Option<u64>, crate::blob::BlobError> {
+            self.0.size(name)
+        }
+        fn touched(
+            &self,
+            name: &crate::blob::Name,
+        ) -> Result<Option<std::time::SystemTime>, crate::blob::BlobError> {
+            self.0.touched(name)
+        }
+        fn list(&self) -> Result<Vec<crate::blob::Name>, crate::blob::BlobError> {
+            self.0.list()
+        }
+        fn usage(&self) -> Result<crate::blob::BlobUsage, crate::blob::BlobError> {
+            self.0.usage()
+        }
+        fn sealed(&self) -> Result<bool, crate::blob::BlobError> {
+            self.0.sealed()
+        }
+    }
+
+    impl crate::blob::Objects for Slow {
+        fn create(&self) -> Result<Box<dyn crate::blob::Pending>, crate::blob::BlobError> {
+            self.0.create()
+        }
+        fn touch(&self, name: &crate::blob::Name) -> Result<bool, crate::blob::BlobError> {
+            self.0.touch(name)
+        }
+        fn delete(&self, name: &crate::blob::Name) -> Result<(), crate::blob::BlobError> {
+            self.0.delete(name)
+        }
+        fn remove_untouched(
+            &self,
+            name: &crate::blob::Name,
+            cutoff: std::time::SystemTime,
+        ) -> Result<bool, crate::blob::BlobError> {
+            self.0.remove_untouched(name, cutoff)
+        }
+        fn set_sealed(&self, sealed: bool) -> Result<(), crate::blob::BlobError> {
+            self.0.set_sealed(sealed)
+        }
+    }
+
+    /// The Passenger shim's SIGKILL, `WASP_STOP_TIMEOUT` (20 s by default)
+    /// after its SIGTERM.
+    const SHIM_KILL: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_backup_that_outlasts_the_stops_time_is_cut_short_and_the_database_closes_before_the_shims_kill()
+     {
+        use crate::blob::{Objects as _, ReadObjects as _};
+        use std::io::Write as _;
+        // Its passes count as failures and set the backup statistics the
+        // backup tests read: one at a time with them.
+        let _one = crate::backup::tests::VERIFYING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = folder("outlasts");
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("open");
+        let site =
+            Arc::new(crate::blob::LocalFiles::open(&dir.join("data/blobs/w")).expect("files"));
+        // 100 ms a file: 400 files take 40 s, far past the 8 s backups get.
+        let blobs: crate::backup::Blobs = vec![(
+            "w".to_owned(),
+            Arc::new(Slow(site.clone(), Duration::from_millis(100))),
+        )];
+        let settings = crate::backup::BackupSettings {
+            path: dir.join("backups"),
+            every: Duration::from_secs(3600),
+            // Pruning is never held off for the tests that prune.
+            prune_after_start: Duration::ZERO,
+        };
+        let mut boot = System::builder("wasp-close-test")
+            .portable(dir.join("root"))
+            .shutdown_deadline(crate::STOP_TIME)
+            .member_reserve(crate::STOP_RESERVE)
+            .process_wide(false)
+            .crash_capture(false)
+            .disable(Member::Signals)
+            .boot()
+            .unwrap_or_else(|e| panic!("boot: {e}"));
+        let closer = CloseAtStop::new(Some(db.clone()));
+        let state = closer.state();
+        boot.start(closer).expect("close");
+        // The start pass has no files to copy, so it ends at once.
+        boot.start(crate::backup::Backups::new(settings, db.clone()).with_blobs(blobs.clone()))
+            .expect("backups");
+        drop(db);
+        let system = boot.ready().expect("ready");
+        assert!(
+            !dir.join("backups/BACKUP-RUNNING").exists(),
+            "the start pass finished"
+        );
+        for i in 0..400u32 {
+            let mut name = [7u8; 32];
+            name[..4].copy_from_slice(&i.to_le_bytes());
+            let mut w = site.create().expect("create");
+            w.write_all(&[1u8; 64]).expect("write");
+            w.keep(&crate::blob::Name(name)).expect("keep");
+        }
+        // The stop's own pass copies them, slowly, until it is cut short.
+        let began = Instant::now();
+        let _ = system.shutdown();
+        let took = began.elapsed();
+        assert!(
+            dir.join("data/nex/CLOSED").exists(),
+            "closed after {took:?}"
+        );
+        assert!(state.closed_in_the_stop(), "closed in the stop");
+        assert!(took < crate::STOP_TIME, "the stop took {took:?}");
+        assert!(took < SHIM_KILL);
+        // It was cut short: its running mark stays, and some files wait.
+        assert!(
+            took > Duration::from_secs(7),
+            "the pass ran until its time: {took:?}"
+        );
+        assert!(dir.join("backups/BACKUP-RUNNING").exists(), "cut short");
+        let copied = crate::blob::LocalFiles::open(&dir.join("backups/blobs/w"))
+            .expect("copy")
+            .list()
+            .expect("list")
+            .len();
+        assert!(copied > 0 && copied < 400, "{copied} files copied");
+        // The next pass, after a start, finishes what it left.
+        let db = NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, None).expect("reopen");
+        let fast: crate::backup::Blobs = vec![("w".to_owned(), site.clone())];
+        let pass = crate::backup::back_up_once(
+            &db,
+            &dir.join("backups"),
+            None,
+            &fast,
+            &crate::originals::OriginalStores::default(),
+        );
+        assert!(pass.finished, "{:?}", pass.made.err());
+        assert!(!dir.join("backups/BACKUP-RUNNING").exists());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

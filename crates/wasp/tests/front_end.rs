@@ -483,11 +483,17 @@ fn stop_under_signals(child: &mut Child, dir: &Folder) -> (std::process::ExitSta
         if let Some(status) = child.try_wait().expect("wait") {
             return (status, began.elapsed());
         }
-        assert!(
-            began.elapsed() < Duration::from_secs(30),
-            "it did not stop within 30 s\n{}",
-            quiet_tail(&log_of(dir, 1))
-        );
+        // The Passenger shim's SIGKILL, `WASP_STOP_TIMEOUT` (20 s) after
+        // its SIGTERM: whatever the stop has not closed by then stays open.
+        if began.elapsed() >= Duration::from_secs(20) {
+            let _ = child.kill();
+            let status = child.wait().expect("wait");
+            eprintln!(
+                "killed at 20 s, as the shim would\n{}",
+                quiet_tail(&log_of(dir, 1))
+            );
+            return (status, began.elapsed());
+        }
         term();
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -656,11 +662,13 @@ fn a_stop_with_a_backup_running_and_chats_open_still_closes_the_database() {
     let chats: Vec<UnixStream> = (0..3)
         .map(|_| chat_socket(&socket(&dir, 1), &session))
         .collect();
-    assert!(
-        backup.join("BACKUP-RUNNING").exists(),
-        "a backup runs at the stop\n{}",
-        quiet_tail(&log_of(&dir, 1))
-    );
+    // Usually the backup beside the start is still running here, but a fast
+    // machine may have finished it: the close must hold either way, so this
+    // is said, not asserted. A pass that outlasts the stop's time for sure
+    // is tested in `close`, with a store read slowly.
+    if !backup.join("BACKUP-RUNNING").exists() {
+        eprintln!("the backup beside the start ended before the stop");
+    }
     let (status, took) = stop_under_signals(&mut child, &dir);
     drop(chats);
     closed_before_it_ended(&dir, status, took);

@@ -1019,10 +1019,34 @@ fn set_aside_point(old: &Path) -> RestorePoint {
 /// A backup that holds writes longer than this is a warning.
 const HELD_WARN_MS: u64 = 1000;
 
-/// The part of the stop's deadline kept for closing the database after the
-/// backups stop: a running pass is waited for, and the stop's own pass
-/// made, only before it.
-const CLOSE_RESERVE: Duration = Duration::from_secs(5);
+/// When a pass must stop: never, until the stop sets the time its backups
+/// end. A pass that reaches that time stops at its next safe point (before
+/// the next store, before the next file) and leaves the folder as a pass cut
+/// short: its running mark stays, so a restore goes back to the last backup
+/// that ran to its end. The database's own copy, once begun, runs to its end.
+#[derive(Debug, Default)]
+pub(crate) struct Cut(std::sync::Mutex<Option<std::time::Instant>>);
+
+impl Cut {
+    /// Passes stop at `when`.
+    pub(crate) fn at(&self, when: std::time::Instant) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(when);
+    }
+
+    /// Whether a pass must stop now.
+    pub(crate) fn due(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|when| std::time::Instant::now() >= when)
+    }
+}
+
+/// What a pass that the stop cut short says.
+const CUT_SHORT: &str = "cut short: the stop's time for backups ran out";
 
 /// Makes one backup of `db` into `to`. A backup the database can no longer add to (its log
 /// moved past it) is put aside as `nex.<time>.old`, and a new one begun.
@@ -2580,7 +2604,19 @@ pub fn back_up_once(
     blobs: &Blobs,
     originals: &crate::originals::OriginalStores,
 ) -> Pass {
-    back_up_once_at(db, to, audit, blobs, originals, now_secs())
+    back_up_once_at(db, to, audit, blobs, originals, now_secs(), &Cut::default())
+}
+
+/// [`back_up_once`] that stops at its next safe point once `cut` is due.
+fn back_up_once_cut(
+    db: &NexDb,
+    to: &Path,
+    audit: Option<&Path>,
+    blobs: &Blobs,
+    originals: &crate::originals::OriginalStores,
+    cut: &Cut,
+) -> Pass {
+    back_up_once_at(db, to, audit, blobs, originals, now_secs(), cut)
 }
 
 /// [`back_up_once`] at `now` (Unix seconds), the time the copy's clock for
@@ -2592,7 +2628,11 @@ fn back_up_once_at(
     blobs: &Blobs,
     originals: &crate::originals::OriginalStores,
     now: u64,
+    cut: &Cut,
 ) -> Pass {
+    if cut.due() {
+        return not_run(to, CUT_SHORT.to_owned(), true);
+    }
     // The folder's lock for the whole pass: no restore or check reads it
     // meanwhile.
     let _lock = match lock_for_pass(to) {
@@ -2621,6 +2661,9 @@ fn back_up_once_at(
         m.set_aside = Some(old.clone());
     }
     let position = made.as_ref().ok().map(|m| m.position);
+    // From here on a pass the stop cuts short stops before the next store
+    // or file, its running mark left in place.
+    let mut cut_short = cut.due();
     // The audit files even when the database's backup failed: they are
     // the record of what was done.
     let audit = audit.map(|data| crate::audit::back_up(data, to));
@@ -2663,10 +2706,15 @@ fn back_up_once_at(
     let mut missing: Vec<String> = Vec::new();
     let mut unlisted: Vec<String> = Vec::new();
     for (realm, store) in blobs {
+        if cut_short || cut.due() {
+            cut_short = true;
+            break;
+        }
         let into = to.join("blobs").join(realm);
-        match crate::blob::LocalFiles::open(&into)
-            .and_then(|local| crate::blob::copy_new_files_unmarked(store.as_ref(), &local))
-        {
+        match crate::blob::LocalFiles::open(&into).and_then(|local| {
+            crate::blob::copy_new_files_until(store.as_ref(), &local, &|| cut.due())
+        }) {
+            Ok(copied) if copied.cut_short => cut_short = true,
             Ok(copied) if copied.failed.is_empty() => {}
             Ok(copied) => {
                 failed.push((
@@ -2689,6 +2737,10 @@ fn back_up_once_at(
         }
     }
     for (o, records) in originals {
+        if cut_short || cut.due() {
+            cut_short = true;
+            break;
+        }
         let before = missing.len();
         let dir = format!("{}.originals", o.realm());
         let checked = match records {
@@ -2710,8 +2762,16 @@ fn back_up_once_at(
     // in. One that ran to its end with files it lacks names them, and
     // restores to its last commit; only one cut short leaves the running
     // mark, and a restore goes back to the last backup that ran to its end.
+    if cut_short {
+        made = Err(match made {
+            Ok(_) => CUT_SHORT.to_owned(),
+            Err(first) => format!("{first}; {CUT_SHORT}"),
+        });
+    }
     let whole = made.is_ok() && failed.is_empty();
     let finished = match (position, whole) {
+        // Cut short: no mark, the running mark stays.
+        (Some(_), false) if cut_short => false,
         (Some(p), true) => match mark_finished(to, p) {
             Ok(()) => true,
             Err(why) => {
@@ -3995,6 +4055,7 @@ pub struct Backups {
     blobs: Blobs,
     originals: crate::originals::OriginalStores,
     stop: Arc<AtomicBool>,
+    cut: Arc<Cut>,
     thread: Option<std::thread::JoinHandle<()>>,
     link: Option<Link>,
 }
@@ -4018,6 +4079,7 @@ impl Backups {
             blobs: Vec::new(),
             originals: crate::originals::OriginalStores::default(),
             stop: Arc::new(AtomicBool::new(false)),
+            cut: Arc::new(Cut::default()),
             thread: None,
             link: None,
         }
@@ -4045,6 +4107,7 @@ impl Backups {
         self
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn once(
         db: &NexDb,
         to: &Path,
@@ -4053,6 +4116,7 @@ impl Backups {
         originals: &crate::originals::OriginalStores,
         link: Option<&Link>,
         when: &str,
+        cut: &Cut,
     ) {
         let Pass {
             made: result,
@@ -4063,7 +4127,7 @@ impl Backups {
             held,
             kept,
             skipped,
-        } = back_up_once(db, to, audit, blobs, originals);
+        } = back_up_once_cut(db, to, audit, blobs, originals, cut);
         let Some(link) = link else {
             return;
         };
@@ -4232,6 +4296,7 @@ impl Subsystem for Backups {
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(std::time::Instant::now() + self.settings.prune_after_start);
         let originals = self.originals.clone();
+        let cut = self.cut.clone();
         let (db, to, audit, blobs, every, stop, link) = (
             self.db.clone(),
             self.settings.path.clone(),
@@ -4255,6 +4320,7 @@ impl Subsystem for Backups {
                 &originals,
                 Some(&link),
                 "start",
+                &cut,
             );
         }
         let thread = std::thread::Builder::new()
@@ -4269,6 +4335,7 @@ impl Subsystem for Backups {
                         &originals,
                         Some(&link),
                         "start",
+                        &cut,
                     );
                 }
                 loop {
@@ -4293,6 +4360,7 @@ impl Subsystem for Backups {
                         &originals,
                         Some(&link),
                         "every",
+                        &cut,
                     );
                 }
             })?;
@@ -4302,21 +4370,24 @@ impl Subsystem for Backups {
 
     fn stop(&mut self, deadline: Deadline) -> Result<(), Failure> {
         self.stop.store(true, Ordering::Release);
-        // The database closes after this, within the same deadline: a
-        // running pass and the stop's own pass leave it its time.
+        // The database closes after this, within the same deadline
+        // (`crate::CLOSE_RESERVE`): a running pass and the stop's own pass
+        // end before it, cut short at a safe point if they must.
         let until = deadline
             .instant()
-            .checked_sub(CLOSE_RESERVE)
+            .checked_sub(crate::CLOSE_RESERVE)
             .unwrap_or_else(std::time::Instant::now);
+        self.cut.at(until);
         if let Some(t) = self.thread.take() {
             t.thread().unpark();
             while !t.is_finished() && std::time::Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(20));
             }
             if !t.is_finished() {
-                // It holds the database: it closes after the stop instead.
+                // Cut short at its next safe point; it holds the database
+                // until then, and the close waits for it.
                 crate::events::warn_always(
-                    "backup: a pass was still running when the stop's time for backups ran out; no stop backup is made, and the database closes once the pass ends".to_owned(),
+                    "backup: a pass was still running when the stop's time for backups ran out; it stops at its next safe point, cut short, no stop backup is made, and the database closes once it has".to_owned(),
                 );
                 return Ok(());
             }
@@ -4337,6 +4408,7 @@ impl Subsystem for Backups {
             &self.originals,
             self.link.as_ref(),
             "stop",
+            &self.cut,
         );
         Ok(())
     }
@@ -5932,7 +6004,7 @@ pub(crate) mod tests {
         ];
         let none = crate::originals::OriginalStores::default();
         let ended = |at: u64| {
-            let p = back_up_once_at(&db, &to, None, &blobs, &none, at);
+            let p = back_up_once_at(&db, &to, None, &blobs, &none, at, &Cut::default());
             assert!(!p.finished, "a file that won't copy ends the pass");
             assert!(!to.join(RUNNING).exists(), "it ran to its end");
             assert!(p.held.is_empty(), "{:?}", p.held);
@@ -7917,7 +7989,7 @@ pub(crate) mod tests {
             .lock()
             .expect("lock")
             .push(("wlost".to_owned(), o.clone()));
-        let pass = back_up_once_at(&db, &to, None, &blobs, &stores, T0);
+        let pass = back_up_once_at(&db, &to, None, &blobs, &stores, T0, &Cut::default());
         assert!(pass.made.is_ok(), "{:?}", pass.made);
         assert!(pass.held.is_empty());
         assert_eq!(
@@ -7931,7 +8003,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(d.join("tmp")).expect("empty again");
         }
         for at in [T0 + 3600, T0 + 30 * DAY] {
-            let pass = back_up_once_at(&db, &to, None, &blobs, &stores, at);
+            let pass = back_up_once_at(&db, &to, None, &blobs, &stores, at, &Cut::default());
             let why = pass.made.expect_err("a held store fails the backup");
             assert!(why.contains("wlost (1 files"), "{why}");
             assert_eq!(pass.held.len(), 1, "{:?}", pass.held);
@@ -7960,7 +8032,15 @@ pub(crate) mod tests {
         assert_eq!(held_stores(&to).expect("held").len(), 1);
         // The files come back: nothing is held any more.
         std::fs::remove_dir_all(dir.join("data/blobs")).expect("clear");
-        let pass = back_up_once_at(&db, &to, None, &Vec::new(), &stores, T0 + 31 * DAY);
+        let pass = back_up_once_at(
+            &db,
+            &to,
+            None,
+            &Vec::new(),
+            &stores,
+            T0 + 31 * DAY,
+            &Cut::default(),
+        );
         assert!(pass.held.is_empty());
         assert_eq!(status_text(), None);
         db.close(Duration::from_secs(5)).expect("closed");
@@ -7984,7 +8064,7 @@ pub(crate) mod tests {
         let none = crate::originals::OriginalStores::default();
         let blobs: Blobs = vec![("wmark".to_owned(), live)];
         assert!(
-            back_up_once_at(&db, &to, None, &blobs, &none, T0)
+            back_up_once_at(&db, &to, None, &blobs, &none, T0, &Cut::default())
                 .held
                 .is_empty()
         );
@@ -7996,7 +8076,7 @@ pub(crate) mod tests {
         put_file(&live, 99);
         let blobs: Blobs = vec![("wmark".to_owned(), live)];
         for at in [T0 + 3600, T0 + 7200] {
-            let pass = back_up_once_at(&db, &to, None, &blobs, &none, at);
+            let pass = back_up_once_at(&db, &to, None, &blobs, &none, at, &Cut::default());
             assert_eq!(pass.held.len(), 1, "{:?}", pass.held);
             assert!(copy().sealed().expect("mark"), "still sealed");
         }
@@ -8114,18 +8194,18 @@ pub(crate) mod tests {
         let none = crate::originals::OriginalStores::default();
         let blobs: Blobs = vec![("wunl".to_owned(), store)];
         assert!(
-            back_up_once_at(&db, &to, None, &blobs, &none, T0)
+            back_up_once_at(&db, &to, None, &blobs, &none, T0, &Cut::default())
                 .held
                 .is_empty()
         );
         remove(&live, &ids);
-        let pass = back_up_once_at(&db, &to, None, &blobs, &none, T0 + 3600);
+        let pass = back_up_once_at(&db, &to, None, &blobs, &none, T0 + 3600, &Cut::default());
         assert_eq!(pass.held.len(), 1, "{:?}", pass.held);
         let shown = Some(("backup_held_stores", "wunl 30".to_owned()));
         assert_eq!(status_text(), shown);
         // The next pass can't list it: the hold stands, in the status too.
         off.store(true, Ordering::Relaxed);
-        let pass = back_up_once_at(&db, &to, None, &blobs, &none, T0 + 7200);
+        let pass = back_up_once_at(&db, &to, None, &blobs, &none, T0 + 7200, &Cut::default());
         assert!(pass.made.is_err());
         assert_eq!(pass.held.len(), 1, "{:?}", pass.held);
         assert_eq!(status_text(), shown);
@@ -8444,12 +8524,12 @@ pub(crate) mod tests {
         let blobs: Blobs = vec![(store.to_owned(), live.clone())];
         // No originals registered for the realm.
         let stores = crate::originals::OriginalStores::default();
-        let pass = back_up_once_at(&db, &to, None, &blobs, &stores, T0);
+        let pass = back_up_once_at(&db, &to, None, &blobs, &stores, T0, &Cut::default());
         assert!(pass.made.is_ok(), "{:?}", pass.made);
         assert_eq!(copied(&to, store), 3);
         remove(&live, &ids[..2]);
         for at in [T0 + 60, T0 + 30 * DAY] {
-            let pass = back_up_once_at(&db, &to, None, &blobs, &stores, at);
+            let pass = back_up_once_at(&db, &to, None, &blobs, &stores, at, &Cut::default());
             assert!(pass.made.is_ok(), "not a failure: {:?}", pass.made);
             assert!(pass.held.is_empty());
             assert_eq!(copied(&to, store), 3, "nothing deleted");

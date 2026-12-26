@@ -281,6 +281,9 @@ fn main() -> ExitCode {
     let mut boot = match System::builder("wasp")
         .build_info(wasp_core::suite::build_info!())
         .single_instance(false)
+        // The whole stop fits before the shim's SIGKILL (see `STOP_TIME`).
+        .shutdown_deadline(wasp::STOP_TIME)
+        .member_reserve(wasp::STOP_RESERVE)
         .boot()
     {
         Ok(boot) => boot,
