@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gateway_io::{Door, Settings, WebServices};
@@ -33,6 +33,10 @@ impl Authenticator for Who {
         })
     }
 }
+
+/// While set, `/slow` waits after it has made its page and before it
+/// answers: a page made before a purge and handed in after it.
+static HOLD_SLOW: AtomicBool = AtomicBool::new(false);
 
 /// Counts its calls; marks `/page` and `/short` for the guest cache, and
 /// `/cookie` too (which sets a cookie, so it is never kept).
@@ -64,6 +68,13 @@ impl Service for Counting {
             }
             "/short" => {
                 reply.cache_for_guests(Duration::from_millis(50));
+            }
+            "/slow" => {
+                reply.cache_for_guests(Duration::from_secs(60));
+                let t = std::time::Instant::now();
+                while HOLD_SLOW.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
             "/gzip" => {
                 reply
@@ -171,6 +182,32 @@ fn a_guest_page_is_answered_without_the_service() {
     pages.purge();
     assert_eq!(get(addr, "/page", ""), (200, "call 2".to_owned()));
     assert_eq!(get(addr, "/page", ""), (200, "call 2".to_owned()));
+    let _ = door.close(Duration::from_secs(1));
+}
+
+#[test]
+fn a_page_made_before_a_purge_is_not_kept_after_it() {
+    let (door, addr, calls, pages) = open();
+    HOLD_SLOW.store(true, Ordering::SeqCst);
+    let first = std::thread::spawn(move || get(addr, "/slow", ""));
+    // The page is made ("call 1"); the content changes before it is
+    // handed in.
+    let t = std::time::Instant::now();
+    while calls.load(Ordering::SeqCst) == 0 && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    pages.purge();
+    HOLD_SLOW.store(false, Ordering::SeqCst);
+    assert_eq!(first.join().expect("first"), (200, "call 1".to_owned()));
+    assert_eq!(
+        (pages.stats().stale, pages.stats().entries),
+        (1, 0),
+        "refused"
+    );
+    // The next guest gets a page made after the change, never the old one.
+    assert_eq!(get(addr, "/slow", ""), (200, "call 2".to_owned()));
+    assert_eq!(get(addr, "/slow", ""), (200, "call 2".to_owned()), "kept");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
     let _ = door.close(Duration::from_secs(1));
 }
 

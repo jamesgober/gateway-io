@@ -727,7 +727,7 @@ idle = "1h"
 
 Times take `s`, `m`, `h` or `d`. With `auth.store = "gatekeeper"` these tables stop the boot: they are for nex-db accounts.
 
-Guests' copies of the content pages (`/`, posts and pages) are kept in memory and answered before the site runs, for up to 60 seconds, and every save, rename or removal, and every theme reload, drops them at once. Signed-in visitors, queries and pages with a form are always served fresh.
+Guests' copies of the content pages (`/`, posts and pages) are kept in memory and answered before the site runs, for up to 60 seconds, and every save, rename or removal, and every theme reload, drops them at once. A page that was being made while the content changed is never kept, so cached pages follow a publish at once. Signed-in visitors, queries and pages with a form are always served fresh.
 
 Saves go through the content store, so use a durable one (`content.store = "nex"` or `"bison"`) or the edits end with the process.
 
