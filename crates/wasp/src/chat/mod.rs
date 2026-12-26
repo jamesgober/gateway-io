@@ -1804,9 +1804,10 @@ impl ChatConn {
                 continue;
             }
             let o = Obj::new().str("account", &hex(account));
-            let o = match self.chat.status_of(account, self.account, now)? {
-                Some(s) => o.raw("status", &status::status_json(account, &s)),
-                None => o,
+            // A status that can't be read now is left out.
+            let o = match self.chat.status_of(account, self.account, now) {
+                Ok(Some(s)) => o.raw("status", &status::status_json(account, &s)),
+                _ => o,
             };
             if online.contains(&account) {
                 items.push(o.raw("online", "true").end());
@@ -1906,9 +1907,10 @@ impl ChatConn {
             .str("name", &name)
             .raw("fields", &list(items));
         Ok(
-            match self.chat.status_of(account, self.account, now_ms())? {
-                Some(s) => o.raw("status", &status::status_json(account, &s)),
-                None => o,
+            // A status that can't be read now is left out.
+            match self.chat.status_of(account, self.account, now_ms()) {
+                Ok(Some(s)) => o.raw("status", &status::status_json(account, &s)),
+                _ => o,
             }
             .end(),
         )
@@ -7067,5 +7069,112 @@ mod tests {
         let conv: ConvId = id.parse().expect("id");
         let kept = chat.store.message(&conv, 1).expect("read").expect("kept");
         assert_eq!(kept.poll.map(|p| p.votes), Some(vec![(1, 0b01)]));
+    }
+
+    #[test]
+    fn a_block_list_that_failed_to_read_is_read_again() {
+        let cache = ReadThrough::new(10);
+        let first = Chat::read_set(&cache, 1, || Err(crate::content::StoreError::other("busy")));
+        assert!(first.is_err(), "never an empty list");
+        // A second later (a change ends the wait too).
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let now = Chat::read_set(&cache, 1, || Ok(vec![2])).expect("read");
+        assert!(
+            now.contains(&2),
+            "the store reads again: account 2 is blocked"
+        );
+    }
+
+    #[test]
+    fn a_status_changed_while_it_is_read_is_not_lost() {
+        let store = Arc::new(MemoryChat::new());
+        let chat = Chat::new(
+            store.clone(),
+            Arc::new(Staffed::default()),
+            "users",
+            ChatSettings::default(),
+        );
+        let ann = member(&chat, 1);
+        let _ = ann.handle(r#"{"op":"status","text":"Out"}"#);
+        chat.statuses.clear();
+        after_next_read(move || {
+            let _ = ann.handle(r#"{"op":"status","clear":true}"#);
+        });
+        let _ = chat.status_of(1, 1, now_ms());
+        assert!(store.status(1).expect("read").is_none(), "cleared");
+        assert!(chat.status_of(1, 2, now_ms()).expect("status").is_none());
+    }
+
+    /// Makes `account`'s block list unreadable for the next second.
+    fn blocks_unread(chat: &Chat, account: u128) {
+        chat.blocks.forget(&account);
+        let _ = chat
+            .blocks
+            .get_or_load_spaced(
+                &account,
+                std::time::Duration::ZERO,
+                || Err::<Arc<_>, ()>(()),
+            );
+        assert!(chat.blocks_read(account).is_err());
+    }
+
+    /// One person's unreadable list leaves that person's status out: it
+    /// doesn't take the room's list of people from everyone in it.
+    #[test]
+    fn one_unreadable_list_does_not_stop_who_for_the_room() {
+        let chat = chat(room_settings());
+        let ed = editor(&chat, 4);
+        let id = id_of(&ed.handle(r#"{"op":"create_room","name":"Lobby"}"#));
+        let (ann, bob) = (member(&chat, 1), member(&chat, 2));
+        for c in [&ann, &bob] {
+            assert_eq!(
+                op(&c.handle(&format!(r#"{{"op":"enter","room":"{id}"}}"#))),
+                "room"
+            );
+        }
+        let who = format!(r#"{{"op":"who","room":"{id}"}}"#);
+        assert_eq!(op(&ann.handle(&who)), "who");
+        blocks_unread(&chat, 2);
+        let got = ann.handle(&who);
+        assert_eq!(op(&got), "who", "{got}");
+    }
+
+    /// The answer while a list can't be read never tells who blocked whom.
+    #[test]
+    fn unavailable_never_tells_who_blocked_the_reader() {
+        let chat = chat(ChatSettings::default());
+        let bob = member(&chat, 2);
+        let on =
+            bob.handle(r#"{"op":"block","account":"00000000000000000000000000000001","on":true}"#);
+        assert_eq!(op(&on), "blocked");
+        let (now, mut said) = (now_ms(), Vec::new());
+        for other in [2, 3] {
+            chat.blocks.clear();
+            blocks_unread(&chat, 1);
+            said.push(chat.status_of(other, 1, now).map(|s| s.is_some()));
+        }
+        assert_eq!(said[0], said[1], "2 blocked the reader, 3 did not");
+    }
+
+    /// One recipient's unreadable list holds only that recipient's
+    /// delivery, and a direct message still asks the store.
+    #[test]
+    fn an_unreadable_list_holds_only_its_own_account() {
+        let Group3 {
+            chat,
+            id,
+            ann,
+            bob,
+            cara,
+        } = team(ChatSettings::default());
+        let (b, c) = (listen(&chat, &bob), listen(&chat, &cara));
+        blocks_unread(&chat, 2);
+        blocks_unread(&chat, 1);
+        let sent = ann.handle(&format!(
+            r#"{{"op":"send","conversation":"{id}","body":[{{"text":"hello"}}]}}"#
+        ));
+        assert_eq!(op(&sent), "sent", "{sent}");
+        let has = |k: &Arc<Mutex<Vec<String>>>| lock(k).iter().any(|f| f.contains("hello"));
+        assert!(!has(&b) && has(&c), "bob waits, cara has it");
     }
 }

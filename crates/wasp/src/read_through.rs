@@ -262,4 +262,57 @@ mod tests {
         assert_eq!(m.get_or_load(&1, || Err("down")), Err("down"));
         assert_eq!(m.peek(&1), None);
     }
+
+    /// Many readers and one writer per key: once all is quiet, nothing kept
+    /// differs from the store.
+    #[test]
+    fn nothing_kept_ever_differs_from_the_store_at_rest() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+        for round in 0..200u64 {
+            let store: [AtomicU64; 4] = Default::default();
+            let m: ReadThrough<usize, u64> = ReadThrough::new(3);
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                for r in 0..3usize {
+                    let (m, store, stop) = (&m, &store, &stop);
+                    s.spawn(move || {
+                        let mut n = r;
+                        while !stop.load(SeqCst) {
+                            n += 1;
+                            let k = n % 4;
+                            let _ = m.get_or_load_spaced(&k, std::time::Duration::ZERO, || {
+                                let v = store[k].load(SeqCst);
+                                std::thread::yield_now();
+                                if n % 13 == 0 { Err(()) } else { Ok(v) }
+                            });
+                        }
+                    });
+                }
+                let writers: Vec<_> = (0..4usize)
+                    .map(|k| {
+                        let (m, store) = (&m, &store);
+                        s.spawn(move || {
+                            for v in 1..200u64 {
+                                store[k].store(v, SeqCst);
+                                if (v + round) % 2 == 0 {
+                                    m.forget(&k)
+                                } else {
+                                    m.put(k, v)
+                                }
+                                if v % 97 == 0 {
+                                    m.clear()
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                writers.into_iter().for_each(|w| w.join().expect("writer"));
+                stop.store(true, SeqCst);
+            });
+            for k in 0..4 {
+                let kept = m.peek(&k);
+                assert!(kept.is_none_or(|v| v == 199), "key {k}: {kept:?}");
+            }
+        }
+    }
 }

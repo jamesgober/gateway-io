@@ -1288,11 +1288,12 @@ impl ChatConn {
             .filter(|a| self.chat.is_away(**a))
             .map(|a| hex(*a))
             .collect();
-        // Statuses of the people on this page the caller may see.
+        // Statuses of the people on this page the caller may see. One that
+        // can't be read now is left out, not the whole list.
         let now = super::now_ms();
         let mut statuses = Vec::new();
         for a in people.iter().skip(from).take(WHO_PAGE) {
-            if let Some(s) = self.chat.status_of(*a, self.account, now)? {
+            if let Ok(Some(s)) = self.chat.status_of(*a, self.account, now) {
                 statuses.push(super::status::status_json(*a, &s));
             }
         }

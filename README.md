@@ -471,7 +471,7 @@ The admin socket's `status` also says how full the disks are, in whole percent: 
 
 `db_compaction_failures` counts the database's background compactions that failed since it opened. Each one is also logged as a warning naming its store. Nothing is lost, and the store tries again at its next flush, but a count that keeps rising means a store can't compact (a full disk, a damaged file) and its reads slow down: look at any count above 0.
 
-`chat_list_read_failures` counts the chat's reads of a block or mute list that failed since the start. While a list can't be read, what it could stop waits: the message stays in its conversation and shows at the next load, and the chat asks the store for that list again at most once a second. At most one warning a minute goes to the log, with the count. A count that keeps rising means the database needs a look.
+`chat_list_read_failures` counts the chat's reads of a block or mute list that failed since the start. While a list can't be read, what it could stop is not sent to that person. A message stays in its conversation and shows at their next load of it; in a room that isn't `persistent` there is nothing to load, so they never see it. Missed-message mail and notifications for it are left out, not sent later. The chat asks the store for that list again at most once a second. At most one warning a minute goes to the log, with the count. A count that keeps rising means the database needs a look.
 
 ### Search
 

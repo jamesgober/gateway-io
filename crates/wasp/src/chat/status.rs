@@ -180,11 +180,15 @@ impl Chat {
         viewer: u128,
         now: u64,
     ) -> Result<Option<Status>, String> {
-        if account != viewer
-            && (self.blocks_read(account)?.contains(&viewer)
-                || self.blocks_read(viewer)?.contains(&account))
-        {
-            return Ok(None);
+        if account != viewer {
+            // Both lists read before anything is decided: an answer never
+            // depends on which one could be read, so it can't tell who
+            // blocked whom.
+            let (theirs, mine) = (self.blocks_read(account), self.blocks_read(viewer));
+            let (theirs, mine) = (theirs?, mine?);
+            if theirs.contains(&viewer) || mine.contains(&account) {
+                return Ok(None);
+            }
         }
         let status = self
             .statuses
