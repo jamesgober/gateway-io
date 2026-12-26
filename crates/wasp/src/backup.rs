@@ -4326,7 +4326,7 @@ impl Subsystem for Backups {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::format::{KEYING, SEALING};
 
@@ -4899,8 +4899,9 @@ mod tests {
     }
 
     /// The tests that check backups, one at a time: one of them counts the
-    /// temporary copies a check leaves.
-    static VERIFYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// temporary copies a check leaves, and others count the failed passes
+    /// in a row, which any test's finished pass sets back to 0.
+    pub(crate) static VERIFYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn one_backup_pass_marks_itself_finished_once_the_files_are_in() {

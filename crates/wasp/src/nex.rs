@@ -3272,7 +3272,11 @@ mod tests {
             .bind_device(account_of(user), &device)
             .expect("bound");
         // A backup that finishes, then the account goes, then a backup is
-        // cut short: a restore goes back to the one from before.
+        // cut short: a restore goes back to the one from before. Its passes
+        // run with the backup tests', one at a time.
+        let _one = crate::backup::tests::VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let to = dir.join("backup");
         let none = crate::originals::OriginalStores::default();
         assert!(crate::backup::back_up_once(&db, &to, None, &Vec::new(), &none).finished);
