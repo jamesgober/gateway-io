@@ -2321,6 +2321,7 @@ impl NexAuth {
     /// Disables `user` until enabled: every session it holds ends, and its
     /// remembered devices are forgotten.
     pub fn disable(&self, user: UserId, by: UserId) -> Result<(), StoreError> {
+        let _admin = super::AdminChanges::take();
         let auth = self.auth()?;
         let account = account_of(user);
         let ids = self.live_ids(user)?;
@@ -2337,7 +2338,7 @@ impl NexAuth {
         // done whatever the records' commit says, and records it leaves go
         // in the sweep.
         let records = self.end_sessions(user, &ids);
-        self.checked.forget_all();
+        self.checked.changed(user);
         self.revoker.account(user.0);
         let forgot = self.forget_devices(user);
         if let Err(e) = records {
@@ -2363,7 +2364,7 @@ impl NexAuth {
         self.failures.clear(user);
         auth.set_standing(account, nex_db::Standing::Active, Some(account_of(by)))
             .map_err(nex)?;
-        self.checked.forget_all();
+        self.checked.changed(user);
         Ok(true)
     }
 
@@ -2479,10 +2480,21 @@ impl NexAuth {
         }
         let ids = self.role_ids(roles)?;
         let hashed = self.auth()?.hash_password(password).map_err(nex)?;
+        // From the check to the write, no lower level, disable or removal
+        // of `by` comes between: the hash is made before.
+        let _admin = by.map(|_| super::AdminChanges::take());
         if let Some(by) = by
             && !self.may_admin(by)?
         {
             return Ok(Added::Refused);
+        }
+        #[cfg(test)]
+        if by.is_some() {
+            ADMIN_CHECKED.with(|f| {
+                if let Some(f) = f.borrow().as_ref() {
+                    f();
+                }
+            });
         }
         // The account and its directory entry in one commit, the roles last:
         // a stop partway leaves an account the admin page shows and can
@@ -2500,6 +2512,7 @@ impl NexAuth {
     /// one ends its WebSockets and holds for its sessions' next request.
     /// `false`, and nothing changed, when `level` is not one.
     pub fn set_level(&self, user: UserId, level: &str) -> Result<bool, StoreError> {
+        let _admin = super::AdminChanges::take();
         let Some(want) = level_roles(level) else {
             return Ok(false);
         };
@@ -2519,11 +2532,11 @@ impl NexAuth {
                 auth.assign_roles(account, &all)?;
                 auth.revoke_all(account)
             })?;
-            self.checked.forget_all();
+            self.checked.changed(user);
             self.revoker.account(user.0);
         } else {
             self.auth()?.assign_roles(account, &all).map_err(nex)?;
-            self.checked.forget_all();
+            self.checked.changed(user);
             self.revoker.account_sockets(user.0);
         }
         Ok(true)
@@ -2643,6 +2656,7 @@ impl NexAuth {
     /// The database's, from the first commit or before it: then nothing
     /// was removed.
     pub fn remove(&self, user: UserId) -> Result<Removed, StoreError> {
+        let _admin = super::AdminChanges::take();
         let account = account_of(user);
         // nex-db can't erase an account it can't read: nothing is done.
         let unreadable = |e: nex_db::Error| match e {
@@ -3762,6 +3776,13 @@ pub enum ChangeRefused {
     /// Sign-in to the account is locked after wrong passwords, until then
     /// (`None`: no end known), so the current password was not checked.
     Locked(Option<SystemTime>),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run between an administrator's check and its write (tests only).
+    pub(crate) static ADMIN_CHECKED: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]

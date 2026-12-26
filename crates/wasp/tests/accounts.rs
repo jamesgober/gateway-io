@@ -2460,3 +2460,97 @@ fn a_lower_level_takes_effect_at_once() {
     assert_ne!(get(addr, "/admin/accounts", &[&again]).status, 200);
     drop(door);
 }
+
+/// An administrator made a member can't use its open session to make another
+/// administrator.
+#[test]
+fn an_administrator_made_a_member_makes_no_more_administrators() {
+    let data = temp_dir("admin-demoted");
+    let conf = config(&data.0, "");
+    let (door, addr, auth) = open_with_auth(&conf);
+    let admin = sign_in(addr, ADMIN, PASSWORD);
+    let add = |by: &str, email: &str, level: &str| {
+        let csrf = get(addr, "/admin/accounts", &[by]).csrf();
+        post(
+            addr,
+            "/admin/accounts/add",
+            &[by],
+            &format!(
+                "email={}&name=Xena&level={level}&password={}&csrf_token={}",
+                encode(email),
+                encode(PASSWORD),
+                encode(&csrf)
+            ),
+        )
+    };
+    assert_eq!(add(&admin, "mallory@example.com", "admin").status, 200);
+    let mallory = sign_in(addr, "mallory@example.com", PASSWORD);
+    let who = auth
+        .known("mallory@example.com")
+        .expect("read")
+        .expect("there");
+    assert!(auth.set_level(who, "member").expect("level"));
+    let page = get(addr, "/admin/accounts", &[&mallory]).status;
+    let made = if page == 200 {
+        add(&mallory, "accomplice@example.com", "admin").status
+    } else {
+        page
+    };
+    let there = auth
+        .known("accomplice@example.com")
+        .expect("read")
+        .is_some();
+    // For comparison: a disabled account's session ends at once.
+    let root = auth.known(ADMIN).expect("read").expect("root");
+    auth.disable(who, root).expect("disabled");
+    let after = get(addr, "/admin/accounts", &[&mallory]).status;
+    assert_ne!(after, 200, "a disable is at once");
+    assert!(
+        !there,
+        "a lowered administrator made an administrator ({made})"
+    );
+    drop(door);
+}
+
+/// An editor made an administrator has no administrator's page before it has
+/// set up the two-step sign-in that administrators must have.
+#[test]
+#[cfg(feature = "mfa")]
+fn an_editor_made_an_administrator_still_needs_the_two_step_sign_in() {
+    let data = temp_dir("promoted-mfa");
+    let conf = config(
+        &data.0,
+        "[auth.mfa]\nenabled = true\n[auth.role.admin.mfa]\nmode = \"required\"\n",
+    );
+    let (door, addr, auth) = open_with_auth(&conf);
+    for (email, level) in [
+        ("edie@example.com", "editor"),
+        ("mel@example.com", "member"),
+    ] {
+        auth.add_account(email, "Xena", level, Some(PASSWORD))
+            .expect("add");
+        let session = sign_in(addr, email, PASSWORD);
+        assert_ne!(get(addr, "/admin/accounts", &[&session]).status, 200);
+        let who = auth.known(email).expect("read").expect("there");
+        assert!(auth.set_level(who, "admin").expect("level"));
+        let page = get(addr, "/admin/accounts", &[&session]).status;
+        assert_ne!(page, 200, "{level}");
+    }
+    drop(door);
+}
+
+/// A higher level holds at the next request, as the README says.
+#[test]
+fn a_higher_level_holds_at_the_next_request() {
+    let data = temp_dir("promoted");
+    let conf = config(&data.0, "");
+    let (door, addr, auth) = open_with_auth(&conf);
+    auth.add_account("mel@example.com", "Xena", "member", Some(PASSWORD))
+        .expect("add");
+    let session = sign_in(addr, "mel@example.com", PASSWORD);
+    let who = auth.known("mel@example.com").expect("read").expect("there");
+    assert!(auth.set_level(who, "admin").expect("level"));
+    let page = get(addr, "/admin/accounts", &[&session]).status;
+    assert_eq!(page, 200);
+    drop(door);
+}

@@ -386,7 +386,9 @@ pub(crate) fn routes(acc: &Accounts) -> Vec<NexRoute> {
             cx.status(422);
             return page(&s, &c, cx, user, "Tick the box to confirm the ban.", "");
         }
-        // Decided on the caller's rights as the store has them now.
+        // Decided on the caller's rights as the store has them now, held
+        // until the ban is written.
+        let _admin = crate::nex::AdminChanges::take();
         if !s.auth.may_admin(user).map_err(store)? {
             return Err(web_net::Error::forbidden("admin.not_allowed"));
         }

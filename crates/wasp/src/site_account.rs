@@ -2205,8 +2205,8 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
                        user: UserId,
                        account: &str|
           -> Result<Result<(UserId, String), web_net::Result>, web_net::Error> {
-        // Decided on the caller's rights as the store has them now, in the
-        // step that makes the change.
+        // Decided on the caller's rights as the store has them now; the
+        // caller holds `AdminChanges` from before this check to its write.
         if !s.auth.may_admin(user).map_err(store)? {
             return Err(web_net::Error::forbidden("admin.not_allowed"));
         }
@@ -2241,6 +2241,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
         post(path, move |cx: &mut NexCx<'_>| {
             let user = me(cx)?;
             let form: AccountForm = cx.form()?;
+            let _admin = crate::nex::AdminChanges::take();
             let (target, identifier) = match target(&s, cx, user, &form.account)? {
                 Ok(t) => t,
                 Err(page) => return page,
@@ -2392,6 +2393,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
     let edit: NexRoute = post("/admin/accounts/edit", move |cx: &mut NexCx<'_>| {
         let user = me(cx)?;
         let form: EditForm = cx.form()?;
+        let _admin = crate::nex::AdminChanges::take();
         let (who, identifier) = match target(&s, cx, user, &form.account)? {
             Ok(t) => t,
             Err(page) => return page,
@@ -2438,6 +2440,7 @@ fn admin_routes(acc: &Accounts) -> Vec<NexRoute> {
     let email: NexRoute = post("/admin/accounts/email", move |cx: &mut NexCx<'_>| {
         let user = me(cx)?;
         let form: EmailForm = cx.form()?;
+        let _admin = crate::nex::AdminChanges::take();
         let (who, identifier) = match target(&s, cx, user, &form.account)? {
             Ok(t) => t,
             Err(page) => return page,
