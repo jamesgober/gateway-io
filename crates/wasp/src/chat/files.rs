@@ -582,7 +582,12 @@ impl Chat {
         {
             return Ok(None);
         }
-        if account != file.owner && self.blocks_of(account).contains(&file.owner) {
+        if account != file.owner
+            && self
+                .blocks_read(account)
+                .map_err(|_| Refused::Unavailable)?
+                .contains(&file.owner)
+        {
             return Ok(None);
         }
         // Checked again on the way out: what is served starts as its type

@@ -919,6 +919,7 @@ fn status_line(realms: &[NexAuth]) -> String {
     for (k, v) in crate::save_stats::fields() {
         o = o.num(k, v);
     }
+    o = o.num("chat_list_read_failures", crate::chat::list_read_failures());
     for (k, v) in crate::status::disk_fields() {
         o = o.num(&k, v);
     }

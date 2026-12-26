@@ -157,13 +157,8 @@ impl ChatConn {
         chat.store
             .set_status(self.account, status.as_ref())
             .map_err(|_| unavailable())?;
-        {
-            let mut cache = lock(&chat.statuses);
-            if cache.len() >= super::BUDGETS {
-                cache.clear();
-            }
-            cache.insert(self.account, status.clone());
-        }
+        // Read again at the next look: two tabs may set it at once.
+        chat.statuses.forget(&self.account);
         let frame = with_status(
             Obj::new()
                 .str("op", "status")
@@ -185,25 +180,20 @@ impl Chat {
         viewer: u128,
         now: u64,
     ) -> Result<Option<Status>, String> {
-        if account != viewer
-            && (self.blocks_of(account).contains(&viewer)
-                || self.blocks_of(viewer).contains(&account))
-        {
-            return Ok(None);
-        }
-        let cached = lock(&self.statuses).get(&account).cloned();
-        let status = match cached {
-            Some(s) => s,
-            None => {
-                let read = self.store.status(account).map_err(|_| unavailable())?;
-                let mut cache = lock(&self.statuses);
-                if cache.len() >= super::BUDGETS {
-                    cache.clear();
-                }
-                cache.insert(account, read.clone());
-                read
+        if account != viewer {
+            // Both lists read before anything is decided: an answer never
+            // depends on which one could be read, so it can't tell who
+            // blocked whom.
+            let (theirs, mine) = (self.blocks_read(account), self.blocks_read(viewer));
+            let (theirs, mine) = (theirs?, mine?);
+            if theirs.contains(&viewer) || mine.contains(&account) {
+                return Ok(None);
             }
-        };
+        }
+        let status = self
+            .statuses
+            .get_or_load(&account, || self.store.status(account))
+            .map_err(|_| unavailable())?;
         Ok(status.filter(|s| s.holds(now)))
     }
 

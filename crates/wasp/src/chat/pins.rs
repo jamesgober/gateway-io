@@ -112,7 +112,7 @@ impl ChatConn {
         let (id, r) = self.visible_room(v)?;
         let chat = &self.chat;
         chat.charge(self.account, 0).map_err(slow_down)?;
-        let blocked = chat.blocks_of(self.account);
+        let blocked = chat.blocks_read(self.account)?;
         let mut items = Vec::new();
         for n in r.pins.iter().rev() {
             if let Ok(Some(m)) = chat.store.message(&id, *n)

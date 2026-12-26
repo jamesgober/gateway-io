@@ -85,7 +85,7 @@ impl ChatConn {
         // The most recently active first, so the budget goes to them.
         places.sort_by_key(|a| std::cmp::Reverse(a.0.conversation().at_ms));
 
-        let blocked = chat.blocks_of(self.account);
+        let blocked = chat.blocks_read(self.account)?;
         let mut found: Vec<(u64, String)> = Vec::new();
         let mut left = SCAN_MAX;
         let mut complete = true;
