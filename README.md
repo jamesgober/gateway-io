@@ -9,6 +9,7 @@ The front door of WASP, my platform for web applications and services, with the 
 | `crates/wasp-core` | the passport and its stage types, the passport pool, customs, the gates seam (authentication, authorization), the service seam, the core, the hello stub |
 | `crates/gateway-io` | serve-net wiring: the bouncer door and egress, admission on the passport pool, the request and response pipelines, the urgent line as the transport's control line, server-time metrics; the gatekeeper adapter (feature `gatekeeper`) |
 | `crates/wasp` | the process: boot phases 0 to 4, shutdown in reverse; the first web site (web-net, Luminess themes, a content store), behind the gatekeeper |
+| `crates/wasp-search` | an in-memory index for finding entries by declared fields: filters, ranges, sorts and pages that hold their place while entries change; copied cheaply for each publish, std only (not wired into the site yet) |
 
 ## The path of a request
 
@@ -1209,6 +1210,7 @@ cargo test --workspace
 cargo bench -p wasp-core --bench passport
 cargo bench -p gateway-io --bench request_path
 cargo bench -p wasp --bench page
+cargo bench -p wasp-search --bench search
 cargo bench -p wasp --bench stages -- 4 20000 reactor
 cargo run --release -p wasp --example hit -- 127.0.0.1:8080 /posts/the-passport 20000
 ```

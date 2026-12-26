@@ -12,5 +12,9 @@ publish.workspace = true
 
 [dev-dependencies]
 
+[[bench]]
+name = "search"
+harness = false
+
 [lints]
 workspace = true
