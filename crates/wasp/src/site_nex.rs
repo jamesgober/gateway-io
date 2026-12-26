@@ -710,16 +710,11 @@ fn editor_routes(pages: &Pages, pictures: Option<crate::site_media::Pictures>) -
             meta: form.meta(),
             fields: form.fields.clone(),
             publish: crate::content::Publish {
-                // A kind with owners keeps the account that made the entry;
-                // a new one is the signed-in editor's.
+                // A kind with owners: the signed-in editor, who owns the
+                // entry only if it is new. Which it is, and the owner an
+                // existing one keeps, are settled in the save's turn.
                 owner: if crate::content::owned(kind) {
-                    let was = form.was.trim();
-                    let kept = (!was.is_empty())
-                        .then(|| p.content.snapshot().find_any(was))
-                        .flatten()
-                        .map(|e| e.owner.clone())
-                        .filter(|o| !o.is_empty());
-                    kept.unwrap_or_else(|| editor_of(cx).to_string())
+                    editor_of(cx).to_string()
                 } else {
                     String::new()
                 },

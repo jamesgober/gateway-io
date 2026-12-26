@@ -1513,9 +1513,13 @@ pub fn content_store_named(label: &str) -> Option<NexStore> {
 /// unless the status is public. When they disagree, the draft mark was
 /// written later by a build that keeps no status (one rolled back to), so
 /// the mark wins: the status is left empty and read from it, and an entry
-/// that build took off the site stays off.
+/// that build took off the site stays off. A status this build doesn't know
+/// (one a later build added, rolled back from) is read from the mark too,
+/// which that build wrote with it, so one entry never stops the site from
+/// starting; the record keeps it until the entry is saved.
 fn status_read(draft: bool, state: String) -> String {
-    if !state.is_empty() && crate::content::status_public(&state) == draft {
+    let known = crate::content::STATUSES.contains(&state.as_str());
+    if !state.is_empty() && (!known || crate::content::status_public(&state) == draft) {
         String::new()
     } else {
         state
@@ -1676,10 +1680,14 @@ impl NexStore {
         fields.push(("status", if entry.publish.draft { "draft" } else { "" }));
         // A kind with owners: its whole status beside the draft mark above,
         // which stays `draft` for anything off the site, so a build that
-        // reads only `status` hides exactly what it should. Always written,
-        // so a cleared one is cleared.
-        fields.push(("state", &entry.publish.status));
-        fields.push(("owner", &entry.publish.owner));
+        // reads only `status` hides exactly what it should. A save of a kind
+        // with owners always has a status; a kind without (`owners` taken
+        // out, or never set) leaves a stored status and owner as they are,
+        // for when `owners` comes back.
+        if !entry.publish.status.is_empty() {
+            fields.push(("state", &entry.publish.status));
+            fields.push(("owner", &entry.publish.owner));
+        }
         fields.push(("publish_at", &entry.publish.at));
         let custom: Vec<(String, &str)> = entry
             .fields
@@ -3516,6 +3524,27 @@ mod tests {
                 ("sold".into(), true, String::new(), "42".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_status_a_later_build_wrote_keeps_its_entry_off_and_the_site_up() {
+        use crate::content::{ContentStore as _, Fields, Manifest};
+        let db = NexDb::open_temporary().expect("open");
+        let store = super::NexStore::new(db).with_kinds(vec!["listing".into()]);
+        store.put(&listing("fine", "live")).expect("fine");
+        store.put(&listing("later", "expired")).expect("later");
+        let conf =
+            wasp_core::suite::config::Config::from_text("[content.kind.listing]\nowners = true\n")
+                .expect("toml");
+        let m = Manifest::open_with(
+            std::sync::Arc::new(store),
+            "",
+            false,
+            Fields::from_config(&conf).expect("fields"),
+        )
+        .expect("the site opens");
+        assert!(m.find("fine").is_some());
+        assert!(m.find("later").is_none() && m.find_any("later").is_some_and(|e| e.draft));
     }
 
     #[test]

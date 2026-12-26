@@ -1626,17 +1626,18 @@ fn a_kill_mid_batch_leaves_each_save_whole_or_absent() {
             NexStore::new(reopen(&dir))
         };
         let stored = store.load().expect("load");
-        // A listing's status, owner and draft mark are from the same save as
-        // its title and text.
+        // A listing's status and draft mark are from the same save as its
+        // title and text. Its owner is its first save's: each save asks for
+        // its own, and edits and renames keep the one the entry has.
         for s in stored.iter().filter(|_| owned) {
-            let (status, owner) = owned_save(s.title.split(' ').next().unwrap_or(""));
+            let (status, _) = owned_save(s.title.split(' ').next().unwrap_or(""));
             assert_eq!(
                 (
                     s.publish.status.as_str(),
                     s.publish.owner.as_str(),
                     s.publish.draft
                 ),
-                (status, owner, status == "review"),
+                (status, "o1", status == "review"),
                 "round {round}: `{}` is part of a save: {:?}",
                 s.slug,
                 s.title

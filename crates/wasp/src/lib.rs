@@ -1087,6 +1087,13 @@ fn open_store_for(
             return Err(NO_NEX.to_owned());
         }
         "bison" => {
+            // Bison keeps no status or owner: a kind with owners would come
+            // back from every restart without them.
+            if let Some(kind) = content::Fields::from_config(config)?.owned_kinds().next() {
+                return Err(format!(
+                    "[content.kind.{kind}] has owners = true, which needs content.store = \"nex\": the bison store doesn't keep an entry's status or owner"
+                ));
+            }
             let path: std::path::PathBuf = config
                 .get_or("content.path", data_dir.join("content.bison"))
                 .map_err(e)?;
@@ -2348,6 +2355,15 @@ fn wire_with(
         .map_err(|e| e.to_string())?;
     let stages = Arc::new(gateway_io::StageTimes::new(timing));
     let fields = content::Fields::from_config(config)?;
+    for kind in fields.owned_kinds() {
+        let line = format!(
+            "[content.kind.{kind}] has owners = true: this build keeps owners and statuses but has no rules for them yet, so any editor can change any entry and its status"
+        );
+        #[cfg(feature = "store-nex")]
+        crate::events::warn_always(line);
+        #[cfg(not(feature = "store-nex"))]
+        crate::errln!("warning: {line}");
+    }
     // `/ready`: 503 while any provider (a content store, the database)
     // cannot serve, for the front end and the supervisor.
     let ready_core = core.clone();

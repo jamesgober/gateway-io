@@ -19,6 +19,8 @@ use wasp_core::suite::kernel::UrgentLine;
 const EMAIL: &str = "ann@example.com";
 const PASSWORD: &str = "correct horse battery staple";
 const EDITOR: &str = "ed@example.com";
+/// A second editor, for which account a save records as an entry's owner.
+const EDITOR_TWO: &str = "edna@example.com";
 
 struct TempDir(PathBuf);
 impl Drop for TempDir {
@@ -78,6 +80,8 @@ fn open_cached(conf: &Config) -> (Door, SocketAddr, Arc<GuestPages>) {
         .expect("account");
     auth.ensure_account(EDITOR, PASSWORD, &[MEMBER_ROLE, EDITOR_ROLE])
         .expect("editor");
+    auth.ensure_account(EDITOR_TWO, PASSWORD, &[MEMBER_ROLE, EDITOR_ROLE])
+        .expect("second editor");
     let mut web = WebServices::new();
     web.attach(wiring.core.service_tag("web").expect("web"), wiring.site);
     let settings = Settings {
@@ -2245,4 +2249,428 @@ fn a_private_site_refuses_the_api() {
         panic!("a private site with the API on started");
     };
     assert!(refused.contains("private"), "{refused}");
+}
+
+fn listing_conf(data: &Path, owners: bool) -> Config {
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    Config::from_text(&format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\nhosts = [\"localhost\"]\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n\
+         [content.kind.listing]\nlabel = \"Boat listing\"\npath = \"/boat/\"\ntemplate = \"post\"\n{}",
+        slash(&theme),
+        slash(&data.join("nex")),
+        if owners { "owners = true\n" } else { "" }
+    ))
+    .expect("config")
+}
+
+fn save_listing(addr: SocketAddr, ed: &str, was: &str, rest: &str) -> Got {
+    let csrf = get(addr, "/admin/new/listing", &[ed]).csrf();
+    post(
+        addr,
+        "/admin/save",
+        &[ed],
+        "same-origin",
+        &format!(
+            "{}{rest}&publish_at=",
+            entry_body(
+                "listing",
+                "fast-boat",
+                was,
+                "Zeppelin boat",
+                "Twin zeppelins.",
+                &csrf
+            )
+        ),
+    )
+}
+
+/// (slug, draft, status, owner) of each listing in a closed site's store.
+fn kept(data: &Path) -> Vec<(String, bool, String, String)> {
+    use wasp::content::ContentStore as _;
+    let dir = data.join("nex");
+    let key = std::fs::metadata(data.join("gate.key")).is_ok().then(|| {
+        let m = wasp::secret::read_or_create(&data.join("gate.key")).expect("secret");
+        wasp::secret::derive(&m, wasp::secret::DATABASE_KEY).expect("key")
+    });
+    let t = Instant::now();
+    let db = loop {
+        match wasp::nex::NexDb::open_keyed(
+            &dir,
+            Duration::from_secs(30),
+            key.as_deref().map(|k| k as _),
+        ) {
+            Ok(d) => break d,
+            Err(_) if t.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    };
+    wasp::nex::NexStore::new(db)
+        .with_kinds(vec!["listing".into()])
+        .load()
+        .expect("load")
+        .into_iter()
+        .filter(|s| s.kind == "listing")
+        .map(|s| (s.slug, s.publish.draft, s.publish.status, s.publish.owner))
+        .collect()
+}
+
+#[test]
+fn a195_every_road_agrees_on_every_status() {
+    let data = temp_dir("a195-roads");
+    let (door, addr, pages) = open_cached(&listing_conf(&data.0, true));
+    let ed = sign_in_as(addr, EDITOR);
+    let mut was = "";
+    for (status, code) in [
+        ("live", 200),
+        ("draft", 404),
+        ("pending", 200),
+        ("review", 404),
+        ("sold", 200),
+        ("removed", 410),
+        ("live", 200),
+        ("removed", 410),
+    ] {
+        let r = save_listing(addr, &ed, was, &format!("&status={status}"));
+        assert_eq!(r.status, 303, "{r:?}");
+        was = "fast-boat";
+        let on = code == 200;
+        for _ in 0..3 {
+            let g = get(addr, "/boat/fast-boat", &[]);
+            assert_eq!(g.status, code, "{status}");
+            assert_eq!(g.body.contains("Twin zeppelins"), on, "{status}");
+            if !on {
+                println!(
+                    "A195 {status}: {:?} {}",
+                    g.fields,
+                    g.body.contains("Zeppelin")
+                );
+                assert!(!g.body.contains("Zeppelin boat"));
+            }
+        }
+        let tag = get(addr, "/boat/fast-boat", &[])
+            .field("etag")
+            .map(str::to_owned);
+        println!("A195 {status}: etag {tag:?}, {pages:?}");
+        for road in ["/search?q=zeppelin", "/sitemap.xml"] {
+            // The sitemap is made a moment after a save.
+            let t = Instant::now();
+            let mut g = get(addr, road, &[]);
+            while g.body.contains("fast-boat") != on && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(20));
+                g = get(addr, road, &[]);
+            }
+            println!("A195 {status} {road}: right after {:?}", t.elapsed());
+            assert_eq!(g.status, 200, "{road}");
+            assert_eq!(g.body.contains("fast-boat"), on, "{status} {road}");
+        }
+        for road in [
+            "/",
+            "/feed.xml",
+            "/api/posts",
+            "/api/posts/fast-boat",
+            "/api/pages/fast-boat",
+            "/fast-boat",
+            "/posts/fast-boat",
+            "/api/listing/fast-boat",
+        ] {
+            let g = get(addr, road, &[]);
+            assert!(!g.body.contains("Twin zeppelins"), "{status} {road}");
+        }
+        for (cookies, want) in [(vec![], 303), (vec![sign_in(addr)], 403)] {
+            let c: Vec<&str> = cookies.iter().map(String::as_str).collect();
+            assert_eq!(
+                get(addr, "/admin/preview/listing/fast-boat", &c).status,
+                want
+            );
+            assert_eq!(get(addr, "/admin/edit/fast-boat", &c).status, want);
+        }
+    }
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn a195_an_older_record_stays_without_an_owner_when_an_editor_fixes_it() {
+    let data = temp_dir("a195-adopt");
+    let (door, addr) = open(&listing_conf(&data.0, false));
+    let ed = sign_in_as(addr, EDITOR);
+    assert_eq!(save_listing(addr, &ed, "", "&status=live").status, 303);
+    let _ = door.close(Duration::from_secs(2));
+    let (door, addr) = open(&listing_conf(&data.0, true));
+    assert_eq!(
+        save_listing(addr, &ed, "fast-boat", "&status=live").status,
+        303
+    );
+    let _ = door.close(Duration::from_secs(2));
+    let k = kept(&data.0);
+    println!("A195 adopted: {k:?}");
+    assert_eq!(k[0].3, "", "the editor didn't make it");
+}
+
+#[test]
+fn a195_a_save_while_owners_is_off_keeps_status_and_owner() {
+    let data = temp_dir("a195-off");
+    let (door, addr) = open(&listing_conf(&data.0, true));
+    let ed = sign_in_as(addr, EDITOR);
+    assert_eq!(save_listing(addr, &ed, "", "&status=sold").status, 303);
+    let _ = door.close(Duration::from_secs(2));
+    let before = kept(&data.0);
+    let (door, addr) = open(&listing_conf(&data.0, false));
+    assert_eq!(
+        save_listing(addr, &ed, "fast-boat", "&status=live").status,
+        303
+    );
+    let _ = door.close(Duration::from_secs(2));
+    println!("A195 off: {before:?} then {:?}", kept(&data.0));
+    assert_eq!(kept(&data.0), before);
+}
+
+#[test]
+fn a195_a_save_without_a_status_keeps_the_one_it_has() {
+    let data = temp_dir("a195-nostatus");
+    let (door, addr) = open(&listing_conf(&data.0, true));
+    let ed = sign_in_as(addr, EDITOR);
+    assert_eq!(save_listing(addr, &ed, "", "&status=removed").status, 303);
+    let r = save_listing(addr, &ed, "fast-boat", "");
+    println!(
+        "A195 no status: {} then page {}",
+        r.status,
+        get(addr, "/boat/fast-boat", &[]).status
+    );
+    assert_ne!(get(addr, "/boat/fast-boat", &[]).status, 200);
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn a195_a_listing_form_saved_after_owners_goes_off_is_not_published() {
+    let data = temp_dir("a195-stale");
+    let (door, addr) = open(&listing_conf(&data.0, false));
+    let ed = sign_in_as(addr, EDITOR);
+    let r = save_listing(addr, &ed, "", "&status=review");
+    println!(
+        "A195 review on a kind without owners: {} then page {}",
+        r.status,
+        get(addr, "/boat/fast-boat", &[]).status
+    );
+    assert_ne!(get(addr, "/boat/fast-boat", &[]).status, 200);
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn a195_bison_with_owners_is_refused_at_start() {
+    let data = temp_dir("a195-bison");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let conf = |owners: &str| {
+        Config::from_text(&format!(
+            "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[content]\nstore = \"bison\"\npath = \"{}\"\n\n\
+             [content.kind.listing]\npath = \"/boat/\"\ntemplate = \"post\"\n{owners}",
+            slash(&theme),
+            slash(&data.0.join("content.bison"))
+        ))
+        .expect("config")
+    };
+    let Err(refused) = wasp::wire(&conf("owners = true\n")) else {
+        panic!("bison with owners started");
+    };
+    assert!(
+        refused.contains(
+            "[content.kind.listing] has owners = true, which needs content.store = \"nex\""
+        ),
+        "{refused}"
+    );
+    // The same kind without owners starts.
+    assert!(wasp::wire(&conf("")).is_ok());
+}
+
+fn save_named(addr: SocketAddr, ed: &str, slug: &str, was: &str, rest: &str) -> Got {
+    let csrf = get(addr, "/admin/new/listing", &[ed]).csrf();
+    post(
+        addr,
+        "/admin/save",
+        &[ed],
+        "same-origin",
+        &format!(
+            "{}{rest}&publish_at=",
+            entry_body(
+                "listing",
+                slug,
+                was,
+                "Zeppelin boat",
+                "Twin zeppelins.",
+                &csrf
+            )
+        ),
+    )
+}
+
+#[test]
+fn a195_owners_off_then_on_again_keeps_status_and_owner_by_the_draft_mark() {
+    let data = temp_dir("a195-off-on");
+    let (door, addr) = open(&listing_conf(&data.0, true));
+    let ed = sign_in_as(addr, EDITOR);
+    assert_eq!(
+        save_named(addr, &ed, "kept", "", "&status=sold").status,
+        303
+    );
+    assert_eq!(
+        save_named(addr, &ed, "hidden", "", "&status=sold").status,
+        303
+    );
+    let _ = door.close(Duration::from_secs(2));
+    let owner = kept(&data.0)[0].3.clone();
+    assert!(!owner.is_empty());
+    // Off: an edit that keeps it published, and one that makes it a draft.
+    let (door, addr) = open(&listing_conf(&data.0, false));
+    let ed = sign_in_as(addr, EDITOR);
+    assert_eq!(
+        save_named(addr, &ed, "kept", "kept", "&status=live").status,
+        303
+    );
+    assert_eq!(
+        save_named(addr, &ed, "hidden", "hidden", "&status=draft").status,
+        303
+    );
+    let _ = door.close(Duration::from_secs(2));
+    // On again: the published one is still sold; the draft reads by its
+    // draft mark. Both keep their owner.
+    let mut k = kept(&data.0);
+    k.sort();
+    assert_eq!(
+        k,
+        [
+            ("hidden".to_owned(), true, String::new(), owner.clone()),
+            ("kept".to_owned(), false, "sold".to_owned(), owner.clone()),
+        ]
+    );
+    let (door, addr) = open(&listing_conf(&data.0, true));
+    assert_eq!(get(addr, "/boat/kept", &[]).status, 200);
+    assert_eq!(get(addr, "/boat/hidden", &[]).status, 404);
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn a195_a_save_publishes_only_what_it_asks_for() {
+    let data = temp_dir("a195-asks");
+    let (door, addr) = open(&listing_conf(&data.0, true));
+    let ed = sign_in_as(addr, EDITOR);
+    // A new entry without a status is a draft.
+    assert_eq!(save_named(addr, &ed, "new-one", "", "").status, 303);
+    assert_eq!(get(addr, "/boat/new-one", &[]).status, 404);
+    // An existing one without a status keeps its own: sold stays sold.
+    assert_eq!(
+        save_named(addr, &ed, "sold-one", "", "&status=sold").status,
+        303
+    );
+    assert_eq!(
+        save_named(addr, &ed, "sold-one", "sold-one", "").status,
+        303
+    );
+    // A status this build doesn't know is refused, and nothing is saved.
+    let r = save_named(addr, &ed, "odd-one", "", "&status=expired");
+    assert_eq!(r.status, 422, "{r:?}");
+    let r = save_named(addr, &ed, "sold-one", "sold-one", "&status=expired");
+    assert_eq!(r.status, 422, "{r:?}");
+    let _ = door.close(Duration::from_secs(2));
+    let mut k: Vec<(String, bool, String)> = kept(&data.0)
+        .into_iter()
+        .map(|(s, d, st, _)| (s, d, st))
+        .collect();
+    k.sort();
+    assert_eq!(
+        k,
+        [
+            ("new-one".to_owned(), true, "draft".to_owned()),
+            ("sold-one".to_owned(), false, "sold".to_owned()),
+        ]
+    );
+    // A kind without owners: draft and published as ever, any other
+    // status refused.
+    let (door, addr) = open(&listing_conf(&data.0, false));
+    let ed = sign_in_as(addr, EDITOR);
+    for status in ["review", "removed", "sold"] {
+        let r = save_named(addr, &ed, "plain", "", &format!("&status={status}"));
+        assert_eq!(r.status, 422, "{status}: {r:?}");
+    }
+    assert_eq!(get(addr, "/boat/plain", &[]).status, 404, "not saved");
+    assert_eq!(
+        save_named(addr, &ed, "plain", "", "&status=draft").status,
+        303
+    );
+    assert_eq!(get(addr, "/boat/plain", &[]).status, 404, "a draft");
+    assert_eq!(
+        save_named(addr, &ed, "plain", "plain", "&status=live").status,
+        303
+    );
+    assert_eq!(get(addr, "/boat/plain", &[]).status, 200, "published");
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn a195_a_new_entry_is_its_savers_and_an_edit_never_changes_the_owner() {
+    let data = temp_dir("a195-owner");
+    let (door, addr) = open(&listing_conf(&data.0, true));
+    let ed = sign_in_as(addr, EDITOR);
+    let edna = sign_in_as(addr, EDITOR_TWO);
+    assert_eq!(save_named(addr, &ed, "eds", "", "&status=live").status, 303);
+    assert_eq!(
+        save_named(addr, &edna, "ednas", "", "&status=live").status,
+        303
+    );
+    // Each edits the other's, a rename included: no owner changes.
+    assert_eq!(
+        save_named(addr, &edna, "eds", "eds", "&status=sold").status,
+        303
+    );
+    assert_eq!(
+        save_named(addr, &ed, "ednas-boat", "ednas", "&status=live").status,
+        303
+    );
+    let _ = door.close(Duration::from_secs(2));
+    let k = kept(&data.0);
+    let owner = |slug: &str| {
+        k.iter()
+            .find(|e| e.0 == slug)
+            .unwrap_or_else(|| panic!("{slug}: {k:?}"))
+            .3
+            .clone()
+    };
+    let (eds, ednas) = (owner("eds"), owner("ednas-boat"));
+    assert!(
+        !eds.is_empty() && !ednas.is_empty() && eds != ednas,
+        "{k:?}"
+    );
+    // Edna's first save of a new slug made it hers; Ed's was his.
+    let (door, addr) = open(&listing_conf(&data.0, true));
+    let ed = sign_in_as(addr, EDITOR);
+    assert_eq!(
+        save_named(addr, &ed, "eds-two", "", "&status=live").status,
+        303
+    );
+    let _ = door.close(Duration::from_secs(2));
+    assert_eq!(
+        kept(&data.0)
+            .iter()
+            .find(|e| e.0 == "eds-two")
+            .expect("eds-two")
+            .3,
+        eds,
+        "the same editor, the same owner"
+    );
+}
+
+#[test]
+fn a195_gone_is_only_for_the_removed_entrys_own_kind() {
+    let data = temp_dir("a195-gone");
+    let (door, addr) = open(&listing_conf(&data.0, true));
+    let ed = sign_in_as(addr, EDITOR);
+    assert_eq!(
+        save_named(addr, &ed, "fast-boat", "", "&status=removed").status,
+        303
+    );
+    assert_eq!(get(addr, "/boat/fast-boat", &[]).status, 410);
+    for other in ["/fast-boat", "/posts/fast-boat"] {
+        assert_eq!(get(addr, other, &[]).status, 404, "{other}");
+    }
+    let _ = door.close(Duration::from_secs(2));
 }
