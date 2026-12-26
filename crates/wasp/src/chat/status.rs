@@ -157,13 +157,8 @@ impl ChatConn {
         chat.store
             .set_status(self.account, status.as_ref())
             .map_err(|_| unavailable())?;
-        {
-            let mut cache = lock(&chat.statuses);
-            if cache.len() >= super::BUDGETS {
-                cache.clear();
-            }
-            cache.insert(self.account, status.clone());
-        }
+        // Read again at the next look: two tabs may set it at once.
+        chat.statuses.forget(&self.account);
         let frame = with_status(
             Obj::new()
                 .str("op", "status")
@@ -186,24 +181,15 @@ impl Chat {
         now: u64,
     ) -> Result<Option<Status>, String> {
         if account != viewer
-            && (self.blocks_of(account).contains(&viewer)
-                || self.blocks_of(viewer).contains(&account))
+            && (self.blocks_read(account)?.contains(&viewer)
+                || self.blocks_read(viewer)?.contains(&account))
         {
             return Ok(None);
         }
-        let cached = lock(&self.statuses).get(&account).cloned();
-        let status = match cached {
-            Some(s) => s,
-            None => {
-                let read = self.store.status(account).map_err(|_| unavailable())?;
-                let mut cache = lock(&self.statuses);
-                if cache.len() >= super::BUDGETS {
-                    cache.clear();
-                }
-                cache.insert(account, read.clone());
-                read
-            }
-        };
+        let status = self
+            .statuses
+            .get_or_load(&account, || self.store.status(account))
+            .map_err(|_| unavailable())?;
         Ok(status.filter(|s| s.holds(now)))
     }
 

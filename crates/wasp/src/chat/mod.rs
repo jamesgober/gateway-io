@@ -74,6 +74,7 @@ pub use store::{ChatStore, ConvKind, Conversation, MemoryChat, Report, Status, U
 
 use crate::api::{Obj, list};
 use crate::json::{self, Value};
+use crate::read_through::ReadThrough;
 
 /// A conversation's id: 16 bytes, written as 32 hex digits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -872,7 +873,16 @@ const BUDGETS: usize = 100_000;
 /// One open connection, as pushes reach it.
 struct Live {
     id: u64,
-    sender: WsSender,
+    sender: Sink,
+}
+
+/// Where a connection's pushes go.
+enum Sink {
+    /// Its WebSocket.
+    Ws(WsSender),
+    /// Kept, to be looked at (tests).
+    #[cfg(test)]
+    Kept(Arc<Mutex<Vec<String>>>),
 }
 
 /// What a connection whose client stopped reading is closed with: it
@@ -882,11 +892,18 @@ const BEHIND: (u16, &str) = (1013, "missed messages: connect again to catch up")
 /// Sends `text` to `c`: `false` when the connection is gone, or its client
 /// stopped reading (then it is closed, with the close handshake).
 fn deliver(c: &Live, text: &str) -> bool {
-    match c.sender.send_text(text) {
-        Ok(()) => true,
-        Err(_) => {
-            let _ = c.sender.close(BEHIND.0, BEHIND.1);
-            false
+    match &c.sender {
+        Sink::Ws(sender) => match sender.send_text(text) {
+            Ok(()) => true,
+            Err(_) => {
+                let _ = sender.close(BEHIND.0, BEHIND.1);
+                false
+            }
+        },
+        #[cfg(test)]
+        Sink::Kept(kept) => {
+            lock(kept).push(text.to_owned());
+            true
         }
     }
 }
@@ -955,7 +972,7 @@ pub struct Chat {
     /// When unreferenced blobs were last swept (ms since 1970).
     last_sweep: AtomicU64,
     /// Group records read or written in this process.
-    groups: Mutex<HashMap<ConvId, Arc<Group>>>,
+    groups: ReadThrough<ConvId, Arc<Group>>,
     /// The directory's count of removals when the groups were last read.
     removed_seen: AtomicU64,
     budgets: Mutex<HashMap<u128, Budget>>,
@@ -980,11 +997,11 @@ pub struct Chat {
     realm_presence: Mutex<Bucket>,
     /// The site's filter words, for a lookup per word.
     site_words: std::collections::HashSet<String>,
-    /// Who each account blocked, read from the store once and kept as
-    /// blocks change here.
-    blocks: Mutex<HashMap<u128, Arc<std::collections::HashSet<u128>>>>,
+    /// Who each account blocked, read from the store once and kept until
+    /// its blocks change.
+    blocks: ReadThrough<u128, Arc<std::collections::HashSet<u128>>>,
     /// Who each account muted, kept the same way.
-    hushes: Mutex<HashMap<u128, Arc<std::collections::HashSet<u128>>>>,
+    hushes: ReadThrough<u128, Arc<std::collections::HashSet<u128>>>,
     /// When each account's last filtered message went to the log.
     filter_logged: Mutex<HashMap<u128, u64>>,
     /// Reports are counted and changed one at a time, so the bounds hold.
@@ -994,8 +1011,8 @@ pub struct Chat {
     /// Who said they are away, until they are back or gone.
     away: Mutex<std::collections::HashSet<u128>>,
     /// Each account's status as read from the store (`None` for none),
-    /// kept as it changes here.
-    statuses: Mutex<HashMap<u128, Option<Status>>>,
+    /// kept until it changes.
+    statuses: ReadThrough<u128, Option<Status>>,
     /// When each room last had an `@room` or `@here`.
     everyone_at: Mutex<HashMap<ConvId, u64>>,
     /// Accounts seen to be confirmed: once confirmed, always.
@@ -1121,7 +1138,7 @@ impl Chat {
             push_key: std::sync::OnceLock::new(),
             push_queue: std::sync::OnceLock::new(),
             last_sweep: AtomicU64::new(0),
-            groups: Mutex::new(HashMap::new()),
+            groups: ReadThrough::new(GROUP_CACHE),
             budgets: Mutex::new(HashMap::new()),
             presence: Mutex::new(HashMap::new()),
             rooms: Mutex::new(None),
@@ -1133,13 +1150,13 @@ impl Chat {
             realm_fanout: Mutex::new(Bucket::full(settings.rooms.fanout.saturating_mul(2))),
             realm_presence: Mutex::new(Bucket::full(settings.rooms.presence.saturating_mul(2))),
             site_words: settings.rooms.filter.iter().cloned().collect(),
-            blocks: Mutex::new(HashMap::new()),
-            hushes: Mutex::new(HashMap::new()),
+            blocks: ReadThrough::new(BUDGETS),
+            hushes: ReadThrough::new(BUDGETS),
             filter_logged: Mutex::new(HashMap::new()),
             reporting: Mutex::new(()),
             typing: Mutex::new(HashMap::new()),
             away: Mutex::new(std::collections::HashSet::new()),
-            statuses: Mutex::new(HashMap::new()),
+            statuses: ReadThrough::new(BUDGETS),
             everyone_at: Mutex::new(HashMap::new()),
             posting: Mutex::new(std::collections::HashSet::new()),
             mailer: std::sync::OnceLock::new(),
@@ -1253,14 +1270,26 @@ impl Chat {
             .sum()
     }
 
-    /// Who `account` blocked.
-    fn blocks_of(&self, account: u128) -> Arc<std::collections::HashSet<u128>> {
-        Self::cached(&self.blocks, account, || self.store.blocks_of(account))
+    /// Who `account` blocked, for a delivery or a list sent without being
+    /// asked: [`Shut::Unread`] when the store can't answer.
+    fn blocks_of(&self, account: u128) -> Shut {
+        Shut::from(self.blocks_read(account))
     }
 
-    /// Who `account` muted.
-    fn hushes_of(&self, account: u128) -> Arc<std::collections::HashSet<u128>> {
-        Self::cached(&self.hushes, account, || self.store.hushed_of(account))
+    /// Who `account` muted, as [`blocks_of`](Self::blocks_of).
+    fn hushes_of(&self, account: u128) -> Shut {
+        Shut::from(self.hushes_read(account))
+    }
+
+    /// Who `account` blocked, for an answer: `chat.unavailable` when the
+    /// store can't say.
+    fn blocks_read(&self, account: u128) -> Result<Arc<std::collections::HashSet<u128>>, String> {
+        Self::read_set(&self.blocks, account, || self.store.blocks_of(account))
+    }
+
+    /// Who `account` muted, as [`blocks_read`](Self::blocks_read).
+    fn hushes_read(&self, account: u128) -> Result<Arc<std::collections::HashSet<u128>>, String> {
+        Self::read_set(&self.hushes, account, || self.store.hushed_of(account))
     }
 
     /// Whether `account` hears nothing from `author`: blocked or muted.
@@ -1268,22 +1297,24 @@ impl Chat {
         self.blocks_of(account).contains(&author) || self.hushes_of(account).contains(&author)
     }
 
-    /// `account`'s set in `cache`, read with `read` the first time.
-    fn cached(
-        cache: &Mutex<HashMap<u128, Arc<std::collections::HashSet<u128>>>>,
+    /// `account`'s set in `cache`, read with `read` when it isn't kept. A
+    /// read that fails is `chat.unavailable` and keeps nothing, so the next
+    /// call reads again.
+    fn read_set(
+        cache: &ReadThrough<u128, Arc<std::collections::HashSet<u128>>>,
         account: u128,
         read: impl FnOnce() -> Result<Vec<u128>, crate::content::StoreError>,
-    ) -> Arc<std::collections::HashSet<u128>> {
-        if let Some(b) = lock(cache).get(&account) {
-            return Arc::clone(b);
-        }
-        let read = Arc::new(read().unwrap_or_default().into_iter().collect());
-        let mut cache = lock(cache);
-        if cache.len() >= BUDGETS {
-            cache.clear();
-        }
-        cache.insert(account, Arc::clone(&read));
-        read
+    ) -> Result<Arc<std::collections::HashSet<u128>>, String> {
+        cache
+            .get_or_load_spaced(&account, LIST_RETRY, || {
+                read().map(|v| Arc::new(v.into_iter().collect()))
+            })
+            .map_err(|failed| {
+                if failed.is_some() {
+                    list_read_failed();
+                }
+                unavailable()
+            })
     }
 
     /// Deletes messages `from` to `to` of conversation `id`, with the files
@@ -1393,22 +1424,20 @@ impl Chat {
         let removed = self.directory.removed();
         if self.removed_seen.load(Ordering::Relaxed) != removed {
             self.removed_seen.store(removed, Ordering::Relaxed);
-            lock(&self.groups).clear();
+            self.groups.clear();
         }
-        if let Some(g) = lock(&self.groups).get(id) {
-            return Ok(Some(Arc::clone(g)));
-        }
+        let mark = match self.groups.get(id) {
+            Ok(g) => return Ok(Some(g)),
+            Err(mark) => mark,
+        };
         let Some(g) = self.store.group(id).map_err(|_| unavailable())? else {
             return Ok(None);
         };
         let g = Arc::new(self.present(g));
-        // Not kept when an account was removed meanwhile: it may be in it.
+        // Not kept when an account was removed meanwhile (it may be in it),
+        // or when the group changed meanwhile (the mark).
         if self.directory.removed() == removed {
-            let mut cache = lock(&self.groups);
-            if cache.len() >= GROUP_CACHE {
-                cache.clear();
-            }
-            cache.insert(*id, Arc::clone(&g));
+            self.groups.keep(mark, *id, Arc::clone(&g));
         }
         Ok(Some(g))
     }
@@ -1437,14 +1466,16 @@ impl Chat {
     /// Keeps group `id`'s record; nothing is written when it did not
     /// change.
     fn keep_group(&self, id: &ConvId, g: Group) -> Result<Arc<Group>, String> {
-        if let Some(old) = lock(&self.groups).get(id)
-            && **old == g
+        if let Some(old) = self.groups.peek(id)
+            && *old == g
         {
-            return Ok(Arc::clone(old));
+            return Ok(old);
         }
+        // Group changes run one at a time per group (its conversation
+        // lock), so what is written here is the newest.
         self.store.put_group(id, &g).map_err(|_| unavailable())?;
         let g = Arc::new(g);
-        lock(&self.groups).insert(*id, Arc::clone(&g));
+        self.groups.put(*id, Arc::clone(&g));
         Ok(g)
     }
 
@@ -1530,6 +1561,70 @@ fn unavailable() -> String {
         "Messages cannot be read or kept now. Try again shortly.",
         None,
     )
+}
+
+/// How long a block or mute list that failed to read waits before it is
+/// read again: while the store fails, each list is asked at most once in
+/// this time, whatever the deliveries.
+const LIST_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Block and mute lists that failed to read since the start
+/// (`chat_list_read_failures` in the status).
+static LIST_READ_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// When the last line about them went to the log, in seconds since 1970.
+static LIST_READ_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Block and mute lists that failed to read since the start.
+#[must_use]
+pub fn list_read_failures() -> u64 {
+    LIST_READ_FAILURES.load(Ordering::Relaxed)
+}
+
+/// Counts a list that failed to read, and says so in the log at most once a
+/// minute, with the count and no account.
+fn list_read_failed() {
+    let n = LIST_READ_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = LIST_READ_LOGGED.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 60
+        && LIST_READ_LOGGED
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        crate::events::warn_always(format!(
+            "chat: block or mute lists could not be read ({n} since the start); what they would stop waits until they can"
+        ));
+    }
+}
+
+/// An account's block or mute list as a delivery reads it. A list the
+/// store could not read holds everyone: what a block would stop does not
+/// go out, and the conversation's history has it once the store answers.
+#[derive(Debug)]
+enum Shut {
+    /// The list as read.
+    Read(Arc<std::collections::HashSet<u128>>),
+    /// The store did not answer.
+    Unread,
+}
+
+impl Shut {
+    /// Whether `account` is on the list (always, when it wasn't read).
+    fn contains(&self, account: &u128) -> bool {
+        match self {
+            Shut::Read(set) => set.contains(account),
+            Shut::Unread => true,
+        }
+    }
+}
+
+impl From<Result<Arc<std::collections::HashSet<u128>>, String>> for Shut {
+    fn from(read: Result<Arc<std::collections::HashSet<u128>>, String>) -> Shut {
+        read.map_or(Shut::Unread, Shut::Read)
+    }
 }
 
 /// The one answer when an account cannot be written to, for any reason.
@@ -1883,13 +1978,13 @@ impl ChatConn {
             Some(a) => o.str("after", a),
             None => {
                 let mut blocked: Vec<String> = chat
-                    .blocks_of(self.account)
+                    .blocks_read(self.account)?
                     .iter()
                     .map(|a| hex(*a))
                     .collect();
                 blocked.sort();
                 let mut hushed: Vec<String> = chat
-                    .hushes_of(self.account)
+                    .hushes_read(self.account)?
                     .iter()
                     .map(|a| hex(*a))
                     .collect();
@@ -2330,7 +2425,7 @@ impl ChatConn {
             .store
             .set_blocked(self.account, whom, on)
             .map_err(|_| unavailable())?;
-        lock(&self.chat.blocks).remove(&self.account);
+        self.chat.blocks.forget(&self.account);
         Ok(Obj::new()
             .str("op", "blocked")
             .str("account", &hex(whom))
@@ -2355,7 +2450,7 @@ impl ChatConn {
         if whom == self.account {
             return Err(error("chat.self", "You cannot mute yourself.", None));
         }
-        let muted = self.chat.hushes_of(self.account);
+        let muted = self.chat.hushes_read(self.account)?;
         if on && !muted.contains(&whom) && muted.len() >= 10_000 {
             return Err(error(
                 "chat.hush_full",
@@ -2367,7 +2462,7 @@ impl ChatConn {
             .store
             .set_hushed(self.account, whom, on)
             .map_err(|_| unavailable())?;
-        lock(&self.chat.hushes).remove(&self.account);
+        self.chat.hushes.forget(&self.account);
         Ok(Obj::new()
             .str("op", "hushed")
             .str("account", &hex(whom))
@@ -2383,7 +2478,7 @@ impl WebSocketService for ChatConn {
             .or_default()
             .push(Live {
                 id: self.id,
-                sender: conn.sender(),
+                sender: Sink::Ws(conn.sender()),
             });
         self.chat.back(self.account);
         // Catching up: the first page of conversations, with what is unread,
@@ -2611,6 +2706,185 @@ mod tests {
         );
         bob.handle(r#"{"op":"block","account":"00000000000000000000000000000001","on":false}"#);
         assert!(send(&ann).contains("\"op\":\"sent\""));
+    }
+
+    /// Arms a step that runs right after the next read of blocks, mutes or
+    /// a group has taken its data.
+    fn after_next_read(f: impl FnOnce() + 'static) {
+        super::store::AFTER_READ.with(|a| *a.borrow_mut() = Some(Box::new(f)));
+    }
+
+    #[test]
+    fn a_block_takes_effect_at_once() {
+        let chat = chat(ChatSettings::default());
+        let bob = chat.connection(2, crate::site_nex::MEMBER);
+        after_next_read(move || {
+            let on = bob
+                .handle(r#"{"op":"block","account":"00000000000000000000000000000001","on":true}"#);
+            assert!(on.contains("\"op\":\"blocked\""), "{on}");
+        });
+        assert!(
+            !chat.blocks_of(2).contains(&1),
+            "the read made before the block"
+        );
+        assert!(chat.blocks_of(2).contains(&1), "every read after it");
+    }
+
+    #[test]
+    fn a_mute_takes_effect_at_once() {
+        let chat = chat(ChatSettings::default());
+        let bob = chat.connection(2, crate::site_nex::MEMBER);
+        after_next_read(move || {
+            let on = bob
+                .handle(r#"{"op":"hush","account":"00000000000000000000000000000001","on":true}"#);
+            assert!(on.contains("\"op\":\"hushed\""), "{on}");
+        });
+        // The handler reads the mutes first (its limit): that is the read.
+        let _ = chat.hushes_of(2);
+        assert!(chat.hushes_of(2).contains(&1));
+    }
+
+    /// What `conn` is sent from now on, kept to be looked at.
+    fn listen(chat: &Arc<Chat>, conn: &ChatConn) -> Arc<Mutex<Vec<String>>> {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        lock(&chat.live)
+            .entry(conn.account)
+            .or_default()
+            .push(super::Live {
+                id: conn.id,
+                sender: super::Sink::Kept(Arc::clone(&kept)),
+            });
+        kept
+    }
+
+    /// Sets whether reads of blocks and mutes fail, and forgets what was
+    /// kept so the next look reads.
+    fn lists_fail(chat: &Chat, on: bool) {
+        super::store::LISTS_FAIL.with(|f| f.set(on));
+        chat.blocks.clear();
+        chat.hushes.clear();
+    }
+
+    #[test]
+    fn what_a_block_would_stop_waits_while_the_lists_cannot_be_read() {
+        use files::{FileKind, FileSettings};
+        let Group3 {
+            chat,
+            id,
+            ann,
+            bob,
+            cara,
+        } = team(ChatSettings {
+            files: FileSettings {
+                max_bytes: 1024,
+                quota_bytes: 2048,
+                types: vec![FileKind::Text],
+            },
+            ..room_settings()
+        });
+        let heard = listen(&chat, &bob);
+        let got = |what: &str| lock(&heard).iter().any(|f| f.contains(what));
+        let send = |text: &str| {
+            ann.handle(&format!(
+                r#"{{"op":"send","conversation":"{id}","body":[{{"text":"{text}"}}]}}"#
+            ))
+        };
+        let ed = editor(&chat, 4);
+        let lobby = id_of(&ed.handle(r#"{"op":"create_room","name":"Lobby"}"#));
+        assert_eq!(
+            op(&bob.handle(&format!(r#"{{"op":"enter","room":"{lobby}"}}"#))),
+            "room"
+        );
+        // Each reaches bob while the lists read.
+        assert_eq!(op(&send("first")), "sent");
+        assert!(got("first"), "groups");
+        ann.handle(&format!(r#"{{"op":"typing","conversation":"{id}"}}"#));
+        assert!(got("typing"), "presence");
+        ann.handle(&format!(r#"{{"op":"enter","room":"{lobby}"}}"#));
+        assert!(got("entered"), "rooms");
+        ann.handle(r#"{"op":"status","text":"Out sailing"}"#);
+        assert!(got("Out sailing"), "status");
+        let m = crate::site_nex::MEMBER;
+        let file = chat.upload(1, m, &id, "a.txt", b"hello").expect("kept");
+        assert!(chat.download(2, m, file.id).expect("store").is_some());
+        lock(&heard).clear();
+        // While they can't be read, none of it goes as if no one were
+        // blocked.
+        let failures = super::list_read_failures();
+        lists_fail(&chat, true);
+        let _ = send("second");
+        assert!(!got("second"), "groups");
+        ann.handle(&format!(r#"{{"op":"typing","conversation":"{lobby}"}}"#));
+        assert!(!got("typing"), "presence");
+        cara.handle(&format!(r#"{{"op":"enter","room":"{lobby}"}}"#));
+        assert!(!got("entered"), "rooms");
+        ann.handle(r#"{"op":"status","text":"Back soon"}"#);
+        assert!(!got("Back soon"), "status");
+        assert_eq!(
+            chat.status_of(1, 2, now_ms()).map(|_| ()),
+            Err(super::unavailable()),
+            "a status asked for"
+        );
+        assert_eq!(
+            chat.download(2, m, file.id).map(|_| ()),
+            Err(files::Refused::Unavailable),
+            "files"
+        );
+        assert_eq!(
+            code(&bob.handle(r#"{"op":"conversations"}"#)),
+            "chat.unavailable"
+        );
+        assert!(
+            super::list_read_failures() > failures,
+            "counted for the status"
+        );
+        // Once they read again, the message is in the history: nothing was
+        // lost, and nothing failed was kept.
+        lists_fail(&chat, false);
+        let history = bob.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        assert!(history.contains("second"), "{history}");
+        assert!(chat.status_of(1, 2, now_ms()).expect("read").is_some());
+        assert!(chat.download(2, m, file.id).expect("store").is_some());
+    }
+
+    #[test]
+    fn a_status_takes_effect_at_once() {
+        let chat = chat(ChatSettings::default());
+        let ann = chat.connection(1, crate::site_nex::MEMBER);
+        after_next_read(move || {
+            let set = ann.handle(r#"{"op":"status","text":"Out sailing"}"#);
+            assert!(set.contains("Out sailing"), "{set}");
+        });
+        // Ann's own view: no block check reads first.
+        let now = now_ms();
+        assert!(chat.status_of(1, 1, now).expect("read").is_none());
+        let after = chat.status_of(1, 1, now).expect("read");
+        assert_eq!(after.map(|s| s.text), Some("Out sailing".to_owned()));
+    }
+
+    #[test]
+    fn a_group_change_takes_effect_at_once() {
+        let Group3 {
+            chat,
+            id,
+            ann,
+            bob,
+            cara,
+        } = team(ChatSettings::default());
+        let history =
+            |c: &ChatConn| c.handle(&format!(r#"{{"op":"history","conversation":"{id}"}}"#));
+        chat.groups.clear();
+        let kick = format!(
+            r#"{{"op":"kick","conversation":"{id}","account":"{:032x}"}}"#,
+            2
+        );
+        after_next_read(move || {
+            let k = ann.handle(&kick);
+            assert_eq!(op(&k), "kicked", "{k}");
+        });
+        // Cara's history reads the group; Bob is kicked while she holds it.
+        assert!(!history(&cara).contains("chat.not_a_member"));
+        assert_eq!(code(&history(&bob)), "chat.not_a_member");
     }
 
     #[test]
@@ -4109,7 +4383,7 @@ mod tests {
                 }),
             )
             .expect("set");
-        lock(&chat.statuses).clear();
+        chat.statuses.clear();
         assert!(!ann.handle(r#"{"op":"status"}"#).contains("Gone"));
         assert!(
             !ed.handle(&format!(r#"{{"op":"who","room":"{id}"}}"#))
