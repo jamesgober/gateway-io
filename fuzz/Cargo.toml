@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 wasp = { path = "../crates/wasp", default-features = false, features = ["store-nex"] }
+wasp-search = { path = "../crates/wasp-search" }
 
 # Its own workspace, built only by `cargo fuzz`.
 [workspace]
@@ -17,6 +18,20 @@ wasp = { path = "../crates/wasp", default-features = false, features = ["store-n
 [[bin]]
 name = "strip"
 path = "fuzz_targets/strip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "search_query"
+path = "fuzz_targets/search_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "search_cursor"
+path = "fuzz_targets/search_cursor.rs"
 test = false
 doc = false
 bench = false
