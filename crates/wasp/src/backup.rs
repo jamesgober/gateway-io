@@ -478,6 +478,65 @@ fn read_restored(db: &NexDb) -> Result<ReadBack, String> {
     })
 }
 
+/// Restores the database backup `from` (of the backup in `backup`) into
+/// `into`, to `point`'s commit, with the point the result is then checked
+/// against ([`reached`]). A copy set aside to its finished mark whose log
+/// ends before that mark (nex-db refuses the mark as a point, with no
+/// damage found) is restored to its end instead, and checked as a backup
+/// short of its mark: refused with the commit it reaches, which `up_to`
+/// then takes it to. Never past the mark.
+fn restore_to(
+    from: &Path,
+    into: &Path,
+    point: &RestorePoint,
+    up_to: Option<u64>,
+    backup: &Path,
+    kind: Kind,
+) -> Result<(u64, RestorePoint), String> {
+    let short_of = |mark: u64| RestorePoint {
+        upto: None,
+        at_least: Some(mark),
+        ..point.clone()
+    };
+    let failed = |e: crate::content::StoreError| with_steps(backup, kind, e.to_string());
+    // To its end, when that is short of `mark`: else the first refusal.
+    let to_end = |mark: u64, e: crate::content::StoreError| {
+        let _ = std::fs::remove_dir_all(into);
+        match crate::nex::restore_or_damage(from, into, None) {
+            Ok(at) if at < mark => Ok((at, short_of(mark))),
+            _ => {
+                let _ = std::fs::remove_dir_all(into);
+                Err(failed(e))
+            }
+        }
+    };
+    match (point.upto, up_to) {
+        (Some(mark), Some(n)) if n < mark => {
+            match crate::nex::restore_or_damage(from, into, Some(n)) {
+                Ok(at) => Ok((at, short_of(mark))),
+                // Not a commit it holds: the check names the one it reaches.
+                Err((e, false)) => to_end(mark, e),
+                Err((e, true)) => Err(failed(e)),
+            }
+        }
+        (mark, _) => match (crate::nex::restore_or_damage(from, into, mark), mark) {
+            (Ok(at), _) => Ok((at, point.clone())),
+            (Err((e, false)), Some(mark)) => to_end(mark, e),
+            (Err((e, _)), _) => Err(failed(e)),
+        },
+    }
+}
+
+/// `why` a restore of the backup in `backup` failed, with the steps that
+/// get its finished backups back when it is a copy put aside as unreadable.
+fn with_steps(backup: &Path, kind: Kind, why: String) -> String {
+    if kind == Kind::Unreadable {
+        format!("{why}. {}", aside_advice(backup))
+    } else {
+        why
+    }
+}
+
 /// The refusal for a backup in `backup` whose database restores but that
 /// nex-db finds damaged when it opens (`e`), with the copy set aside beside
 /// it to restore instead.
@@ -796,6 +855,10 @@ fn reached(
     let Some(want) = short else {
         return match up_to {
             None => Ok(None),
+            Some(n) if point.unmarked => Err(format!(
+                "--up-to {n}: the backup in {} restores to commit {reached}, its last; no mark in it says which commit its last finished backup reached, so --up-to has nothing to go by: run it without --up-to",
+                backup.display()
+            )),
             Some(n) => Err(format!(
                 "--up-to {n}: the backup in {} restores to commit {reached}, as far as its last finished backup reached: run it without --up-to",
                 backup.display()
@@ -837,8 +900,28 @@ fn reached(
 /// by name, with when it was made, whether it is whole and the command, or
 /// where to look when there is none.
 fn aside_advice(backup: &Path) -> String {
+    if backup
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(unreadable_name)
+    {
+        return format!(
+            "It was put aside because it doesn't restore whole. Get the finished backups it holds back on a copy of it, never on it in place: see {DAMAGED_COPY_STEPS}."
+        );
+    }
     let Some(aside) = newest_finished_aside(backup) else {
-        return "No copy set aside beside it holds a finished backup: restore from another backup folder".to_owned();
+        // A copy put aside as unreadable may still hold finished backups,
+        // up to its damage.
+        let damaged = unreadable_backups(backup).into_iter().rev().find(|p| {
+            p.join("BACKUP").exists() && (p.join(GOOD).exists() || p.join(ENDED).exists())
+        });
+        return match damaged {
+            Some(d) => format!(
+                "No whole copy set aside beside it holds a finished backup. {} holds finished backups, but it was put aside as damaged: get them back on a copy of it, never on it in place, as {DAMAGED_COPY_STEPS} describes. Or restore from another backup folder",
+                d.display()
+            ),
+            None => "No copy set aside beside it holds a finished backup: restore from another backup folder".to_owned(),
+        };
     };
     let point = set_aside_point(&aside);
     let whole = if !point.missing.is_empty() {
@@ -1091,6 +1174,19 @@ fn fresh_base_refused_at(to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Opti
     }
 }
 
+/// Whether `name` is that of a backup put aside as unreadable
+/// (`nex.<time>.unreadable`).
+fn unreadable_name(name: &str) -> bool {
+    name.strip_prefix("nex.")
+        .and_then(|n| n.strip_suffix(".unreadable"))
+        .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Where BACKUP.md says how to get the finished backups back out of a copy
+/// put aside as unreadable.
+const DAMAGED_COPY_STEPS: &str =
+    "deploy/BACKUP.md, \"Getting finished backups out of a damaged copy\"";
+
 /// Backups set aside because this build couldn't read them
 /// (`nex.<time>.unreadable`): never pruned, they wait for a person.
 fn unreadable_backups(to: &Path) -> Vec<PathBuf> {
@@ -1099,13 +1195,7 @@ fn unreadable_backups(to: &Path) -> Vec<PathBuf> {
     };
     let mut found: Vec<PathBuf> = entries
         .filter_map(Result::ok)
-        .filter(|e| {
-            e.file_name().to_str().is_some_and(|n| {
-                n.strip_prefix("nex.")
-                    .and_then(|n| n.strip_suffix(".unreadable"))
-                    .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
-            })
-        })
+        .filter(|e| e.file_name().to_str().is_some_and(unreadable_name))
         .map(|e| e.path())
         .collect();
     found.sort();
@@ -1727,7 +1817,7 @@ fn restore_into(
         Some(s) => Some(s.to_path_buf()),
         // A set-aside copy keeps no key: its backup folder might.
         None => std::iter::once(backup)
-            .chain((kind == Kind::SetAside).then(|| beside(backup, kind)))
+            .chain(matches!(kind, Kind::SetAside | Kind::Unreadable).then(|| beside(backup, kind)))
             .map(|b| b.join("gate.key"))
             .find(|k| k.exists()),
     };
@@ -1872,8 +1962,14 @@ impl Staged<'_> {
         moved: &mut Vec<String>,
     ) -> Result<Restored, String> {
         let db = staging.join("nex");
-        let at =
-            crate::nex::restore_at(self.from, &db, self.point.upto).map_err(|e| e.to_string())?;
+        let (at, checked) = restore_to(
+            self.from,
+            &db,
+            self.point,
+            self.up_to,
+            self.backup,
+            self.kind,
+        )?;
         let secret_arg = match (self.key, self.in_place) {
             (Some(k), true) => format!(" --secret-in-place {}", k.display()),
             (Some(k), false) => format!(" --secret {}", k.display()),
@@ -1884,7 +1980,7 @@ impl Staged<'_> {
             self.backup.display(),
             data.display()
         );
-        let short = reached(self.backup, self.point, at, self.up_to, Some(&again))?;
+        let short = reached(self.backup, &checked, at, self.up_to, Some(&again))?;
         // A database whose key comes from the master secret opens with
         // nothing else: without it the restore is no use.
         if self.key.is_none() && !self.key_to.exists() && !db.join("auth").join("keys").exists() {
@@ -2213,6 +2309,10 @@ enum Kind {
     /// A database backup put aside as `nex.<time>.old` in a backup folder
     /// when a new base began.
     SetAside,
+    /// A database backup put aside as `nex.<time>.unreadable` because it
+    /// didn't restore whole: read as a set-aside copy, and every refusal
+    /// of it names the steps that get its finished backups back.
+    Unreadable,
 }
 
 /// The folder that holds the audit files and the files sent in chat for
@@ -2221,7 +2321,7 @@ enum Kind {
 fn beside(backup: &Path, kind: Kind) -> &Path {
     match kind {
         Kind::Folder => backup,
-        Kind::Change | Kind::SetAside => backup.parent().unwrap_or(backup),
+        Kind::Change | Kind::SetAside | Kind::Unreadable => backup.parent().unwrap_or(backup),
     }
 }
 
@@ -2234,7 +2334,7 @@ fn point_of(backup: &Path, kind: Kind) -> Result<RestorePoint, String> {
         Kind::Change => Ok(
             to_restore(backup).map_or_else(RestorePoint::default, |from| set_aside_point(&from))
         ),
-        Kind::SetAside => Ok(set_aside_point(backup)),
+        Kind::SetAside | Kind::Unreadable => Ok(set_aside_point(backup)),
     }
 }
 
@@ -2250,6 +2350,8 @@ fn database_in(backup: &Path) -> Result<(PathBuf, Kind), String> {
         .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
     {
         Kind::SetAside
+    } else if unreadable_name(name) {
+        Kind::Unreadable
     } else {
         Kind::Folder
     };
@@ -2262,7 +2364,7 @@ fn database_in(backup: &Path) -> Result<(PathBuf, Kind), String> {
                 backup.display()
             )
         })?,
-        Kind::SetAside => backup.to_path_buf(),
+        Kind::SetAside | Kind::Unreadable => backup.to_path_buf(),
         Kind::Folder => backup.join("nex"),
     };
     if !from.join("BACKUP").exists() {
@@ -3170,8 +3272,8 @@ fn open_restored(
     std::fs::create_dir(&scratch.0).map_err(|e| format!("{}: {e}", scratch.0.display()))?;
     private(&scratch.0);
     let into = scratch.0.join("nex");
-    let at = crate::nex::restore_at(&from, &into, point.upto).map_err(|e| e.to_string())?;
-    reached(backup, &point, at, None, None)?;
+    let (at, checked) = restore_to(&from, &into, &point, None, backup, kind)?;
+    reached(backup, &checked, at, None, None)?;
     let db = crate::nex::NexDb::open_restored(&into, key.as_deref()).map_err(|e| {
         if e.is_damage() {
             opens_damaged(backup, &e)
@@ -6551,6 +6653,111 @@ mod tests {
         let gone = to.join("nex/base/content/store.dump/00000000000000000000.wal");
         std::fs::remove_file(&gone).expect("the first log file");
         contents(&to.join("nex"))
+    }
+
+    #[test]
+    fn a_copy_put_aside_as_unreadable_is_named_and_tried_with_the_steps_named() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("unreadable-named");
+        let to = dir.join("backup");
+        first_log_gone(&db, &auth, &to);
+        let none = crate::originals::OriginalStores::default();
+        let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+        let old = p.made.expect("a new base").set_aside.expect("put aside");
+        // As if passes into it had finished before the damage.
+        std::fs::write(old.join(GOOD), "1\n").expect("a finished mark");
+        let advice = aside_advice(&to);
+        assert!(
+            advice.contains(&old.display().to_string())
+                && advice.contains("put aside as damaged")
+                && advice.contains(DAMAGED_COPY_STEPS),
+            "{advice}"
+        );
+        // A restore of the copy itself is tried, and refused with the steps.
+        let refused = restore(&old, &dir.join("r"), None).expect_err("damaged");
+        assert!(
+            !refused.contains("holds no backup")
+                && refused.contains("doesn't restore whole")
+                && refused.contains(DAMAGED_COPY_STEPS),
+            "{refused}"
+        );
+        assert!(!dir.join("r").join("nex").exists());
+        let checked = verify(&old, None).expect_err("damaged");
+        assert!(checked.contains(DAMAGED_COPY_STEPS), "{checked}");
+        drop(auth);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_copy_cut_at_its_damage_restores_up_to_the_commit_it_reaches() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, db, auth) = pass_db("unreadable-cut");
+        let to = dir.join("backup");
+        let none = crate::originals::OriginalStores::default();
+        let log = to.join("nex/log/00000000000000000000.wal");
+        let mut ends = Vec::new();
+        for pass in 0..3 {
+            for i in 0..5 {
+                pass_add(&auth, &format!("cut-{pass}-{i}@example.com"));
+            }
+            let p = back_up_once(&db, &to, None, &Vec::new(), &none);
+            assert!(p.finished, "{:?}", p.made);
+            ends.push((db.position(), std::fs::metadata(&log).expect("log").len()));
+        }
+        drop(auth);
+        drop(db);
+        // Put aside as unreadable, then, on a copy, its log cut where the
+        // damage began: after the first pass's records.
+        let aside = to.join("nex.1000.unreadable");
+        std::fs::rename(to.join("nex"), &aside).expect("aside");
+        let copy = dir.join("work").join("nex.1000.unreadable");
+        std::fs::create_dir_all(dir.join("work")).expect("work");
+        copy_folder(&aside, &copy).expect("copy");
+        let (first, first_end) = ends[0];
+        let (last, _) = ends[2];
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(copy.join("log/00000000000000000000.wal"))
+            .and_then(|f| f.set_len(first_end))
+            .expect("cut");
+        let checked = verify(&copy, None).expect_err("short of its mark");
+        assert!(
+            checked.contains(&format!("restores only to commit {first}"))
+                && checked.contains(&format!("reached commit {last}"))
+                && !checked.contains("--up-to"),
+            "{checked}"
+        );
+        let data = dir.join("restored");
+        let refused = restore(&copy, &data, None).expect_err("short");
+        assert!(refused.contains(&format!("--up-to {first}")), "{refused}");
+        assert!(!data.join("nex").exists());
+        let wrong =
+            restore_up_to(&copy, &data, None, false, first + 1).expect_err("not that commit");
+        assert!(
+            wrong.contains(&format!("--up-to {} is not that commit", first + 1)),
+            "{wrong}"
+        );
+        let _ = std::fs::remove_dir_all(&data);
+        let done = restore_up_to(&copy, &data, None, false, first).expect("up to it");
+        assert!(!done.whole() && done.short.is_some(), "{done}");
+        assert!(
+            done.to_string()
+                .contains(&format!("commits {} to {last}", first + 1)),
+            "{done}"
+        );
+        // The copy in the backup folder was never touched.
+        assert_eq!(
+            std::fs::metadata(aside.join("log/00000000000000000000.wal"))
+                .expect("log")
+                .len(),
+            ends[2].1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -97,7 +97,7 @@ A copy can catch a backup being appended. The next copy fixes that, and a restor
 
 A backup is made in steps: the database first, then the files its records name, then a check of the originals in the copy. While that runs the folder holds `BACKUP-RUNNING`, and `nex/nex.good` names the last backup that got through every step with every file. The marks live inside `nex`, so they move with it when it is set aside.
 
-- **Cut short.** If the site stops in between (a power cut, a crash, a restart), the database's backup already names files that were never copied. So `wasp restore` and `wasp backup verify` go back to the last backup that ran to its end, say so, and leave out what came after it. If no backup in the folder ever ran to its end, they refuse and name the copy to try instead: the newest `nex.<time>.old` beside it with a finished backup in it, by its full path, when it was made, whether it is known to be whole, and the command that restores it (`wasp restore <backup.path>/nex.<time>.old ...`, up to its own marks). They never restore it by themselves: an older copy brings back accounts removed and access taken away since it was made, so a person decides. When there is no such copy, they say so: restore from another backup folder. A prune always keeps the copy they would name. A backup whose database restores to an earlier commit than its marks say its last finished backup reached is damaged (a lost write or bit rot in its log, never a power cut): `wasp restore` and the check refuse, give both commits, and name the copy to restore instead, the same way. When no whole copy is left, `wasp restore ... --up-to <commit>`, with the commit the refusal names, restores that backup up to it, and says which commits are not in it: what was removed or taken away in them is back, and what was made in them is gone. It is never the default, takes no other commit, and a check doesn't offer it. A backup with no marks, made by an older release, can't be checked this way, and a restore of it says so. A copy set aside while its first pass was cut short, before it had any marks, holds `nex.unsure`, and a restore of it says it isn't known whether all its files were copied. A mark found in `nex` with no backup beside it speaks for nothing: the next backup sets that folder aside and begins a new base, which has no marks until its own pass ends. The same goes for a change's folder (`before-sealing`, `before-keying`): its backup restores up to the marks that went with it.
+- **Cut short.** If the site stops in between (a power cut, a crash, a restart), the database's backup already names files that were never copied. So `wasp restore` and `wasp backup verify` go back to the last backup that ran to its end, say so, and leave out what came after it. If no backup in the folder ever ran to its end, they refuse and name the copy to try instead: the newest `nex.<time>.old` beside it with a finished backup in it, by its full path, when it was made, whether it is known to be whole, and the command that restores it (`wasp restore <backup.path>/nex.<time>.old ...`, up to its own marks). They never restore it by themselves: an older copy brings back accounts removed and access taken away since it was made, so a person decides. When there is no such copy but a `nex.<time>.unreadable` beside it holds finished backups, they name that one, say it was set aside as damaged, and point to [Getting finished backups out of a damaged copy](#getting-finished-backups-out-of-a-damaged-copy). With nothing at all, they say so: restore from another backup folder. A prune always keeps the copy they would name. A backup whose database restores to an earlier commit than its marks say its last finished backup reached is damaged (a lost write or bit rot in its log, never a power cut): `wasp restore` and the check refuse, give both commits, and name the copy to restore instead, the same way. When no whole copy is left, `wasp restore ... --up-to <commit>`, with the commit the refusal names, restores that backup up to it, and says which commits are not in it: what was removed or taken away in them is back, and what was made in them is gone. It is never the default, takes no other commit, and a check doesn't offer it. A backup with no marks, made by an older release, can't be checked this way, and a restore of it says so. A copy set aside while its first pass was cut short, before it had any marks, holds `nex.unsure`, and a restore of it says it isn't known whether all its files were copied. A mark found in `nex` with no backup beside it speaks for nothing: the next backup sets that folder aside and begins a new base, which has no marks until its own pass ends. The same goes for a change's folder (`before-sealing`, `before-keying`): its backup restores up to the marks that went with it.
 - **Files missing.** A backup that ran through every step but couldn't copy or check some files (a permission, a bad sector, a damaged original) copies all the others and knows exactly which ones it lacks. It writes them to `nex/nex.ended`, with its last commit. A line `<store>/*` means none of that store's files could be listed or checked, and a restore names that whole store. A restore then goes to that commit, the newest one, and lists the files it lacks. `wasp backup verify` passes it as long as every original it lacks is on that list; it checks originals only, not the files sent in chat or the pictures.
 
 The next backup that finishes whole copies the missing files, removes `nex/nex.ended` and is trusted whole again. Copy `BACKUP-RUNNING` along with the rest. Going back to an earlier backup never deletes a file: the files copied for the backup that was cut short stay in the folder, and the next backup that finishes names them again. Old set-aside backups are pruned only after a backup that ran to its end, whole or with its missing files named, and the newest one with a finished point of its own, the newest known to be whole and the newest with an ended one always stay, as long as they hold a backup. A backup being pruned is renamed `nex.<time>.pruning` first, so one that stops partway is never taken for a backup, and the next prune removes it.
@@ -185,6 +185,48 @@ Some refusals need a person, never a retry. wasp logs each one with its kind (`"
   5. If the start after a cut refuses with a corrupt store (`Corrupt`, NEX-1007), the cut dropped commits the stores already hold: put the original log back (from `<nex.path>.log-before-cut-<seconds>`) and restore as in step 4.
 
   nex-db's own `docs/RECOVERY.md` gives the full reasoning.
+
+## Getting finished backups out of a damaged copy
+
+A backup set aside as `nex.<time>.unreadable` is one nex-db found damaged, most often a record in its commit log that can't be read, with whole records after it. The backups that finished before the damage are usually still in it. The site never touches that folder again, and it may be the only copy you have of them, so never work on it in place: work on a copy. `wasp restore` and `wasp restore --verify` take such a copy like a set-aside one, up to its own marks, and when it doesn't restore they say what's wrong with it and point here.
+
+1. Copy it out of the backup folder, between two passes as for a check, and leave `gate.key` out of the copy if one is beside it:
+
+   ```bash
+   mkdir /home/you/damaged
+   cp -a /home/you/wasp-backups/nex.<time>.unreadable /home/you/damaged/
+   ```
+
+2. Check the copy:
+
+   ```bash
+   ./wasp restore --verify /home/you/damaged/nex.<time>.unreadable --secret /path/to/site-secret.key
+   ```
+
+   `--secret` is the file `wasp secret export` wrote: the copy has no secret beside it. If the check passes, restore it as in step 5. A damaged log refuses with nex-db's NEX-1016 and the byte where the damage starts (`stops at a damaged record at byte <n>`).
+
+3. Cut the copy's log at that byte. wasp has no command yet that cuts a backup's log, so this is done by hand, on the copy only. The log is in the copy's `log/` folder, in files of 16 MiB (16777216 bytes) numbered from 0: byte `<n>` is in file number `n / 16777216`, at `n % 16777216` in it. Cut that file there and move every file after it out of the folder:
+
+   ```bash
+   cd /home/you/damaged/nex.<time>.unreadable/log
+   n=<the byte the check named>
+   seg=$(printf '%020d.wal' $((n / 16777216)))
+   truncate -s $((n % 16777216)) "$seg"
+   mkdir /home/you/damaged/after-the-cut
+   for f in *.wal; do [[ "$f" > "$seg" ]] && mv -- "$f" /home/you/damaged/after-the-cut/; done
+   ```
+
+4. Check the copy again. It now says the database restores only to commit `<a>`, while the last backup that ran to its end reached a later one: the commits after `<a>` were in the part of the log that was cut. A copy made by an older release has no marks: the check then passes, and says it isn't known how far its last backup got. Restore it without `--up-to`: it goes to the last commit before the damage, which may be part way through a backup that never finished, and it names every file it lacks.
+
+5. Restore the copy up to that commit, into a new data folder:
+
+   ```bash
+   ./wasp restore /home/you/damaged/nex.<time>.unreadable /home/you/wasp-data-restored --secret /path/to/site-secret.key --up-to <a>
+   ```
+
+   It says which commits are not in it: what was removed or taken away in them is back, and what was made in them is gone. If the cut falls inside a backup that never finished, the files it was copying may be missing, and the restore names each one. It exits with 65, since the restore stops short of the copy's last commits. Treat it as an older backup: check it as in [Checking a restore](#checking-a-restore), and before a live site runs on it, go through the accounts changed since, as [Restoring](#restoring) says.
+
+Keep the copy in the backup folder as it is until the site runs on a restore you have checked.
 
 ## What a restore can't bring back
 
