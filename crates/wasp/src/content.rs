@@ -2570,6 +2570,21 @@ pub(crate) struct Change<'a> {
     pub(crate) whole: bool,
 }
 
+/// The public content and its search index (G-148), from one publish.
+struct View {
+    manifest: Arc<Manifest>,
+    index: Arc<crate::site_search::Index>,
+}
+
+impl View {
+    fn new(manifest: Manifest, index: crate::site_search::Index) -> Arc<View> {
+        Arc::new(View {
+            manifest: Arc::new(manifest),
+            index: Arc::new(index),
+        })
+    }
+}
+
 /// The content the site serves, shared by every request and the editor.
 ///
 /// A request takes a snapshot (one `Arc`, no lock held while it renders). A
@@ -2577,9 +2592,10 @@ pub(crate) struct Change<'a> {
 /// store, and swaps it in; saves run one at a time, and readers only ever
 /// wait for the swap of a pointer, never for the store.
 pub struct Content {
-    live: RwLock<Arc<Manifest>>,
-    /// The search index of `live`, made again with every change (G-148).
-    index: RwLock<Arc<crate::site_search::Index>>,
+    /// What the site serves: the manifest and its search index, swapped
+    /// in together so a request never reads one from before a publish and
+    /// the other from after it.
+    live: RwLock<Arc<View>>,
     /// The content as the store has it, changed in place by each save,
     /// with what changed since the last publish.
     writer: Mutex<Head>,
@@ -2783,7 +2799,7 @@ impl Content {
     pub fn new(manifest: Manifest) -> Content {
         let index = crate::site_search::Index::build(&manifest.all());
         Content {
-            index: RwLock::new(Arc::new(index)),
+            live: RwLock::new(View::new(manifest.clone(), index)),
             writer: Mutex::new(Head {
                 manifest: manifest.clone(),
                 touched: Vec::new(),
@@ -2792,7 +2808,6 @@ impl Content {
             published: Mutex::new(0),
             lane: Mutex::new(Lane::default()),
             lane_turn: Condvar::new(),
-            live: RwLock::new(Arc::new(manifest)),
             built: Vec::new(),
             changed: Vec::new(),
             clock: Box::new(now_secs),
@@ -2833,8 +2848,7 @@ impl Content {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .manifest = next.clone();
-        *self.live.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
-        *self.index.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(index);
+        *self.live.write().unwrap_or_else(PoisonError::into_inner) = View::new(next, index);
         self
     }
 
@@ -2887,14 +2901,16 @@ impl Content {
         self.live
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .manifest
             .clone()
     }
 
     /// The search index of the content as it is now.
     pub(crate) fn search_index(&self) -> Arc<crate::site_search::Index> {
-        self.index
+        self.live
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .index
             .clone()
     }
 
@@ -2930,8 +2946,9 @@ impl Content {
             crate::save_stats::PUB_COPY.add(copying.elapsed());
             taken
         };
-        // The index first, made before either is swapped, so a search
-        // never reads an index older than the pages it links to for long.
+        // The index is made beside the manifest and both go live in one
+        // swap: a search never reads an index from another publish than
+        // the pages it links to.
         let indexing = std::time::Instant::now();
         let index = Arc::new(if whole || came_due {
             crate::save_stats::PUB_INDEX_WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2960,17 +2977,16 @@ impl Content {
         }
         crate::save_stats::BUILT.add(building.elapsed());
         let swapping = std::time::Instant::now();
-        let old_live = std::mem::replace(
+        let old = std::mem::replace(
             &mut *self.live.write().unwrap_or_else(PoisonError::into_inner),
-            next,
-        );
-        let old_index = std::mem::replace(
-            &mut *self.index.write().unwrap_or_else(PoisonError::into_inner),
-            index,
+            Arc::new(View {
+                manifest: next,
+                index,
+            }),
         );
         crate::save_stats::PUB_SWAP.add(swapping.elapsed());
-        // Freed off this path, outside both locks (at most one waits).
-        crate::drop_later::publishes().later(Box::new((old_live, old_index)));
+        // Freed off this path, outside the lock (at most one waits).
+        crate::drop_later::publishes().later(Box::new(old));
         crate::save_stats::PUBLISHED_SAVES.fetch_add(
             saves.saturating_sub(*published),
             std::sync::atomic::Ordering::Relaxed,
