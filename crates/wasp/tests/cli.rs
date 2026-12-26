@@ -465,3 +465,110 @@ fn every_command_that_opens_the_database_opens_it_after_the_move() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// A check run from the command line waits while another process holds the
+// backup folder's lock, as a backup pass of the running site does, and goes
+// ahead once it lets go.
+#[cfg(feature = "store-nex")]
+#[test]
+fn a_check_waits_for_a_backup_pass_in_another_process() {
+    use std::io::{BufRead as _, BufReader};
+    use std::process::Stdio;
+    use std::time::Duration;
+    let dir = std::env::temp_dir().join(format!("wasp-cli-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let backups = dir.join("backups");
+    {
+        let db =
+            wasp::nex::NexDb::open_keyed(&dir.join("nex"), Duration::ZERO, None).expect("open");
+        wasp::nex::NexAuth::new(db.clone())
+            .ensure_account("one@example.com", "a long password here", &["member"])
+            .expect("account");
+        wasp::backup::make(&db, &backups).expect("backup");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(backups.join(wasp::backup::LOCK))
+        .expect("lock file");
+    lock.lock().expect("held, as a pass holds it");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wasp"))
+        .args(["restore", "--verify"])
+        .arg(&backups)
+        .env("HOME", &dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run wasp");
+    let mut stderr = BufReader::new(child.stderr.take().expect("stderr"));
+    let mut said = String::new();
+    loop {
+        let mut line = String::new();
+        let n = stderr.read_line(&mut line).expect("read");
+        said.push_str(&line);
+        assert!(n > 0, "wasp ended without waiting: {said}");
+        if line.contains("a backup pass is writing") {
+            break;
+        }
+    }
+    assert!(child.try_wait().expect("state").is_none(), "still waiting");
+    std::thread::sleep(Duration::from_millis(300));
+    drop(lock);
+    let out = child.wait_with_output().expect("wait");
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut rest).expect("rest");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{said}{rest}{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("restores and opens"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A check run under a strict umask (root's 077, say) makes the backup
+// folder's lock file readable by every account, so the site's passes can
+// still lock it.
+#[cfg(all(unix, feature = "store-nex"))]
+#[test]
+fn a_check_under_a_strict_umask_leaves_a_lock_file_every_account_can_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Duration;
+    let dir = std::env::temp_dir().join(format!("wasp-cli-umask-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let backups = dir.join("backups");
+    {
+        let db =
+            wasp::nex::NexDb::open_keyed(&dir.join("nex"), Duration::ZERO, None).expect("open");
+        wasp::nex::NexAuth::new(db.clone())
+            .ensure_account("one@example.com", "a long password here", &["member"])
+            .expect("account");
+        wasp::backup::make(&db, &backups).expect("backup");
+        db.close(Duration::from_secs(5)).expect("closed");
+    }
+    let lock = backups.join(wasp::backup::LOCK);
+    let _ = std::fs::remove_file(&lock);
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg("umask 077 && exec \"$0\" restore --verify \"$1\"")
+        .arg(env!("CARGO_BIN_EXE_wasp"))
+        .arg(&backups)
+        .env("HOME", &dir)
+        .output()
+        .expect("run wasp");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mode = std::fs::metadata(&lock).expect("made").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+    let _ = std::fs::remove_dir_all(&dir);
+}

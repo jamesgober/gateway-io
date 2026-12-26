@@ -1356,11 +1356,11 @@ fn log_cut(
         None => said.push(
             "no backup to compare with: treat the cut as dropping saved commits, and restore instead".to_owned(),
         ),
-        Some(b) => match backup::newest_position(&b, secret.as_deref()) {
-            Ok(held) if kept >= held => said.push(format!(
-                "the newest backup holds commits up to {held}: the cut keeps all of them. Commits saved after that backup are lost only if the damage is to the files rather than a power cut"
+        Some(b) => match backup::newest_position_from_copy(&b, secret.as_deref(), scratch) {
+            Ok((held, how)) if kept >= held => said.push(format!(
+                "the newest backup ({how}) holds commits up to {held}: the cut keeps all of them. Commits saved after that backup are lost only if the damage is to the files rather than a power cut"
             )),
-            Ok(held) => {
+            Ok((held, _)) => {
                 backup_holds_more = true;
                 said.push(format!(
                     "the newest backup holds commits up to {held}, past what the cut keeps: do not cut, restore the newest backup instead"
