@@ -125,7 +125,9 @@ pub(crate) const WS_MESSAGES: BudgetClass = BudgetClass(1);
 /// [`Revoker::account`] and [`Revoker::session`] revoke the key in the
 /// bouncer with eject-now: everything running under it ends, idle WebSockets
 /// too, and the account's next sign-in or upgrade binds as usual (a
-/// revocation reaches only what existed when it was made). When the account
+/// revocation reaches only what existed when it was made). A connection
+/// opening at that moment is checked again as it opens, the way the recheck
+/// checks one, so it closes then if its session has ended. When the account
 /// itself asked (a password change, signing out everywhere), its own request
 /// is running under that key, so [`Revoker::account_sockets`] ends only its
 /// WebSockets.
@@ -500,26 +502,45 @@ impl WsHub {
             .map(|(tag, l)| (*tag, l.env.clone(), Arc::clone(&l.head), l.identity, l.rule))
             .collect();
         for (tag, env, head, was, rule) in open {
-            let found = identify(&self.core, &self.pool, &env, &*head, &mut |_| {
-                Upgrade::NotHere
-            });
-            let keep = match found {
-                Identified::Caller(now, _) => {
-                    // Changed permissions end it too: the service read what
-                    // they allowed when it opened.
-                    now.subject() == was.subject()
-                        && now.perms() == was.perms()
-                        && now.standing() == Standing::Good
-                        && matches!(self.core.access().check(&now, &rule), Decision::Allow)
-                }
-                // The store cannot answer, or the pool is busy: ask again
-                // next time rather than end a connection on a guess.
-                Identified::Refused(503) => true,
-                Identified::Refused(_) => false,
-            };
-            if !keep {
+            if !self.keeps(&env, &head, was, &rule) {
                 self.eject(tag);
             }
+        }
+    }
+
+    /// Whether open connection `tag` still has a caller that would be let
+    /// in now (the recheck's test), asked once as it opens: an upgrade
+    /// checked before a sign-out, a ban or a new level, and opened after it,
+    /// is then closed at once. From the moment it is in the open list,
+    /// anything that ends its account's sockets finds it too.
+    fn still_allowed(&self, tag: u64) -> bool {
+        let found = lock(&self.live)
+            .get(&tag)
+            .map(|l| (l.env.clone(), Arc::clone(&l.head), l.identity, l.rule));
+        match found {
+            Some((env, head, was, rule)) => self.keeps(&env, &head, was, &rule),
+            None => false,
+        }
+    }
+
+    /// Whether a connection opened by `was` under `rule` may stay open: its
+    /// head, authenticated again, gives the same caller and permissions, in
+    /// good standing, and the rule still lets it in.
+    fn keeps(&self, env: &Envelope, head: &OwnedHead, was: Identity, rule: &Rule) -> bool {
+        let found = identify(&self.core, &self.pool, env, head, &mut |_| Upgrade::NotHere);
+        match found {
+            Identified::Caller(now, _) => {
+                // Changed permissions end it too: the service read what
+                // they allowed when it opened.
+                now.subject() == was.subject()
+                    && now.perms() == was.perms()
+                    && now.standing() == Standing::Good
+                    && matches!(self.core.access().check(&now, rule), Decision::Allow)
+            }
+            // The store cannot answer, or the pool is busy: ask again
+            // next time rather than end a connection on a guess.
+            Identified::Refused(503) => true,
+            Identified::Refused(_) => false,
         }
     }
 
@@ -597,6 +618,11 @@ impl WebSocketService for GatewayWs {
     fn opened(&self, env: &Envelope, conn: &mut WebSocketConn<'_>) {
         if !self.hub.open(self.tag, env) {
             let _ = conn.close(1008, "too many connections");
+            return;
+        }
+        if !self.hub.still_allowed(self.tag) {
+            self.hub.close(self.tag);
+            let _ = conn.close(1008, "session ended");
             return;
         }
         self.opened.store(true, Ordering::Release);

@@ -28,9 +28,13 @@ use ws_net::{CloseCode, Connection, Message};
 /// A caller: the account, its permissions, its standing.
 type Caller3 = (u128, u64, Standing);
 
-/// Callers by bearer token.
+/// Callers by bearer token, and the tokens that stop working after their
+/// next check.
 #[derive(Clone, Default)]
-struct Tokens(Arc<Mutex<HashMap<String, Caller3>>>);
+struct Tokens(
+    Arc<Mutex<HashMap<String, Caller3>>>,
+    Arc<Mutex<std::collections::HashSet<String>>>,
+);
 
 impl Tokens {
     fn set(&self, token: &str, account: u128, perms: u64) {
@@ -41,6 +45,10 @@ impl Tokens {
     }
     fn remove(&self, token: &str) {
         self.0.lock().expect("tokens").remove(token);
+    }
+    /// `token` works for one more check, then stops.
+    fn once(&self, token: &str) {
+        self.1.lock().expect("once").insert(token.to_owned());
     }
 }
 
@@ -62,7 +70,13 @@ impl Authenticator for Tokens {
         if token == "banned" {
             return Authentication::Refused(Refusal::status(403));
         }
-        match self.0.lock().expect("tokens").get(token) {
+        let mut tokens = self.0.lock().expect("tokens");
+        let found = tokens.get(token).copied();
+        if found.is_some() && self.1.lock().expect("once").remove(token) {
+            tokens.remove(token);
+        }
+        drop(tokens);
+        match found.as_ref() {
             Some((account, perms, standing)) => Authentication::Identified(
                 Identity::user(UserId(*account), SessionId(account + 1000), PermSet(*perms))
                     .with_standing(*standing),
@@ -375,6 +389,33 @@ fn a_revoked_account_s_idle_connection_ends_at_once_and_may_come_back() {
     assert!(ended(&mut again), "ann's socket ended");
     bob.send_text("still").expect("send");
     assert_eq!(bob.read().expect("echo"), Message::Text("still".into()));
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn a_connection_whose_credential_stops_as_it_opens_closes_at_once() {
+    // A recheck an hour away: only the check at opening can close it.
+    let (door, addr, tokens) = open(WsSettings {
+        recheck: Duration::from_secs(3600),
+        ..WsSettings::default()
+    });
+    // The token passes the upgrade's check and stops right after it, before
+    // the connection opens.
+    tokens.set("ann", 7, 1);
+    tokens.once("ann");
+    let mut ann = connect(addr, "/ws", MEMBER).expect("101");
+    let at = std::time::Instant::now();
+    match ann.read() {
+        Ok(Message::Close(Some((code, _)))) => assert_eq!(code, CloseCode::POLICY_VIOLATION),
+        other => panic!("expected 1008, got {other:?}"),
+    }
+    assert!(at.elapsed() < Duration::from_secs(5), "closed as it opened");
+    wait_open(&door, 0);
+    // A working one opens as before.
+    tokens.set("ann", 7, 1);
+    let mut again = connect(addr, "/ws", MEMBER).expect("101");
+    again.send_text("here").expect("send");
+    assert_eq!(again.read().expect("echo"), Message::Text("here".into()));
     let _ = door.close(Duration::from_secs(2));
 }
 

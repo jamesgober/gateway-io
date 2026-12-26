@@ -20,6 +20,22 @@ pub(crate) const MAX_TRACKED: usize = 100_000;
 /// Added to `window`: nex-db counts by the wall clock, which may step back.
 pub(crate) const MARGIN: Duration = Duration::from_secs(60);
 
+/// How long after a failed read of the account emails they are read again.
+const REAL_RETRY: Duration = Duration::from_secs(60);
+
+/// The realm's account emails as the counts know them.
+#[derive(Debug, Default)]
+struct Real {
+    /// By digest; `None` until first read from the directory.
+    set: Option<HashSet<u64>>,
+    /// Emails that became an account's before the first read answered: the
+    /// read may have missed them, so they join its answer.
+    early: HashSet<u64>,
+    /// When the last read failed: nothing is kept from it, only the wait
+    /// before the next.
+    failed: Option<Instant>,
+}
+
 /// Every realm's [`Gate`], by realm name.
 #[derive(Debug, Default)]
 pub(crate) struct Gates(Mutex<HashMap<String, Arc<Gate>>>);
@@ -112,9 +128,9 @@ struct Map {
 pub(crate) struct Gate {
     start: Instant,
     hasher: std::hash::RandomState,
-    /// The emails of the realm's accounts, by digest; `None` until first
-    /// read from the directory.
-    real: RwLock<Option<HashSet<u64>>>,
+    /// The emails of the realm's accounts.
+    real: RwLock<Real>,
+    real_retry: Duration,
     accounts: Mutex<Map>,
     others: Mutex<Map>,
     cap: usize,
@@ -137,7 +153,8 @@ impl Gate {
         Gate {
             start: Instant::now(),
             hasher: std::hash::RandomState::new(),
-            real: RwLock::new(None),
+            real: RwLock::new(Real::default()),
+            real_retry: REAL_RETRY,
             accounts: Mutex::default(),
             others: Mutex::default(),
             cap,
@@ -153,18 +170,36 @@ impl Gate {
         u32::try_from(self.start.elapsed().as_secs()).unwrap_or(u32::MAX)
     }
 
-    /// Whether the account emails have been read in.
-    pub(crate) fn has_real(&self) -> bool {
-        self.real
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+    /// Whether the account emails should be read from the directory now:
+    /// not read yet, and no failed read in the last minute.
+    pub(crate) fn wants_real(&self) -> bool {
+        let real = self.real.read().unwrap_or_else(PoisonError::into_inner);
+        real.set.is_none() && real.failed.is_none_or(|at| at.elapsed() >= self.real_retry)
     }
 
-    /// The account emails, read from the directory.
+    /// The account emails, read from the directory, with those that became
+    /// an account's while it was read.
     pub(crate) fn set_real<'a>(&self, emails: impl Iterator<Item = &'a str>) {
-        let set = emails.map(|e| self.key(e)).collect();
-        *self.real.write().unwrap_or_else(PoisonError::into_inner) = Some(set);
+        let read: HashSet<u64> = emails.map(|e| self.key(e)).collect();
+        let mut real = self.real.write().unwrap_or_else(PoisonError::into_inner);
+        let early = std::mem::take(&mut real.early);
+        real.failed = None;
+        let set = real.set.get_or_insert_with(HashSet::new);
+        set.extend(read);
+        for key in early {
+            set.insert(key);
+            // Moved while the set is held, so no check counts in between.
+            self.adopt(key);
+        }
+    }
+
+    /// The account emails could not be read: they are read again after a
+    /// wait, and every email counts as another email until then.
+    pub(crate) fn real_failed(&self) {
+        self.real
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .failed = Some(Instant::now());
     }
 
     /// One more account email (a new account, or a changed email). What
@@ -173,13 +208,24 @@ impl Gate {
     pub(crate) fn add_real(&self, identifier: &str) {
         let key = self.key(identifier);
         let mut real = self.real.write().unwrap_or_else(PoisonError::into_inner);
-        let Some(set) = real.as_mut() else {
+        let Some(set) = real.set.as_mut() else {
+            // Not read yet, or a read is running: it joins the read's answer.
+            if real.early.len() < self.cap {
+                real.early.insert(key);
+            }
             return;
         };
         if !set.insert(key) {
             return;
         }
         // Moved while the set is held, so no check counts in between.
+        self.adopt(key);
+    }
+
+    /// What `key` held among other emails moves to the account emails'
+    /// count: nex-db counted those tries against it too. Called with the
+    /// set held.
+    fn adopt(&self, key: u64) {
         let held = self
             .others
             .lock()
@@ -201,6 +247,7 @@ impl Gate {
         self.real
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .set
             .as_ref()
             .is_some_and(|set| set.contains(&key))
     }
@@ -554,6 +601,45 @@ mod tests {
         );
         let (accounts, others) = g.sizes();
         assert_eq!((accounts, others), (1, 0));
+    }
+
+    #[test]
+    fn an_account_made_while_the_emails_are_read_is_one_of_them() {
+        let g = Gate::default();
+        // Made after the read looked, before its answer was kept.
+        for _ in 0..2 {
+            g.reserve("new@example.com", Class::Unknown, 5, WINDOW)
+                .expect("u")
+                .keep();
+        }
+        g.add_real("New@example.com");
+        g.set_real(["ann@example.com"].into_iter());
+        assert!(g.is_real(g.key("new@example.com")));
+        assert!(g.is_real(g.key("ann@example.com")));
+        assert_eq!(
+            g.held("new@example.com", Class::Unknown),
+            2,
+            "its tries came with it"
+        );
+        assert_eq!(g.sizes(), (1, 0));
+        // A second answer adds to the first and drops nothing.
+        g.add_real("later@example.com");
+        g.set_real(["ann@example.com"].into_iter());
+        assert!(g.is_real(g.key("later@example.com")));
+    }
+
+    #[test]
+    fn a_failed_read_of_the_emails_is_read_again_and_kept_as_nothing() {
+        let mut g = Gate::default();
+        assert!(g.wants_real());
+        g.real_failed();
+        assert!(!g.wants_real(), "not again at once");
+        assert!(!g.is_real(g.key("ann@example.com")));
+        g.real_retry = Duration::ZERO;
+        assert!(g.wants_real(), "read again after the wait");
+        g.set_real(["ann@example.com"].into_iter());
+        assert!(!g.wants_real());
+        assert!(g.is_real(g.key("ann@example.com")));
     }
 
     #[test]

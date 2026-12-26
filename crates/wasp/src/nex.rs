@@ -2553,7 +2553,7 @@ impl NexAuth {
         let Some((unknown, known)) = gate::shares(lockout.attempts) else {
             return check();
         };
-        if !self.gate.has_real() {
+        if self.gate.wants_real() {
             self.read_real();
         }
         let limit = match class {
@@ -2580,16 +2580,17 @@ impl NexAuth {
         self.policy().lockout.window + gate::MARGIN
     }
 
-    /// Reads the realm's account emails into its counts, once.
+    /// Reads the realm's account emails into its counts, once it works.
     fn read_real(&self) {
         match self.accounts() {
             Ok(all) => self.gate.set_real(all.iter().map(|(i, _)| i.as_str())),
             Err(e) => {
-                // Counted as other emails until they sign in or change.
+                // Counted as other emails until a read works, a minute on
+                // at the soonest, so this line comes at most once a minute.
                 crate::events::warn_always(format!(
-                    "the account emails could not be read for the sign-in counts: {e}"
+                    "the account emails could not be read for the sign-in counts, read again in a minute: {e}"
                 ));
-                self.gate.set_real(std::iter::empty());
+                self.gate.real_failed();
             }
         }
     }
