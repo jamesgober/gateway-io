@@ -56,6 +56,8 @@
 
 mod bits;
 mod cursor;
+#[doc(hidden)]
+pub mod fuzz;
 mod index;
 pub mod limits;
 mod query;
