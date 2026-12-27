@@ -212,6 +212,19 @@ pub struct Bound {
 
 luminess::view!(Bound as "bound" { field: text, min: text, max: text });
 
+/// One sort of a listing search (`page.listings.sorts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SortLink {
+    /// The sort's name.
+    pub value: String,
+    /// It is the sort in use.
+    pub selected: bool,
+    /// The search sorted this way, with the filters and ranges asked kept.
+    pub url: String,
+}
+
+luminess::view!(SortLink as "sort_link" { value: text, selected: bool, url: text });
+
 /// Entries a range left out for having no value in it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeftOut {
@@ -243,7 +256,7 @@ pub struct ListingsView {
     /// The sort in use, or empty for the first declared.
     pub sort: String,
     /// Every sort declared, the one in use selected.
-    pub sorts: Arc<Vec<Arc<Choice>>>,
+    pub sorts: Arc<Vec<Arc<SortLink>>>,
     /// The filters asked.
     pub picked: Arc<Vec<Arc<Picked>>>,
     /// The ranges asked.
@@ -252,6 +265,9 @@ pub struct ListingsView {
     pub left_out: Arc<Vec<Arc<LeftOut>>>,
     /// The search's own address, without a query.
     pub path: String,
+    /// The query asked for words (`q`), which this search doesn't look at
+    /// yet: the page says so rather than show every match as "found".
+    pub no_words: bool,
 }
 
 luminess::view!(ListingsView as "listings" {
@@ -262,11 +278,12 @@ luminess::view!(ListingsView as "listings" {
     busy: bool,
     limited: bool,
     sort: text,
-    sorts: list(object(Choice)),
+    sorts: list(object(SortLink)),
     picked: list(object(Picked)),
     bounds: list(object(Bound)),
     left_out: list(object(LeftOut)),
     path: text,
+    no_words: bool,
 });
 
 /// The pages of the post listing (`page.paging`, G-152), on a listing of
@@ -461,12 +478,21 @@ pub struct Editor {
     /// The largest picture an editor may add, in KB, or empty when the site
     /// keeps no pictures (G-155).
     pub picture_kb: String,
-    /// Entries a listing search had to leave out, and why: listed on the
-    /// content page so they are fixed, not missed.
+    /// The first [`LEFT_OUT_SHOWN`] entries the listing searches had to
+    /// leave out, and why: listed on the content page so they are fixed,
+    /// not missed.
     pub left_out: Arc<Vec<Arc<LeftOutEntry>>>,
+    /// How many they left out in all.
+    pub left_out_total: i64,
+    /// What they left out, by slug: for the entry in the form's note
+    /// (never given to a template).
+    pub refused: Vec<Arc<std::collections::BTreeMap<String, String>>>,
     /// Why the entry in the form can't be found in search, or empty.
     pub search_note: String,
 }
+
+/// How many left-out entries the content page lists.
+pub const LEFT_OUT_SHOWN: usize = 50;
 
 /// An entry a listing search had to leave out (`page.editor.left_out`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -580,6 +606,7 @@ luminess::view!(Editor as "editor" {
     home: text,
     picture_kb: text,
     left_out: list(object(LeftOutEntry)),
+    left_out_total: int,
     search_note: text,
 });
 
@@ -2280,6 +2307,12 @@ pub fn reload(theme: &SiteTheme, dir: &Path, rules: &ErrorRules) -> Result<(), T
 /// Theme reloads since start: part of a page's tag, so a reloaded theme
 /// never answers `304` with a page made by the old one.
 static THEME_RELOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a reload as [`reload`] does (tests).
+#[cfg(test)]
+pub(crate) fn count_a_reload() {
+    THEME_RELOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// How many times the theme was reloaded since start.
 #[must_use]

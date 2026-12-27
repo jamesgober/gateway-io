@@ -91,6 +91,9 @@ pub struct SiteSettings {
     /// Listing searches each address may make a minute
     /// (`site.listing_searches_per_minute`, 10 to 100,000, default 120).
     pub listing_per_minute: u32,
+    /// The connection workers the gateway runs (`gateway.workers`), which
+    /// listing searches may take at most half of.
+    pub workers: u16,
     /// The largest picture an editor adds to an entry, in bytes
     /// (`site.picture_max_kb`, 0 to 16,384, default 4,096); 0 turns pictures
     /// off (G-155).
@@ -341,6 +344,7 @@ impl Default for SiteSettings {
             theme_poll: Duration::from_secs(1),
             per_page: PER_PAGE,
             listing_per_minute: crate::site_listings::PER_MINUTE,
+            workers: gateway_io::Settings::default().workers,
             picture_max_bytes: PICTURE_KB * 1024,
             picture_quota_bytes: PICTURE_QUOTA_MB * 1024 * 1024,
             https_sign_in: false,
@@ -451,6 +455,8 @@ impl SiteSettings {
                     }
                 }
             },
+            // The gateway reads and checks these settings itself.
+            workers: gateway_io::Settings::from_config(config).map_or(d.workers, |g| g.workers),
             listing_per_minute: {
                 use crate::site_listings::{PER_MINUTE_LEAST, PER_MINUTE_MOST};
                 let n: i64 = config
@@ -616,9 +622,10 @@ impl Pages {
             forms: cfg!(feature = "store-nex") && !settings.forms.is_empty(),
             chat_mail: false,
             searches: Arc::default(),
-            listing_searches: Arc::new(crate::site_listings::Searching::new(
-                settings.listing_per_minute,
-            )),
+            listing_searches: Arc::new(
+                crate::site_listings::Searching::new(settings.listing_per_minute, settings.workers)
+                    .under(base),
+            ),
             feeds,
             per_page: settings.per_page.clamp(1, MAX_PER_PAGE),
             picture_bytes: 0,
@@ -886,6 +893,13 @@ impl Pages {
 
     /// A listing search's page: never kept by a cache, and indexed only
     /// as the plain browse page (any query makes it `noindex, follow`).
+    /// The same, its listing searches run by `searching` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_searching(mut self, searching: crate::site_listings::Searching) -> Pages {
+        self.listing_searches = Arc::new(searching);
+        self
+    }
+
     pub(crate) fn listing_page(
         &self,
         title: &str,
@@ -1351,7 +1365,7 @@ fn listing_routes<I: web_net::Identity, R: Clone + Send + Sync + 'static>(
                     let view = p.content.listing_view();
                     let query = cx.request().query().map(str::to_owned);
                     let asked = query.as_deref().is_some_and(|q| !q.is_empty());
-                    let client = cx.request().client().addr().map(address_key);
+                    let client = cx.request().client().addr();
                     let Some(reply) =
                         p.listing_searches
                             .search(&view, &d.path, query.as_deref(), client)
@@ -1682,6 +1696,36 @@ mod gatekeeper_site {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A listing page's tag changes with the publish, the theme's assets
+    /// and its reloads, and is keyed by this process: a tag from before a
+    /// restart never matches one after it.
+    #[test]
+    fn a_listing_tag_follows_the_publish_the_theme_and_the_process() {
+        use std::hash::BuildHasher;
+        let pages = Pages::new(
+            &SiteSettings::default(),
+            Content::new(crate::content::Manifest::sample()),
+        );
+        let site = (*pages.shown()).clone();
+        let tag = listing_tag(1, &site);
+        assert_eq!(tag, listing_tag(1, &site), "the same inputs, the same tag");
+        assert!(tag.starts_with("l1-"));
+        assert_ne!(tag, listing_tag(2, &site), "the publish");
+        let css = SiteInfo {
+            css: format!("{}?v=2", site.css),
+            ..site.clone()
+        };
+        assert_ne!(tag, listing_tag(1, &css), "the theme's assets");
+        // Not what an unkeyed hash of the same inputs gives: the key is
+        // this process's own.
+        let unkeyed =
+            std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
+                .hash_one((&site.css, &site.icon, crate::theme::theme_reloads()));
+        assert_ne!(tag, format!("l1-{unkeyed:016x}"), "keyed by the process");
+        crate::theme::count_a_reload();
+        assert_ne!(tag, listing_tag(1, &site), "a theme reload");
+    }
 
     #[test]
     fn the_reset_ceiling_is_four_budgets_within_the_hosts_room() {

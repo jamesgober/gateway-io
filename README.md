@@ -9,7 +9,7 @@ The front door of WASP, my platform for web applications and services, with the 
 | `crates/wasp-core` | the passport and its stage types, the passport pool, customs, the gates seam (authentication, authorization), the service seam, the core, the hello stub |
 | `crates/gateway-io` | serve-net wiring: the bouncer door and egress, admission on the passport pool, the request and response pipelines, the urgent line as the transport's control line, server-time metrics; the gatekeeper adapter (feature `gatekeeper`) |
 | `crates/wasp` | the process: boot phases 0 to 4, shutdown in reverse; the first web site (web-net, Luminess themes, a content store), behind the gatekeeper |
-| `crates/wasp-search` | an in-memory index for finding entries by declared fields: filters, ranges, sorts and pages that hold their place while entries change; copied cheaply for each publish, std only (not wired into the site yet) |
+| `crates/wasp-search` | an in-memory index for finding entries by declared fields: filters, ranges, sorts and pages that hold their place while entries change; copied cheaply for each publish, std only; the site's listing searches run on it |
 
 ## The path of a request
 
@@ -390,7 +390,7 @@ required = true
 
 A name is lower case letters, digits and `_`, not `post` or `page`. A site declares up to 8 kinds. Its fields are declared like the others, under `[content.fields.<name>]`.
 
-The editor's list has a **New** link for each kind. An entry of a declared kind has drafts, publish times and previews like a post. It is in search and the sitemap, but not on the home page, in the feed or in the API. Slugs are shared by every kind, so no two entries have the same one. Stores keep an entry under its kind. A store holding entries of a kind that is no longer declared won't open until the declaration is back, so nothing is dropped by mistake.
+The editor's list has a **New** link for each kind. An entry of a declared kind has drafts, publish times and previews like a post. It is in search and the sitemap, but not on the home page, in the feed or in the API. A kind can also have a search page of its own; see [Listing search](#listing-search). Slugs are shared by every kind, so no two entries have the same one. Stores keep an entry under its kind. A store holding entries of a kind that is no longer declared won't open until the declaration is back, so nothing is dropped by mistake.
 
 A kind with `owners = true` gives each entry a status in place of draft or published:
 
@@ -479,6 +479,50 @@ The admin socket's `status` also says how full the disks are, in whole percent: 
 Every page of the default theme has a search box, and `/search?q=` lists the posts and pages whose title, summary or text hold every word you typed, in any case. A word of two letters or more also finds the words it starts, so `pass` finds `passport`. A title match comes first, then a summary match, then one in the text; among equals the newest post comes first. A result shows its summary, or the words around the match when it has none. It shows at most 50 results and says when there are more.
 
 Search reads a word index the site keeps beside its content and updates whenever a post or page is saved, edited or deleted, so a search costs about the same however many posts there are. The index leaves out the home page's text and any page or post whose robots field says `noindex`. One address may search 60 times a minute. The search page itself is marked `noindex` and is never kept in the guest cache, since every question is its own page. A theme without a `search` page gets the admin theme's.
+
+### Listing search
+
+A kind of your own can have a search page of its own, where visitors narrow the entries down by their fields: make, price from and to, newest first. It is declared under `[content.search.<kind>]`:
+
+```toml
+[content.search.listing]
+path = "/boats/"                     # where the search page is
+filters = ["make", "status"]         # fields a visitor picks values of
+ranges = ["price", "year"]           # whole-number or date fields, from and to
+sorts = ["price", "-price", "newest=-year"]   # the first is the default
+found = ["live", "pending"]          # statuses it holds (kinds with owners)
+template = "listings"                # the theme's page for it
+
+[content.search.listing.defaults]
+status = "live"                      # a filter's value when none is asked
+
+[content.search.listing.aliases.make]
+merc = "mercury"                     # a value asked under another name
+
+[content.search.listing.params]
+most = "price.max"                   # a name of your own in the address
+```
+
+| Key | Default | What it is |
+|---|---|---|
+| `path` | required | the page's address, like `/boats/`. It can't be a kind's path or under one, or start like a page the site has itself (`/about`, `/sign-in`, `/media`, `/static` and the rest) |
+| `filters` | none | fields of the kind a visitor picks values of: text (with `max_len` of at most 100), select, bool, number or state, and `status` on a kind with owners |
+| `ranges` | none | whole-number (`whole = true`) or date fields, asked as `price.min` and `price.max` |
+| `sorts` | none | ranges to sort on, `-` for highest first, optionally named (`newest=-year`) |
+| `found` | `["live"]` | for a kind with owners: the statuses it holds, out of `live`, `pending` and `sold` |
+| `template` | `listings` | the theme page that shows it |
+| `defaults`, `aliases` | none | per filter: its value when none is asked, and other names for a value |
+| `params` | none | names of your own for a filter or a range's `.min` or `.max`. `sort`, `after`, `n` and `q` keep their names |
+
+The page is at the path without its last `/` (`/boats`), under the site's base like every page. It holds only what the public site shows: a draft, a scheduled entry, one whose status isn't in `found`, and owner-only fields are never in it. Each save changes it before the save answers. An entry it can't hold (a value too long, or a range that isn't a whole number after the fields changed) is refused when saved, with the reason. One stored before the rules changed is left out, listed under **Not in search** on the editor's list (the first 50, with how many in all), and its edit page says why. `wasp status` counts them.
+
+A theme reads the page in `page.listings`: `hits` (entries, in order), `total`, `next` (the next page's address, empty on the last), `sorts` (each with `value`, `selected` and its `url`, which keeps the filters picked), `picked`, `bounds`, `left_out`, `path`, and `busy`, `limited` and `no_words`. The default theme's `listings.html` shows them. A page holds 24 entries unless the address asks for up to 48 (`n=`). `next` holds its place while entries change: the next page carries on from the last entry shown.
+
+Searching never takes the site from everyone else. At most half the gateway's connection workers search at once, so at least one is always free for saves, sign-ins and every other page. A search that finds no place, or takes longer than 50 ms, answers `503` with `Retry-After: 1` and a page that says to try again, never an empty "nothing found". A site with a single worker searches one at a time, each held to 10 ms, and its other pages wait for that search. One address may search `site.listing_searches_per_minute` times a minute (10 to 100,000, default 120), counted as the other limits count it (an IPv6 address by its /64), and gets `429` past that. Words (`q=`) aren't searched yet; the page says so.
+
+A full page is sent with `Cache-Control: no-cache` and a tag that changes with each publish, the theme and a restart, so a browser asks again and gets `304` when nothing changed. A busy or limited answer, and every page of a private site, is `no-store` and has no tag. A page asked with a query says `noindex, follow` to search engines.
+
+`wasp status` reports `listing_entries`, `listing_refused` and `listing_refused_first` (the first 10 left out) from the start, and `listing_searches`, `listing_search_us`, `listing_search_us_max`, `listing_too_much` (out of time), `listing_lane_full` (no place free), `listing_limited`, `listing_missing`, `listing_rebuilds` and `listing_rebuild_failed`, with `publish_listings_us` for the time publishes spend on it.
 
 ### Feed, sitemap and robots.txt
 

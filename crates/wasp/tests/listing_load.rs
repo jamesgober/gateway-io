@@ -1,0 +1,388 @@
+//! Saves and sign-ins while listing searches run flat out, on four
+//! connection workers: the measurement behind the limit on searches at
+//! once (half the workers). Ignored: it runs for a minute and loads the
+//! machine. Run it alone, on a quiet machine:
+//!
+//! ```text
+//! cargo test --release -p wasp --features store-nex --test listing_load -- --ignored --nocapture
+//! ```
+//!
+//! `LISTING_LOAD_DIR` keeps the seeded content between runs (50,000
+//! entries take a few minutes to write).
+
+#![cfg(feature = "store-nex")]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gateway_io::{Door, Settings, WebServices};
+use wasp::content::{BisonStore, ContentStore, Draft, Fields, Kind, Manifest, Publish};
+use wasp::nex::{EDITOR_ROLE, MEMBER_ROLE, NexAuth};
+use wasp_core::suite::config::Config;
+use wasp_core::suite::kernel::UrgentLine;
+
+const PASSWORD: &str = "correct horse battery staple";
+const EDITOR: &str = "ed@example.com";
+const ENTRIES: usize = 50_000;
+const WORKERS: u16 = 4;
+const SIGNERS: usize = 8;
+const PHASE: Duration = Duration::from_secs(20);
+const SEARCHERS: usize = 16;
+
+fn slash(p: &Path) -> String {
+    p.display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
+fn text(data: &Path) -> String {
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[gateway]\nworkers = {WORKERS}\n\n\
+         [auth]\nstore = \"nex\"\n\n[content]\nstore = \"bison\"\npath = \"{}\"\n\n[nex]\npath = \"{}\"\n\n\
+         [content.kind.listing]\nlabel = \"Boats\"\npath = \"/boat/\"\ntemplate = \"post\"\n\n\
+         [content.fields.listing.make]\ntype = \"select\"\nlabel = \"Make\"\noptions = [\"Mercury\", \"Yamaha\", \"Fountain\", \"Sea Ray\"]\n\n\
+         [content.fields.listing.price]\ntype = \"number\"\nlabel = \"Price\"\nwhole = true\n\n\
+         [content.search.listing]\npath = \"/boats/\"\nfilters = [\"make\"]\nranges = [\"price\"]\nsorts = [\"price\", \"-price\"]\n",
+        slash(&theme),
+        slash(&data.join("content.bison")),
+        slash(&data.join("nex"))
+    )
+}
+
+/// Writes the entries once; a folder that has them is used as it is.
+fn seed(data: &Path, config: &Config) {
+    let marker = data.join("seeded");
+    if marker.exists() {
+        return;
+    }
+    let t = Instant::now();
+    let fields = Fields::from_config(config).expect("fields");
+    let kind: Kind = fields.kind("listing").expect("kind");
+    let store: Arc<dyn ContentStore> =
+        Arc::new(BisonStore::open(data.join("content.bison")).expect("store"));
+    let mut m = Manifest::open_with(store, "", false, fields).expect("open");
+    let makes = ["Mercury", "Yamaha", "Fountain", "Sea Ray"];
+    for i in 0..ENTRIES {
+        let slug = format!("boat-{i:05}");
+        let price = (1_000 + (i * 7_919) % 400_000).to_string();
+        m.save(&Draft {
+            kind,
+            slug: &slug,
+            title: &slug,
+            summary: "A boat.",
+            body: "A boat for sale.",
+            date: "2026-12-01",
+            meta: wasp::content::Meta::default(),
+            fields: vec![
+                ("make".into(), makes[i % 4].into()),
+                ("price".into(), price),
+            ],
+            publish: Publish::default(),
+        })
+        .expect("save");
+    }
+    drop(m);
+    std::fs::write(&marker, b"").expect("marker");
+    println!("seeded {ENTRIES} entries in {:?}", t.elapsed());
+}
+
+struct Got {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+impl Got {
+    fn cookie(&self, name: &str) -> Option<String> {
+        self.head
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .map(|l| l[11..].trim())
+            .rev()
+            .find(|c| c.starts_with(&format!("{name}=")))
+            .map(|c| c.split(';').next().unwrap_or_default().to_owned())
+    }
+
+    fn csrf(&self) -> String {
+        let at = self
+            .body
+            .find("name=\"csrf_token\" value=\"")
+            .expect("csrf field")
+            + 25;
+        let rest = &self.body[at..];
+        rest[..rest.find('"').expect("end")].to_owned()
+    }
+}
+
+/// One request on a new connection.
+fn send(addr: SocketAddr, request: &str) -> Got {
+    let mut s = TcpStream::connect(addr).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("timeout");
+    s.write_all(request.as_bytes()).expect("write");
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    Got {
+        status: head.get(9..12).and_then(|s| s.parse().ok()).unwrap_or(0),
+        head: head.to_owned(),
+        body: body.to_owned(),
+    }
+}
+
+fn get(addr: SocketAddr, target: &str, cookie: &str) -> Got {
+    let c = if cookie.is_empty() {
+        String::new()
+    } else {
+        format!("Cookie: {cookie}\r\n")
+    };
+    send(
+        addr,
+        &format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n{c}Connection: close\r\n\r\n"),
+    )
+}
+
+fn post(addr: SocketAddr, target: &str, cookie: &str, body: &str) -> Got {
+    send(
+        addr,
+        &format!(
+            "POST {target} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// A whole sign-in: the form, then the password (on the CPU pool).
+fn sign_in(addr: SocketAddr, email: &str) -> String {
+    let first = get(addr, "/sign-in", "");
+    let pre = first.cookie("__Host-nexpre").expect("pre-session cookie");
+    let page = get(addr, "/sign-in", &pre);
+    let body = format!(
+        "email={}&password={}&csrf_token={}",
+        encode(email),
+        encode(PASSWORD),
+        encode(&page.csrf())
+    );
+    let done = post(addr, "/sign-in", &pre, &body);
+    assert_eq!(done.status, 303, "sign-in: {}", done.head);
+    done.cookie("__Host-nex").expect("session")
+}
+
+/// Searches on one kept-alive connection until `stop`, counting answers.
+fn searcher(addr: SocketAddr, stop: &AtomicBool, ok: &AtomicU64, busy: &AtomicU64, n: usize) {
+    let queries = [
+        "/boats?sort=-price&n=48",
+        "/boats?make=yamaha&price.min=50000&price.max=300000&n=48",
+        "/boats",
+        "/boats?make=mercury&make=fountain&sort=price&n=48",
+    ];
+    let mut s = TcpStream::connect(addr).expect("connect");
+    let mut r = BufReader::new(s.try_clone().expect("clone"));
+    let mut i = n;
+    while !stop.load(Ordering::Relaxed) {
+        let q = queries[i % queries.len()];
+        i += 1;
+        if s.write_all(format!("GET {q} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .is_err()
+        {
+            s = TcpStream::connect(addr).expect("connect");
+            r = BufReader::new(s.try_clone().expect("clone"));
+            continue;
+        }
+        let mut line = String::new();
+        if r.read_line(&mut line).unwrap_or(0) == 0 {
+            s = TcpStream::connect(addr).expect("connect");
+            r = BufReader::new(s.try_clone().expect("clone"));
+            continue;
+        }
+        let status: u16 = line.get(9..12).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut len = 0usize;
+        let mut close = false;
+        loop {
+            let mut h = String::new();
+            if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                break;
+            }
+            let lower = h.to_ascii_lowercase();
+            if let Some(v) = lower.strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+            if lower.starts_with("connection:") && lower.contains("close") {
+                close = true;
+            }
+        }
+        let mut body = vec![0; len];
+        if r.read_exact(&mut body).is_err() {
+            close = true;
+        }
+        match status {
+            200 => ok.fetch_add(1, Ordering::Relaxed),
+            _ => busy.fetch_add(1, Ordering::Relaxed),
+        };
+        if close {
+            s = TcpStream::connect(addr).expect("connect");
+            r = BufReader::new(s.try_clone().expect("clone"));
+        }
+    }
+}
+
+fn pct(v: &mut [Duration], p: f64) -> Duration {
+    if v.is_empty() {
+        return Duration::ZERO;
+    }
+    v.sort_unstable();
+    let at = ((v.len() as f64 - 1.0) * p).round() as usize;
+    v[at]
+}
+
+fn line(name: &str, v: &mut [Duration]) -> String {
+    let n = v.len();
+    let (p50, p99) = (pct(v, 0.50), pct(v, 0.99));
+    let max = v.last().copied().unwrap_or_default();
+    format!("{name:9} n={n:5} p50={p50:>10.2?} p99={p99:>10.2?} max={max:>10.2?}")
+}
+
+/// One phase: saves, sign-ins and page views measured, with `searchers`
+/// searching flat out beside them.
+fn phase(addr: SocketAddr, editor: &str, label: &str, searchers: usize) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (ok, busy) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let mut threads = Vec::new();
+    for n in 0..searchers {
+        let (stop, ok, busy) = (stop.clone(), ok.clone(), busy.clone());
+        threads.push(std::thread::spawn(move || {
+            searcher(addr, &stop, &ok, &busy, n)
+        }));
+    }
+    let saves = Arc::new(Mutex::new(Vec::new()));
+    let signs = Arc::new(Mutex::new(Vec::new()));
+    let views = Arc::new(Mutex::new(Vec::new()));
+    let until = Instant::now() + PHASE;
+    let mut work = Vec::new();
+    {
+        let (saves, editor, label) = (saves.clone(), editor.to_owned(), label.to_owned());
+        work.push(std::thread::spawn(move || {
+            let mut i = 0u64;
+            while Instant::now() < until {
+                let csrf = get(addr, "/admin/new/listing", &editor).csrf();
+                let slug = format!("load-{label}-{i}");
+                i += 1;
+                let body = format!(
+                    "kind=listing&slug={slug}&was=&title=Load&summary=&date=2026-12-01&body=A+boat.&status=live&publish_at=&f_make=Yamaha&f_price=12345&csrf_token={}",
+                    encode(&csrf)
+                );
+                let t = Instant::now();
+                let r = post(addr, "/admin/save", &editor, &body);
+                let took = t.elapsed();
+                assert_eq!(r.status, 303, "save: {}", r.head);
+                saves.lock().expect("saves").push(took);
+            }
+        }));
+    }
+    for k in 0..SIGNERS {
+        let signs = signs.clone();
+        work.push(std::thread::spawn(move || {
+            while Instant::now() < until {
+                let t = Instant::now();
+                sign_in(addr, &format!("load{k}@example.com"));
+                signs.lock().expect("signs").push(t.elapsed());
+            }
+        }));
+    }
+    {
+        let views = views.clone();
+        work.push(std::thread::spawn(move || {
+            while Instant::now() < until {
+                let t = Instant::now();
+                let r = get(addr, "/about", "");
+                assert!(r.status == 200 || r.status == 404, "{}", r.head);
+                views.lock().expect("views").push(t.elapsed());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }));
+    }
+    for w in work {
+        w.join().expect("worker");
+    }
+    stop.store(true, Ordering::Relaxed);
+    for t in threads {
+        let _ = t.join();
+    }
+    println!("--- {label}: {searchers} searchers flat out");
+    println!("{}", line("saves", &mut saves.lock().expect("saves")));
+    println!("{}", line("sign-ins", &mut signs.lock().expect("signs")));
+    println!("{}", line("pages", &mut views.lock().expect("views")));
+    if searchers > 0 {
+        let (o, b) = (ok.load(Ordering::Relaxed), busy.load(Ordering::Relaxed));
+        let secs = PHASE.as_secs_f64();
+        println!(
+            "searches  200={o} ({:.0}/s)  busy={b} ({:.0}/s)",
+            o as f64 / secs,
+            b as f64 / secs
+        );
+    }
+}
+
+#[test]
+#[ignore = "a load measurement: run alone with --ignored"]
+fn saves_and_sign_ins_while_searches_run_flat_out() {
+    let data: PathBuf = std::env::var_os("LISTING_LOAD_DIR").map_or_else(
+        || std::env::temp_dir().join("wasp-listing-load"),
+        PathBuf::from,
+    );
+    std::fs::create_dir_all(&data).expect("dir");
+    let config = Config::from_text(&text(&data)).expect("config");
+    seed(&data, &config);
+    let t = Instant::now();
+    let wiring = wasp::wire(&config).expect("wiring");
+    println!("opened {ENTRIES} entries in {:?}", t.elapsed());
+    let auth = NexAuth::new(wiring.nex.clone().expect("nex-db"));
+    auth.ensure_account(EDITOR, PASSWORD, &[MEMBER_ROLE, EDITOR_ROLE])
+        .expect("editor");
+    for k in 0..SIGNERS {
+        auth.ensure_account(&format!("load{k}@example.com"), PASSWORD, &[MEMBER_ROLE])
+            .expect("account");
+    }
+    let mut web = WebServices::new();
+    web.attach(wiring.core.service_tag("web").expect("web"), wiring.site);
+    let settings = Settings {
+        listen: "127.0.0.1:0".into(),
+        workers: WORKERS,
+        passports: 256,
+        exempt: vec![std::net::IpAddr::from([127, 0, 0, 1])],
+        ..Settings::default()
+    };
+    let door = Door::open(wiring.core, &settings, UrgentLine::detached(), web).expect("opens");
+    let addr = door.local_addr().expect("addr");
+    let editor = sign_in(addr, EDITOR);
+    assert_eq!(
+        get(addr, "/boats?n=1", "").status,
+        200,
+        "the search answers"
+    );
+    println!(
+        "{WORKERS} workers, {ENTRIES} entries, {SIGNERS} sign-in loops, 1 save loop, phases of {PHASE:?}"
+    );
+    phase(addr, &editor, "before", 0);
+    phase(addr, &editor, "searching", SEARCHERS);
+    phase(addr, &editor, "after", 0);
+    let _ = door.close(Duration::from_secs(5));
+}

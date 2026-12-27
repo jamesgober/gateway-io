@@ -922,10 +922,7 @@ fn status_line(realms: &[NexAuth]) -> String {
         o = o.num(k, v);
     }
     {
-        let first = crate::save_stats::LISTING_REFUSED_FIRST
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let first = crate::save_stats::listing_totals().first;
         if !first.is_empty() {
             o = o.str("listing_refused_first", &first);
         }

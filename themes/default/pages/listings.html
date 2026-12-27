@@ -4,8 +4,9 @@
 {% if page.listings.busy %}<p class="search-count" role="status">Search is busy right now. Please try again in a moment.</p>
 {% elif page.listings.limited %}<p class="search-count" role="status">Too many searches from your address. Please wait a minute.</p>
 {% else %}{% if page.listings.sorts %}<nav class="sorts" aria-label="Sort">
-{%- for s in page.listings.sorts %} {% if s.selected %}<strong>{{ s.value }}</strong>{% else %}<a href="{{ page.listings.path }}?sort={{ s.value }}">{{ s.value }}</a>{% endif %}{%- endfor %}
+{%- for s in page.listings.sorts %} {% if s.selected %}<strong>{{ s.value }}</strong>{% else %}<a href="{{ s.url }}">{{ s.value }}</a>{% endif %}{%- endfor %}
 </nav>
+{% endif %}{% if page.listings.no_words %}<p class="search-note">This search doesn't look for words yet. It shows every match for the other choices.</p>
 {% endif %}<p class="search-count" role="status">{{ page.listings.total }} found</p>
 <ul class="posts results">
 {%- for hit in page.listings.hits %}

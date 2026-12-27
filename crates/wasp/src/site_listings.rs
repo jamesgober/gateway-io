@@ -9,15 +9,15 @@
 //! through results, totals or order. Only public field values go in.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use wasp_core::suite::config::Config;
 use wasp_search::{Doc, Filter, Index, Query, Range, Schema, Sort};
 
 use crate::content::{Entry, FieldDecl, FieldType, Fields, Kind, KindDecl, ListingView, Manifest};
-use crate::theme::{Bound, Choice, LeftOut, ListingsView, Picked};
+use crate::theme::{Bound, Choice, LeftOut, ListingsView, Picked, SortLink};
 
 /// The keys of a `[content.search.<kind>]` table.
 const KEYS: [&str; 9] = [
@@ -128,6 +128,14 @@ fn days(v: &str) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
+/// First parts of a path the site answers itself, beyond
+/// [`TAKEN_PATHS`](crate::content::TAKEN_PATHS): a search can't start with
+/// one.
+const SITE_OWN: [&str; 19] = [
+    "about", "assets", "contact", "forgot", "health", "healthz", "home", "me", "media", "push",
+    "ready", "register", "reset", "sign-in", "sign-out", "static", "theme", "wpush", "ws",
+];
+
 /// The searches `[content.search.*]` declares for `fields`' kinds. A bad
 /// declaration is refused with its key.
 pub fn from_config(config: &Config, fields: &Fields) -> Result<Vec<Arc<SearchDecl>>, String> {
@@ -168,11 +176,20 @@ pub fn from_config(config: &Config, fields: &Fields) -> Result<Vec<Arc<SearchDec
         {
             return Err(format!("{at}.path: `{path}` is under the site's own `{t}`"));
         }
+        let first = path[1..].split('/').next().unwrap_or("");
+        if SITE_OWN.contains(&first) {
+            return Err(format!(
+                "{at}.path: `{path}` starts with `/{first}`, which the site answers itself"
+            ));
+        }
         if let Some(k) = fields.declared().find_map(|k| match k {
-            Kind::Declared(d) if d.path == path => Some(d),
+            Kind::Declared(d) if path.starts_with(d.path.as_str()) => Some(d),
             _ => None,
         }) {
-            return Err(format!("{at}.path: `{path}` is kind `{}`'s path", k.name));
+            return Err(format!(
+                "{at}.path: `{path}` is kind `{}`'s path or under it, where its entries are",
+                k.name
+            ));
         }
         if let Some(o) = out.iter().find(|o| o.path == path) {
             return Err(format!(
@@ -337,6 +354,16 @@ pub fn from_config(config: &Config, fields: &Fields) -> Result<Vec<Arc<SearchDec
                 .get(&format!("{at}.params.{p}"))
                 .map_err(e)?
                 .unwrap_or_default();
+            // Only a filter or a range bound gets a name of the site's own:
+            // the page's own links write `sort`, `after`, `n` and `q`.
+            let bound = target.rsplit_once('.').filter(|(r, end)| {
+                matches!(*end, "min" | "max") && range_names.iter().any(|n| n == r)
+            });
+            if !filter_names.contains(&target) && bound.is_none() {
+                return Err(format!(
+                    "{at}.params.{p}: `{target}` is not a filter or a range's `.min` or `.max`"
+                ));
+            }
             b = b.param(p, &target);
         }
         let schema = b.build().map_err(|err| format!("{at}: {err}"))?;
@@ -374,6 +401,9 @@ impl Listings {
     /// The indexes of `decls` over `manifest`'s entries.
     #[must_use]
     pub fn build(decls: &[Arc<SearchDecl>], manifest: &Manifest) -> Listings {
+        if decls.is_empty() {
+            return Listings::default();
+        }
         let all = manifest.all_any();
         let each = decls
             .iter()
@@ -519,8 +549,9 @@ impl Listings {
 
 /// How long one listing search may run before it answers "busy".
 pub(crate) const BUDGET: Duration = Duration::from_millis(50);
-/// How long a search waits for a free lane before it answers "busy".
-pub(crate) const LANE_WAIT: Duration = Duration::from_millis(50);
+/// The same with a single connection worker, which a search holds while it
+/// runs: kept short, since nothing else on the site is answered meanwhile.
+pub(crate) const ONE_WORKER_BUDGET: Duration = Duration::from_millis(10);
 /// Listing searches per address per minute unless
 /// `site.listing_searches_per_minute` says otherwise.
 pub(crate) const PER_MINUTE: u32 = 120;
@@ -530,20 +561,33 @@ pub(crate) const PER_MINUTE_LEAST: u32 = 10;
 pub(crate) const PER_MINUTE_MOST: u32 = 100_000;
 
 /// What every listing search shares: the per-address limit and the lanes
-/// that hold how many search at once (half the CPUs), so searching never
-/// takes the whole machine from saves and sign-ins.
+/// that hold how many search at once. A search runs on the connection
+/// worker that read its request, so the lanes are counted in workers (see
+/// [`searchers`]), shared by every site of the process, and a search that
+/// finds none free answers "busy" at once: the other workers stay free for
+/// saves, sign-ins and every other page.
 #[derive(Debug)]
 pub(crate) struct Searching {
     limiter: crate::site_search::Limiter,
     per_minute: u32,
-    lanes: Lanes,
+    lanes: Arc<Lanes>,
     budget: Duration,
+    /// The folder the site lives under (`/blog`), or empty.
+    base: String,
+}
+
+/// How many listing searches may run at once with `workers` connection
+/// workers: half of them, so at least one is always free. With one worker
+/// there is nothing to keep free: one search runs at a time, within
+/// [`ONE_WORKER_BUDGET`], and the site's other pages wait for it.
+#[must_use]
+pub(crate) fn searchers(workers: u16) -> usize {
+    usize::from(workers / 2).max(1)
 }
 
 #[derive(Debug)]
 struct Lanes {
-    busy: Mutex<usize>,
-    freed: Condvar,
+    busy: AtomicUsize,
     most: usize,
 }
 
@@ -552,36 +596,38 @@ struct Lane<'a>(&'a Lanes);
 
 impl Drop for Lane<'_> {
     fn drop(&mut self) {
-        let mut busy = self.0.busy.lock().unwrap_or_else(PoisonError::into_inner);
-        *busy = busy.saturating_sub(1);
-        self.0.freed.notify_one();
+        self.0.busy.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 impl Lanes {
     fn new(most: usize) -> Lanes {
         Lanes {
-            busy: Mutex::new(0),
-            freed: Condvar::new(),
+            busy: AtomicUsize::new(0),
             most: most.max(1),
         }
     }
 
-    /// A free lane, waiting up to `wait` for one.
-    fn enter(&self, wait: Duration) -> Option<Lane<'_>> {
-        let until = Instant::now() + wait;
-        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
-        while *busy >= self.most {
-            let left = until.checked_duration_since(Instant::now())?;
-            busy = self
-                .freed
-                .wait_timeout(busy, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+    /// A free lane, or `None` at once when every one is taken.
+    fn enter(&self) -> Option<Lane<'_>> {
+        // Taken first and given back when it was the one too many: a
+        // search that loses the race answers "busy", never one over.
+        if self.busy.fetch_add(1, Ordering::AcqRel) < self.most {
+            Some(Lane(self))
+        } else {
+            self.busy.fetch_sub(1, Ordering::AcqRel);
+            None
         }
-        *busy += 1;
-        Some(Lane(self))
     }
+}
+
+/// The lanes every site of this process shares: the workers are the
+/// process's, not one site's. Sized by the first site made.
+fn process_lanes(workers: u16) -> Arc<Lanes> {
+    static LANES: std::sync::OnceLock<Arc<Lanes>> = std::sync::OnceLock::new();
+    LANES
+        .get_or_init(|| Arc::new(Lanes::new(searchers(workers))))
+        .clone()
 }
 
 /// One listing search's reply: its status, the page view, and how long
@@ -593,29 +639,43 @@ pub(crate) struct Reply {
 }
 
 impl Searching {
-    /// `per_minute` searches per address, half the CPUs at once.
-    pub(crate) fn new(per_minute: u32) -> Searching {
-        let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+    /// `per_minute` searches per address; at most [`searchers`] of the
+    /// process's `workers` connection workers search at once.
+    pub(crate) fn new(per_minute: u32, workers: u16) -> Searching {
         Searching {
             limiter: crate::site_search::Limiter::default(),
             per_minute,
-            lanes: Lanes::new(cpus / 2),
-            budget: BUDGET,
+            lanes: process_lanes(workers),
+            budget: if workers <= 1 {
+                ONE_WORKER_BUDGET
+            } else {
+                BUDGET
+            },
+            base: String::new(),
         }
+    }
+
+    /// The same, its links under `base`.
+    pub(crate) fn under(mut self, base: &str) -> Searching {
+        self.base = base.trim_end_matches('/').to_owned();
+        self
     }
 
     /// With `lanes` lanes and a time budget of `budget` (tests).
     #[cfg(test)]
     pub(crate) fn with(per_minute: u32, lanes: usize, budget: Duration) -> Searching {
         Searching {
-            lanes: Lanes::new(lanes),
+            limiter: crate::site_search::Limiter::default(),
+            per_minute,
+            lanes: Arc::new(Lanes::new(lanes)),
             budget,
-            ..Searching::new(per_minute)
+            base: String::new(),
         }
     }
 
     /// The search at `path` in `view` for the raw query `query`, from
-    /// `client`. A search that can't run now says so (`busy`, `503`), never
+    /// `client`, counted by [`address_key`](crate::site::address_key) as
+    /// every other limit of the site is (an IPv6 address by its /64). A search that can't run now says so (`busy`, `503`), never
     /// with an empty page that would read as "nothing found".
     pub(crate) fn search(
         &self,
@@ -629,13 +689,13 @@ impl Searching {
         let pairs = decode_pairs(query.unwrap_or(""));
         let q = Query::parse(schema, pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         // Served without its trailing `/`, as every route is.
-        let url = path.trim_end_matches('/');
+        let url = format!("{}{}", self.base, path.trim_end_matches('/'));
         let mut page = ListingsView {
-            path: url.to_owned(),
+            path: url.clone(),
             ..ListingsView::default()
         };
-        describe(&mut page, listing, &q);
-        if let Some(c) = client
+        describe(&mut page, listing, &q, &url, &pairs);
+        if let Some(c) = client.map(crate::site::address_key)
             && let Err(wait) = self.limiter.admit_up_to(c, Instant::now(), self.per_minute)
         {
             crate::save_stats::LISTING_LIMITED.fetch_add(1, Ordering::Relaxed);
@@ -656,7 +716,7 @@ impl Searching {
                 retry: Some(Duration::from_secs(1)),
             })
         };
-        let Some(_lane) = self.lanes.enter(LANE_WAIT) else {
+        let Some(_lane) = self.lanes.enter() else {
             crate::save_stats::LISTING_LANE_FULL.fetch_add(1, Ordering::Relaxed);
             return busy(page);
         };
@@ -685,6 +745,7 @@ impl Searching {
         page.total = i64::try_from(answer.total).unwrap_or(i64::MAX);
         page.next = answer.next.map_or_else(String::new, |cursor| {
             let mut next = format!("{url}?");
+            // `after` has no other name (see `from_config`).
             for (k, v) in pairs.iter().filter(|(k, _)| k != "after") {
                 next.push_str(&encode(k));
                 next.push('=');
@@ -717,21 +778,37 @@ impl Searching {
 
 /// What was asked, for the page to show: the sort, the filters picked and
 /// the ranges read.
-fn describe(page: &mut ListingsView, listing: &Listing, q: &Query) {
+fn describe(
+    page: &mut ListingsView,
+    listing: &Listing,
+    q: &Query,
+    url: &str,
+    pairs: &[(String, String)],
+) {
     let schema = listing.decl.schema();
     let sort = q.sort_name(schema).unwrap_or("").to_owned();
+    // A sort link keeps what was asked, apart from the sort and the page.
+    let mut kept = String::new();
+    for (k, v) in pairs.iter().filter(|(k, _)| k != "sort" && k != "after") {
+        kept.push_str(&encode(k));
+        kept.push('=');
+        kept.push_str(&encode(v));
+        kept.push('&');
+    }
     page.sorts = Arc::new(
         schema
             .sort_names()
             .enumerate()
             .map(|(i, s)| {
-                Arc::new(Choice {
+                Arc::new(SortLink {
                     value: s.to_owned(),
                     selected: s == sort || (sort.is_empty() && i == 0),
+                    url: format!("{url}?{kept}sort={}", encode(s)),
                 })
             })
             .collect(),
     );
+    page.no_words = !q.text().is_empty();
     page.sort = sort;
     page.picked = Arc::new(
         listing
@@ -1546,13 +1623,16 @@ merc = "mercury"
         assert_eq!((r.status, r.retry), (503, Some(Duration::from_secs(1))));
         assert!(r.view.busy && r.view.state == "busy" && r.view.hits.is_empty());
         assert!(crate::save_stats::LISTING_TOO_MUCH.load(Ordering::Relaxed) > before);
-        // Every lane taken: a wait, then busy, counted apart.
+        // Every lane taken: busy at once, counted apart.
         let s = Searching::with(1_000, 1, Duration::from_secs(5));
-        let held = s.lanes.enter(Duration::ZERO).expect("a lane");
+        let held = s.lanes.enter().expect("a lane");
         let before = crate::save_stats::LISTING_LANE_FULL.load(Ordering::Relaxed);
         let t = Instant::now();
         let r = ask(&s, &c, "");
-        assert!(t.elapsed() >= LANE_WAIT);
+        assert!(
+            t.elapsed() < Duration::from_millis(20),
+            "busy at once, no wait"
+        );
         assert!(r.status == 503 && r.view.busy);
         assert!(crate::save_stats::LISTING_LANE_FULL.load(Ordering::Relaxed) > before);
         drop(held);
@@ -1573,6 +1653,181 @@ merc = "mercury"
         let other = Some(std::net::IpAddr::from([192, 0, 2, 8]));
         assert_eq!(s.search(&v, "/boats/", None, other).expect("s").status, 200);
         assert!(s.search(&v, "/nowhere/", None, other).is_none());
+    }
+
+    /// The limit counts an address as every other limit of the site does:
+    /// an IPv6 address by its /64, an IPv4 address mapped into IPv6 as
+    /// itself.
+    #[test]
+    fn the_limit_counts_addresses_as_the_sites_other_limits_do() {
+        let (_, c) = boats(3);
+        let v = c.listing_view();
+        let at = |ip: &str| Some(ip.parse::<std::net::IpAddr>().expect("ip"));
+        let s = Searching::with(10, 2, Duration::from_secs(5));
+        for i in 0..10 {
+            let from = at(&format!("2001:db8:1:2::{i:x}"));
+            assert_eq!(s.search(&v, "/boats/", None, from).expect("s").status, 200);
+        }
+        let r = s
+            .search(&v, "/boats/", None, at("2001:db8:1:2:ffff::1"))
+            .expect("s");
+        assert_eq!(r.status, 429, "one /64, one limit");
+        let r = s
+            .search(&v, "/boats/", None, at("2001:db8:1:3::1"))
+            .expect("s");
+        assert_eq!(r.status, 200, "the next /64 is another");
+        let s = Searching::with(10, 2, Duration::from_secs(5));
+        for _ in 0..10 {
+            let r = s
+                .search(&v, "/boats/", None, at("::ffff:192.0.2.9"))
+                .expect("s");
+            assert_eq!(r.status, 200);
+        }
+        let r = s.search(&v, "/boats/", None, at("192.0.2.9")).expect("s");
+        assert_eq!(r.status, 429, "a mapped address is the IPv4 one");
+    }
+
+    /// Half the connection workers search at once, at least one: one
+    /// worker is always left for every other page, apart from a site with
+    /// a single worker, whose one search at a time has a short budget.
+    #[test]
+    fn searches_take_at_most_half_the_workers() {
+        assert_eq!(
+            [1, 2, 3, 4, 5, 8, 64].map(searchers),
+            [1, 1, 1, 2, 2, 4, 32]
+        );
+        let lanes = Lanes::new(searchers(4));
+        let a = lanes.enter().expect("one");
+        let b = lanes.enter().expect("two");
+        assert!(lanes.enter().is_none(), "the other two workers stay free");
+        drop(a);
+        let c = lanes.enter().expect("given back");
+        drop((b, c));
+        assert_eq!(lanes.busy.load(Ordering::Relaxed), 0);
+        let (_, c) = boats(3);
+        let one = Searching::new(1_000, 1);
+        assert_eq!(one.budget, ONE_WORKER_BUDGET);
+        assert_eq!(ask(&one, &c, "").status, 200);
+        assert_eq!(Searching::new(1_000, 8).budget, BUDGET);
+    }
+
+    /// A sort link keeps the filters and ranges asked, and starts again
+    /// from the first page.
+    #[test]
+    fn a_sort_link_keeps_what_was_asked() {
+        let (_, c) = boats(30);
+        let s = Searching::with(1_000, 2, Duration::from_secs(5));
+        let r = ask(&s, &c, "make=merc&price.min=600&n=5&sort=price&after=xyz");
+        let worn = r
+            .view
+            .sorts
+            .iter()
+            .find(|l| l.value == "worn")
+            .expect("worn");
+        assert_eq!(worn.url, "/boats?make=merc&price.min=600&n=5&sort=worn");
+        assert!(
+            r.view
+                .sorts
+                .iter()
+                .any(|l| l.value == "price" && l.selected)
+        );
+        let under = Searching::with(1_000, 2, Duration::from_secs(5)).under("/blog/");
+        let r = ask(&under, &c, "");
+        assert!(
+            r.view
+                .sorts
+                .iter()
+                .all(|l| l.url.starts_with("/blog/boats?"))
+        );
+        assert_eq!(r.view.path, "/blog/boats");
+    }
+
+    /// The route's busy answer, served in process: 503, kept by nothing,
+    /// no tag (so never a 304), a time to wait, and "try again" on the
+    /// page, never "nothing found". Then the same search with a free lane
+    /// is a tagged 200.
+    #[test]
+    fn a_busy_search_is_a_503_kept_by_nothing() {
+        let (_, c) = boats(5);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+        let theme = crate::theme::load(&dir).expect("theme");
+        let engine =
+            crate::theme::Timed::untimed(crate::theme::SiteRender::builtin(theme).expect("engine"));
+        let settings = crate::site::SiteSettings {
+            theme: dir,
+            ..crate::site::SiteSettings::default()
+        };
+        let s = Searching::with(1_000, 1, Duration::from_secs(5));
+        let lanes = s.lanes.clone();
+        let pages = crate::site::Pages::new(&settings, c).with_searching(s);
+        let mut b = web_net::App::builder().render(engine);
+        for r in crate::site::kind_routes::<web_net::Guest, web_net::NoRule>(&pages, None) {
+            b = b.route(r);
+        }
+        let app = b.build().expect("app");
+        let get = |etag: &str| {
+            let tag = if etag.is_empty() {
+                String::new()
+            } else {
+                format!("If-None-Match: \"{etag}\"\r\n")
+            };
+            serve_net::testing::respond(
+                &app,
+                format!("GET /boats?sort=-price HTTP/1.1\r\nHost: localhost\r\n{tag}\r\n")
+                    .as_bytes(),
+            )
+        };
+        let header = |r: &serve_net::testing::TestReply, name: &str| {
+            r.header(name)
+                .map(|v| String::from_utf8_lossy(v).into_owned())
+        };
+        let held = lanes.enter().expect("the one lane");
+        let r = get("");
+        assert_eq!(r.status, 503, "{}", r.text());
+        assert!(header(&r, "cache-control").is_some_and(|c| c.contains("no-store")));
+        assert!(header(&r, "etag").is_none());
+        assert_eq!(header(&r, "retry-after").as_deref(), Some("1"));
+        assert!(r.text().contains("try again"), "{}", r.text());
+        assert!(!r.text().contains("Nothing matches"));
+        drop(held);
+        let r = get("");
+        assert_eq!(r.status, 200, "{}", r.text());
+        let tag = header(&r, "etag")
+            .expect("a tag")
+            .trim_matches('"')
+            .to_owned();
+        assert_eq!(get(&tag).status, 304, "the tag works");
+        let held = lanes.enter().expect("the one lane");
+        assert_eq!(get(&tag).status, 503, "busy is never a 304");
+        drop(held);
+    }
+
+    /// `wasp status` has the counts from the start, before any save, and
+    /// each site's apart; a dropped site's are forgotten.
+    #[test]
+    fn status_counts_are_there_from_the_start_and_per_site() {
+        let (_, a) = boats(3);
+        let (_, b) = boats(5);
+        let counts = |c: &Content| {
+            crate::save_stats::listing_site_counts(c.site).map(|n| (n.entries, n.refused))
+        };
+        assert_eq!(counts(&a), Some((3, 0)), "before any save");
+        assert_eq!(counts(&b), Some((5, 0)), "one site never hides another");
+        a.remove("boat-0000").expect("remove");
+        assert_eq!(counts(&a), Some((2, 0)));
+        let site = a.site;
+        drop(a);
+        assert!(crate::save_stats::listing_site_counts(site).is_none());
+    }
+
+    /// Words (`q`) aren't searched yet: the page says so instead of
+    /// showing every match as found for them.
+    #[test]
+    fn words_say_they_are_not_searched_yet() {
+        let (_, c) = boats(3);
+        let s = Searching::with(1_000, 2, Duration::from_secs(5));
+        assert!(ask(&s, &c, "q=red+boat").view.no_words);
+        assert!(!ask(&s, &c, "make=merc").view.no_words);
     }
 
     #[test]
@@ -1650,7 +1905,7 @@ merc = "mercury"
             ..crate::site::SiteSettings::default()
         };
         let pages = crate::site::Pages::new(&settings, c);
-        let s = Searching::new(1_000_000);
+        let s = Searching::with(1_000_000, searchers(4), BUDGET);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let saves = std::sync::atomic::AtomicU64::new(0);
         let queries = [
@@ -1774,5 +2029,133 @@ merc = "mercury"
         assert_eq!(days("soon"), None);
         assert_eq!(format_at(0), "1970-01-01T00:00");
         assert_eq!(format_at(1_800_000_000), "2027-01-15T08:00");
+    }
+
+    /// A rebuild thread that has handed its result over but not yet ended
+    /// must not touch the next rebuild's mark or its slugs.
+    #[test]
+    fn a_rebuild_ending_late_leaves_the_next_one_alone() {
+        let (f, c) = boats(10_000);
+        let k = kind(&f);
+        let gap = |open: bool| {
+            *c.rebuild_gap.0.lock().expect("gap") = open;
+            c.rebuild_gap.1.notify_all();
+        };
+        gap(false);
+        c.hold_rebuilds(true);
+        // The first rebuild starts at a quarter gone; more go while it runs.
+        for i in 0..2_500 {
+            c.remove(&format!("boat-{i:04}")).expect("remove");
+        }
+        assert_eq!(c.rebuild_state(), (true, false), "the first runs");
+        for i in 2_500..4_600 {
+            c.remove(&format!("boat-{i:04}")).expect("remove");
+        }
+        c.hold_rebuilds(false);
+        wait_for(&c, (false, true));
+        // Its thread stands between the hand-over and its end.
+        c.hold_rebuilds(true);
+        c.remove("boat-4600").expect("remove");
+        assert_eq!(c.rebuild_state(), (false, false), "swapped in");
+        c.remove("boat-4601").expect("remove");
+        assert_eq!(c.rebuild_state(), (true, false), "the second runs");
+        assert_eq!(priced_at(&c, "10000"), ["boat-9000"]);
+        c.save(
+            &draft(k, "boat-9000", "review", priced(10_000), ""),
+            Some("boat-9000"),
+        )
+        .expect("hide");
+        assert!(priced_at(&c, "10000").is_empty(), "hidden");
+        gap(true);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        c.hold_rebuilds(false);
+        wait_for(&c, (false, true));
+        c.remove("boat-4602").expect("remove");
+        assert!(priced_at(&c, "10000").is_empty(), "hidden, and found again");
+    }
+
+    /// A parameter of the site's own names only a filter or a range's
+    /// bound: `after`, `sort`, `n` and `q` keep their names, which the
+    /// page's own links write.
+    #[test]
+    fn a_param_names_only_a_filter_or_a_range_bound() {
+        let with = |name: &str, target: &str| {
+            fields(&format!(
+                "{CONF}\n[content.search.listing.params]\n{name} = \"{target}\"\n"
+            ))
+        };
+        for target in [
+            "after",
+            "sort",
+            "n",
+            "q",
+            "price",
+            "make.min",
+            "nothing.max",
+            "",
+        ] {
+            let got = with("x", target).expect_err(target);
+            assert!(got.contains("content.search.listing.params.x"), "{got}");
+        }
+        with("most", "price.max").expect("a range bound");
+        with("brand", "make").expect("a filter");
+    }
+
+    /// A search path the site answers itself, or one where a kind's
+    /// entries are, is refused at load with its key.
+    #[test]
+    fn a_search_path_the_site_or_a_kind_answers_is_refused() {
+        let at =
+            |path: &str| fields(&CONF.replace("path = \"/boats/\"", &format!("path = \"{path}\"")));
+        for path in [
+            "/boat/",
+            "/boat/x/",
+            "/sign-in/",
+            "/sign-out/",
+            "/register/",
+            "/about/",
+            "/healthz/",
+            "/static/",
+            "/ws/chat/",
+            "/media/",
+            "/admin/x/",
+            "/search/",
+        ] {
+            let got = at(path).expect_err(path);
+            assert!(got.contains("content.search.listing.path"), "{path}: {got}");
+        }
+        for path in ["/boats/", "/boats-for-sale/", "/used/boats/", "/abouts/"] {
+            at(path).expect(path);
+        }
+    }
+
+    /// A ready result is dropped by the whole build after a failed publish:
+    /// the publish after that must not take it.
+    #[test]
+    fn a_ready_rebuild_is_dropped_by_a_whole_build() {
+        let f = fields(CONF).expect("fields");
+        let k = kind(&f);
+        let trip = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fails = trip.clone();
+        let c = Content::new(many(&f)).on_publish(move |_, _| {
+            let now = fails.swap(false, Ordering::SeqCst);
+            assert!(!now, "this publish fails part way");
+        });
+        start_a_held_rebuild(&c);
+        c.save(
+            &draft(k, "boat-4100", "review", priced(5_100), ""),
+            Some("boat-4100"),
+        )
+        .expect("hide");
+        c.hold_rebuilds(false);
+        wait_for(&c, (false, true));
+        trip.store(true, Ordering::SeqCst);
+        let failed =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.remove("boat-4198")));
+        assert!(failed.is_err(), "the publish panicked");
+        c.remove("boat-4199").expect("the whole build");
+        assert!(priced_at(&c, "5100").is_empty());
+        c.remove("boat-4197").expect("one more");
+        assert!(priced_at(&c, "5100").is_empty(), "the old result came back");
     }
 }

@@ -6,7 +6,7 @@
 <p class="muted">The page with the slug <code>home</code> is the home page: its title and text are shown above the posts.</p>
 {% if page.editor.left_out %}<section class="error" role="alert">
 <h2>Not in search</h2>
-<p>These entries are on the site but can't be found in search until they are fixed.</p>
+<p>These entries are on the site but can't be found in search until they are fixed.{% if page.editor.left_out_total > 50 %} The first 50 of {{ page.editor.left_out_total }} are listed.{% endif %}</p>
 <ul>
 {%- for l in page.editor.left_out %}
 <li><a href="{{ l.url }}">{{ l.slug }}</a>: {{ l.why }}</li>

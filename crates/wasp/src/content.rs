@@ -2652,12 +2652,12 @@ struct RebuildUsed(Option<u64>);
 /// Clears a rebuild thread's running mark however the thread ends; a
 /// thread that panicked is counted, said on the error output, and no
 /// other starts for [`REBUILD_RETRY`].
-struct RebuildEnd(Arc<Mutex<Rebuild>>);
+struct RebuildEnd(Arc<Mutex<Rebuild>>, u64);
 
 impl Drop for RebuildEnd {
     fn drop(&mut self) {
         let mut rb = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if rb.running {
+        if rb.running && rb.number == self.1 {
             rb.running = false;
             rb.since.clear();
             if std::thread::panicking() {
@@ -2691,6 +2691,8 @@ pub(crate) struct ListingView {
 /// store, and swaps it in; saves run one at a time, and readers only ever
 /// wait for the swap of a pointer, never for the store.
 pub struct Content {
+    /// This content's number in `wasp status`'s listing counts.
+    pub(crate) site: u64,
     /// What the site serves: the manifest and its search index, swapped
     /// in together so a request never reads one from before a publish and
     /// the other from after it.
@@ -2714,6 +2716,10 @@ pub struct Content {
     /// Holds a rebuild thread before it finishes (tests).
     #[cfg(test)]
     rebuild_gate: Arc<(Mutex<bool>, Condvar)>,
+    /// Holds a rebuild thread between handing its result over and dropping
+    /// its guard (tests).
+    #[cfg(test)]
+    pub(crate) rebuild_gap: Arc<(Mutex<bool>, Condvar)>,
     /// Makes the next rebuild thread panic (tests).
     #[cfg(test)]
     rebuild_fault: Arc<std::sync::atomic::AtomicBool>,
@@ -2891,6 +2897,30 @@ impl Drop for Leading<'_> {
 /// The longest the schedule thread sleeps before it looks again.
 const SCHEDULE_NAP: Duration = Duration::from_secs(60);
 
+/// Tells `wasp status` what site `site`'s listing searches hold now.
+fn report_listings(site: u64, listings: &crate::site_listings::Listings) {
+    let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+    let refused = listings.refused_count();
+    crate::save_stats::listing_counts(
+        site,
+        Some(crate::save_stats::ListingCounts {
+            entries: n(listings.entries()),
+            refused: n(refused),
+            first: if refused == 0 {
+                String::new()
+            } else {
+                listings.refused_first(crate::save_stats::LISTING_REFUSED_NAMED)
+            },
+        }),
+    );
+}
+
+impl Drop for Content {
+    fn drop(&mut self) {
+        crate::save_stats::listing_counts(self.site, None);
+    }
+}
+
 impl std::fmt::Debug for Content {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Content")
@@ -2905,8 +2935,12 @@ impl Content {
     #[must_use]
     pub fn new(manifest: Manifest) -> Content {
         let index = crate::site_search::Index::build(&manifest.all());
+        let live = View::new(manifest.clone(), index, 0);
+        let site = crate::save_stats::listing_site();
+        report_listings(site, &live.listings);
         Content {
-            live: RwLock::new(View::new(manifest.clone(), index, 0)),
+            site,
+            live: RwLock::new(live),
             writer: Mutex::new(Head {
                 manifest: manifest.clone(),
                 touched: Vec::new(),
@@ -2919,6 +2953,8 @@ impl Content {
             rebuild: Arc::new(Mutex::new(Rebuild::default())),
             #[cfg(test)]
             rebuild_gate: Arc::new((Mutex::new(true), Condvar::new())),
+            #[cfg(test)]
+            rebuild_gap: Arc::new((Mutex::new(true), Condvar::new())),
             #[cfg(test)]
             rebuild_fault: Arc::default(),
             changed: Vec::new(),
@@ -3085,10 +3121,12 @@ impl Content {
             let state = self.rebuild.clone();
             #[cfg(test)]
             let (gate, fault) = (self.rebuild_gate.clone(), self.rebuild_fault.clone());
+            #[cfg(test)]
+            let gap = self.rebuild_gap.clone();
             let started = std::thread::Builder::new()
                 .name("wasp-search-rebuild".into())
                 .spawn(move || {
-                    let end = RebuildEnd(state);
+                    let end = RebuildEnd(state, number);
                     #[cfg(test)]
                     if fault.swap(false, std::sync::atomic::Ordering::SeqCst) {
                         panic!("a rebuild fails (test)");
@@ -3109,6 +3147,15 @@ impl Content {
                         rb.ready = Some((number, fresh));
                     } else {
                         rb.since.clear();
+                    }
+                    #[cfg(test)]
+                    {
+                        drop(rb);
+                        let (open, turn) = &*gap;
+                        let mut o = open.lock().unwrap_or_else(PoisonError::into_inner);
+                        while !*o {
+                            o = turn.wait(o).unwrap_or_else(PoisonError::into_inner);
+                        }
                     }
                 });
             if started.is_err() {
@@ -3190,21 +3237,7 @@ impl Content {
         // are built whole only when a publish panicked.
         let (listings, generation, used) = self.next_listings(&next, &touched, panicked);
         crate::save_stats::PUB_LISTINGS.add(listing.elapsed());
-        crate::save_stats::LISTING_ENTRIES.store(
-            u64::try_from(listings.entries()).unwrap_or(u64::MAX),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        let refused = listings.refused_count();
-        let had = crate::save_stats::LISTING_REFUSED.swap(
-            u64::try_from(refused).unwrap_or(u64::MAX),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        if refused > 0 || had > 0 {
-            *crate::save_stats::LISTING_REFUSED_FIRST
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) =
-                listings.refused_first(crate::save_stats::LISTING_REFUSED_NAMED);
-        }
+        report_listings(self.site, &listings);
         let next = Arc::new(next);
         let building = std::time::Instant::now();
         let change = Change {
