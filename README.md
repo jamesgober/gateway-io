@@ -471,6 +471,8 @@ The admin socket's `status` also says how full the disks are, in whole percent: 
 
 `db_compaction_failures` counts the database's background compactions that failed since it opened. Each one is also logged as a warning naming its store. Nothing is lost, and the store tries again at its next flush, but a count that keeps rising means a store can't compact (a full disk, a damaged file) and its reads slow down: look at any count above 0.
 
+`chat_list_read_failures` counts the chat's reads of a block or mute list that failed since the start. While a list can't be read, what it could stop is not sent to that person. A message stays in its conversation and shows at their next load of it; in a room that isn't `persistent` there is nothing to load, so they never see it. Missed-message mail and notifications for it are left out, not sent later. The chat asks the store for that list again at most once a second. At most one warning a minute goes to the log, with the count. A count that keeps rising means the database needs a look.
+
 ### Search
 
 Every page of the default theme has a search box, and `/search?q=` lists the posts and pages whose title, summary or text hold every word you typed, in any case. A word of two letters or more also finds the words it starts, so `pass` finds `passport`. A title match comes first, then a summary match, then one in the text; among equals the newest post comes first. A result shows its summary, or the words around the match when it has none. It shows at most 50 results and says when there are more.
@@ -992,6 +994,8 @@ Every frame is one JSON object with an `op`. Account and conversation ids are 32
 | `{"op":"names","accounts":[..]}` | `{"op":"names","items":[{"account":..,"name":..}]}`: the names accounts show others (the one they signed up with, else the part of the email before `@`), up to 100 at a time; an account it does not know is left out |
 | `{"op":"seen","accounts":[..]}` | `{"op":"seen","items":[{"account":..,"online":true}, {"account":..,"at":ms}]}`: who of them has the chat open, and when the others last closed it, up to 100 at a time; an account never here, gone, or that blocked you is left out |
 | `{"op":"profile","account":".."}` | `{"op":"profile","account":..,"name":..,"fields":[{"name":..,"label":..,"type":..,"value":..}]}`: a member's card, with only the [profile fields](#profiles) that have a value and that others may see (your own card has them all); `chat.no_account` for anyone others can't write to |
+
+Chat settings take effect at once: after the answer to a block, a mute, a status or a change to a group, every later message, list and look follows it.
 
 A message is `{"conversation","number","author","at","body"}`: messages are numbered from 1 in each conversation and `at` is milliseconds since 1970. An edited message also has `edited`, when it was last edited, and a deleted one has `deleted` (`"author"` or `"moderator"`) and an empty body: it keeps its number and its place, and its text is gone from the database. Every open connection of each member gets `{"op":"message","message":..}` when one is sent, `{"op":"edited","message":..}` when one is edited, and `{"op":"deleted","conversation":..,"number":n,"by":"author"}` (or `"moderator"`) when one is deleted.
 

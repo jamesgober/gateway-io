@@ -99,7 +99,7 @@ impl ChatConn {
             Err(_) => return Err(unavailable()),
         };
         if m.deleted_by.is_some()
-            || (m.author != self.account && chat.blocks_of(self.account).contains(&m.author))
+            || (m.author != self.account && chat.blocks_read(self.account)?.contains(&m.author))
         {
             return Ok(None);
         }
