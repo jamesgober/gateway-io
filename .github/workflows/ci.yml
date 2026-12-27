@@ -193,6 +193,8 @@ jobs:
         run: node dev/ci/shim-refused.js
       - name: The start shim's WebSocket socket across restarts
         run: node dev/ci/shim-ws.js
+      - name: The chat page after its connection closes
+        run: node dev/ci/chat-close.js
       - name: The WebSocket socket test fails on the shim before the restart fix
         run: |
           git fetch --no-tags --depth=1 origin eb6f93b371f579f1de212b9e72ec272b73d5d977

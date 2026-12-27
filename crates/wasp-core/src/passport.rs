@@ -310,6 +310,12 @@ impl Passport<Identified> {
 static GUEST: Identity = Identity::guest();
 
 impl Passport<Identified> {
+    /// Notes the guest cache's purge count at a miss (see
+    /// [`Exit::cache_mark`]).
+    pub(crate) fn mark_cache_miss(&mut self, purges: u64) {
+        self.slot.cache_mark = Some(purges);
+    }
+
     /// Answers from the core's guest cache: `write` fills the reply, which
     /// is then marked as cached. Only the core can do this.
     pub(crate) fn answer_cached(mut self, write: impl FnOnce(&mut Reply)) -> Exit {
@@ -405,6 +411,12 @@ impl Exit {
     #[must_use]
     pub fn reply(&self) -> &Reply {
         &self.slot.reply
+    }
+
+    /// The guest cache's purge count when this request missed it (`None`
+    /// when it never asked the cache).
+    pub(crate) fn cache_mark(&self) -> Option<u64> {
+        self.slot.cache_mark
     }
 
     /// A `Set-Cookie` value authentication asked the response to carry.

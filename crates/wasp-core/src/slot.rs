@@ -627,6 +627,9 @@ pub struct Slot {
     pub(crate) auth_cookie: Vec<u8>,
     /// The gate's own identity token, kept by authentication.
     pub(crate) gate_token: Option<crate::gates::GateToken>,
+    /// The guest cache's purge count when this request missed it: a page
+    /// is kept only if no purge came between the miss and the answer.
+    pub(crate) cache_mark: Option<u64>,
 }
 
 impl Slot {
@@ -642,6 +645,7 @@ impl Slot {
             reply: Reply::with_capacity(8, sizes.reply),
             auth_cookie: Vec::with_capacity(256),
             gate_token: None,
+            cache_mark: None,
         }
     }
 
@@ -658,6 +662,7 @@ impl Slot {
         wipe(&mut self.auth_cookie);
         self.auth_cookie.clear();
         self.gate_token = None;
+        self.cache_mark = None;
         self.trip = Trip {
             ticket: 0,
             client: None,
