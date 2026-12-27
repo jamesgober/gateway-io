@@ -553,3 +553,129 @@ mod tests {
         same(&a.and(&b), &(0..10_000).filter(|&r| r != 5).collect());
     }
 }
+
+#[cfg(test)]
+mod audit {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn of(rows: impl IntoIterator<Item = u32>) -> (Bits, BTreeSet<u32>) {
+        let set: BTreeSet<u32> = rows.into_iter().collect();
+        let mut bits = Bits::default();
+        for &r in &set {
+            assert!(bits.insert(r));
+        }
+        (bits, set)
+    }
+
+    fn same(bits: &Bits, set: &BTreeSet<u32>, what: &str) {
+        assert_eq!(bits.len(), set.len() as u64, "{what}");
+        assert!(bits.iter().eq(set.iter().copied()), "{what}");
+        assert_eq!(bits.is_empty(), set.is_empty(), "{what}");
+        assert!(!matches!(bits.blocks.last(), Some(None)), "{what}");
+        for b in bits.blocks.iter().flatten() {
+            let n = match &**b {
+                Block::List(v) => {
+                    assert!(v.len() <= LIST_MAX, "{what}: a long list");
+                    v.len()
+                }
+                Block::Map(w, n) => {
+                    assert_eq!(w.iter().map(|x| x.count_ones()).sum::<u32>(), u32::from(*n));
+                    usize::from(*n)
+                }
+            };
+            assert!(n > 0, "{what}: an empty block kept");
+        }
+    }
+
+    /// Every pair of the shapes a block can have, on both sides of each
+    /// edge, against a plain set.
+    #[test]
+    fn every_pair_of_shapes_matches_a_plain_set() {
+        let shapes: Vec<(&str, Vec<u32>)> = vec![
+            ("empty", vec![]),
+            ("first", vec![0]),
+            ("block ends", vec![4095, 4096, 8191, 8192]),
+            ("word ends", vec![63, 64, 127, 128, 4032, 4095]),
+            ("far", vec![1_000_000]),
+            ("full block", (0..4096).collect()),
+            ("second full", (4096..8192).collect()),
+            ("full and one", (0..4097).collect()),
+            ("two full", (0..8192).collect()),
+            ("list at most", (0..128).map(|x| x * 32).collect()),
+            ("list past", (0..129).map(|x| x * 31).collect()),
+            ("even", (0..12_288).step_by(2).collect()),
+            ("odd", (0..12_288).map(|x| x | 1).collect()),
+            ("top", (3968..4096).collect()),
+            ("gap", (0..200).chain(20_000..20_200).collect()),
+        ];
+        for (na, a) in &shapes {
+            for (nb, b) in &shapes {
+                let what = format!("{na} / {nb}");
+                let ((x, sx), (y, sy)) = (of(a.iter().copied()), of(b.iter().copied()));
+                let both: BTreeSet<u32> = sx.intersection(&sy).copied().collect();
+                same(&x.and(&y), &both, &what);
+                assert_eq!(x.and_len(&y), both.len() as u64, "{what}");
+                let kept = x.clone();
+                let mut either = x.clone();
+                either.or_assign(&y);
+                same(&either, &sx.union(&sy).copied().collect(), &what);
+                // Take b out of the union again, one by one.
+                for &r in &sy {
+                    assert!(either.remove(r));
+                    assert!(!either.remove(r), "{what}");
+                }
+                same(&either, &sx.difference(&sy).copied().collect(), &what);
+                same(&kept, &sx, &what);
+                same(&y, &sy, &what);
+            }
+        }
+    }
+
+    /// Chains of operations on sets that share blocks.
+    #[test]
+    fn shared_sets_stay_apart_through_random_operations() {
+        let mut s = 0x1234_5678_9abc_def1u64;
+        let mut r = move |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % n
+        };
+        let mut sets: Vec<(Bits, BTreeSet<u32>)> = (0..6).map(|_| of([])).collect();
+        for step in 0..6_000 {
+            let (i, j) = (r(6) as usize, r(6) as usize);
+            match r(12) {
+                0 => sets[i] = sets[j].clone(),
+                1 => {
+                    let b = sets[j].clone();
+                    sets[i].0.or_assign(&b.0);
+                    sets[i].1.extend(&b.1);
+                }
+                2 => {
+                    let (x, sx) = &sets[i];
+                    let (y, sy) = &sets[j];
+                    sets[i] = (x.and(y), sx.intersection(sy).copied().collect());
+                }
+                3 => {
+                    let from = r(20_000) as u32;
+                    for x in from..from + r(6_000) as u32 {
+                        assert_eq!(sets[i].0.remove(x), sets[i].1.remove(&x));
+                    }
+                }
+                k => {
+                    let from = r(20_000) as u32;
+                    let by = if k % 2 == 0 { 1 } else { 1 + r(90) as u32 };
+                    for x in (0..r(400) as u32).map(|x| from + x * by) {
+                        assert_eq!(sets[i].0.insert(x), sets[i].1.insert(x));
+                    }
+                }
+            }
+            if step % 20 == 0 {
+                for (b, s) in &sets {
+                    same(b, s, "random");
+                }
+            }
+        }
+    }
+}
