@@ -2674,3 +2674,127 @@ fn a195_gone_is_only_for_the_removed_entrys_own_kind() {
     }
     let _ = door.close(Duration::from_secs(2));
 }
+
+/// An address whose entry was deleted takes a new one: a post, a page and
+/// an entry of a declared kind each saved again where one was deleted, an
+/// entry renamed onto a deleted address, and a deletion before a restart
+/// with the save after it. Each answers again, in search and the sitemap
+/// too.
+#[test]
+fn a_deleted_address_takes_a_new_entry() {
+    let data = temp_dir("resave");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let conf = Config::from_text(&format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\nhosts = [\"localhost\"]\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n\
+         [content.kind.boat]\nlabel = \"Boat\"\npath = \"/boat/\"\ntemplate = \"post\"\n",
+        slash(&theme),
+        slash(&data.0.join("nex"))
+    ))
+    .expect("config");
+    let (door, addr) = open(&conf);
+    let ed = sign_in_as(addr, EDITOR);
+    let save = |kind: &str, slug: &str, was: &str, word: &str| {
+        let csrf = get(addr, "/admin/new/post", &[&ed]).csrf();
+        post(
+            addr,
+            "/admin/save",
+            &[&ed],
+            "same-origin",
+            &entry_body(
+                kind,
+                slug,
+                was,
+                "A test entry",
+                &format!("All about {word}."),
+                &csrf,
+            ),
+        )
+    };
+    let delete = |slug: &str| {
+        let csrf = get(addr, &format!("/admin/edit/{slug}"), &[&ed]).csrf();
+        post(
+            addr,
+            "/admin/delete",
+            &[&ed],
+            "same-origin",
+            &format!("slug={slug}&csrf_token={}", encode(&csrf)),
+        )
+    };
+    // The sitemap is made a moment after a save.
+    let shows = |road: &str, slug: &str, want: bool| {
+        let t = Instant::now();
+        let mut g = get(addr, road, &[]);
+        while g.body.contains(slug) != want && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+            g = get(addr, road, &[]);
+        }
+        assert_eq!(g.body.contains(slug), want, "{road} {slug}");
+    };
+    for (kind, slug, at) in [
+        ("post", "zz-post", "/posts/zz-post"),
+        ("page", "zz-page", "/zz-page"),
+        ("boat", "zz-boat", "/boat/zz-boat"),
+    ] {
+        assert_eq!(save(kind, slug, "", "albatross").status, 303, "{kind}");
+        assert_eq!(get(addr, at, &[]).status, 200, "{kind}");
+        assert_eq!(delete(slug).status, 303, "{kind}");
+        assert_eq!(get(addr, at, &[]).status, 404, "{kind}");
+        shows("/sitemap.xml", slug, false);
+        let again = save(kind, slug, "", "phoenix");
+        assert_eq!(again.status, 303, "{kind} saved again: {again:?}");
+        let page = get(addr, at, &[]);
+        assert_eq!(page.status, 200, "{kind}");
+        assert!(page.body.contains("All about phoenix."), "{kind}");
+        shows("/search?q=phoenix", slug, true);
+        shows("/sitemap.xml", slug, true);
+    }
+    // A rename onto a deleted address.
+    assert_eq!(save("boat", "zz-old", "", "kestrel").status, 303);
+    assert_eq!(delete("zz-old").status, 303);
+    assert_eq!(save("boat", "zz-new", "", "kestrel").status, 303);
+    let renamed = save("boat", "zz-old", "zz-new", "kestrel");
+    assert_eq!(renamed.status, 303, "{renamed:?}");
+    assert_eq!(get(addr, "/boat/zz-old", &[]).status, 200);
+    assert_eq!(get(addr, "/boat/zz-new", &[]).status, 404);
+    // Deleted before a restart, saved again after it.
+    assert_eq!(delete("zz-post").status, 303);
+    let _ = door.close(Duration::from_secs(2));
+
+    let (door, addr) = open(&conf);
+    let ed = sign_in_as(addr, EDITOR);
+    for at in ["/zz-page", "/boat/zz-boat", "/boat/zz-old"] {
+        assert_eq!(get(addr, at, &[]).status, 200, "{at} kept");
+    }
+    assert_eq!(get(addr, "/boat/zz-new", &[]).status, 404);
+    assert_eq!(get(addr, "/posts/zz-post", &[]).status, 404);
+    let csrf = get(addr, "/admin/new/post", &[&ed]).csrf();
+    let again = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &entry_body(
+            "post",
+            "zz-post",
+            "",
+            "A test entry",
+            "All about osprey.",
+            &csrf,
+        ),
+    );
+    assert_eq!(again.status, 303, "{again:?}");
+    assert!(
+        get(addr, "/posts/zz-post", &[])
+            .body
+            .contains("All about osprey.")
+    );
+    let _ = door.close(Duration::from_secs(2));
+    // And the store holds what the site showed.
+    let (door, addr) = open(&conf);
+    assert!(
+        get(addr, "/posts/zz-post", &[])
+            .body
+            .contains("All about osprey.")
+    );
+    let _ = door.close(Duration::from_secs(2));
+}

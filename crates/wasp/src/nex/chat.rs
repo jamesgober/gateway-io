@@ -1703,9 +1703,9 @@ impl NexChat {
     /// none.
     fn delete_blob(&self, path: &str) -> Result<bool, StoreError> {
         let content = self.content();
-        match content.resolve(&self.files, path).map_err(nex)? {
-            Some(route) => {
-                content.delete(route.entity()).map_err(nex)?;
+        match super::page_of(content.resolve(&self.files, path).map_err(nex)?) {
+            Some(rid) => {
+                content.delete(rid).map_err(nex)?;
                 Ok(true)
             }
             None => Ok(false),

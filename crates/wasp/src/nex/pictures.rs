@@ -370,10 +370,7 @@ impl NexAuth {
         let site = self.pictures_site();
         let path = format!("/{}", hex_of(account_of(user)));
         let content = self.db.db().content();
-        let record = content
-            .resolve(&site, &path)
-            .map_err(nex)?
-            .map(|r| r.entity());
+        let record = super::page_of(content.resolve(&site, &path).map_err(nex)?);
         let Some((entry, _)) = self.entry(user)? else {
             return Err(StoreError::new(
                 StoreErrorKind::Invalid,
@@ -426,10 +423,7 @@ impl NexAuth {
         let site = self.pictures_site();
         let path = format!("/{}", hex_of(account_of(user)));
         let content = self.db.db().content();
-        let record = content
-            .resolve(&site, &path)
-            .map_err(nex)?
-            .map(|r| r.entity());
+        let record = super::page_of(content.resolve(&site, &path).map_err(nex)?);
         let Some((entry, _)) = self.entry(user)? else {
             return Err(StoreError::new(
                 StoreErrorKind::Invalid,
