@@ -3511,12 +3511,16 @@
   // sign-out: a token replaced by a device's proof while the connection
   // opens ends it the same way, before the page hears of the new one. So a
   // first 1008 is tried once more at once, and only a second, or a retry
-  // the server won't open, goes to sign-in. 1012 (connect again) waits the
-  // shortest wait.
-  function afterClose(code, renewing, opened, second) {
+  // the server won't open, goes to sign-in. The 1008 after a retry counts as
+  // a first one again only once that retry stayed open 10 seconds, so a
+  // connection cut soon after it opens (over the message rate, say) never
+  // connects again and again. 1012 (connect again) takes the growing wait.
+  // `lasted`: how long the connection was open, in milliseconds.
+  function afterClose(code, renewing, opened, lasted, second) {
     if (renewing) return 'again';
     const out = code === 1008 || code === 4401 || code === 4403;
-    if (out && !second) return 'again';
+    const first = !second || (opened && lasted >= 10000);
+    if (out && first) return 'again';
     if (out || (second && !opened)) return 'sign-in';
     return 'wait';
   }
@@ -3528,10 +3532,9 @@
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
     say(retry ? 'Reconnecting…' : 'Connecting…', 'wait');
     ws = new WebSocket(url);
-    let opened = false;
-    ws.addEventListener('open', () => { opened = true; send({ op: 'status' }); askPush(); });
+    let openedAt = 0;
+    ws.addEventListener('open', () => { openedAt = Date.now(); send({ op: 'status' }); askPush(); });
     ws.addEventListener('message', (e) => {
-      second = false;
       let f;
       try { f = JSON.parse(e.data); } catch (_) { return; }
       handle(f);
@@ -3540,7 +3543,8 @@
       room = null;
       for (const r of rooms.values()) r.entered = false;
       for (const [nonce, p] of pending) if (p.sent) failed(nonce, 'Not sent.');
-      const next = afterClose(e.code, renewing, opened, second);
+      const lasted = openedAt ? Date.now() - openedAt : 0;
+      const next = afterClose(e.code, renewing, openedAt > 0, lasted, second);
       second = next === 'again' && !renewing;
       renewing = false;
       if (next === 'again') { retry = 0; connect(); return; }
