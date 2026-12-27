@@ -9,10 +9,10 @@
 //! often needed when the data folder is gone, and the master secret, which
 //! the operator keeps exported, is all it takes to check it. It holds a
 //! digest of every file in the copy and a MAC under a key derived from the
-//! database key (so from the master secret). A copy with no mark, or one
-//! whose files changed, is never restored this way: whoever could write
-//! the backup folder could otherwise take the record off a new backup and
-//! pass it for an old one.
+//! database key (so from the master secret). It is written once, when the
+//! first backup after the upgrade has read the copy whole, and checked at
+//! every restore or check of it; a copy with no mark, or one whose files
+//! changed since, is not restored this way.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};

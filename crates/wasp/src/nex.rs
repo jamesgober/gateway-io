@@ -554,13 +554,28 @@ pub(crate) fn is_damage(e: &nex_db::Error) -> bool {
 /// When the folder was not closed cleanly, the database is in use, or
 /// nex-db refuses (a sealed database, or a check that fails).
 pub fn reauthenticate(dir: &Path, key: Option<&[u8; 32]>) -> Result<String, StoreError> {
-    if !unclean::closed_cleanly(dir) {
-        return Err(StoreError::unavailable(format!(
-            "the database {} was not closed cleanly, so it is not reauthenticated: a database \
-             opens after a crash without this step. Start the site as it is; if it is still \
-             refused, restore the newest backup",
-            dir.display()
-        )));
+    // The earlier build opens it in either case, and its clean stop is what
+    // this step needs; the new one can't, as it refuses the folder.
+    const AGAIN: &str = "Put the earlier build back (`wasp rollback`), start the site once and \
+                         stop it cleanly, then upgrade again with --reauthenticate. If the earlier \
+                         build refuses it too, restore the newest backup";
+    match unclean::why_unclean(dir) {
+        None => {}
+        Some(unclean::RESTARTED) => {
+            return Err(StoreError::unavailable(format!(
+                "the database {} was closed cleanly, but the server has restarted since, so it \
+                 is not reauthenticated: nothing shows its last writes were on the disk before \
+                 the restart. {AGAIN}",
+                dir.display()
+            )));
+        }
+        Some(_) => {
+            return Err(StoreError::unavailable(format!(
+                "the database {} was not closed cleanly, so it is not reauthenticated (a kill, a \
+                 crash or a power loss since its last close). {AGAIN}",
+                dir.display()
+            )));
+        }
     }
     let keys = match key {
         Some(k) => {
@@ -598,10 +613,12 @@ pub fn reauthenticate(dir: &Path, key: Option<&[u8; 32]>) -> Result<String, Stor
 /// person's, only for a folder they know is whole.
 pub(crate) fn refusal_words(e: &nex_db::Error) -> String {
     const STEP: &str = "if the site was just upgraded, or brought back to this build after a rollback, \
-                        and was stopped cleanly for it, run `wasp db upgrade --reauthenticate` once \
-                        with the site stopped (`wasp upgrade --reauthenticate` does it as part of the \
-                        upgrade). Never do that after a crash, or for a folder you didn't expect to \
-                        change: restore the newest backup instead";
+                        and was stopped cleanly for it with no restart of the server since, run \
+                        `wasp db upgrade --reauthenticate` once with the site stopped (`wasp upgrade \
+                        --reauthenticate` does it as part of the upgrade). After a server restart, \
+                        put the earlier build back, start it once and stop it, then upgrade again \
+                        with --reauthenticate. Never do that after a crash, or for a folder you \
+                        didn't expect to change: restore the newest backup instead";
     match e {
         nex_db::Error::Unauthenticated { what } | nex_db::Error::WrittenByOlderVersion { what } => {
             format!(
@@ -941,12 +958,20 @@ impl NexDb {
     ///
     /// When the derivation fails.
     pub fn mark_key(&self) -> Result<Option<crypt_io::Zeroizing<[u8; 32]>>, String> {
-        let key = self
-            .db
+        self.key_copy()
+            .as_deref()
+            .map(crate::upgrade_mark::key_of)
+            .transpose()
+    }
+
+    /// A copy of the key this database opens with, when wasp holds it.
+    pub(crate) fn key_copy(&self) -> Option<crypt_io::Zeroizing<[u8; 32]>> {
+        self.db
             .key
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        key.as_deref().map(crate::upgrade_mark::key_of).transpose()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref()
+            .map(|k| crypt_io::Zeroizing::new(*k))
     }
 
     /// Whether `e` is nex-db's answer for a backup folder it no longer adds
@@ -1117,7 +1142,13 @@ impl NexDb {
                         dir.join("LOCK").display()
                     )));
                 }
+                // Refused before any store opens, nothing changed: a folder
+                // closed cleanly stays so, and a start again with the right
+                // key makes no crash copy.
                 Err(nex_db::Error::KeyUnavailable) => {
+                    if clean_before {
+                        drop(unclean::CloseRecord::new(dir));
+                    }
                     return Err(StoreError::unavailable(format!(
                         "nex-db {}: {KEY_REFUSED}",
                         dir.display()

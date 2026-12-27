@@ -506,7 +506,7 @@ fn restore_to(
     let failed = |e: crate::content::StoreError, damaged: bool| {
         let why = if damaged && kind == Kind::Folder {
             format!(
-                "the backup in {} is damaged: {e}. {}. If none will do and you know nobody could have changed this folder (bit rot, say), --trust-unmarked-copy restores what it holds up to the damage",
+                "the backup in {} is damaged: {e}. {}. If none will do, see {VOUCH_STEPS}",
                 backup.display(),
                 aside_advice(backup)
             )
@@ -542,7 +542,12 @@ fn restore_to(
 }
 
 /// What a refusal of a backup nex-db no longer vouches for adds.
-const BEFORE_UPGRADE_STEPS: &str = "This backup was started before an upgrade of the database: when the next backup ran, it was put aside as nex.<time>.before-upgrade in the backup folder, with a mark wasp checks. Restore that copy with --secret <the file `wasp secret export` wrote>. Give --trust-unmarked-copy only for a copy you know nobody could have changed";
+const BEFORE_UPGRADE_STEPS: &str = "This backup was started before an upgrade of the database. The first backup after the upgrade checks it, marks it and puts it aside as nex.<time>.before-upgrade in the backup folder: restore that copy, with --secret <the file `wasp secret export` wrote>. For any other case, see deploy/BACKUP.md, \"Restoring a copy wasp can't vouch for\"";
+
+/// Where BACKUP.md says what to do with a backup neither nex-db nor wasp
+/// can vouch for, and what the operator takes on with it. The ordinary
+/// refusals point there; none offers the way past it.
+const VOUCH_STEPS: &str = "deploy/BACKUP.md, \"Restoring a copy wasp can't vouch for\"";
 
 /// `why` a restore of the backup in `backup` failed, with the steps that
 /// get its finished backups back when it is a copy put aside as unreadable.
@@ -923,10 +928,16 @@ fn aside_advice(backup: &Path) -> String {
         .is_some_and(unreadable_name)
     {
         return format!(
-            "It was put aside because it doesn't restore whole. Get the finished backups it holds back on a copy of it, never on it in place: see {DAMAGED_COPY_STEPS}. A copy cut at its damage has changed, so it restores only with --trust-unmarked-copy."
+            "It was put aside because it doesn't restore whole. Get the finished backups it holds back on a copy of it, never on it in place: see {DAMAGED_COPY_STEPS}."
         );
     }
+    let upgrade = before_upgrade_advice(backup)
+        .map(|a| format!(" {a}"))
+        .unwrap_or_default();
     let Some(aside) = newest_finished_aside(backup) else {
+        if !upgrade.is_empty() {
+            return upgrade.trim_start().to_owned();
+        }
         // A copy put aside as unreadable may still hold finished backups,
         // up to its damage.
         let damaged = unreadable_backups(backup).into_iter().rev().find(|p| {
@@ -952,11 +963,43 @@ fn aside_advice(backup: &Path) -> String {
         "it is known to be whole".to_owned()
     };
     format!(
-        "The newest copy set aside there with a finished backup is {}: {whole}. To restore it: wasp restore {} <new data folder> --secret <the file `wasp secret export` wrote>. {}",
+        "The newest copy set aside there with a finished backup is {}: {whole}. To restore it: wasp restore {} <new data folder> --secret <the file `wasp secret export` wrote>. {}{upgrade}",
         aside.display(),
         aside.display(),
         set_aside_since(point.made_at)
     )
+}
+
+/// The newest copy put aside at an upgrade in the backup folder `backup`,
+/// and how to restore it: a pass stopped after it was put aside and before
+/// the new base finished leaves it the only backup there.
+fn before_upgrade_advice(backup: &Path) -> Option<String> {
+    let newest = std::fs::read_dir(backup)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let at: u64 = name
+                .strip_prefix("nex.")?
+                .strip_suffix(".before-upgrade")?
+                .parse()
+                .ok()?;
+            e.path().join("BACKUP").exists().then(|| (at, e.path()))
+        })
+        .max_by_key(|(at, _)| *at)?
+        .1;
+    let how = if newest.join(crate::upgrade_mark::MARK).exists() {
+        format!(
+            "To restore it: wasp restore {} <new data folder> --secret <the file `wasp secret export` wrote>",
+            newest.display()
+        )
+    } else {
+        format!("It has no mark: see {VOUCH_STEPS}")
+    };
+    Some(format!(
+        "The backup from before the last upgrade is {}. {how}.",
+        newest.display()
+    ))
 }
 
 /// [`restore_point`] from the marks `good` and `ended`, with `running` when
@@ -1117,6 +1160,136 @@ fn prune_after(to: &Path, m: Option<&mut Made>) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Ends [`put_aside_before_upgrade`] after this step on this thread, as
+    /// a kill there would: 1 after the check, 2 after the mark, 3 after the
+    /// copy is put aside.
+    static BEFORE_UPGRADE_STOP: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// The step [`put_aside_before_upgrade`] ends after in a test.
+fn stop_after(_step: u8) -> Result<(), String> {
+    #[cfg(test)]
+    if BEFORE_UPGRADE_STOP.with(std::cell::Cell::get) == Some(_step) {
+        return Err(format!("stopped after step {_step} (a test)"));
+    }
+    Ok(())
+}
+
+/// Whether the backup in `to` is one from before nex-db vouched for
+/// backups: it has no record (`AUTH`, nex-db 0.9.57). Its first pass then
+/// reads it whole, beside the start.
+fn before_upgrade_due(to: &Path) -> bool {
+    let nex = to.join("nex");
+    nex.join("BACKUP").exists() && !nex.join("AUTH").exists()
+}
+
+/// Puts the backup `into` (in the folder `to`), which the database's nex-db
+/// no longer adds to (`e`), aside as `nex.<time>.before-upgrade`, never
+/// pruned, for a new base to begin. First it is checked: restored into a
+/// temporary folder with nothing authenticated, opened with the database's
+/// key and read, every realm and space; and the folder can be written by
+/// this account alone. Only then is the mark written into it
+/// ([`crate::upgrade_mark`]): wasp vouches for the copy as it is now, read
+/// whole by this build, and for nothing before. A check that fails leaves
+/// no mark, and says why. In that order, so a stop at any step leaves the
+/// backup where a restore finds it: in place, marked or not, until it is
+/// put aside, marked when the check passed.
+fn put_aside_before_upgrade(
+    db: &NexDb,
+    to: &Path,
+    into: &Path,
+    e: &crate::content::StoreError,
+) -> Result<PathBuf, String> {
+    // Its marks are in it, and go with it: written before the mark, which
+    // covers them.
+    mark_unsure(to, into)?;
+    let key = db.key_copy();
+    let mark_key = key
+        .as_deref()
+        .map(crate::upgrade_mark::key_of)
+        .transpose()?;
+    let at = now_secs();
+    match &mark_key {
+        // Marked already (a pass stopped after the mark): as it was.
+        Some(mk) if crate::upgrade_mark::check(into, mk).is_ok() => {}
+        Some(mk) => {
+            let checked = check_before_marking(to, into, key.as_deref());
+            stop_after(1)?;
+            match checked.and_then(|()| crate::upgrade_mark::write(into, mk, at)) {
+                Ok(()) => {}
+                Err(why) => crate::events::warn_always(format!(
+                    "backup: the backup from before the upgrade in {} gets no mark ({why}): `wasp restore` takes it only as deploy/BACKUP.md, \"Restoring a copy wasp can't vouch for\", says",
+                    into.display()
+                )),
+            }
+        }
+        None => crate::events::warn_always(format!(
+            "backup: the backup from before the upgrade in {} gets no mark: the database opens with its own key file, and wasp holds no key to make one with",
+            into.display()
+        )),
+    }
+    stop_after(2)?;
+    let mut n = at;
+    let old = loop {
+        let old = to.join(format!("nex.{n}.before-upgrade"));
+        if !old.exists() {
+            break old;
+        }
+        n += 1;
+    };
+    std::fs::rename(into, &old)
+        .map_err(|why| format!("backup.path: setting {} aside: {why}", into.display()))?;
+    sync_parent(to);
+    crate::events::warn(format!(
+        "backup: {e}; the old backup was put aside as {}, and a new base begun",
+        old.display()
+    ));
+    stop_after(3)?;
+    Ok(old)
+}
+
+/// The check [`put_aside_before_upgrade`] makes before it marks `into`.
+fn check_before_marking(to: &Path, into: &Path, key: Option<&[u8; 32]>) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _ = to;
+    #[cfg(unix)]
+    for dir in [to, into] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o022 != 0 {
+            return Err(format!(
+                "{} can be written by other accounts (mode {:o})",
+                dir.display(),
+                mode & 0o777
+            ));
+        }
+    }
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "wasp-mark-check-{}-{}-{}",
+        std::process::id(),
+        now_millis(),
+        CHECKED.fetch_add(1, Ordering::Relaxed)
+    )));
+    std::fs::create_dir(&scratch.0).map_err(|e| format!("{}: {e}", scratch.0.display()))?;
+    private(&scratch.0);
+    let db_dir = scratch.0.join("nex");
+    crate::nex::restore_or_damage_as(into, &db_dir, None, true)
+        .map_err(|(e, _)| format!("it doesn't restore: {e}"))?;
+    crate::nex::reauthenticate_restored(&db_dir, key)
+        .map_err(|e| format!("it isn't accepted: {e}"))?;
+    let restored = NexDb::open_restored(&db_dir, key)
+        .map_err(|e| format!("it doesn't open with the database's key: {e}"))?;
+    let read = read_restored(&restored).map(|_| ());
+    drop(restored);
+    read.map_err(|e| format!("it can't be read: {e}"))
+}
+
 /// The status fields: `backup_failures` (the backup passes in a row that
 /// did not finish whole, back to 0 only after one does),
 /// `backup_needs_person` (the last failure needs a person: a backup folder
@@ -1229,6 +1402,14 @@ fn fresh_base_refused_at(to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Opti
 
 /// Whether `name` is that of a backup put aside as unreadable
 /// (`nex.<time>.unreadable`).
+/// Whether the restore of `from` (a backup of `kind`) goes by its mark: a
+/// copy put aside at an upgrade, or the backup from before an upgrade still
+/// in its folder with the mark written, when a pass stopped before it was
+/// put aside.
+fn marked(from: &Path, kind: Kind) -> bool {
+    kind == Kind::BeforeUpgrade || from.join(crate::upgrade_mark::MARK).exists()
+}
+
 fn before_upgrade_name(name: &str) -> bool {
     name.strip_prefix("nex.")
         .and_then(|n| n.strip_suffix(".before-upgrade"))
@@ -1326,43 +1507,11 @@ fn make_once(db: &NexDb, to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Resu
             db.backup_at(&into).map_err(|e| e.to_string())?
         }
         // A backup this build's nex-db no longer adds to after an upgrade:
-        // put aside whole as `nex.<time>.before-upgrade`, never pruned, with
-        // the mark that lets `wasp restore --from-before-upgrade` take it
-        // (see `upgrade_mark`), and a new base begun. Expected once per
-        // upgrade: no person is needed.
+        // checked, marked and put aside whole as `nex.<time>.before-upgrade`
+        // (see `put_aside_before_upgrade`), and a new base begun. Expected
+        // once per upgrade: no person is needed.
         Err(e) if crate::nex::NexDb::backup_from_before(&e) && into.exists() => {
-            let mut at = now_secs();
-            let old = loop {
-                let old = to.join(format!("nex.{at}.before-upgrade"));
-                if !old.exists() {
-                    break old;
-                }
-                at += 1;
-            };
-            // Its marks are in it, and go with it.
-            mark_unsure(to, &into)?;
-            std::fs::rename(&into, &old)
-                .map_err(|e| format!("backup.path: setting {} aside: {e}", into.display()))?;
-            sync_parent(to);
-            match db.mark_key() {
-                Ok(Some(key)) => {
-                    if let Err(why) = crate::upgrade_mark::write(&old, &key, at) {
-                        crate::events::warn_always(format!(
-                            "the backup put aside as {} has no mark from the upgrade ({why}): `wasp restore --from-before-upgrade` won't take it",
-                            old.display()
-                        ));
-                    }
-                }
-                Ok(None) => {}
-                Err(why) => crate::events::warn_always(format!(
-                    "the backup put aside as {} has no mark from the upgrade ({why})",
-                    old.display()
-                )),
-            }
-            crate::events::warn(format!(
-                "backup: {e}; the old backup was put aside as {}, and a new base begun",
-                old.display()
-            ));
+            let old = put_aside_before_upgrade(db, to, &into, &e)?;
             set_aside = Some(old);
             db.backup_at(&into).map_err(|e| e.to_string())?
         }
@@ -1940,7 +2089,7 @@ fn trust_of(
         ));
         "taken as it is, nothing in it checked, on your word (--trust-unmarked-copy)".to_owned()
     };
-    if kind != Kind::BeforeUpgrade {
+    if !marked(from, kind) {
         return Ok(trust_unmarked.then(vouched));
     }
     let checked = match master {
@@ -1963,9 +2112,7 @@ fn trust_of(
             set_aside_since(Some(at))
         ))),
         Err(_) if trust_unmarked => Ok(Some(vouched())),
-        Err(why) => Err(format!(
-            "{why}. Nothing was restored. Restore it only if you know nobody could have changed it since, with --trust-unmarked-copy"
-        )),
+        Err(why) => Err(format!("{why}. Nothing was restored. See {VOUCH_STEPS}")),
     }
 }
 
@@ -2024,7 +2171,7 @@ fn restore_into(
     // nothing can change between the check and the restore, and nex-db's
     // restore, which writes in the backup it reads, leaves the copy aside
     // as it was. Refusals that need no reading come first.
-    let early = if kind != Kind::BeforeUpgrade || master.is_none() {
+    let early = if !marked(&from, kind) || master.is_none() {
         Some(trust_of(&from, kind, master.as_deref(), trust_unmarked)?)
     } else {
         None
@@ -2610,8 +2757,15 @@ fn database_in(backup: &Path) -> Result<(PathBuf, Kind), String> {
         Kind::Folder => backup.join("nex"),
     };
     if !from.join("BACKUP").exists() {
+        let upgrade = if kind == Kind::Folder {
+            before_upgrade_advice(backup)
+                .map(|a| format!(". {a}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "{} holds no backup (no {}/BACKUP)",
+            "{} holds no backup (no {}/BACKUP){upgrade}",
             backup.display(),
             from.file_name().unwrap_or_default().to_string_lossy()
         ));
@@ -3586,7 +3740,7 @@ fn open_restored(
     let into = scratch.0.join("nex");
     // A copy put aside at an upgrade is checked and read on a copy of its
     // own, as a restore does.
-    let (from, trust) = if kind == Kind::BeforeUpgrade && secret.is_some() {
+    let (from, trust) = if marked(&from, kind) && secret.is_some() {
         let source = scratch.0.join("source");
         copy_folder(&from, &source)?;
         let t = trust_of(&source, kind, secret, trust_unmarked)
@@ -4601,7 +4755,7 @@ impl Subsystem for Backups {
         // after an upgrade from a release before marks reads that backup
         // whole, which takes long on a large one: it runs beside the start,
         // so the door never waits for it.
-        let slow = needs_note(&to) || to.join(READING).exists();
+        let slow = needs_note(&to) || to.join(READING).exists() || before_upgrade_due(&to);
         if !slow {
             Self::once(
                 &db,
@@ -5345,7 +5499,9 @@ pub(crate) mod tests {
         let r2 = dir.join("r2");
         let refused = restore(&aside, &r2, Some(&secret)).expect_err("no mark");
         assert!(
-            refused.contains("no mark") && refused.contains("--trust-unmarked-copy"),
+            refused.contains("no mark")
+                && refused.contains(VOUCH_STEPS)
+                && !refused.contains("--trust-unmarked-copy"),
             "{refused}"
         );
         assert!(!r2.join("nex").exists());
@@ -5366,6 +5522,137 @@ pub(crate) mod tests {
         std::fs::remove_file(aside.join(crate::upgrade_mark::MARK)).expect("removed");
         let done = restore_with(&aside, &r2, Some(&secret), false, None, true).expect("trusted");
         assert!(done.said.contains("on your word"), "{done}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_first_pass_after_the_upgrade_stopped_at_any_step_leaves_a_backup_a_restore_finds() {
+        let _one = VERIFYING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for step in 1..=3u8 {
+            let dir = std::env::temp_dir()
+                .join(format!("wasp-backup-kill-{step}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("dir");
+            let secret = dir.join("export.key");
+            crate::secret::create(&secret).expect("secret");
+            let master = crate::secret::read(&secret).expect("master");
+            let key = crate::secret::derive(&master, crate::secret::DATABASE_KEY).expect("key");
+            let to = dir.join("backup");
+            let db =
+                NexDb::open_keyed(&dir.join("data/nex"), Duration::ZERO, Some(&key)).expect("open");
+            crate::nex::NexAuth::new(db.clone())
+                .add_account(
+                    "one@example.com",
+                    "One",
+                    "member",
+                    Some("a long password here"),
+                )
+                .expect("account");
+            mark_running(&to, &db).expect("mark");
+            let made = make(&db, &to).expect("first");
+            mark_finished(&to, made.position).expect("finished");
+            for file in ["AUTH", "AUTH.pending"] {
+                let _ = std::fs::remove_file(to.join("nex").join(file));
+            }
+            assert!(before_upgrade_due(&to));
+            // The first pass after the upgrade, ended after `step`.
+            mark_running(&to, &db).expect("mark");
+            BEFORE_UPGRADE_STOP.with(|s| s.set(Some(step)));
+            let stopped = make(&db, &to);
+            BEFORE_UPGRADE_STOP.with(|s| s.set(None));
+            assert!(
+                stopped
+                    .as_ref()
+                    .is_err_and(|e| e.contains("stopped after step")),
+                "step {step}: {stopped:?}"
+            );
+            let restored = |into: &str| restore(&to, &dir.join(into), Some(&secret));
+            match step {
+                // Checked, not marked: the backup is as the earlier build
+                // left it, in place. This build refuses it and names what
+                // comes next; the earlier build still restores it.
+                1 => {
+                    let refused = restored("r").expect_err("unmarked");
+                    assert!(refused.contains("before-upgrade"), "step 1: {refused}");
+                    assert!(!to.join("nex").join(crate::upgrade_mark::MARK).exists());
+                }
+                // Marked in place: restored by its mark.
+                2 => {
+                    let done = restored("r").expect("restores by its mark");
+                    assert!(done.said.contains("its mark checked"), "{done}");
+                    verify(&to, Some(&secret)).expect("checks");
+                }
+                // Put aside, no new base yet: the refusal names the copy,
+                // and the copy restores.
+                _ => {
+                    let refused = restored("r").expect_err("no backup in place");
+                    assert!(
+                        refused.contains("The backup from before the last upgrade is"),
+                        "step 3: {refused}"
+                    );
+                    let aside = std::fs::read_dir(&to)
+                        .expect("folder")
+                        .filter_map(Result::ok)
+                        .map(|e| e.path())
+                        .find(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(before_upgrade_name)
+                        })
+                        .expect("put aside");
+                    assert!(refused.contains(&aside.display().to_string()), "{refused}");
+                    restore(&aside, &dir.join("r"), Some(&secret)).expect("the copy restores");
+                }
+            }
+            // The next pass finishes the job: one copy aside, marked, and a
+            // new base the pass after adds to.
+            mark_running(&to, &db).expect("mark");
+            let made = make(&db, &to).expect("the next pass");
+            mark_finished(&to, made.position).expect("finished");
+            let asides: Vec<PathBuf> = std::fs::read_dir(&to)
+                .expect("folder")
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(before_upgrade_name)
+                })
+                .collect();
+            assert_eq!(asides.len(), 1, "step {step}: {asides:?}");
+            crate::upgrade_mark::check(
+                &asides[0],
+                &crate::upgrade_mark::key_of(&key).expect("mark key"),
+            )
+            .expect("marked");
+            assert!(!before_upgrade_due(&to));
+            mark_running(&to, &db).expect("mark");
+            assert!(make(&db, &to).expect("added to").incremental, "step {step}");
+            db.close(Duration::from_secs(5)).expect("closed");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_start_refused_for_a_wrong_key_keeps_the_clean_close() {
+        let dir = std::env::temp_dir().join(format!("wasp-wrong-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let nex = dir.join("data/nex");
+        let db = NexDb::open_keyed(&nex, Duration::ZERO, Some(&[3; 32])).expect("open");
+        db.close(Duration::from_secs(5)).expect("closed");
+        assert!(nex.join("CLOSED").exists());
+        for _ in 0..2 {
+            assert!(NexDb::open_keyed(&nex, Duration::ZERO, Some(&[4; 32])).is_err());
+            assert!(
+                nex.join("CLOSED").exists(),
+                "nothing changed: still closed cleanly"
+            );
+        }
+        let db = NexDb::open_keyed(&nex, Duration::ZERO, Some(&[3; 32])).expect("the right key");
+        db.close(Duration::from_secs(5)).expect("closed");
+        assert!(!dir.join("data/nex.crash-copies").exists(), "no crash copy");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7277,7 +7564,10 @@ pub(crate) mod tests {
         // nex-db refuses a copy that changed, a cut one too, whole: it is
         // taken only on the operator's word, and the refusal says so.
         let checked = verify(&copy, None).expect_err("changed");
-        assert!(checked.contains("--trust-unmarked-copy"), "{checked}");
+        assert!(
+            checked.contains(DAMAGED_COPY_STEPS) && !checked.contains("--trust-unmarked-copy"),
+            "{checked}"
+        );
         let checked = verify_with(&copy, None, true).expect_err("short of its mark");
         assert!(
             checked.contains(&format!("restores only to commit {first}"))
@@ -7286,7 +7576,10 @@ pub(crate) mod tests {
             "{checked}"
         );
         let refused = restore(&copy, &data, None).expect_err("changed");
-        assert!(refused.contains("--trust-unmarked-copy"), "{refused}");
+        assert!(
+            refused.contains(DAMAGED_COPY_STEPS) && !refused.contains("--trust-unmarked-copy"),
+            "{refused}"
+        );
         assert!(!data.exists());
         let trusted = |up_to: Option<u64>| restore_with(&copy, &data, None, false, up_to, true);
         let refused = trusted(None).expect_err("short");
@@ -8237,7 +8530,9 @@ pub(crate) mod tests {
         // back only on the operator's word.
         let refused = restore(&to, &first, None).expect_err("damaged");
         assert!(
-            refused.contains("is damaged") && refused.contains("--trust-unmarked-copy"),
+            refused.contains("is damaged")
+                && refused.contains(VOUCH_STEPS)
+                && !refused.contains("--trust-unmarked-copy"),
             "{refused}"
         );
         assert!(!first.join("nex").exists() && !left_restoring(&first));

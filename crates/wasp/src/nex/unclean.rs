@@ -56,6 +56,16 @@ fn boot_id() -> Option<String> {
 
 /// Why the database in `dir` is copied before it opens: `None` when it was
 /// closed cleanly on this boot of the machine, or holds nothing yet.
+/// Why [`reason`] gives for a database closed cleanly before the machine
+/// last started.
+pub(super) const RESTARTED: &str = "the machine has restarted since it was closed";
+
+/// Why an open would copy the database in `dir` first: `None` when it was
+/// closed cleanly on this boot, or holds nothing yet.
+pub(super) fn why_unclean(dir: &Path) -> Option<&'static str> {
+    reason(dir)
+}
+
 fn reason(dir: &Path) -> Option<&'static str> {
     let holds = fs::read_dir(dir).is_ok_and(|mut d| {
         d.any(|e| e.is_ok_and(|e| e.file_name() != "LOCK" && e.file_name() != RECORD))
@@ -74,7 +84,7 @@ fn reason(dir: &Path) -> Option<&'static str> {
         .map(str::trim);
     match (boot_id(), saved) {
         (Some(now), Some(then)) if now == then => None,
-        (Some(_), _) => Some("the machine has restarted since it was closed"),
+        (Some(_), _) => Some(RESTARTED),
         (None, _) => None,
     }
 }
