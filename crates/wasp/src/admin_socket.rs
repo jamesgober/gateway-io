@@ -921,6 +921,15 @@ fn status_line(realms: &[NexAuth]) -> String {
     for (k, v) in crate::save_stats::fields() {
         o = o.num(k, v);
     }
+    {
+        let first = crate::save_stats::LISTING_REFUSED_FIRST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !first.is_empty() {
+            o = o.str("listing_refused_first", &first);
+        }
+    }
     o = o.num("chat_list_read_failures", crate::chat::list_read_failures());
     for (k, v) in crate::status::disk_fields() {
         o = o.num(&k, v);

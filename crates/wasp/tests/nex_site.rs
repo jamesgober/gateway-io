@@ -1233,9 +1233,9 @@ fn a_listing_search_shows_what_is_live_and_says_so_when_it_cant() {
     save("red", "", "live", "Yamaha", "20000");
     save("grey", "", "review", "Mercury", "10000");
     save("gold", "", "sold", "Mercury", "90000");
-    let mut searches = 0;
-    let mut search = |target: &str, tag: &str| {
-        searches += 1;
+    let searches = std::cell::Cell::new(0);
+    let search = |target: &str, tag: &str| {
+        searches.set(searches.get() + 1);
         let t = if tag.is_empty() {
             String::new()
         } else {
@@ -1277,13 +1277,91 @@ fn a_listing_search_shows_what_is_live_and_says_so_when_it_cant() {
         }
     }
     let limited = limited.expect("limited");
-    assert_eq!(searches, 15, "the 15th of 14 a minute");
+    assert_eq!(searches.get(), 15, "the 15th of 14 a minute");
     assert!(limited.field("retry-after").is_some());
+    // Never kept, never tagged, and the limit comes before any 304.
+    assert_eq!(limited.field("cache-control"), Some("no-store"));
+    assert!(limited.field("etag").is_none());
+    let tag = after.field("etag").expect("a tag").to_owned();
+    assert_eq!(search("/boats", &tag).status, 429);
     assert!(
         limited.body.contains("Too many searches") && !limited.body.contains("Nothing matches"),
         "{}",
         limited.body
     );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn an_entry_search_leaves_out_is_shown_to_its_editors() {
+    let data = temp_dir("listing-left-out");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let text = |whole: bool| {
+        let search = if whole {
+            "[content.search.listing]\npath = \"/boats/\"\nranges = [\"hours\"]\n"
+        } else {
+            ""
+        };
+        Config::from_text(&format!(
+            "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n\
+             [content.kind.listing]\nlabel = \"Boats\"\npath = \"/boat/\"\ntemplate = \"post\"\nowners = true\n\n\
+             [content.fields.listing.hours]\ntype = \"number\"\nlabel = \"Hours\"\n{}\n{search}",
+            slash(&theme),
+            slash(&data.0.join("nex")),
+            if whole { "whole = true\n" } else { "" }
+        ))
+        .expect("config")
+    };
+    // Saved while hours could be a decimal.
+    let (door, addr) = open(&text(false));
+    let ed = sign_in_as(addr, EDITOR);
+    let csrf = get(addr, "/admin/new/listing", &[&ed]).csrf();
+    let r = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &format!(
+            "{}&status=live&publish_at=&f_hours=120.5",
+            entry_body("listing", "worn", "", "Worn", "A boat.", &csrf)
+        ),
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    let _ = door.close(Duration::from_secs(2));
+    // Now search needs it whole: on the site, out of search, and said so.
+    let (door, addr) = open(&text(true));
+    let ed = sign_in_as(addr, EDITOR);
+    assert_eq!(get(addr, "/boat/worn", &[]).status, 200);
+    assert!(get(addr, "/boats", &[]).body.contains("0 found"));
+    let list = get(addr, "/admin", &[&ed]).body;
+    assert!(
+        list.contains("Not in search")
+            && list.contains(
+                "<a href=\"/admin/edit/worn\">worn</a>: `hours` is `120.5`, not a whole number"
+            ),
+        "{list}"
+    );
+    let form = get(addr, "/admin/edit/worn", &[&ed]).body;
+    assert!(
+        form.contains("This entry can&#39;t be found in search: `hours` is `120.5`")
+            || form.contains("This entry can't be found in search: `hours` is `120.5`"),
+        "{form}"
+    );
+    // Fixed: in search, off the list.
+    let csrf = get(addr, "/admin/edit/worn", &[&ed]).csrf();
+    let r = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &format!(
+            "{}&status=live&publish_at=&f_hours=120",
+            entry_body("listing", "worn", "worn", "Worn", "A boat.", &csrf)
+        ),
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    assert!(get(addr, "/boats", &[]).body.contains("1 found"));
+    assert!(!get(addr, "/admin", &[&ed]).body.contains("Not in search"));
     let _ = door.close(Duration::from_secs(2));
 }
 

@@ -31,15 +31,15 @@ impl Timer {
         self.max_us.fetch_max(us, Ordering::Relaxed);
     }
 
-    fn count(&self) -> u64 {
+    pub(crate) fn count(&self) -> u64 {
         self.count.load(Ordering::Relaxed)
     }
 
-    fn total_us(&self) -> u64 {
+    pub(crate) fn total_us(&self) -> u64 {
         self.total_us.load(Ordering::Relaxed)
     }
 
-    fn max_us(&self) -> u64 {
+    pub(crate) fn max_us(&self) -> u64 {
         self.max_us.load(Ordering::Relaxed)
     }
 }
@@ -68,6 +68,13 @@ pub(crate) static LISTING_ENTRIES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LISTING_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// Listing search rebuilds swapped in.
 pub(crate) static LISTING_REBUILDS: AtomicU64 = AtomicU64::new(0);
+/// The first slugs the listing searches left out, for `wasp status`.
+pub(crate) static LISTING_REFUSED_FIRST: std::sync::Mutex<String> =
+    std::sync::Mutex::new(String::new());
+/// How many left-out slugs `wasp status` names.
+pub(crate) const LISTING_REFUSED_NAMED: usize = 10;
+/// Listing search rebuild threads that failed (panicked).
+pub(crate) static LISTING_REBUILD_FAILED: AtomicU64 = AtomicU64::new(0);
 /// Each listing search answered.
 pub(crate) static LISTING_SEARCH: Timer = Timer::new();
 /// Listing searches stopped by their time budget (answered "busy").
@@ -109,7 +116,7 @@ pub(crate) static LANE_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// and the microseconds each part took, all together (a mean is a total
 /// over its count).
 #[cfg_attr(not(all(unix, feature = "store-nex")), allow(dead_code))]
-pub(crate) fn fields() -> [(&'static str, u64); 37] {
+pub(crate) fn fields() -> [(&'static str, u64); 38] {
     [
         ("saves", LOCK_WAIT.count()),
         ("save_lock_wait_us", LOCK_WAIT.total_us()),
@@ -150,6 +157,10 @@ pub(crate) fn fields() -> [(&'static str, u64); 37] {
         ("listing_entries", LISTING_ENTRIES.load(Ordering::Relaxed)),
         ("listing_refused", LISTING_REFUSED.load(Ordering::Relaxed)),
         ("listing_rebuilds", LISTING_REBUILDS.load(Ordering::Relaxed)),
+        (
+            "listing_rebuild_failed",
+            LISTING_REBUILD_FAILED.load(Ordering::Relaxed),
+        ),
         ("listing_searches", LISTING_SEARCH.count()),
         ("listing_search_us", LISTING_SEARCH.total_us()),
         ("listing_search_us_max", LISTING_SEARCH.max_us()),

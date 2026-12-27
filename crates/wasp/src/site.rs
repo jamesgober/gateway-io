@@ -1358,17 +1358,22 @@ fn listing_routes<I: web_net::Identity, R: Clone + Send + Sync + 'static>(
                     else {
                         return Err(web_net::Error::not_found("listings.unknown"));
                     };
-                    cx.set_header("cache-control", "no-cache");
-                    if let Some(wait) = reply.retry {
-                        cx.set_header("retry-after", wait.as_secs().max(1).to_string());
-                    }
-                    if reply.status == 200 {
+                    // The address limit was checked inside `search`, before
+                    // the search and before any 304. A busy or limited
+                    // answer is never kept and has no tag; a page of a
+                    // private site carries no shared tag either.
+                    if reply.status == 200 && !p.private {
+                        cx.set_header("cache-control", "no-cache");
                         let tag = listing_tag(view.generation, &p.shown());
                         if cx.not_modified(&tag) {
                             return Ok(());
                         }
                     } else {
+                        cx.set_header("cache-control", "no-store");
                         cx.status(reply.status);
+                    }
+                    if let Some(wait) = reply.retry {
+                        cx.set_header("retry-after", wait.as_secs().max(1).to_string());
                     }
                     let page = p.listing_page(&d.kind.label, reply.view, asked);
                     cx.render_named(&d.template, &page)
@@ -1385,15 +1390,16 @@ fn listing_routes<I: web_net::Identity, R: Clone + Send + Sync + 'static>(
 }
 
 /// A listing search page's tag: the publish it was read from, this
-/// process (a restart counts publishes from 0 again), and the theme's
-/// asset versions.
+/// process (a restart counts publishes from 0 again), the theme's
+/// reloads and asset versions. The page is the same for every visitor
+/// (it shows no one's sign-in), so one tag serves all.
 fn listing_tag(generation: u64, site: &SiteInfo) -> String {
     use std::hash::BuildHasher;
     static PROCESS: std::sync::OnceLock<std::collections::hash_map::RandomState> =
         std::sync::OnceLock::new();
     let h = PROCESS
         .get_or_init(std::collections::hash_map::RandomState::new)
-        .hash_one((&site.css, &site.icon));
+        .hash_one((&site.css, &site.icon, crate::theme::theme_reloads()));
     format!("l{generation}-{h:016x}")
 }
 

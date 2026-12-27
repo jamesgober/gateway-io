@@ -461,7 +461,25 @@ pub struct Editor {
     /// The largest picture an editor may add, in KB, or empty when the site
     /// keeps no pictures (G-155).
     pub picture_kb: String,
+    /// Entries a listing search had to leave out, and why: listed on the
+    /// content page so they are fixed, not missed.
+    pub left_out: Arc<Vec<Arc<LeftOutEntry>>>,
+    /// Why the entry in the form can't be found in search, or empty.
+    pub search_note: String,
 }
+
+/// An entry a listing search had to leave out (`page.editor.left_out`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOutEntry {
+    /// Its slug.
+    pub slug: String,
+    /// Its editor's address.
+    pub url: String,
+    /// Why search can't hold it.
+    pub why: String,
+}
+
+luminess::view!(LeftOutEntry as "left_out_entry" { slug: text, url: text, why: text });
 
 /// A declared kind's new-entry link (`page.editor.new_kinds`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -561,6 +579,8 @@ luminess::view!(Editor as "editor" {
     forms: bool,
     home: text,
     picture_kb: text,
+    left_out: list(object(LeftOutEntry)),
+    search_note: text,
 });
 
 luminess::view!(crate::content::Meta as "meta" {
@@ -2253,7 +2273,18 @@ pub fn reload(theme: &SiteTheme, dir: &Path, rules: &ErrorRules) -> Result<(), T
     rules.check(&errors).map_err(ThemeError)?;
     theme.pages().replace(pages);
     theme.error_pages().replace(errors);
+    THEME_RELOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+/// Theme reloads since start: part of a page's tag, so a reloaded theme
+/// never answers `304` with a page made by the old one.
+static THEME_RELOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times the theme was reloaded since start.
+#[must_use]
+pub fn theme_reloads() -> u64 {
+    THEME_RELOADS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A cheap fingerprint of every file under `dir`: paths, sizes, and

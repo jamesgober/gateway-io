@@ -315,6 +315,20 @@ fn editor(cx: &mut NexCx<'_>, pages: &Pages) -> Result<Editor, web_net::Error> {
             kinds
         },
         csrf: cx.csrf_token()?,
+        left_out: {
+            let view = pages.content.listing_view();
+            let mut out = Vec::new();
+            for l in view.listings.iter() {
+                for (slug, why) in l.refused.iter() {
+                    out.push(Arc::new(crate::theme::LeftOutEntry {
+                        slug: slug.clone(),
+                        url: cx.url(&format!("/admin/edit/{slug}"))?,
+                        why: why.clone(),
+                    }));
+                }
+            }
+            Arc::new(out)
+        },
         admin: cx.identity().identity.perms().contains(ADMIN),
         // The home page's text: its editor, or a new page with its slug.
         home: if pages.content.snapshot().contains(crate::content::HOME) {
@@ -437,7 +451,13 @@ fn with_fields(
 
 /// The editor's form filled in from a stored entry.
 fn filled(editor: Editor, entry: &Entry) -> Editor {
+    let search_note = editor
+        .left_out
+        .iter()
+        .find(|l| l.slug == entry.slug)
+        .map_or_else(String::new, |l| l.why.clone());
     Editor {
+        search_note,
         existing: true,
         kind: entry.kind.clone(),
         slug: entry.slug.clone(),

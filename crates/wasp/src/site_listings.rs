@@ -497,6 +497,19 @@ impl Listings {
         self.each.iter().map(|l| l.index.len()).sum()
     }
 
+    /// The first `n` slugs the searches had to leave out, comma
+    /// separated (empty when none).
+    #[must_use]
+    pub fn refused_first(&self, n: usize) -> String {
+        self.each
+            .iter()
+            .flat_map(|l| l.refused.keys())
+            .take(n)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// How many entries all searches had to leave out.
     #[must_use]
     pub fn refused_count(&self) -> usize {
@@ -1213,6 +1226,102 @@ merc = "mercury"
     }
 
     #[test]
+    fn a_rebuild_that_fails_is_counted_and_tried_again_only_later() {
+        let f = fields(CONF).expect("fields");
+        let c = Content::new(many(&f));
+        let before = crate::save_stats::LISTING_REBUILD_FAILED.load(Ordering::Relaxed);
+        c.fail_next_rebuild();
+        for i in 0..1_060 {
+            c.remove(&format!("boat-{i:04}")).expect("remove");
+        }
+        wait_for(&c, (false, false));
+        assert!(crate::save_stats::LISTING_REBUILD_FAILED.load(Ordering::Relaxed) > before);
+        // Still due, but not at every publish: none starts for a while.
+        for i in 1_060..1_100 {
+            c.remove(&format!("boat-{i:04}")).expect("remove");
+            assert_eq!(c.rebuild_state(), (false, false));
+        }
+        // Search goes on from the indexes as they were.
+        assert_eq!(priced_at(&c, "5100"), ["boat-4100"]);
+        let v = c.listing_view();
+        assert!(v.listings.rebuild_due());
+        // Once the wait is over, the next publish starts one.
+        c.retry_rebuild_now();
+        c.remove("boat-1100").expect("remove");
+        wait_for(&c, (false, true));
+        c.remove("boat-1101").expect("remove");
+        assert_eq!(c.rebuild_state(), (false, false));
+        assert!(!c.listing_view().listings.rebuild_due());
+        assert_eq!(priced_at(&c, "5100"), ["boat-4100"]);
+    }
+
+    #[test]
+    fn a_publish_that_fails_while_swapping_a_rebuild_in_loses_nothing() {
+        let f = fields(CONF).expect("fields");
+        let k = kind(&f);
+        let trip = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fails = trip.clone();
+        let c = Content::new(many(&f)).on_publish(move |_, _| {
+            let now = fails.swap(false, Ordering::SeqCst);
+            assert!(!now, "this publish fails part way");
+        });
+        start_a_held_rebuild(&c);
+        c.save(
+            &draft(k, "boat-4100", "review", priced(5_100), ""),
+            Some("boat-4100"),
+        )
+        .expect("hide");
+        c.hold_rebuilds(false);
+        wait_for(&c, (false, true));
+        // The publish that would swap the result in fails after replaying.
+        trip.store(true, Ordering::SeqCst);
+        let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.save(
+                &draft(k, "boat-4101", "live", priced(9_999), ""),
+                Some("boat-4101"),
+            )
+        }));
+        assert!(moved.is_err(), "the publish panicked");
+        c.remove("boat-4199").expect("remove");
+        assert!(priced_at(&c, "5100").is_empty(), "the hide kept");
+        assert_eq!(priced_at(&c, "9999"), ["boat-4101"], "the failed save kept");
+        assert!(priced_at(&c, "5199").is_empty(), "the remove kept");
+    }
+
+    #[test]
+    fn a_slug_deleted_and_made_again_or_renamed_during_a_rebuild_is_right_after() {
+        let f = fields(CONF).expect("fields");
+        let k = kind(&f);
+        let c = Content::new(many(&f));
+        start_a_held_rebuild(&c);
+        // Deleted, then a new entry under the same slug, another price.
+        c.remove("boat-4100").expect("remove");
+        c.save(&draft(k, "boat-4100", "live", priced(7_777), ""), None)
+            .expect("again");
+        // Renamed: the old slug gone, the new one found.
+        c.save(
+            &draft(k, "renamed", "live", priced(8_888), ""),
+            Some("boat-4101"),
+        )
+        .expect("rename");
+        let check = |c: &Content, when: &str| {
+            assert!(priced_at(c, "5100").is_empty(), "{when}");
+            assert_eq!(priced_at(c, "7777"), ["boat-4100"], "{when}");
+            assert!(priced_at(c, "5101").is_empty(), "{when}");
+            assert_eq!(priced_at(c, "8888"), ["renamed"], "{when}");
+            let v = c.listing_view();
+            let l = v.listings.at("/boats/").expect("s");
+            assert!(!l.index.contains("boat-4101"), "{when}");
+        };
+        check(&c, "while it runs");
+        c.hold_rebuilds(false);
+        wait_for(&c, (false, true));
+        c.remove("boat-4199").expect("remove");
+        assert_eq!(c.rebuild_state(), (false, false));
+        check(&c, "after the swap");
+    }
+
+    #[test]
     fn an_entry_saved_before_the_rules_changed_is_left_out_and_listed() {
         // `hours` was a decimal when the entries were saved; now search
         // needs it whole.
@@ -1502,6 +1611,158 @@ merc = "mercury"
             assert_eq!(decode(&encode(v)).as_deref(), Some(v));
         }
         assert_eq!(decode("100%"), Some("100%".to_owned()));
+    }
+
+    /// The route's time at 50,000 entries with saves running: search,
+    /// page and render, from two threads, while one thread saves 100 a
+    /// second. Run on its own, in release:
+    /// `cargo test --release -p wasp --lib -- --ignored route_time`.
+    #[test]
+    #[ignore = "a measurement: run alone, in release"]
+    fn route_time_at_50000_with_saves_running() {
+        const N: i64 = 50_000;
+        let f = fields(CONF).expect("fields");
+        let k = kind(&f);
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryStore::new());
+        let mut m = Manifest::open_with(store, "", false, f.clone()).expect("open");
+        let makes = ["Mercury", "Yamaha", "Fountain"];
+        let statuses = ["live", "live", "live", "pending", "sold"];
+        let fill = |i: i64| {
+            let mut v = priced(1_000 + (i * 7_919) % 900_000);
+            v[0].1 = makes[(i % 3) as usize].to_owned();
+            if i % 4 != 0 {
+                v.push(("hours".to_owned(), ((i * 31) % 3_000).to_string()));
+            }
+            v
+        };
+        let built = Instant::now();
+        for i in 0..N {
+            let slug = format!("boat-{i:05}");
+            m.save(&draft(k, &slug, statuses[(i % 5) as usize], fill(i), ""))
+                .expect("save");
+        }
+        let c = Content::new(m);
+        println!("content of {N} made in {:?}", built.elapsed());
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+        let theme = crate::theme::load(&dir).expect("theme");
+        let settings = crate::site::SiteSettings {
+            theme: dir,
+            ..crate::site::SiteSettings::default()
+        };
+        let pages = crate::site::Pages::new(&settings, c);
+        let s = Searching::new(1_000_000);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let saves = std::sync::atomic::AtomicU64::new(0);
+        let queries = [
+            "",
+            "make=merc",
+            "sort=-price&n=48",
+            "make=yamaha&price.min=100000&price.max=400000&sort=price",
+            "status=*&hours.max=500&sort=worn",
+            "make=merc&make=fountain&price.max=50000",
+            "price.min=800000&sort=-price",
+            "status=pending&n=12",
+        ];
+        for query in queries {
+            let r = s
+                .search(&pages.content.listing_view(), "/boats/", Some(query), None)
+                .expect("r");
+            println!(
+                "  {query:?}: {} found, {} on the page",
+                r.view.total,
+                r.view.hits.len()
+            );
+        }
+        let run = Duration::from_secs(20);
+        let mut times: Vec<Duration> = Vec::new();
+        let mut busy = 0u64;
+        std::thread::scope(|scope| {
+            let (pages, stop, saves) = (&pages, &stop, &saves);
+            scope.spawn(move || {
+                let mut i = 0i64;
+                let tick = Duration::from_millis(10);
+                let mut at = Instant::now();
+                while !stop.load(Ordering::Relaxed) {
+                    let n = (i * 104_729) % N;
+                    let slug = format!("boat-{n:05}");
+                    let mut v = fill(n + i);
+                    v[1].1 = (1_000 + (i * 13) % 900_000).to_string();
+                    let status = if i % 7 == 0 { "review" } else { "live" };
+                    pages
+                        .content
+                        .save(&draft(k, &slug, status, v, ""), Some(&slug))
+                        .expect("save");
+                    saves.fetch_add(1, Ordering::Relaxed);
+                    i += 1;
+                    at += tick;
+                    if let Some(wait) = at.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(wait);
+                    }
+                }
+            });
+            let searchers: Vec<_> = (0..2)
+                .map(|t| {
+                    let (s, theme, queries) = (&s, &theme, &queries);
+                    scope.spawn(move || {
+                        let mut mine = Vec::new();
+                        let mut busy = 0u64;
+                        let mut buf = Vec::with_capacity(64 << 10);
+                        let began = Instant::now();
+                        let mut q = t;
+                        while began.elapsed() < run {
+                            let query = queries[q % queries.len()];
+                            q += 1;
+                            let t0 = Instant::now();
+                            let view = pages.content.listing_view();
+                            let r = s.search(&view, "/boats/", Some(query), None).expect("r");
+                            if r.status != 200 {
+                                busy += 1;
+                            }
+                            let page = pages.listing_page("Boats", r.view, !query.is_empty());
+                            buf.clear();
+                            theme
+                                .pages()
+                                .render_into("listings", &page, &mut buf)
+                                .expect("render");
+                            mine.push(t0.elapsed());
+                        }
+                        (mine, busy)
+                    })
+                })
+                .collect();
+            for h in searchers {
+                let (mine, b) = h.join().expect("searcher");
+                times.extend(mine);
+                busy += b;
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        times.sort_unstable();
+        let at = |p: f64| times[((times.len() as f64 * p) as usize).min(times.len() - 1)];
+        println!(
+            "route at {N}: {} requests in {:?} from 2 threads, {} saves ({:.0}/s), {busy} busy",
+            times.len(),
+            run,
+            saves.load(Ordering::Relaxed),
+            saves.load(Ordering::Relaxed) as f64 / run.as_secs_f64()
+        );
+        println!(
+            "p50 {:?}  p90 {:?}  p99 {:?}  p99.9 {:?}  max {:?}",
+            at(0.50),
+            at(0.90),
+            at(0.99),
+            at(0.999),
+            times[times.len() - 1]
+        );
+        println!(
+            "publish listings total {} us over {} publishes, max publish {} us; {} rebuilds; busy: {} out of time, {} no lane",
+            crate::save_stats::PUB_LISTINGS.total_us(),
+            crate::save_stats::PUBLISH.count(),
+            crate::save_stats::PUBLISH.max_us(),
+            crate::save_stats::LISTING_REBUILDS.load(Ordering::Relaxed),
+            crate::save_stats::LISTING_TOO_MUCH.load(Ordering::Relaxed),
+            crate::save_stats::LISTING_LANE_FULL.load(Ordering::Relaxed),
+        );
     }
 
     #[test]
