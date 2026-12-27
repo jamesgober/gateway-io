@@ -542,6 +542,17 @@ pub(crate) fn is_damage(e: &nex_db::Error) -> bool {
     }
 }
 
+/// Whether nex-db's error `e` says that one stored record failed its check
+/// while the database runs: `Unreadable` since nex-db 0.9.56, `Corrupt`
+/// before. Only the call that needed the record fails: the site, and every
+/// other account, go on. One bad record must never keep the site down.
+pub(crate) fn record_unreadable(e: &nex_db::Error) -> bool {
+    matches!(
+        e,
+        nex_db::Error::Corrupt { .. } | nex_db::Error::Unreadable { .. }
+    )
+}
+
 /// What the site says after nex-db's error `e`, while the database is
 /// open. For `Corrupt` and `KeyUnavailable` nex-db's own text ends "the
 /// database stays closed. Restore it from a backup", which holds when it
@@ -552,7 +563,7 @@ pub(crate) fn open_words(e: &nex_db::Error) -> String {
     const KEEP: &str = "the site keeps running; don't restore a backup or copy the key file \
                         because of this; see nex-db's docs/RECOVERY.md";
     match e {
-        nex_db::Error::Corrupt { what, at } => {
+        nex_db::Error::Corrupt { what, at } | nex_db::Error::Unreadable { what, at } => {
             format!("{}: {what} failed a check at {at}; {KEEP}", e.code())
         }
         nex_db::Error::KeyUnavailable => {
@@ -2574,7 +2585,7 @@ impl NexAuth {
                 match auth.account(account) {
                     Ok(Some(_)) => out.push((identifier.to_owned(), user_of(account))),
                     Ok(None) => {}
-                    Err(e @ nex_db::Error::Corrupt { .. }) => {
+                    Err(e) if record_unreadable(&e) => {
                         damaged.insert(identifier.to_owned(), (user_of(account), open_words(&e)));
                     }
                     Err(e) => return Err(nex(e)),
@@ -2757,7 +2768,7 @@ impl NexAuth {
             // file) can't sign in: the same answer as a wrong password. What
             // nex-db said goes to the log, at most once a minute, so damage
             // wider than one account is heard of.
-            Err(e @ nex_db::Error::Corrupt { .. }) => {
+            Err(e) if record_unreadable(&e) => {
                 corrupt_sign_in(&self.realm, &e);
                 return Ok((PasswordStep::Refused, None));
             }
@@ -3473,20 +3484,20 @@ mod tests {
 
     #[test]
     fn a_running_site_never_says_restore_a_backup_for_a_damaged_key() {
-        let damaged = nex_db::Error::Corrupt {
-            what: "an account record whose data key is missing (the data key file is damaged)",
-            at: 0,
-        };
-        assert!(
-            damaged.to_string().contains("Restore it"),
-            "nex-db's own text"
-        );
+        // What nex-db answers for a damaged key slot while it runs
+        // (`Unreadable` since 0.9.56), and what it answered before.
+        let what = "an account record whose data key is missing (the data key file is damaged)";
+        let damaged = nex_db::Error::Unreadable { what, at: 0 };
+        let older = nex_db::Error::Corrupt { what, at: 0 };
+        assert!(super::record_unreadable(&damaged) && super::record_unreadable(&older));
         let lines = [
             super::open_words(&damaged),
             super::open_words(&nex_db::Error::KeyUnavailable),
             super::nex(nex_db::Error::KeyUnavailable).to_string(),
             super::corrupt_sign_in_line("users", &damaged),
             super::damaged_line("bob@example.com", "users", &super::open_words(&damaged)),
+            super::open_words(&older),
+            super::nex(older).to_string(),
             super::nex(damaged).to_string(),
         ];
         for line in &lines {
@@ -3497,7 +3508,8 @@ mod tests {
                 "{line}"
             );
         }
-        assert!(lines[0].starts_with("NEX-1007: an account record whose data key is missing"));
+        assert!(lines[0].starts_with("NEX-1019: an account record whose data key is missing"));
+        assert!(lines[5].starts_with("NEX-1007: an account record whose data key is missing"));
         assert!(lines[0].contains("failed a check at 0"));
         assert!(lines[1].starts_with("NEX-1005: "));
         // Every other error keeps nex-db's words.
