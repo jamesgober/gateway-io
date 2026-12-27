@@ -2756,6 +2756,27 @@ fn a_deleted_address_takes_a_new_entry() {
     assert_eq!(renamed.status, 303, "{renamed:?}");
     assert_eq!(get(addr, "/boat/zz-old", &[]).status, 200);
     assert_eq!(get(addr, "/boat/zz-new", &[]).status, 404);
+    // A new entry at a renamed entry's old address: the renamed one keeps
+    // its text, and deleting the new one leaves it alone.
+    assert_eq!(save("boat", "zz-from", "", "heron").status, 303);
+    assert_eq!(save("boat", "zz-to", "zz-from", "heron").status, 303);
+    let taken = save("boat", "zz-from", "", "plover");
+    assert_eq!(taken.status, 303, "{taken:?}");
+    let from = get(addr, "/boat/zz-from", &[]);
+    assert_eq!(from.status, 200, "{from:?}");
+    assert!(from.body.contains("All about plover."));
+    assert!(
+        get(addr, "/boat/zz-to", &[])
+            .body
+            .contains("All about heron.")
+    );
+    assert_eq!(delete("zz-from").status, 303);
+    assert_eq!(get(addr, "/boat/zz-from", &[]).status, 404);
+    assert!(
+        get(addr, "/boat/zz-to", &[])
+            .body
+            .contains("All about heron.")
+    );
     // Deleted before a restart, saved again after it.
     assert_eq!(delete("zz-post").status, 303);
     let _ = door.close(Duration::from_secs(2));
