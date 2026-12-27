@@ -932,6 +932,32 @@ impl NexDb {
         NexDb::open_restored(dir, key.as_deref())
     }
 
+    /// The key the marks of backups put aside at an upgrade are made with
+    /// ([`crate::upgrade_mark`]), from the key this database opens with:
+    /// `None` for a database on its own key file, which wasp holds no key
+    /// for.
+    ///
+    /// # Errors
+    ///
+    /// When the derivation fails.
+    pub fn mark_key(&self) -> Result<Option<crypt_io::Zeroizing<[u8; 32]>>, String> {
+        let key = self
+            .db
+            .key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        key.as_deref().map(crate::upgrade_mark::key_of).transpose()
+    }
+
+    /// Whether `e` is nex-db's answer for a backup folder it no longer adds
+    /// to after an upgrade (NEX-1023: made before it vouched for backups;
+    /// NEX-1025: an earlier build added to it after a rollback): put it
+    /// aside and begin a new base.
+    pub(crate) fn backup_from_before(e: &StoreError) -> bool {
+        let m = e.message();
+        m.contains("NEX-1023") || m.contains("NEX-1025")
+    }
+
     /// Notes that the database now opens with `key`.
     fn keyed(&self, key: &[u8; 32]) {
         *self

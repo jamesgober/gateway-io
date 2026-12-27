@@ -39,6 +39,8 @@ pub mod mail_health;
 pub mod nex;
 #[cfg(feature = "outbound")]
 pub mod outbound;
+#[cfg(feature = "store-nex")]
+pub mod upgrade_mark;
 // Used by the chat for now; any map filled from a store should use it.
 #[cfg(feature = "store-nex")]
 mod read_through;
