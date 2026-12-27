@@ -43,7 +43,7 @@ fn text(data: &Path) -> String {
     let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
     format!(
         "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[gateway]\nworkers = {WORKERS}\n\n\
-         [auth]\nstore = \"nex\"\n\n[content]\nstore = \"bison\"\npath = \"{}\"\n\n[nex]\npath = \"{}\"\n\n\
+         [auth]\nstore = \"nex\"\n\n[auth.lockout]\naddress_attempts = 100000\naccount_sign_ins = 100000\n\n[content]\nstore = \"bison\"\npath = \"{}\"\n\n[nex]\npath = \"{}\"\n\n\
          [content.kind.listing]\nlabel = \"Boats\"\npath = \"/boat/\"\ntemplate = \"post\"\n\n\
          [content.fields.listing.make]\ntype = \"select\"\nlabel = \"Make\"\noptions = [\"Mercury\", \"Yamaha\", \"Fountain\", \"Sea Ray\"]\n\n\
          [content.fields.listing.price]\ntype = \"number\"\nlabel = \"Price\"\nwhole = true\n\n\
