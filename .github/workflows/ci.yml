@@ -90,7 +90,10 @@ jobs:
         run: cargo fuzz run --target x86_64-unknown-linux-gnu strip -- -max_total_time=180 -max_len=262144 -rss_limit_mb=2048
       - name: Fuzz the search query reader for two minutes
         working-directory: fuzz
-        run: cargo fuzz run --target x86_64-unknown-linux-gnu search_query -- -max_total_time=120 -max_len=4096 -rss_limit_mb=2048
+        # Starts from a few real queries, with the index's names as words.
+        run: |
+          mkdir -p corpus/search_query
+          cargo fuzz run --target x86_64-unknown-linux-gnu search_query "$PWD/corpus/search_query" "$PWD/seeds/search_query" -- -dict="$PWD/search_query.dict" -max_total_time=120 -max_len=4096 -rss_limit_mb=2048
       - name: Fuzz search cursors for one minute
         working-directory: fuzz
         run: cargo fuzz run --target x86_64-unknown-linux-gnu search_cursor -- -max_total_time=60 -max_len=512 -rss_limit_mb=2048
