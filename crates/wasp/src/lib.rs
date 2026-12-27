@@ -1185,6 +1185,7 @@ pub fn upgrade_database(
     config: &Config,
     data_dir: &std::path::Path,
     stop: bool,
+    reauthenticate: bool,
 ) -> Result<String, String> {
     let path: Option<std::path::PathBuf> = config.get("nex.path").map_err(|e| e.to_string())?;
     let dir = path.unwrap_or_else(|| data_dir.join("nex"));
@@ -1207,6 +1208,18 @@ pub fn upgrade_database(
     }
     #[cfg(not(unix))]
     let _ = stop;
+    // Asked for by the person upgrading, never on a refusal alone: before
+    // the open, with the database closed.
+    if reauthenticate {
+        let key = match settled_secret_path(config, Some(data_dir))? {
+            Some(path) if path.exists() => Some(secret::derive(
+                &*secret::read_or_create(&path)?,
+                secret::DATABASE_KEY,
+            )?),
+            _ => None,
+        };
+        said.push(nex::reauthenticate(&dir, key.as_deref()).map_err(|e| e.to_string())?);
+    }
     let started = std::time::Instant::now();
     let db = open_site_db(config, Some(data_dir), &dir, wait)?;
     let opened = started.elapsed();

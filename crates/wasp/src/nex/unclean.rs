@@ -79,6 +79,12 @@ fn reason(dir: &Path) -> Option<&'static str> {
     }
 }
 
+/// Whether the database in `dir` was closed cleanly on this boot of the
+/// machine (or holds nothing yet): an open would copy nothing.
+pub(super) fn closed_cleanly(dir: &Path) -> bool {
+    reason(dir).is_none()
+}
+
 /// Writes the record of a clean close when dropped, which is after the
 /// database it belongs to has closed.
 #[derive(Debug)]

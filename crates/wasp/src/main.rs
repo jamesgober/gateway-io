@@ -400,14 +400,23 @@ fn main() -> ExitCode {
                 }
             };
         }
-        let (devices, stop) = match rest.as_slice() {
-            ["upgrade"] => (false, false),
-            ["upgrade", "--stop"] => (false, true),
-            ["devices"] => (true, false),
-            ["devices", "--stop"] => (true, true),
+        let (devices, stop, reauthenticate) = match rest.as_slice() {
+            ["upgrade", flags @ ..]
+                if flags
+                    .iter()
+                    .all(|f| matches!(*f, "--stop" | "--reauthenticate")) =>
+            {
+                (
+                    false,
+                    flags.contains(&"--stop"),
+                    flags.contains(&"--reauthenticate"),
+                )
+            }
+            ["devices"] => (true, false, false),
+            ["devices", "--stop"] => (true, true, false),
             _ => {
                 wasp::errln!(
-                    "usage: wasp db upgrade [--stop], wasp db devices [--stop], or wasp db log-cut <new scratch folder> [--cut-at <commit>]"
+                    "usage: wasp db upgrade [--stop] [--reauthenticate], wasp db devices [--stop], or wasp db log-cut <new scratch folder> [--cut-at <commit>]"
                 );
                 return ExitCode::from(64);
             }
@@ -427,7 +436,12 @@ fn main() -> ExitCode {
                 }
             };
         }
-        return match wasp::upgrade_database(&boot.foundation().config(), &data, stop) {
+        return match wasp::upgrade_database(
+            &boot.foundation().config(),
+            &data,
+            stop,
+            reauthenticate,
+        ) {
             Ok(said) => {
                 wasp::outln!("{said}");
                 ExitCode::SUCCESS

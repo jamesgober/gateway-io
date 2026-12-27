@@ -1254,7 +1254,7 @@ fn files_kept_in_the_clear_are_sealed_once_and_their_backup_copies_put_aside() {
     wasp::blob::mirror_files(&LocalFiles::open(&chat).expect("files"), &copy).expect("mirror");
     assert!(!files_holding(&backups.join("blobs"), marker).is_empty());
 
-    let said = wasp::upgrade_database(&conf, &data.0, false).expect("upgraded");
+    let said = wasp::upgrade_database(&conf, &data.0, false, false).expect("upgraded");
     assert!(said.contains(FILE_SEALING.says), "{said}");
     assert!(files_holding(&blobs, marker).is_empty(), "sealed");
     assert!(
@@ -1278,7 +1278,7 @@ fn files_kept_in_the_clear_are_sealed_once_and_their_backup_copies_put_aside() {
     assert_eq!(read(keys(&secret)).as_deref(), Some(&marker[..]));
 
     // Once only.
-    let said = wasp::upgrade_database(&conf, &data.0, false).expect("again");
+    let said = wasp::upgrade_database(&conf, &data.0, false, false).expect("again");
     assert!(!said.contains(FILE_SEALING.says), "{said}");
 
     // A new master secret seals them again under it.
@@ -1336,7 +1336,7 @@ fn a_device_is_bound_only_once_the_database_was_made_ready_for_it() {
         db.close(Duration::from_secs(5)).expect("closed");
     }
     // An upgrade and a start never make it.
-    let said = wasp::upgrade_database(&off, &data.0, false).expect("upgraded");
+    let said = wasp::upgrade_database(&off, &data.0, false, false).expect("upgraded");
     assert!(!said.contains(DEVICE_BINDING.says), "{said}");
     drop(wire_again(&off).expect("a start"));
     assert!(!devices_ready(&dir));
@@ -1364,7 +1364,7 @@ fn a_device_is_bound_only_once_the_database_was_made_ready_for_it() {
     // Once only; an upgrade after it finds nothing to do and keeps it.
     let said = wasp::ready_devices(&off, &data.0, false).expect("again");
     assert!(said.contains("already"), "{said}");
-    let said = wasp::upgrade_database(&off, &data.0, false).expect("upgraded");
+    let said = wasp::upgrade_database(&off, &data.0, false, false).expect("upgraded");
     assert!(!said.contains(DEVICE_BINDING.says), "{said}");
     assert!(devices_ready(&dir));
 
@@ -1698,4 +1698,58 @@ fn a_kill_mid_batch_leaves_each_save_whole_or_absent() {
         }
         assert!(held.len() >= acked.iter().filter(|l| l.starts_with("acked 1")).count());
     }
+}
+
+#[test]
+fn a_database_nex_db_cant_vouch_for_is_refused_and_reauthenticated_only_when_asked() {
+    let data = temp_dir("reauthenticate");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let conf = Config::from_text(&format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\nlock_wait = \"0s\"\n",
+        slash(&theme),
+        slash(&data.0.join("nex"))
+    ))
+    .expect("config");
+    drop(wire_again(&conf).expect("the first start"));
+    let dir = data.0.join("nex");
+    let copies = data.0.join("nex.crash-copies");
+
+    // Without its state record nex-db answers as it does for a database an
+    // earlier build wrote last: refused, and the way out named.
+    std::fs::remove_file(dir.join("auth").join("state")).expect("the state record");
+    for _ in 0..2 {
+        let refused = wasp::upgrade_database(&conf, &data.0, false, false).expect_err("refused");
+        assert!(
+            refused.contains("NEX-1021") || refused.contains("NEX-1022"),
+            "{refused}"
+        );
+        assert!(refused.contains("--reauthenticate"), "{refused}");
+        assert!(refused.contains("Never do that after a crash"), "{refused}");
+        // The refusal changed nothing: the folder still counts as closed
+        // cleanly, so no copy is made, the second time either.
+        assert!(dir.join("CLOSED").exists(), "the clean close is kept");
+        assert!(
+            !copies.exists(),
+            "no copy for a refusal that changed nothing"
+        );
+    }
+
+    // After a crash it is never done: a database opens then without it.
+    std::fs::rename(dir.join("CLOSED"), data.0.join("CLOSED.kept")).expect("aside");
+    let crashed =
+        wasp::upgrade_database(&conf, &data.0, false, true).expect_err("not after a crash");
+    assert!(crashed.contains("not closed cleanly"), "{crashed}");
+    assert!(!copies.exists(), "nothing was opened");
+    std::fs::rename(data.0.join("CLOSED.kept"), dir.join("CLOSED")).expect("back");
+
+    // Asked for, on a folder closed cleanly: accepted, then it opens.
+    let said = wasp::upgrade_database(&conf, &data.0, false, true).expect("reauthenticated");
+    assert!(said.contains("reauthenticated the database"), "{said}");
+    assert!(said.contains("stores accepted"), "{said}");
+    assert!(said.contains("opened the database"), "{said}");
+    // Once only: the next time there is nothing to do.
+    let said = wasp::upgrade_database(&conf, &data.0, false, true).expect("again");
+    assert!(said.contains("nothing to reauthenticate"), "{said}");
+    drop(wire_again(&conf).expect("starts"));
+    assert!(!copies.exists());
 }

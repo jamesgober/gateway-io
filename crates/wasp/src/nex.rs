@@ -542,6 +542,88 @@ pub(crate) fn is_damage(e: &nex_db::Error) -> bool {
     }
 }
 
+/// Lets nex-db vouch for the database in `dir` again after it was last
+/// written by an earlier build (nex-db's `reauthenticate`), with the site
+/// stopped. Only for a folder closed cleanly on this boot: after a crash a
+/// database opens without it, so a refusal then means something changed
+/// the files. What it did, in a line; nothing at all when the database
+/// opens as it is.
+///
+/// # Errors
+///
+/// When the folder was not closed cleanly, the database is in use, or
+/// nex-db refuses (a sealed database, or a check that fails).
+pub fn reauthenticate(dir: &Path, key: Option<&[u8; 32]>) -> Result<String, StoreError> {
+    if !unclean::closed_cleanly(dir) {
+        return Err(StoreError::unavailable(format!(
+            "the database {} was not closed cleanly, so it is not reauthenticated: a database \
+             opens after a crash without this step. Start the site as it is; if it is still \
+             refused, restore the newest backup",
+            dir.display()
+        )));
+    }
+    let keys = match key {
+        Some(k) => {
+            let mut copy = *k;
+            nex_db::Keys::secret(&mut copy)
+        }
+        None => nex_db::Keys::in_directory(),
+    };
+    match nex_db::reauthenticate(dir, keys) {
+        Ok(done) => {
+            let auth = done.stores.iter().filter(|s| s.engine == "auth").count();
+            let said = format!(
+                "reauthenticated the database {}: {} stores accepted ({auth} account, {} content)",
+                dir.display(),
+                done.stores.len(),
+                done.stores.len() - auth
+            );
+            crate::events::warn_always(said.clone());
+            Ok(said)
+        }
+        Err(nex_db::Error::AlreadyAuthenticated) => Ok(format!(
+            "the database {} opens as it is: nothing to reauthenticate",
+            dir.display()
+        )),
+        Err(nex_db::Error::Locked) => Err(StoreError::unavailable(format!(
+            "the database {} is in use: stop the site first",
+            dir.display()
+        ))),
+        Err(e) => Err(nex(e)),
+    }
+}
+
+/// What to do when nex-db refuses to open a database it can't vouch for
+/// (nex-db 0.9.57). Never "run it again": the step it asks for is a
+/// person's, only for a folder they know is whole.
+pub(crate) fn refusal_words(e: &nex_db::Error) -> String {
+    const STEP: &str = "if the site was just upgraded, or brought back to this build after a rollback, \
+                        and was stopped cleanly for it, run `wasp db upgrade --reauthenticate` once \
+                        with the site stopped (`wasp upgrade --reauthenticate` does it as part of the \
+                        upgrade). Never do that after a crash, or for a folder you didn't expect to \
+                        change: restore the newest backup instead";
+    match e {
+        nex_db::Error::Unauthenticated { what } | nex_db::Error::WrittenByOlderVersion { what } => {
+            format!(
+                "{}: nex-db can't vouch for {what}, as after an upgrade from an earlier build; {STEP}",
+                e.code()
+            )
+        }
+        nex_db::Error::BackupBeforeAuthentication => format!(
+            "{}: the database was restored from a backup made before this build; run \
+             `wasp db upgrade --reauthenticate` once with the site stopped, only if that backup is \
+             one you trust",
+            e.code()
+        ),
+        nex_db::Error::RekeyUnfinished { .. } => format!(
+            "{}: a change of key that the earlier build began has not finished: put the earlier \
+             build back, start it once and stop it so it finishes, then upgrade again",
+            e.code()
+        ),
+        e => e.to_string(),
+    }
+}
+
 /// Whether nex-db's error `e` says that one stored record failed its check
 /// while the database runs: `Unreadable` since nex-db 0.9.56, `Corrupt`
 /// before. Only the call that needed the record fails: the site, and every
@@ -941,6 +1023,9 @@ impl NexDb {
                     wait.as_secs()
                 )));
             }
+            // Whether the folder was closed cleanly before this open: a
+            // refusal that changes nothing (below) leaves it so.
+            let clean_before = !copy && !checked && unclean::closed_cleanly(dir);
             // Not closed cleanly on this boot: the folder is copied before
             // this open's recovery changes it.
             // A restored copy is made new from a backup: there is no
@@ -1046,6 +1131,28 @@ impl NexDb {
                     return Err(
                         damaged(dir, &format!("{}: {reason}", store.display())).with_damage(true)
                     );
+                }
+                // nex-db refuses these before any store opens, and changes
+                // nothing: a folder closed cleanly before this open still
+                // is, so the next open makes no copy of it and the step it
+                // asks for can tell it was not a crash.
+                Err(
+                    e @ (nex_db::Error::Unauthenticated { .. }
+                    | nex_db::Error::WrittenByOlderVersion { .. }
+                    | nex_db::Error::BackupBeforeAuthentication
+                    | nex_db::Error::RekeyUnfinished { .. }),
+                ) => {
+                    if clean_before {
+                        drop(unclean::CloseRecord::new(dir));
+                    }
+                    if !copy {
+                        refused("database-not-authenticated");
+                    }
+                    return Err(StoreError::unavailable(format!(
+                        "nex-db {}: {}",
+                        dir.display(),
+                        refusal_words(&e)
+                    )));
                 }
                 Err(other) => {
                     // A copy's refusal is read in a running site's log too:
