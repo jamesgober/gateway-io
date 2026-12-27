@@ -192,7 +192,8 @@ fn main() {
     let (docs, listings): (Vec<Doc>, Vec<Listing>) = (0..n).map(|i| listing(&mut rng, i)).unzip();
 
     let t = Instant::now();
-    let index = Index::build(schema(), &docs).expect("build");
+    let (index, refused) = Index::build(schema(), &docs);
+    assert!(refused.is_empty());
     let build = t.elapsed();
     println!("## {n} entries, {nq} queries, {threads} threads");
     println!(

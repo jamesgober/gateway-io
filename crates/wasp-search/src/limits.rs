@@ -31,8 +31,9 @@ pub const PAGE_DEFAULT: usize = 24;
 /// The most results on one page.
 pub const PAGE_MAX: usize = 48;
 
-/// How deep paging goes: no cursor is given past this many results.
-pub const DEPTH: u32 = 1_000;
+/// The most refused entries a build lists by key; the rest are only
+/// counted.
+pub const REFUSED_LISTED: usize = 100;
 
 /// The longest cursor read, in characters.
 pub const CURSOR_CHARS: usize = 400;

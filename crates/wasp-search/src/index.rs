@@ -6,9 +6,9 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::hash_map::RandomState;
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use crate::bits::Bits;
@@ -17,12 +17,22 @@ use crate::limits;
 use crate::query::{Pick, Query};
 use crate::schema::Schema;
 
-/// Rows per shared part of the row list and of each range column.
+/// Rows per shared part of the row list and of each range column; value
+/// numbers per shared part of a filter's value list.
 const CHUNK: usize = 1024;
 
 /// Parts of the key map: a change copies one part, so a part should stay
 /// small (about 120 keys at 500,000 entries).
 const KEY_PARTS: usize = 4096;
+
+/// Parts of each filter field's map from value to number.
+const VALUE_PARTS: usize = 64;
+
+/// Rows a search looks at between two asks of its budget.
+const ROWS_PER_ASK: usize = 4096;
+
+/// Below this many row or value numbers, a rebuild is never due.
+const REBUILD_FLOOR: usize = 4096;
 
 /// One entry to put in the index: its key and its field values.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -66,17 +76,75 @@ impl Doc {
     }
 }
 
-/// An entry refused, with why. Nothing in the index changed.
+/// An entry refused: its key and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DocError(String);
+pub struct DocError {
+    key: String,
+    why: String,
+}
+
+impl DocError {
+    fn new(key: &str, why: String) -> DocError {
+        let mut end = key.len().min(limits::KEY_BYTES);
+        while !key.is_char_boundary(end) {
+            end -= 1;
+        }
+        DocError {
+            key: key[..end].to_owned(),
+            why,
+        }
+    }
+
+    /// The entry's key, cut at [`limits::KEY_BYTES`] bytes.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Why it was refused.
+    #[must_use]
+    pub fn why(&self) -> &str {
+        &self.why
+    }
+}
 
 impl fmt::Display for DocError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        write!(f, "`{}`: {}", self.key, self.why)
     }
 }
 
 impl std::error::Error for DocError {}
+
+/// The entries a build left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Refused {
+    /// How many were left out.
+    pub count: usize,
+    /// The first [`limits::REFUSED_LISTED`] of them, in the order given.
+    pub listed: Vec<DocError>,
+}
+
+impl Refused {
+    /// Whether none was left out.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+/// A search stopped because its caller said so between two steps. No
+/// part of an answer is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooMuch;
+
+impl fmt::Display for TooMuch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the search was stopped before it finished")
+    }
+}
+
+impl std::error::Error for TooMuch {}
 
 /// One entry's place and values, as the index keeps them.
 #[derive(Debug)]
@@ -108,11 +176,96 @@ struct Checked {
     numbers: Vec<Option<i64>>,
 }
 
+/// One value of a filter field and the rows holding it (never none: a
+/// value no row holds is let go).
+#[derive(Clone, Debug)]
+struct Value {
+    name: Arc<str>,
+    rows: Bits,
+}
+
 /// One filter field: its values, numbered, and each value's rows.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct FilterIndex {
-    numbers: Arc<HashMap<Box<str>, u32>>,
-    rows: Vec<Arc<Bits>>,
+    /// Each value's number, in [`VALUE_PARTS`] shared parts.
+    numbers: Vec<Arc<HashMap<Arc<str>, u32>>>,
+    /// Values by number, [`CHUNK`] to a shared part; `None` for a number
+    /// let go.
+    values: Vec<Arc<Vec<Option<Arc<Value>>>>>,
+    /// Numbers handed out, free ones too.
+    handed: u32,
+    /// Numbers let go, reused before new ones.
+    free: Vec<u32>,
+}
+
+impl FilterIndex {
+    fn new() -> FilterIndex {
+        FilterIndex {
+            numbers: (0..VALUE_PARTS).map(|_| Arc::new(HashMap::new())).collect(),
+            values: Vec::new(),
+            handed: 0,
+            free: Vec::new(),
+        }
+    }
+
+    fn value(&self, id: u32) -> Option<&Value> {
+        let id = id as usize;
+        self.values[id / CHUNK][id % CHUNK].as_deref()
+    }
+
+    /// The rows holding `name`, whose map part is `part`.
+    fn rows_of(&self, part: usize, name: &str) -> Option<&Bits> {
+        let id = *self.numbers[part].get(name)?;
+        self.value(id).map(|v| &v.rows)
+    }
+
+    /// Adds `row` to the value `name` (map part `part`), numbering the
+    /// value if it is new; its number.
+    fn add(&mut self, part: usize, name: String, row: u32) -> u32 {
+        if let Some(&id) = self.numbers[part].get(name.as_str()) {
+            let slot =
+                &mut Arc::make_mut(&mut self.values[id as usize / CHUNK])[id as usize % CHUNK];
+            if let Some(v) = slot {
+                Arc::make_mut(v).rows.insert(row);
+            }
+            return id;
+        }
+        let id = self.free.pop().unwrap_or_else(|| {
+            let id = self.handed;
+            self.handed += 1;
+            if (id as usize).is_multiple_of(CHUNK) {
+                self.values.push(Arc::new(Vec::with_capacity(CHUNK)));
+            }
+            if let Some(last) = self.values.last_mut() {
+                Arc::make_mut(last).push(None);
+            }
+            id
+        });
+        let name: Arc<str> = name.into();
+        Arc::make_mut(&mut self.numbers[part]).insert(name.clone(), id);
+        let mut rows = Bits::default();
+        rows.insert(row);
+        Arc::make_mut(&mut self.values[id as usize / CHUNK])[id as usize % CHUNK] =
+            Some(Arc::new(Value { name, rows }));
+        id
+    }
+
+    /// Takes `row` out of value `id`, and lets the value go when no row
+    /// holds it any more.
+    fn take(&mut self, id: u32, row: u32, hasher: &RandomState) {
+        let slot = &mut Arc::make_mut(&mut self.values[id as usize / CHUNK])[id as usize % CHUNK];
+        let Some(v) = slot else {
+            return;
+        };
+        if v.rows.len() == 1 && v.rows.contains(row) {
+            let name = v.name.clone();
+            *slot = None;
+            Arc::make_mut(&mut self.numbers[part_of(hasher, &name, VALUE_PARTS)]).remove(&*name);
+            self.free.push(id);
+        } else {
+            Arc::make_mut(v).rows.remove(row);
+        }
+    }
 }
 
 /// One range field: rows by value band, rows without a value, and the
@@ -172,11 +325,36 @@ impl RangeIndex {
     }
 }
 
+/// The caller's word on going on, asked between the steps of a search.
+struct Budget<'a> {
+    go_on: &'a mut dyn FnMut() -> bool,
+    rows: usize,
+}
+
+impl Budget<'_> {
+    fn step(&mut self) -> Result<(), TooMuch> {
+        if (self.go_on)() { Ok(()) } else { Err(TooMuch) }
+    }
+
+    /// One more row looked at; asks every [`ROWS_PER_ASK`] rows.
+    fn row(&mut self) -> Result<(), TooMuch> {
+        self.rows += 1;
+        if self.rows < ROWS_PER_ASK {
+            return Ok(());
+        }
+        self.rows = 0;
+        self.step()
+    }
+}
+
 /// An index of entries for one schema. Clone it to change a copy: the
 /// copy shares everything until it changes.
 #[derive(Clone, Debug)]
 pub struct Index {
     schema: Arc<Schema>,
+    /// Picks map parts. Random for each build, so nobody can choose keys
+    /// or values that crowd one part.
+    hasher: RandomState,
     /// Rows by number, [`CHUNK`] to a shared part.
     rows: Vec<Arc<Vec<Option<Arc<Row>>>>>,
     /// Row numbers handed out, empty ones too.
@@ -192,17 +370,14 @@ pub struct Index {
 }
 
 /// What a search found.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Answer {
     /// How many entries match.
     pub total: u64,
     /// The keys on this page, in order.
     pub hits: Vec<String>,
-    /// The cursor for the next page; `None` on the last page, or once
-    /// paging has gone [`limits::DEPTH`] results deep.
+    /// The cursor for the next page; `None` on the last page.
     pub next: Option<String>,
-    /// Paging stopped at [`limits::DEPTH`] results, not at the end.
-    pub too_deep: bool,
     /// For each range asked: its field, and how many entries matched
     /// everything else but were left out for having no value in it.
     pub left_out: Vec<(String, u64)>,
@@ -218,13 +393,16 @@ impl Index {
             .iter()
             .map(|r| RangeIndex::new(even_cuts(r.min, r.max)))
             .collect();
-        Index::with_ranges(schema, ranges)
+        Index::with_ranges(Arc::new(schema), ranges)
     }
 
-    fn with_ranges(schema: Schema, ranges: Vec<RangeIndex>) -> Index {
-        let filters = vec![FilterIndex::default(); schema.filters.len()];
+    fn with_ranges(schema: Arc<Schema>, ranges: Vec<RangeIndex>) -> Index {
+        let filters = (0..schema.filters.len())
+            .map(|_| FilterIndex::new())
+            .collect();
         Index {
-            schema: Arc::new(schema),
+            schema,
+            hasher: RandomState::new(),
             rows: Vec::new(),
             slots: 0,
             free: Vec::new(),
@@ -235,21 +413,37 @@ impl Index {
         }
     }
 
-    /// An index of `docs`, with range bands fitted to their values. A key
-    /// given twice keeps its last entry.
-    ///
-    /// # Errors
-    ///
-    /// The first entry [`upsert`](Self::upsert) would refuse.
-    pub fn build(schema: Schema, docs: &[Doc]) -> Result<Index, DocError> {
-        let probe = Index::new(schema.clone());
-        let checked: Vec<Checked> = docs
+    /// An index of `docs`, with range bands fitted to their values, and
+    /// the entries it left out. It holds what putting each entry in, in
+    /// order, would leave: a key given twice keeps its last entry, and a
+    /// refused entry leaves its key out (see [`upsert`](Self::upsert)).
+    #[must_use]
+    pub fn build(schema: Schema, docs: &[Doc]) -> (Index, Refused) {
+        let mut refused = Refused::default();
+        let steps: Vec<Result<Checked, Arc<str>>> = docs
             .iter()
-            .map(|d| probe.check(d))
-            .collect::<Result<_, _>>()?;
+            .map(|d| {
+                check(&schema, d).map_err(|e| {
+                    refused.count += 1;
+                    if refused.listed.len() < limits::REFUSED_LISTED {
+                        refused.listed.push(e);
+                    }
+                    Arc::from(d.key.as_str())
+                })
+            })
+            .collect();
+        (Index::from_steps(Arc::new(schema), steps), refused)
+    }
+
+    /// A fresh index made by putting in each checked entry, or taking out
+    /// each refused key, in order.
+    fn from_steps(schema: Arc<Schema>, steps: Vec<Result<Checked, Arc<str>>>) -> Index {
         let ranges = (0..schema.ranges.len())
             .map(|r| {
-                let mut vals: Vec<i64> = checked.iter().filter_map(|c| c.numbers[r]).collect();
+                let mut vals: Vec<i64> = steps
+                    .iter()
+                    .filter_map(|s| s.as_ref().ok().and_then(|c| c.numbers[r]))
+                    .collect();
                 vals.sort_unstable();
                 let cuts = if vals.is_empty() {
                     even_cuts(schema.ranges[r].min, schema.ranges[r].max)
@@ -260,11 +454,69 @@ impl Index {
             })
             .collect();
         let mut index = Index::with_ranges(schema, ranges);
-        for c in checked {
-            index.remove(&c.key);
-            index.put(c);
+        for s in steps {
+            match s {
+                Ok(c) => {
+                    index.remove(&c.key);
+                    index.put(c);
+                }
+                Err(key) => {
+                    index.remove(&key);
+                }
+            }
         }
-        Ok(index)
+        index
+    }
+
+    /// The same entries in a fresh index: no empty row or value numbers,
+    /// and range bands fitted to the values held now. It answers every
+    /// query as this one does, cursors included.
+    #[must_use]
+    pub fn compacted(&self) -> Index {
+        let fields = self.filters.len();
+        let steps = self
+            .live
+            .iter()
+            .filter_map(|row| {
+                let r = self.row(row)?;
+                let values = (0..fields)
+                    .map(|f| {
+                        r.field(f, fields)
+                            .iter()
+                            .filter_map(|&id| self.filters[f].value(id))
+                            .map(|v| v.name.to_string())
+                            .collect()
+                    })
+                    .collect();
+                let numbers = self
+                    .ranges
+                    .iter()
+                    .map(|ri| (!ri.missing.contains(row)).then(|| ri.value(row)))
+                    .collect();
+                Some(Ok(Checked {
+                    key: r.key.clone(),
+                    values,
+                    numbers,
+                }))
+            })
+            .collect();
+        Index::from_steps(self.schema.clone(), steps)
+    }
+
+    /// Whether a rebuild with [`compacted`](Self::compacted) is due: a
+    /// quarter or more of the row numbers are empty, or half or more of
+    /// some filter field's value numbers are free. Never for fewer than
+    /// 4,096 numbers. Changes reuse empty numbers first, so this happens
+    /// only after the index shrinks a lot.
+    #[must_use]
+    pub fn rebuild_due(&self) -> bool {
+        let slots = self.slots as usize;
+        let rows = slots >= REBUILD_FLOOR && self.free.len() * 4 >= slots;
+        let values = self.filters.iter().any(|f| {
+            let handed = f.handed as usize;
+            handed >= REBUILD_FLOOR && f.free.len() * 2 >= handed
+        });
+        rows || values
     }
 
     /// The schema.
@@ -288,7 +540,11 @@ impl Index {
     /// Whether it holds the entry `key`.
     #[must_use]
     pub fn contains(&self, key: &str) -> bool {
-        self.keys[part(key)].contains_key(key)
+        self.keys[self.key_part(key)].contains_key(key)
+    }
+
+    fn key_part(&self, key: &str) -> usize {
+        part_of(&self.hasher, key, KEY_PARTS)
     }
 
     /// Puts `doc` in, in place of any entry with its key.
@@ -298,17 +554,25 @@ impl Index {
     /// An empty key or one longer than [`limits::KEY_BYTES`], a field the
     /// schema doesn't declare (or a number for a filter, or text for a
     /// range), a range set twice, or more than [`limits::ENTRY_VALUES`]
-    /// values in one field. The index is unchanged.
+    /// values in one field. The entry with its key is then taken out, so
+    /// an old version is never found in place of the one refused.
     pub fn upsert(&mut self, doc: &Doc) -> Result<(), DocError> {
-        let c = self.check(doc)?;
-        self.remove(&c.key);
-        self.put(c);
-        Ok(())
+        match check(&self.schema, doc) {
+            Ok(c) => {
+                self.remove(&c.key);
+                self.put(c);
+                Ok(())
+            }
+            Err(e) => {
+                self.remove(&doc.key);
+                Err(e)
+            }
+        }
     }
 
     /// Takes the entry `key` out; whether it was there.
     pub fn remove(&mut self, key: &str) -> bool {
-        let p = part(key);
+        let p = self.key_part(key);
         let Some(&row) = self.keys[p].get(key) else {
             return false;
         };
@@ -320,7 +584,7 @@ impl Index {
         let fields = self.filters.len();
         for (f, fi) in self.filters.iter_mut().enumerate() {
             for &v in old.field(f, fields) {
-                Arc::make_mut(&mut fi.rows[v as usize]).remove(row);
+                fi.take(v, row, &self.hasher);
             }
         }
         for r in &mut self.ranges {
@@ -334,51 +598,6 @@ impl Index {
         self.live.remove(row);
         self.free.push(row);
         true
-    }
-
-    fn check(&self, doc: &Doc) -> Result<Checked, DocError> {
-        let err = |m: String| Err(DocError(m));
-        if doc.key.is_empty() || doc.key.len() > limits::KEY_BYTES {
-            return err(format!(
-                "key `{}`: 1 to {} bytes",
-                doc.key,
-                limits::KEY_BYTES
-            ));
-        }
-        let mut values = vec![Vec::new(); self.schema.filters.len()];
-        for (field, value) in &doc.texts {
-            let Some(f) = self.schema.filter_index(field) else {
-                return err(format!("`{}`: `{field}` is not a filter field", doc.key));
-            };
-            let Some(v) = self.schema.filters[f].value(value) else {
-                continue;
-            };
-            let list: &mut Vec<String> = &mut values[f];
-            if !list.contains(&v) {
-                if list.len() >= limits::ENTRY_VALUES {
-                    return err(format!(
-                        "`{}`: more than {} values in `{field}`",
-                        doc.key,
-                        limits::ENTRY_VALUES
-                    ));
-                }
-                list.push(v);
-            }
-        }
-        let mut numbers = vec![None; self.schema.ranges.len()];
-        for (field, n) in &doc.numbers {
-            let Some(r) = self.schema.range_index(field) else {
-                return err(format!("`{}`: `{field}` is not a range field", doc.key));
-            };
-            if numbers[r].replace(*n).is_some() {
-                return err(format!("`{}`: `{field}` is set twice", doc.key));
-            }
-        }
-        Ok(Checked {
-            key: doc.key.as_str().into(),
-            values,
-            numbers,
-        })
     }
 
     /// Puts a checked entry whose key is not in the index.
@@ -413,17 +632,8 @@ impl Index {
         for (f, values) in c.values.into_iter().enumerate() {
             let fi = &mut self.filters[f];
             for v in values {
-                let id = match fi.numbers.get(v.as_str()) {
-                    Some(&id) => id,
-                    None => {
-                        let id = fi.rows.len() as u32;
-                        Arc::make_mut(&mut fi.numbers).insert(v.into_boxed_str(), id);
-                        fi.rows.push(Arc::new(Bits::default()));
-                        id
-                    }
-                };
-                Arc::make_mut(&mut fi.rows[id as usize]).insert(row);
-                numbered.push(id);
+                let p = part_of(&self.hasher, &v, VALUE_PARTS);
+                numbered.push(fi.add(p, v, row));
             }
         }
         for (r, n) in self.ranges.iter_mut().zip(c.numbers) {
@@ -439,7 +649,8 @@ impl Index {
                 }
             }
         }
-        Arc::make_mut(&mut self.keys[part(&c.key)]).insert(c.key.clone(), row);
+        let p = self.key_part(&c.key);
+        Arc::make_mut(&mut self.keys[p]).insert(c.key.clone(), row);
         Arc::make_mut(&mut self.rows[row as usize / CHUNK])[row as usize % CHUNK] =
             Some(Arc::new(Row {
                 key: c.key,
@@ -448,14 +659,23 @@ impl Index {
         self.live.insert(row);
     }
 
+    fn row(&self, row: u32) -> Option<&Row> {
+        self.rows[row as usize / CHUNK][row as usize % CHUNK].as_deref()
+    }
+
     fn key_of(&self, row: u32) -> &str {
-        self.rows[row as usize / CHUNK][row as usize % CHUNK]
-            .as_ref()
-            .map_or("", |r| &r.key)
+        self.row(row).map_or("", |r| &r.key)
     }
 
     /// The rows of `cand` whose value in range `r` is within `lo..=hi`.
-    fn in_range(&self, r: usize, lo: Option<i64>, hi: Option<i64>, cand: &Bits) -> Bits {
+    fn in_range(
+        &self,
+        r: usize,
+        lo: Option<i64>,
+        hi: Option<i64>,
+        cand: &Bits,
+        budget: &mut Budget<'_>,
+    ) -> Result<Bits, TooMuch> {
         let ri = &self.ranges[r];
         let lo = i128::from(lo.unwrap_or(i64::MIN));
         let hi = i128::from(hi.unwrap_or(i64::MAX));
@@ -470,6 +690,7 @@ impl Index {
                 whole.or_assign(&ri.bands[b]);
             } else {
                 for row in cand.and(&ri.bands[b]).iter() {
+                    budget.row()?;
                     let v = i128::from(ri.value(row));
                     if lo <= v && v <= hi {
                         out.insert(row);
@@ -479,13 +700,34 @@ impl Index {
         }
         let mut inside = cand.and(&whole);
         inside.or_assign(&out);
-        inside
+        budget.step()?;
+        Ok(inside)
     }
 
     /// Searches: every filter picked (or defaulted) and every range asked
     /// must match; results in the sort asked, after the query's cursor.
     #[must_use]
     pub fn search(&self, q: &Query) -> Answer {
+        self.search_within(q, &mut || true).unwrap_or_default()
+    }
+
+    /// Searches as [`search`](Self::search) does, asking `go_on` between
+    /// steps (after each filter and range, and every few thousand rows
+    /// looked at) whether to go on. The crate keeps no clock: a caller
+    /// with a deadline passes a check of its own, such as
+    /// `&mut || Instant::now() < deadline`.
+    ///
+    /// # Errors
+    ///
+    /// [`TooMuch`] as soon as `go_on` says no. No part of an answer is
+    /// given.
+    pub fn search_within(
+        &self,
+        q: &Query,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Answer, TooMuch> {
+        let mut budget = Budget { go_on, rows: 0 };
+        budget.step()?;
         let mut cand = self.live.clone();
         for (f, spec) in self.schema.filters.iter().enumerate() {
             let picked: Option<&[String]> = match q.filters.iter().find(|(n, _)| *n == f) {
@@ -500,37 +742,35 @@ impl Index {
             let fi = &self.filters[f];
             let mut any = Bits::default();
             for v in picked {
-                if let Some(&id) = fi.numbers.get(v.as_str()) {
-                    any.or_assign(&fi.rows[id as usize]);
+                if let Some(rows) = fi.rows_of(part_of(&self.hasher, v, VALUE_PARTS), v) {
+                    any.or_assign(rows);
                 }
             }
             cand = cand.and(&any);
+            budget.step()?;
         }
-        let ranged: Vec<(usize, Bits)> = q
-            .ranges
-            .iter()
-            .map(|&(r, lo, hi)| (r, self.in_range(r, lo, hi, &cand)))
-            .collect();
+        let mut ranged: Vec<(usize, Bits)> = Vec::with_capacity(q.ranges.len());
+        for &(r, lo, hi) in &q.ranges {
+            ranged.push((r, self.in_range(r, lo, hi, &cand, &mut budget)?));
+        }
         let mut matches = cand.clone();
         for (_, set) in &ranged {
             matches = matches.and(set);
         }
-        let left_out = ranged
-            .iter()
-            .enumerate()
-            .map(|(i, (r, _))| {
-                let mut rest = cand.clone();
-                for (j, (_, set)) in ranged.iter().enumerate() {
-                    if j != i {
-                        rest = rest.and(set);
-                    }
+        let mut left_out = Vec::with_capacity(ranged.len());
+        for (i, (r, _)) in ranged.iter().enumerate() {
+            let mut rest = cand.clone();
+            for (j, (_, set)) in ranged.iter().enumerate() {
+                if j != i {
+                    rest = rest.and(set);
                 }
-                (
-                    self.schema.ranges[*r].name.clone(),
-                    rest.and_len(&self.ranges[*r].missing),
-                )
-            })
-            .collect();
+            }
+            left_out.push((
+                self.schema.ranges[*r].name.clone(),
+                rest.and_len(&self.ranges[*r].missing),
+            ));
+            budget.step()?;
+        }
         let size = q.page_size();
         let sort = if self.schema.sorts.is_empty() {
             None
@@ -539,38 +779,33 @@ impl Index {
         };
         let sort_code = sort.map_or(BY_KEY, |s| s as u8);
         let after = q.after.as_ref().filter(|c| c.sort == sort_code);
-        let depth = after.map_or(0, |c| c.depth);
         let mut page: Vec<(Option<i64>, u32)> = Vec::with_capacity(size + 1);
         match sort {
-            Some(s) => self.page_sorted(s, &matches, after, size + 1, &mut page),
-            None => self.page_by_key(&matches, after, size + 1, &mut page),
+            Some(s) => self.page_sorted(s, &matches, after, size + 1, &mut page, &mut budget)?,
+            None => self.page_by_key(&matches, after, size + 1, &mut page, &mut budget)?,
         }
         let more = page.len() > size;
         page.truncate(size);
-        let shown = depth.saturating_add(page.len() as u32);
-        let too_deep = more && shown >= limits::DEPTH;
         let next = match page.last() {
-            Some(&(value, row)) if more && !too_deep => Some(
+            Some(&(value, row)) if more => Some(
                 Cursor {
                     sort: sort_code,
                     value,
                     key: self.key_of(row).to_owned(),
-                    depth: shown,
                 }
                 .encode(),
             ),
             _ => None,
         };
-        Answer {
+        Ok(Answer {
             total: matches.len(),
             hits: page
                 .iter()
                 .map(|&(_, row)| self.key_of(row).to_owned())
                 .collect(),
             next,
-            too_deep,
             left_out,
-        }
+        })
     }
 
     /// Up to `want` rows of `matches` in sort `s`, after `after`.
@@ -581,10 +816,15 @@ impl Index {
         after: Option<&Cursor>,
         want: usize,
         page: &mut Vec<(Option<i64>, u32)>,
-    ) {
+        budget: &mut Budget<'_>,
+    ) -> Result<(), TooMuch> {
         let spec = &self.schema.sorts[s];
         let ri = &self.ranges[spec.field];
         let desc = spec.descending;
+        let order = |a: &(i64, &str, u32), b: &(i64, &str, u32)| {
+            let by_value = if desc { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) };
+            by_value.then_with(|| a.1.cmp(b.1))
+        };
         // Rows with a value come first, in bands; rows without come last.
         let after_value = after.map(|c| (c.value, c.key.as_str()));
         if !matches!(after_value, Some((None, _))) {
@@ -606,15 +846,10 @@ impl Index {
                 if rows.is_empty() {
                     continue;
                 }
-                let mut here: Vec<(i64, &str, u32)> = rows
-                    .iter()
-                    .map(|row| (ri.value(row), self.key_of(row), row))
-                    .collect();
-                here.sort_unstable_by(|a, b| {
-                    let by_value = if desc { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) };
-                    by_value.then_with(|| a.1.cmp(b.1))
-                });
-                for (v, key, row) in here {
+                let mut here: Vec<(i64, &str, u32)> = Vec::with_capacity(rows.len() as usize);
+                for row in rows.iter() {
+                    budget.row()?;
+                    let (v, key) = (ri.value(row), self.key_of(row));
                     if let Some((Some(cv), ck)) = after_value {
                         let past = match v.cmp(&cv) {
                             Ordering::Equal => key > ck,
@@ -624,27 +859,30 @@ impl Index {
                             continue;
                         }
                     }
-                    page.push((Some(v), row));
-                    if page.len() == want {
-                        return;
-                    }
+                    here.push((v, key, row));
+                }
+                keep_first(&mut here, want - page.len(), order);
+                page.extend(here.into_iter().map(|(v, _, row)| (Some(v), row)));
+                if page.len() == want {
+                    return Ok(());
                 }
             }
         }
         let rows = matches.and(&ri.missing);
-        let mut here: Vec<(&str, u32)> = rows.iter().map(|row| (self.key_of(row), row)).collect();
-        here.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for (key, row) in here {
+        let mut here: Vec<(&str, u32)> = Vec::with_capacity(rows.len() as usize);
+        for row in rows.iter() {
+            budget.row()?;
+            let key = self.key_of(row);
             if let Some((None, ck)) = after_value
                 && key <= ck
             {
                 continue;
             }
-            page.push((None, row));
-            if page.len() == want {
-                return;
-            }
+            here.push((key, row));
         }
+        keep_first(&mut here, want - page.len(), |a, b| a.0.cmp(b.0));
+        page.extend(here.into_iter().map(|(_, row)| (None, row)));
+        Ok(())
     }
 
     /// Up to `want` rows of `matches` in key order, after `after`.
@@ -654,14 +892,19 @@ impl Index {
         after: Option<&Cursor>,
         want: usize,
         page: &mut Vec<(Option<i64>, u32)>,
-    ) {
-        let mut here: Vec<(&str, u32)> = matches
-            .iter()
-            .map(|row| (self.key_of(row), row))
-            .filter(|(k, _)| after.is_none_or(|c| *k > c.key.as_str()))
-            .collect();
-        here.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        page.extend(here.into_iter().take(want).map(|(_, row)| (None, row)));
+        budget: &mut Budget<'_>,
+    ) -> Result<(), TooMuch> {
+        let mut here: Vec<(&str, u32)> = Vec::new();
+        for row in matches.iter() {
+            budget.row()?;
+            let key = self.key_of(row);
+            if after.is_none_or(|c| key > c.key.as_str()) {
+                here.push((key, row));
+            }
+        }
+        keep_first(&mut here, want, |a, b| a.0.cmp(b.0));
+        page.extend(here.into_iter().map(|(_, row)| (None, row)));
+        Ok(())
     }
 
     /// About how many bytes the index holds on the heap, counting parts it
@@ -684,9 +927,18 @@ impl Index {
             .filters
             .iter()
             .map(|f| {
-                f.numbers.capacity() * 32
-                    + f.numbers.keys().map(|k| k.len()).sum::<usize>()
-                    + f.rows.iter().map(|b| b.heap_bytes() + 32).sum::<usize>()
+                f.numbers.iter().map(|p| p.capacity() * 32).sum::<usize>()
+                    + f.values
+                        .iter()
+                        .map(|c| {
+                            c.capacity() * 8
+                                + c.iter()
+                                    .flatten()
+                                    .map(|v| 64 + v.name.len() + v.rows.heap_bytes())
+                                    .sum::<usize>()
+                        })
+                        .sum::<usize>()
+                    + f.free.capacity() * 4
             })
             .sum();
         let ranges: usize = self
@@ -704,30 +956,24 @@ impl Index {
 
     /// Every entry with its filter values and range values, sorted by
     /// key: two indexes holding the same entries give the same list,
-    /// however each was made.
+    /// however each was made. Checks every inner part on the way.
     #[cfg(test)]
     pub(crate) fn contents(&self) -> Vec<Contents> {
+        let fields = self.filters.len();
         let mut out: Vec<_> = self
             .live
             .iter()
             .map(|row| {
-                let r = self.rows[row as usize / CHUNK][row as usize % CHUNK]
-                    .as_ref()
-                    .expect("live row");
-                let fields = self.filters.len();
+                let r = self.row(row).expect("live row");
                 let values: Vec<Vec<String>> = (0..fields)
                     .map(|f| {
                         let mut names: Vec<String> = r
                             .field(f, fields)
                             .iter()
                             .map(|&id| {
-                                let fi = &self.filters[f];
-                                assert!(fi.rows[id as usize].contains(row), "value set lost a row");
-                                fi.numbers
-                                    .iter()
-                                    .find(|(_, n)| **n == id)
-                                    .map(|(k, _)| k.to_string())
-                                    .expect("value name")
+                                let v = self.filters[f].value(id).expect("value held");
+                                assert!(v.rows.contains(row), "value set lost a row");
+                                v.name.to_string()
                             })
                             .collect();
                         names.sort();
@@ -747,17 +993,38 @@ impl Index {
                         }
                     })
                     .collect();
-                assert_eq!(self.keys[part(&r.key)].get(&r.key), Some(&row), "key map");
+                assert_eq!(
+                    self.keys[self.key_part(&r.key)].get(&r.key),
+                    Some(&row),
+                    "key map"
+                );
                 (r.key.to_string(), values, numbers)
             })
             .collect();
-        // Nothing is counted twice: each set holds only live rows.
-        let held: u64 = self
-            .filters
-            .iter()
-            .flat_map(|f| f.rows.iter())
-            .map(|b| b.len())
-            .sum();
+        // Nothing is counted twice: each set holds only live rows, and
+        // every value kept is held by some row and named in its map.
+        let mut held = 0u64;
+        for f in &self.filters {
+            let kept: Vec<&Value> = f
+                .values
+                .iter()
+                .flat_map(|c| c.iter().flatten())
+                .map(|v| &**v)
+                .collect();
+            for v in &kept {
+                assert!(!v.rows.is_empty(), "a value no row holds was kept");
+                let id = f.numbers[part_of(&self.hasher, &v.name, VALUE_PARTS)][&v.name];
+                assert_eq!(f.value(id).map(|x| &*x.name), Some(&*v.name), "value map");
+                held += v.rows.len();
+            }
+            let mapped: usize = f.numbers.iter().map(|p| p.len()).sum();
+            assert_eq!(mapped, kept.len(), "value map size");
+            assert_eq!(
+                kept.len() + f.free.len(),
+                f.handed as usize,
+                "value numbers"
+            );
+        }
         let named: u64 = out
             .iter()
             .map(|(_, v, _)| v.iter().map(Vec::len).sum::<usize>() as u64)
@@ -769,23 +1036,80 @@ impl Index {
         }
         let keys: usize = self.keys.iter().map(|p| p.len()).sum();
         assert_eq!(keys as u64, self.live.len(), "key count");
+        assert_eq!(
+            self.live.len() + self.free.len() as u64,
+            u64::from(self.slots),
+            "row numbers"
+        );
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
+}
+
+/// `doc` checked against `schema`.
+fn check(schema: &Schema, doc: &Doc) -> Result<Checked, DocError> {
+    let err = |m: String| Err(DocError::new(&doc.key, m));
+    if doc.key.is_empty() || doc.key.len() > limits::KEY_BYTES {
+        return err(format!("a key is 1 to {} bytes", limits::KEY_BYTES));
+    }
+    let mut values = vec![Vec::new(); schema.filters.len()];
+    for (field, value) in &doc.texts {
+        let Some(f) = schema.filter_index(field) else {
+            return err(format!("`{field}` is not a filter field"));
+        };
+        let Some(v) = schema.filters[f].value(value) else {
+            continue;
+        };
+        let list: &mut Vec<String> = &mut values[f];
+        if !list.contains(&v) {
+            if list.len() >= limits::ENTRY_VALUES {
+                return err(format!(
+                    "more than {} values in `{field}`",
+                    limits::ENTRY_VALUES
+                ));
+            }
+            list.push(v);
+        }
+    }
+    let mut numbers = vec![None; schema.ranges.len()];
+    for (field, n) in &doc.numbers {
+        let Some(r) = schema.range_index(field) else {
+            return err(format!("`{field}` is not a range field"));
+        };
+        if numbers[r].replace(*n).is_some() {
+            return err(format!("`{field}` is set twice"));
+        }
+    }
+    Ok(Checked {
+        key: doc.key.as_str().into(),
+        values,
+        numbers,
+    })
+}
+
+/// Keeps the first `n` of `v` in `order`, sorted, without sorting the
+/// rest.
+fn keep_first<T>(v: &mut Vec<T>, n: usize, order: impl Fn(&T, &T) -> Ordering) {
+    if n == 0 {
+        v.clear();
+        return;
+    }
+    if v.len() > n {
+        v.select_nth_unstable_by(n - 1, &order);
+        v.truncate(n);
+    }
+    v.sort_unstable_by(order);
+}
+
+/// The part, of `parts`, that `s` is kept in.
+fn part_of(hasher: &RandomState, s: &str, parts: usize) -> usize {
+    (hasher.hash_one(s) % parts as u64) as usize
 }
 
 /// One entry as [`Index::contents`] lists it: key, filter values per
 /// field (sorted), range values.
 #[cfg(test)]
 pub(crate) type Contents = (String, Vec<Vec<String>>, Vec<Option<i64>>);
-
-/// The key-map part `key` is in. The hasher has fixed keys, so a key's
-/// part is the same in every copy and run.
-fn part(key: &str) -> usize {
-    let mut h = DefaultHasher::new();
-    key.hash(&mut h);
-    (h.finish() % KEY_PARTS as u64) as usize
-}
 
 /// Band edges spread evenly from `min` to `max`.
 fn even_cuts(min: i64, max: i64) -> Vec<i64> {
@@ -861,7 +1185,7 @@ mod tests {
     #[test]
     fn filters_ranges_and_sorts_answer_as_written() {
         let s = schema();
-        let index = Index::build(s.clone(), &boats()).expect("build");
+        let index = Index::build(s.clone(), &boats()).0;
         let a = index.search(&q(&s, &[("class", "race"), ("make", "merc")]));
         assert_eq!(a.hits, ["a", "e"], "aliases apply to entries and queries");
         assert_eq!(a.total, 2);
@@ -892,7 +1216,7 @@ mod tests {
     #[test]
     fn pages_follow_on_through_the_entries_without_a_value() {
         let s = schema();
-        let index = Index::build(s.clone(), &boats()).expect("build");
+        let index = Index::build(s.clone(), &boats()).0;
         let mut seen = Vec::new();
         let mut after: Option<String> = None;
         loop {
@@ -913,7 +1237,7 @@ mod tests {
     #[test]
     fn a_cursor_holds_while_entries_come_and_go() {
         let s = schema();
-        let mut index = Index::build(s.clone(), &boats()).expect("build");
+        let mut index = Index::build(s.clone(), &boats()).0;
         let a = index.search(&q(&s, &[("sort", "price"), ("n", "2")]));
         assert_eq!(a.hits, ["b", "c"]);
         let next = a.next.expect("more");
@@ -948,37 +1272,37 @@ mod tests {
             Doc::new("x").value("status", "live"),
             Doc::new("y").value("status", "sold"),
         ];
-        let index = Index::build(s.clone(), &docs).expect("build");
+        let index = Index::build(s.clone(), &docs).0;
         assert_eq!(index.search(&q(&s, &[])).hits, ["x"]);
         assert_eq!(index.search(&q(&s, &[("status", "sold")])).hits, ["y"]);
         assert_eq!(index.search(&q(&s, &[("status", "*")])).hits, ["x", "y"]);
     }
 
     #[test]
-    fn paging_stops_at_its_depth() {
+    fn paging_walks_every_entry_once_in_order() {
         let s = schema();
         let docs: Vec<Doc> = (0..1_100)
-            .map(|i| Doc::new(&format!("k{i:05}")).number("price", i))
+            .map(|i| Doc::new(&format!("k{i:05}")).number("price", i % 7))
             .collect();
-        let index = Index::build(s.clone(), &docs).expect("build");
+        let index = Index::build(s.clone(), &docs).0;
         let mut after: Option<String> = None;
-        let mut pages = 0;
+        let mut seen: Vec<String> = Vec::new();
         loop {
             let mut params = vec![("n", "48")];
             if let Some(c) = &after {
                 params.push(("after", c.as_str()));
             }
             let a = index.search(&q(&s, &params));
-            pages += 1;
+            seen.extend(a.hits);
             match a.next {
                 Some(c) => after = Some(c),
-                None => {
-                    assert!(a.too_deep, "stopped by depth, not the end");
-                    break;
-                }
+                None => break,
             }
         }
-        assert_eq!(pages, (limits::DEPTH as usize).div_ceil(48));
+        let mut want: Vec<(i64, String)> =
+            (0..1_100).map(|i| (i % 7, format!("k{i:05}"))).collect();
+        want.sort();
+        assert_eq!(seen, want.into_iter().map(|w| w.1).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1019,10 +1343,7 @@ mod tests {
             }
         }
         let all: Vec<Doc> = docs.into_values().collect();
-        assert_eq!(
-            index.contents(),
-            Index::build(s, &all).expect("build").contents()
-        );
+        assert_eq!(index.contents(), Index::build(s, &all).0.contents());
         let (copy, then) = copy.expect("copy");
         assert_eq!(
             copy.contents(),
@@ -1032,23 +1353,180 @@ mod tests {
     }
 
     #[test]
-    fn bad_entries_change_nothing() {
+    fn a_refused_change_takes_the_entry_out() {
         let s = schema();
-        let mut index = Index::build(s.clone(), &boats()).expect("build");
-        let before = index.contents();
+        let all = Index::build(s.clone(), &boats()).0.contents();
+        let without_a: Vec<Contents> = all.iter().filter(|c| c.0 != "a").cloned().collect();
+        let many = (0..=limits::ENTRY_VALUES)
+            .fold(Doc::new("a"), |d, i| d.value("make", &format!("m{i}")));
         for bad in [
-            Doc::new(""),
-            Doc::new(&"k".repeat(limits::KEY_BYTES + 1)),
             Doc::new("a").value("nope", "x"),
             Doc::new("a").number("class", 1),
             Doc::new("a").value("price", "1"),
             Doc::new("a").number("price", 1).number("price", 2),
+            many,
         ] {
-            assert!(index.upsert(&bad).is_err(), "{bad:?}");
+            let mut index = Index::build(s.clone(), &boats()).0;
+            let e = index.upsert(&bad).expect_err("refused");
+            assert_eq!(e.key(), "a");
+            assert!(!index.contains("a"), "{bad:?}");
+            assert_eq!(index.contents(), without_a, "{bad:?}");
+            assert!(
+                index
+                    .search(&q(&s, &[("make", "mercury")]))
+                    .hits
+                    .iter()
+                    .all(|h| h != "a")
+            );
         }
-        let many = (0..=limits::ENTRY_VALUES)
-            .fold(Doc::new("a"), |d, i| d.value("make", &format!("m{i}")));
-        assert!(index.upsert(&many).is_err());
-        assert_eq!(index.contents(), before);
+        // A key no entry could have: refused, and nothing changes.
+        let mut index = Index::build(s.clone(), &boats()).0;
+        for bad in [Doc::new(""), Doc::new(&"k".repeat(limits::KEY_BYTES + 1))] {
+            let e = index.upsert(&bad).expect_err("refused");
+            assert!(e.key().len() <= limits::KEY_BYTES);
+        }
+        assert_eq!(index.contents(), all);
+    }
+
+    #[test]
+    fn a_build_leaves_refused_entries_out_and_says_which() {
+        let s = schema();
+        let mut docs = boats();
+        // A refused entry after a good one with its key takes the key out,
+        // as two upserts in a row would.
+        docs.push(Doc::new("b").value("nope", "x"));
+        for i in 0..limits::REFUSED_LISTED + 50 {
+            docs.push(
+                Doc::new(&format!("bad{i}"))
+                    .number("price", 1)
+                    .number("price", 2),
+            );
+        }
+        let (index, refused) = Index::build(s.clone(), &docs);
+        assert_eq!(refused.count, limits::REFUSED_LISTED + 51);
+        assert_eq!(refused.listed.len(), limits::REFUSED_LISTED);
+        assert_eq!(refused.listed[0].key(), "b");
+        assert_eq!(refused.listed[1].why(), "`price` is set twice");
+        assert_eq!(index.len(), 4);
+        assert!(!index.contains("b"));
+        let mut one_by_one = Index::new(s);
+        for d in &docs {
+            let _ = one_by_one.upsert(d);
+        }
+        assert_eq!(index.contents(), one_by_one.contents());
+    }
+
+    #[test]
+    fn values_and_rows_nobody_uses_are_let_go() {
+        let s = schema();
+        let mut index = Index::new(s.clone());
+        index
+            .upsert(&Doc::new("a").value("make", "x"))
+            .expect("upsert");
+        let before = index.heap_bytes();
+        for i in 0..50_000 {
+            let mut next = index.clone();
+            next.upsert(&Doc::new("a").value("make", &format!("{i:0>90}")))
+                .expect("upsert");
+            index = next;
+        }
+        assert!(
+            index.heap_bytes() < before + 64 * 1024,
+            "{before} -> {}",
+            index.heap_bytes()
+        );
+        assert_eq!(index.slots, 1, "one row, used again each time");
+        assert_eq!(index.filters[1].handed, 1, "one value number, used again");
+        index.contents();
+        // Only values some entry holds can be asked for.
+        assert!(
+            index.filters[1]
+                .rows_of(part_of(&index.hasher, "x", VALUE_PARTS), "x")
+                .is_none()
+        );
+        let a = index.search(&q(&s, &[("make", &format!("{:0>90}", 49_999))]));
+        assert_eq!(a.hits, ["a"]);
+    }
+
+    #[test]
+    fn a_rebuild_is_due_after_the_index_shrinks_and_answers_the_same() {
+        let s = schema();
+        let docs: Vec<Doc> = (0..10_000)
+            .map(|i| {
+                Doc::new(&format!("k{i:05}"))
+                    .value("make", &format!("m{}", i % 6_000))
+                    .number("price", i64::from(i) * 37 % 9_000)
+            })
+            .collect();
+        let mut index = Index::build(s.clone(), &docs).0;
+        assert!(!index.rebuild_due());
+        for i in 0..2_000 {
+            index.remove(&format!("k{i:05}"));
+        }
+        assert!(!index.rebuild_due(), "a fifth empty");
+        for i in 2_000..3_000 {
+            index.remove(&format!("k{i:05}"));
+        }
+        assert!(index.rebuild_due(), "three tenths empty");
+        let fresh = index.compacted();
+        assert!(!fresh.rebuild_due());
+        assert_eq!(fresh.contents(), index.contents());
+        assert_eq!(u64::from(fresh.slots), fresh.live.len());
+        for params in [
+            vec![("sort", "-price"), ("n", "48")],
+            vec![("make", "m4"), ("make", "m77"), ("price.max", "800")],
+        ] {
+            let (a, b) = (index.search(&q(&s, &params)), fresh.search(&q(&s, &params)));
+            assert_eq!(a, b);
+            let mut p = params.clone();
+            let next = a.next.clone().unwrap_or_default();
+            p.push(("after", &next));
+            assert_eq!(index.search(&q(&s, &p)), fresh.search(&q(&s, &p)));
+        }
+    }
+
+    #[test]
+    fn a_search_stops_when_told_and_gives_nothing() {
+        let s = schema();
+        let docs: Vec<Doc> = (0..20_000)
+            .map(|i| Doc::new(&format!("k{i:05}")).number("price", 5))
+            .collect();
+        let index = Index::build(s.clone(), &docs).0;
+        let query = q(&s, &[("price.min", "1"), ("sort", "price")]);
+        let mut asks = 0;
+        let whole = index.search_within(&query, &mut || {
+            asks += 1;
+            true
+        });
+        assert_eq!(whole, Ok(index.search(&query)));
+        assert!(asks > 4, "asked between steps: {asks}");
+        for stop_at in 1..=asks {
+            let mut n = 0;
+            let cut = index.search_within(&query, &mut || {
+                n += 1;
+                n < stop_at
+            });
+            assert_eq!(cut, Err(TooMuch), "stopped at ask {stop_at}");
+        }
+    }
+
+    #[test]
+    fn a_bound_past_the_limit_finds_entries_past_it() {
+        let s = schema();
+        let index = Index::build(
+            s.clone(),
+            &[
+                Doc::new("big").number("price", 5_000_000),
+                Doc::new("small").number("price", -5),
+                Doc::new("none"),
+            ],
+        )
+        .0;
+        let find = |p: &[(&str, &str)]| index.search(&q(&s, p)).hits;
+        assert_eq!(find(&[("price.max", "6000000")]), ["small", "big"]);
+        assert_eq!(find(&[("price.min", "-10")]), ["small", "big"]);
+        // At the limit itself, the limit holds.
+        assert_eq!(find(&[("price.max", "1000000")]), ["small"]);
+        assert_eq!(find(&[("price.min", "0")]), ["big"]);
     }
 }

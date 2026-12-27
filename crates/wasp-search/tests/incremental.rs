@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use wasp_search::{Doc, Filter, Index, Query, Range, Schema, Sort, limits, normalize};
+use wasp_search::{Doc, Filter, Index, Query, Range, Schema, Sort, normalize};
 
 /// A small, fixed random source.
 struct Rng(u64);
@@ -257,7 +257,8 @@ fn walk(index: &Index, p: &[(String, String)]) -> (Vec<String>, u64, Vec<(String
     let mut after: Option<String> = None;
     let s = index.schema();
     let (mut total, mut left) = (0, Vec::new());
-    for _ in 0..=limits::DEPTH {
+    // More pages than entries means the cursor stopped moving.
+    for _ in 0..=index.len() + 1 {
         let mut params = p.to_vec();
         if let Some(c) = &after {
             params.push(("after".into(), c.clone()));
@@ -286,12 +287,31 @@ fn a_changed_index_answers_as_a_fresh_one_and_as_a_scan() {
     let s = schema();
     for seed in 1..=seeds() {
         let mut rng = Rng(0x51_7cc1_b727_220a ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let mut index = Index::new(s.clone());
+        // Every fourth seed starts from 6,000 entries and changes keys
+        // among 9,000, so rows reach past the first 4,096-row block of
+        // every set; it compares less often, being larger.
+        let large = seed % 4 == 0;
+        let (space, every, queries) = if large {
+            (9_000, 500, 8)
+        } else {
+            (250, 150, 40)
+        };
         let mut model: Model = BTreeMap::new();
+        if large {
+            for i in 0..6_000 {
+                let key = format!("k{i:04}");
+                let (e, texts) = random_entry(&mut rng);
+                let d = doc(&key, &e, &texts);
+                model.insert(key, (e, d));
+            }
+        }
+        let docs: Vec<Doc> = model.values().map(|(_, d)| d.clone()).collect();
+        let (mut index, refused) = Index::build(s.clone(), &docs);
+        assert!(refused.is_empty());
         // A copy taken part-way, and what it held then.
         let mut kept: Option<(Index, Model)> = None;
         for step in 0..1_500 {
-            let key = format!("k{:03}", rng.below(250));
+            let key = format!("k{:04}", rng.below(space));
             if rng.below(4) == 0 {
                 assert_eq!(
                     index.remove(&key),
@@ -307,15 +327,15 @@ fn a_changed_index_answers_as_a_fresh_one_and_as_a_scan() {
             if step == 700 {
                 kept = Some((index.clone(), model.clone()));
             }
-            if step % 150 == 149 {
+            if step % every == every - 1 {
                 let docs: Vec<Doc> = model.values().map(|(_, d)| d.clone()).collect();
-                let fresh = Index::build(s.clone(), &docs).expect("build");
+                let fresh = Index::build(s.clone(), &docs).0;
                 let entries: BTreeMap<String, Entry> = model
                     .iter()
                     .map(|(k, (e, _))| (k.clone(), e.clone()))
                     .collect();
                 assert_eq!(index.len(), model.len());
-                for _ in 0..40 {
+                for _ in 0..queries {
                     let p = random_params(&mut rng);
                     let q = parse(&s, &p);
                     assert_eq!(
@@ -325,8 +345,7 @@ fn a_changed_index_answers_as_a_fresh_one_and_as_a_scan() {
                     );
                     let (want, want_left) = scan(&entries, &s, &p);
                     let (got, total, left) = walk(&index, &p);
-                    let shown = want.len().min(got.len());
-                    assert_eq!(got, want[..shown], "seed {seed} step {step} {p:?}");
+                    assert_eq!(got, want, "seed {seed} step {step} {p:?}");
                     assert_eq!(
                         total,
                         want.len() as u64,
@@ -339,7 +358,7 @@ fn a_changed_index_answers_as_a_fresh_one_and_as_a_scan() {
         // The copy still answers as it did when taken.
         let (copy, then) = kept.expect("copy");
         let docs: Vec<Doc> = then.values().map(|(_, d)| d.clone()).collect();
-        let fresh = Index::build(s.clone(), &docs).expect("build");
+        let fresh = Index::build(s.clone(), &docs).0;
         for _ in 0..40 {
             let q = parse(&s, &random_params(&mut rng));
             assert_eq!(

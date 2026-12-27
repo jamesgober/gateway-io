@@ -5,6 +5,13 @@ use std::fmt;
 
 use crate::limits;
 
+/// Field names kept for fields the platform fills, not the site: who
+/// offers an entry (`@seller`) and whether its price was cut
+/// (`@price_drop`). They may be declared as filters or ranges like any
+/// other; no other name may start with `@`, so a site's own field names,
+/// which follow the plain rule, can never take one of them.
+pub const PLATFORM_FIELDS: [&str; 2] = ["@seller", "@price_drop"];
+
 /// A field whose entries hold words from a list, such as a class or a
 /// make. A query picks values; an entry matches when it holds any of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,8 +72,10 @@ impl Range {
         }
     }
 
-    /// The least and most values a query may ask for; values outside are
-    /// moved to the nearest one. Entries may hold any value.
+    /// The least and most values a query may ask for. Entries may hold any
+    /// value. A query's least below `min` or most above `max` sets no
+    /// bound on that side, so entries past the limits are found; a least
+    /// above `max` is read as `max`, and a most below `min` as `min`.
     #[must_use]
     pub fn limits(mut self, min: i64, max: i64) -> Range {
         self.min = min;
@@ -175,7 +184,8 @@ impl SchemaBuilder {
     /// # Errors
     ///
     /// A name that isn't lower case letters, digits and `_` starting with
-    /// a letter (at most 40 characters), a name used twice or one of the
+    /// a letter (at most 40 characters) and isn't one of
+    /// [`PLATFORM_FIELDS`] for a filter or range, a name used twice or one of the
     /// query's own (`q`, `sort`, `after`, `n`), a sort on a field that isn't
     /// a range, a range whose least value is above its most, a default or
     /// alias that isn't a usable value, a parameter name for something
@@ -203,7 +213,7 @@ impl SchemaBuilder {
         let mut fields: Vec<&str> = Vec::new();
         let mut filters = Vec::with_capacity(self.filters.len());
         for (i, f) in self.filters.into_iter().enumerate() {
-            check_name(&f.name, "filter")?;
+            check_field_name(&f.name, "filter")?;
             if fields.contains(&f.name.as_str()) || names.iter().any(|(n, _)| *n == f.name) {
                 return err(format!("`{}` is declared twice or is a query word", f.name));
             }
@@ -259,7 +269,7 @@ impl SchemaBuilder {
         }
         let mut ranges = Vec::with_capacity(self.ranges.len());
         for (i, r) in self.ranges.iter().enumerate() {
-            check_name(&r.name, "range")?;
+            check_field_name(&r.name, "range")?;
             if fields.contains(&r.name.as_str()) || names.iter().any(|(n, _)| *n == r.name) {
                 return err(format!("`{}` is declared twice or is a query word", r.name));
             }
@@ -376,6 +386,14 @@ impl Schema {
     }
 }
 
+/// A filter or range name: the plain rule, or one of [`PLATFORM_FIELDS`].
+fn check_field_name(name: &str, what: &str) -> Result<(), SchemaError> {
+    if PLATFORM_FIELDS.contains(&name) {
+        return Ok(());
+    }
+    check_name(name, what)
+}
+
 fn check_name(name: &str, what: &str) -> Result<(), SchemaError> {
     let mut chars = name.chars();
     let ok = name.len() <= 40
@@ -475,6 +493,17 @@ mod tests {
                 Schema::builder().filter(Filter::new("m").default_value(" ")),
                 "empty",
             ),
+            (
+                Schema::builder().filter(Filter::new("@owner")),
+                "lower case",
+            ),
+            (Schema::builder().param("@seller", "class"), "lower case"),
+            (
+                Schema::builder()
+                    .range(Range::new("p"))
+                    .sort(Sort::ascending("@seller", "p")),
+                "lower case",
+            ),
         ];
         for (b, want) in bad {
             let e = b.build().expect_err(want).to_string();
@@ -499,5 +528,17 @@ mod tests {
         assert_eq!(s.param("after"), Some(Param::After));
         assert_eq!(s.param("price"), None);
         assert_eq!(s.filters[0].defaults, vec!["race".to_owned()]);
+    }
+
+    #[test]
+    fn the_platform_names_are_fields_like_any_other() {
+        let s = Schema::builder()
+            .filter(Filter::new("@seller"))
+            .range(Range::new("@price_drop"))
+            .sort(Sort::descending("dropped", "@price_drop"))
+            .build()
+            .expect("schema");
+        assert_eq!(s.param("@seller"), Some(Param::Filter(0)));
+        assert_eq!(s.param("@price_drop.min"), Some(Param::Min(0)));
     }
 }

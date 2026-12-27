@@ -2,7 +2,7 @@
 //! every bound in [`limits`] applied. Reading never fails: a parameter
 //! that can't be used is left out and counted, so a page always answers.
 
-use crate::cursor::Cursor;
+use crate::cursor::{BY_KEY, Cursor};
 use crate::limits;
 use crate::schema::{Param, Schema};
 
@@ -35,12 +35,14 @@ impl Query {
     /// ask of `schema`.
     ///
     /// A filter value of `*` asks for every value. `<range>.min` and
-    /// `<range>.max` take whole numbers, moved inside the range's limits;
-    /// a least above the most is read the other way round. `sort` names a
-    /// sort, `after` is a cursor from an earlier answer, and `n` is the
-    /// page size. Empty values are skipped. Anything else that can't be
-    /// used (an unknown name, a bad number, a repeat, a value past a
-    /// limit) is left out and counted in [`ignored`](Self::ignored).
+    /// `<range>.max` take whole numbers, read against the range's limits
+    /// as [`Range::limits`](crate::Range::limits) says; a least above the
+    /// most is read the other way round. `sort` names a sort, `after` is a
+    /// cursor from an earlier answer in the same sort, and `n` is the page
+    /// size. Empty values are skipped. Anything else that can't be used
+    /// (an unknown name, a bad number, a repeat, a value past a limit, a
+    /// cursor of another sort) is left out and counted in
+    /// [`ignored`](Self::ignored).
     pub fn parse<'a>(
         schema: &Schema,
         params: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -90,6 +92,16 @@ impl Query {
             if !used {
                 q.ignored += 1;
             }
+        }
+        // A cursor made for another order names no place in this one.
+        let sort_code = if schema.sorts.is_empty() {
+            BY_KEY
+        } else {
+            q.sort.unwrap_or(0) as u8
+        };
+        if q.after.as_ref().is_some_and(|c| c.sort != sort_code) {
+            q.after = None;
+            q.ignored += 1;
         }
         for (_, lo, hi) in &mut q.ranges {
             if let (Some(a), Some(b)) = (*lo, *hi)
@@ -152,7 +164,13 @@ impl Query {
             return false;
         };
         let spec = &schema.ranges[r];
-        let n = n.clamp(spec.min, spec.max);
+        // Past the limit on its own side, a bound is no bound: entries may
+        // hold any value. Past the other end, it stops there.
+        let n = match (least, n < spec.min, n > spec.max) {
+            (true, true, _) => i64::MIN,
+            (false, _, true) => i64::MAX,
+            _ => n.clamp(spec.min, spec.max),
+        };
         let at = match self.ranges.iter().position(|(x, _, _)| *x == r) {
             Some(i) => i,
             None if self.fields() >= limits::QUERY_FIELDS => return false,
@@ -202,7 +220,10 @@ impl Query {
             })
     }
 
-    /// The least and most asked of the range `name`.
+    /// The least and most asked of the range `name`, as the search uses
+    /// them: `None` on a side not asked, and `i64::MIN` or `i64::MAX` on
+    /// a side asked past the range's limit (no bound there, though the
+    /// range is still asked, so entries without a value stay out).
     #[must_use]
     pub fn bounds(&self, schema: &Schema, name: &str) -> (Option<i64>, Option<i64>) {
         let Some(r) = schema.range_index(name) else {
@@ -274,8 +295,15 @@ mod tests {
             q.picked(&s, "make"),
             Some(&["mercury".to_owned(), "yamaha".to_owned()][..])
         );
-        // Both moved inside the limits, then put the right way round.
+        // A most below the floor stops at the floor; a least above the
+        // ceiling at the ceiling; then they are put the right way round.
         assert_eq!(q.bounds(&s, "price"), (Some(500), Some(20_000_000)));
+        let past = Query::parse(&s, [("price.min", "1"), ("price.max", "99000000")]);
+        assert_eq!(
+            past.bounds(&s, "price"),
+            (Some(i64::MIN), Some(i64::MAX)),
+            "no bound either side"
+        );
         assert_eq!(q.bounds(&s, "year"), (Some(1999), None));
         assert_eq!(q.sort, Some(1));
         assert_eq!(q.page_size(), 12);

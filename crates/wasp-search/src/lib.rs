@@ -36,6 +36,33 @@
 //! the change costs what it touches. Measured with 50,000 entries, a
 //! change is tens of microseconds.
 //!
+//! A value no entry holds any more is let go, and empty row and value
+//! numbers are used again, so an index that changes for ever stays the
+//! size of what it holds. After it shrinks a lot,
+//! [`Index::rebuild_due`] says so, and [`Index::compacted`] gives the same
+//! entries in a fresh index that answers every query the same way.
+//!
+//! # Refused entries
+//!
+//! An entry the schema can't take (an undeclared field, too many values,
+//! a key too long) is refused, never half put in. [`Index::build`] leaves
+//! it out and lists it in [`Refused`]; [`Index::upsert`] refuses it and
+//! takes out the entry with its key, so an old version is never found in
+//! place of the one refused.
+//!
+//! # A time limit
+//!
+//! [`Index::search_within`] asks its caller between steps whether to go
+//! on, and stops with [`TooMuch`] when told no, never giving part of an
+//! answer. The crate keeps no clock: the caller's check holds its
+//! deadline.
+//!
+//! # What may go in
+//!
+//! Everything in the index can be found: a default pick only orders what
+//! a plain search shows, and `*` shows all of it. Entries nobody may see
+//! must not be put in at all.
+//!
 //! # Rules
 //!
 //! - A query picks values per filter field: an entry matches a field when
@@ -50,7 +77,9 @@
 //! - Ties in an order are broken by key, and a cursor holds the last
 //!   result's value and key, so a next page starts exactly after it
 //!   whatever changed in between. Only a result whose own sort value
-//!   changed can move across a page edge.
+//!   changed can move across a page edge. Paging has no depth limit: a
+//!   cursor only names a place, every page costs the same, and how much
+//!   one visitor may read is for the caller's own limits.
 //! - Every input is bounded ([`limits`]): a query past a bound is cut, and
 //!   reading one never fails.
 
@@ -63,6 +92,8 @@ pub mod limits;
 mod query;
 mod schema;
 
-pub use index::{Answer, Doc, DocError, Index};
+pub use index::{Answer, Doc, DocError, Index, Refused, TooMuch};
 pub use query::Query;
-pub use schema::{Filter, Range, Schema, SchemaBuilder, SchemaError, Sort, normalize};
+pub use schema::{
+    Filter, PLATFORM_FIELDS, Range, Schema, SchemaBuilder, SchemaError, Sort, normalize,
+};

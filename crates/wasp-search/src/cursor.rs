@@ -1,10 +1,12 @@
 //! Where a page ended, written so the next page starts right after it.
 //!
 //! A cursor holds the last result's sort value (or that it had none), its
-//! key, the sort it was made for, and how many results came before the
-//! next page. Keys are unique, so "after this value and key" is one exact
-//! place in the order, whatever was added or removed since. It holds
-//! nothing that isn't on the page already. Written as URL-safe base64.
+//! key and the sort it was made for. Keys are unique, so "after this value
+//! and key" is one exact place in the order, whatever was added or removed
+//! since. It holds nothing that isn't on the page already, so a visitor
+//! who writes one by hand learns nothing new: every page costs the same,
+//! and how far anyone may page is for the per-address limit to decide.
+//! Written as URL-safe base64.
 
 use crate::limits;
 
@@ -22,8 +24,6 @@ pub(crate) struct Cursor {
     /// The last result's sort value; `None` when it had none.
     pub(crate) value: Option<i64>,
     pub(crate) key: String,
-    /// Results before the next page.
-    pub(crate) depth: u32,
 }
 
 impl Cursor {
@@ -39,7 +39,6 @@ impl Cursor {
             }
             None => b.push(0),
         }
-        b.extend_from_slice(&self.depth.to_le_bytes());
         b.extend_from_slice(self.key.as_bytes());
         base64url(&b)
     }
@@ -64,18 +63,12 @@ impl Cursor {
             }
             _ => return None,
         };
-        let (depth, key) = rest.split_first_chunk::<4>()?;
-        let depth = u32::from_le_bytes(*depth);
-        if depth > limits::DEPTH || key.is_empty() || key.len() > limits::KEY_BYTES {
+        let key = rest;
+        if key.is_empty() || key.len() > limits::KEY_BYTES {
             return None;
         }
         let key = std::str::from_utf8(key).ok()?.to_owned();
-        Some(Cursor {
-            sort,
-            value,
-            key,
-            depth,
-        })
+        Some(Cursor { sort, value, key })
     }
 }
 
@@ -156,19 +149,16 @@ mod tests {
                 sort: 0,
                 value: Some(-5),
                 key: "1999-fountain-38".into(),
-                depth: 24,
             },
             Cursor {
                 sort: BY_KEY,
                 value: None,
                 key: "ü".into(),
-                depth: limits::DEPTH,
             },
             Cursor {
                 sort: 3,
                 value: Some(i64::MAX),
                 key: "k".repeat(limits::KEY_BYTES),
-                depth: 0,
             },
         ] {
             assert_eq!(Cursor::decode(&c.encode()), Some(c));
@@ -181,15 +171,14 @@ mod tests {
             sort: 0,
             value: Some(7),
             key: "a".into(),
-            depth: 1,
         };
         let good = c.encode();
         assert!(Cursor::decode(&good).is_some());
-        let too_deep = Cursor {
-            depth: limits::DEPTH + 1,
+        let long_key = Cursor {
+            key: "k".repeat(limits::KEY_BYTES + 1),
             ..c.clone()
         };
-        assert_eq!(Cursor::decode(&too_deep.encode()), None);
+        assert_eq!(Cursor::decode(&long_key.encode()), None);
         let no_key = Cursor {
             key: String::new(),
             ..c.clone()
