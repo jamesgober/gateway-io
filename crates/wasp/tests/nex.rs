@@ -1789,18 +1789,67 @@ fn a_database_nex_db_cant_vouch_for_is_refused_and_reauthenticated_only_when_ask
     assert!(!dir.join("REAUTHENTICATED").exists());
     assert!(!copies.exists());
 
+    // The record the first backup pass after it needs, as that pass reads
+    // it: when it holds, and from when.
+    let master = wasp::secret::read_or_create(&secret).expect("the secret");
+    let key = wasp::secret::derive(&master, wasp::secret::DATABASE_KEY).expect("the key");
+    let key: &[u8; 32] = &key;
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+    };
+    let record = || wasp::upgrade_mark::accepted(&dir, Some(key), now());
+
+    // Stopped after the record and before nex-db accepted anything: the
+    // record is there, the database not accepted. Run again, it accepts,
+    // and keeps the record as it was: one, from the first run.
+    let before = now() - 100;
+    wasp::upgrade_mark::write_accepted(&dir, Some(key), before).expect("the record");
+
     // Asked for, on a folder closed cleanly: accepted, then it opens.
     let said = wasp::upgrade_database(&conf, &data.0, false, true).expect("reauthenticated");
     assert!(said.contains("reauthenticated the database"), "{said}");
     assert!(said.contains("stores accepted"), "{said}");
     assert!(said.contains("opened the database"), "{said}");
-    // The record the first backup pass after it needs, once.
-    assert!(dir.join("REAUTHENTICATED").exists());
-    // Once only: the next time there is nothing to do.
+    assert_eq!(record(), Some(before), "the record kept as it was");
+
+    // Once only: the next time there is nothing to do, and the record holds.
     let said = wasp::upgrade_database(&conf, &data.0, false, true).expect("again");
     assert!(said.contains("nothing to reauthenticate"), "{said}");
+    assert_eq!(record(), Some(before));
+
+    // Stopped right after nex-db accepted it, in the open after: accepted,
+    // not closed cleanly, the record there. It opens as it is (a copy
+    // first, as after any crash), and the record stays for the first pass.
+    std::fs::remove_file(dir.join("CLOSED")).expect("as a kill leaves it");
+    let said = wasp::upgrade_database(&conf, &data.0, false, true).expect("opens as it is");
+    assert!(said.contains("opens as it is: accepted before"), "{said}");
+    assert_eq!(record(), Some(before));
+    assert!(dir.join("CLOSED").exists(), "closed cleanly again");
+
+    // Accepted and no record (used up by a backup pass): nothing to do, and
+    // no new record, so no second one arises.
+    wasp::upgrade_mark::use_up(&dir);
+    let said = wasp::upgrade_database(&conf, &data.0, false, true).expect("nothing to do");
+    assert!(said.contains("nothing to reauthenticate"), "{said}");
+    assert!(!dir.join("REAUTHENTICATED").exists(), "no second record");
     drop(wire_again(&conf).expect("starts"));
-    assert!(!copies.exists());
+
+    // The record there, the database not accepted and not closed cleanly:
+    // opened as it is, nex-db refuses it, and the refusal's way out (the
+    // earlier build's clean start and stop) is what holds.
+    std::fs::remove_file(dir.join("auth").join("state")).expect("not accepted");
+    wasp::upgrade_mark::write_accepted(&dir, Some(key), now()).expect("the record");
+    std::fs::remove_file(dir.join("CLOSED")).expect("not closed cleanly");
+    let refused = wasp::upgrade_database(&conf, &data.0, false, true).expect_err("refused");
+    assert!(refused.contains("not closed cleanly"), "{refused}");
+    assert!(
+        refused.contains("start the earlier build once"),
+        "{refused}"
+    );
+    assert!(refused.contains("loses nothing"), "{refused}");
 }
 
 /// `wasp db upgrade --reauthenticate` killed at many points: run again,
@@ -1872,6 +1921,11 @@ fn a_reauthenticate_killed_at_any_point_can_be_run_again() {
             said = String::from_utf8_lossy(&out.stderr).into_owned();
         }
         assert!(out.status.success(), "{after_ms} ms: {said}");
+        // Accepted, so never without the record the first pass needs.
+        assert!(
+            dir.join("REAUTHENTICATED").exists(),
+            "{after_ms} ms: accepted without its record"
+        );
         let db = open_db(&dir).expect("opens");
         db.close(Duration::from_secs(5)).expect("closed");
         drop(wire_again(&conf).expect("starts"));

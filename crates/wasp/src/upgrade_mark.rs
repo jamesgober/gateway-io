@@ -235,8 +235,9 @@ pub fn made_at(dir: &Path) -> Option<u64> {
 }
 
 /// The record `wasp db upgrade --reauthenticate` leaves in the database's
-/// folder when it accepted the database: the first backup pass after it
-/// may then mark the backup from before and put it aside, once.
+/// folder: written before nex-db accepts the database, and taken away again
+/// when it accepted nothing. The first backup pass after it may then mark
+/// the backup from before and put it aside, once.
 pub const ACCEPTED: &str = "REAUTHENTICATED";
 /// What the record's MAC covers first.
 const ACCEPTED_HEADER: &str = "wasp reauthenticated 1";
@@ -279,10 +280,11 @@ pub fn write_accepted(db: &Path, key: Option<&[u8; 32]>, at: u64) -> Result<(), 
     .map_err(|e| format!("{}: {e}", part.display()))?;
     drop(file);
     std::fs::rename(&part, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Counts: the record must be on the disk before what it vouches for.
     #[cfg(unix)]
-    if let Ok(d) = std::fs::File::open(db) {
-        let _ = d.sync_all();
-    }
+    std::fs::File::open(db)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: {e}", db.display()))?;
     Ok(())
 }
 

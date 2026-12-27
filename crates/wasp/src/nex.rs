@@ -588,25 +588,40 @@ pub fn reauthenticate(dir: &Path, key: Option<&[u8; 32]>) -> Result<String, Stor
         }
         None => nex_db::Keys::in_directory(),
     };
-    match nex_db::reauthenticate(dir, keys) {
+    // The record the first backup pass after it needs (it may put the
+    // backup from before aside, marked, once, on this record; never
+    // without it): on the disk before nex-db accepts anything, so a stop
+    // between the two never leaves an accepted database without it. Only
+    // the new build reads it, and it opens only an accepted database. One
+    // that holds from an earlier run is kept as it is; one this run wrote
+    // goes again when nothing was accepted, so no second one arises.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let wrote = if crate::upgrade_mark::accepted(dir, key, now).is_some() {
+        false
+    } else {
+        crate::upgrade_mark::write_accepted(dir, key, now).map_err(|e| {
+            StoreError::unavailable(format!(
+                "the database {} is not reauthenticated: the record the first backup after it needs could not be written ({e}); nothing changed, fix that and run this again",
+                dir.display()
+            ))
+        })?;
+        true
+    };
+    let answer = nex_db::reauthenticate(dir, keys);
+    if wrote && answer.is_err() {
+        crate::upgrade_mark::use_up(dir);
+    }
+    match answer {
         Ok(done) => {
             let auth = done.stores.iter().filter(|s| s.engine == "auth").count();
-            let mut said = format!(
+            let said = format!(
                 "reauthenticated the database {}: {} stores accepted ({auth} account, {} content)",
                 dir.display(),
                 done.stores.len(),
                 done.stores.len() - auth
             );
-            // The first backup pass may put the backup from before aside,
-            // marked, once, on this record; never without it.
-            let at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            if let Err(e) = crate::upgrade_mark::write_accepted(dir, key, at) {
-                said.push_str(&format!(
-                    " (but its record for the next backup could not be written: {e}; that backup waits for a person)"
-                ));
-            }
             crate::events::warn_always(said.clone());
             Ok(said)
         }

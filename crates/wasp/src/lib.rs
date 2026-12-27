@@ -1240,10 +1240,18 @@ pub fn upgrade_database(
             {
                 let started = std::time::Instant::now();
                 let db = open_site_db(config, Some(data_dir), &dir, wait).map_err(|open| {
-                    format!(
-                        "the database {} was not closed cleanly; it was accepted before, so it was opened as it is, and that open failed: {open}",
-                        dir.display()
-                    )
+                    let open = open.to_string();
+                    // The record was written, but nex-db had not accepted
+                    // it yet when the step stopped: the refusal's way out
+                    // holds.
+                    if open.contains("NEX-1021") || open.contains("NEX-1022") {
+                        e.to_string()
+                    } else {
+                        format!(
+                            "the database {} was not closed cleanly; it was accepted before, so it was opened as it is, and that open failed: {open}",
+                            dir.display()
+                        )
+                    }
                 })?;
                 said.push(format!(
                     "the database {} was not closed cleanly, but opens as it is: accepted before, nothing to reauthenticate",
