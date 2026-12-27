@@ -149,7 +149,7 @@ pub fn write(dir: &Path, key: &[u8; 32], at: u64) -> Result<(), String> {
     write_digest(dir, key, at, &digest(dir)?)
 }
 
-/// As [`write`], over `digest`, taken from the very bytes that were
+/// As [`write()`], over `digest`, taken from the very bytes that were
 /// checked: a file changed since then fails the mark's check.
 ///
 /// # Errors
