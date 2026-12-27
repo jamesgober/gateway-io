@@ -532,6 +532,16 @@ impl Limiter {
     /// Counts one search from `client`: `Err` with how long to wait when it
     /// is over the limit.
     pub(crate) fn admit(&self, client: IpAddr, now: Instant) -> Result<(), Duration> {
+        self.admit_up_to(client, now, LIMIT)
+    }
+
+    /// The same, at most `limit` in [`LIMIT_WINDOW`].
+    pub(crate) fn admit_up_to(
+        &self,
+        client: IpAddr,
+        now: Instant,
+        limit: u32,
+    ) -> Result<(), Duration> {
         let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if map.len() >= TRACKED && !map.contains_key(&client) {
             map.retain(|_, (since, _)| now.duration_since(*since) < LIMIT_WINDOW);
@@ -546,7 +556,7 @@ impl Limiter {
             *entry = (now, 0);
         }
         entry.1 = entry.1.saturating_add(1);
-        if entry.1 <= LIMIT {
+        if entry.1 <= limit {
             Ok(())
         } else {
             Err(LIMIT_WINDOW.saturating_sub(now.duration_since(entry.0)))

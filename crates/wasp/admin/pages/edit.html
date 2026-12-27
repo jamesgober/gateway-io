@@ -4,6 +4,7 @@
 <h1>{{ page.title }}</h1>
 <p><a href="{{ page.site.admin }}">All content</a></p>
 {% if page.editor.error %}<p class="error" role="alert">{{ page.editor.error }}</p>{% endif %}
+{% if page.editor.search_note %}<p class="error" role="alert">This entry can't be found in search: {{ page.editor.search_note }}</p>{% endif %}
 <form class="stack wide" method="post" action="{{ page.editor.save }}"{% if page.editor.picture_kb %} enctype="multipart/form-data"{% endif %}>
 <input type="hidden" name="csrf_token" value="{{ page.editor.csrf }}">
 <input type="hidden" name="was" value="{{ page.editor.was }}">

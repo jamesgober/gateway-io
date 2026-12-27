@@ -296,6 +296,13 @@ fn editor(cx: &mut NexCx<'_>, pages: &Pages) -> Result<Editor, web_net::Error> {
     // the admin pages' own content security policy.
     cx.set_header("cache-control", "no-store");
     cx.set_header("content-security-policy", crate::theme::ADMIN_CSP);
+    let refused: Vec<_> = pages
+        .content
+        .listing_view()
+        .listings
+        .iter()
+        .map(|l| l.refused.clone())
+        .collect();
     Ok(Editor {
         entries: crate::theme::EditorEntries::of(pages.content.snapshot()),
         save: cx.url("/admin/save")?,
@@ -315,6 +322,26 @@ fn editor(cx: &mut NexCx<'_>, pages: &Pages) -> Result<Editor, web_net::Error> {
             kinds
         },
         csrf: cx.csrf_token()?,
+        left_out: {
+            let mut out = Vec::new();
+            for (slug, why) in refused
+                .iter()
+                .flat_map(|r| r.iter())
+                .take(crate::theme::LEFT_OUT_SHOWN)
+            {
+                out.push(Arc::new(crate::theme::LeftOutEntry {
+                    slug: slug.clone(),
+                    url: cx.url(&format!("/admin/edit/{slug}"))?,
+                    why: why.clone(),
+                }));
+            }
+            Arc::new(out)
+        },
+        left_out_total: refused
+            .iter()
+            .map(|r| i64::try_from(r.len()).unwrap_or(i64::MAX))
+            .sum(),
+        refused,
         admin: cx.identity().identity.perms().contains(ADMIN),
         // The home page's text: its editor, or a new page with its slug.
         home: if pages.content.snapshot().contains(crate::content::HOME) {
@@ -437,7 +464,14 @@ fn with_fields(
 
 /// The editor's form filled in from a stored entry.
 fn filled(editor: Editor, entry: &Entry) -> Editor {
+    let search_note = editor
+        .refused
+        .iter()
+        .find_map(|r| r.get(&entry.slug))
+        .cloned()
+        .unwrap_or_default();
     Editor {
+        search_note,
         existing: true,
         kind: entry.kind.clone(),
         slug: entry.slug.clone(),

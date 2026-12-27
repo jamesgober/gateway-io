@@ -28,6 +28,8 @@ pub struct Query {
     pub(crate) page: Option<usize>,
     pub(crate) text: String,
     pub(crate) ignored: usize,
+    /// Where in the parameters each one that was used stands.
+    pub(crate) used: Vec<usize>,
 }
 
 impl Query {
@@ -50,6 +52,7 @@ impl Query {
         let mut q = Query::default();
         let mut values = 0usize;
         let mut sort_seen = false;
+        let mut after_at = None;
         for (read, (name, value)) in params.into_iter().enumerate() {
             if read >= limits::QUERY_PARAMS {
                 q.ignored += 1;
@@ -69,6 +72,7 @@ impl Query {
                 }
                 Some(Param::After) if q.after.is_none() => {
                     q.after = Cursor::decode(value);
+                    after_at = Some(read);
                     q.after.is_some()
                 }
                 Some(Param::Page) if q.page.is_none() => {
@@ -89,7 +93,9 @@ impl Query {
                 }
                 _ => false,
             };
-            if !used {
+            if used {
+                q.used.push(read);
+            } else {
                 q.ignored += 1;
             }
         }
@@ -102,6 +108,7 @@ impl Query {
         if q.after.as_ref().is_some_and(|c| c.sort != sort_code) {
             q.after = None;
             q.ignored += 1;
+            q.used.retain(|i| Some(*i) != after_at);
         }
         for (_, lo, hi) in &mut q.ranges {
             if let (Some(a), Some(b)) = (*lo, *hi)
@@ -191,6 +198,14 @@ impl Query {
         true
     }
 
+    /// Where each parameter that was used stands among those given (counted
+    /// from 0, empty ones included), in order: what a link that keeps this
+    /// search should repeat, and nothing else.
+    #[must_use]
+    pub fn used(&self) -> &[usize] {
+        &self.used
+    }
+
     /// Parameters left out because they couldn't be used.
     #[must_use]
     pub fn ignored(&self) -> usize {
@@ -235,6 +250,13 @@ impl Query {
             .map_or((None, None), |&(_, lo, hi)| (lo, hi))
     }
 
+    /// The name of the sort asked, or `None` when none was (the first
+    /// declared is used).
+    #[must_use]
+    pub fn sort_name<'s>(&self, schema: &'s Schema) -> Option<&'s str> {
+        schema.sorts.get(self.sort?).map(|s| s.name.as_str())
+    }
+
     /// The page size: the one asked, or [`limits::PAGE_DEFAULT`].
     #[must_use]
     pub fn page_size(&self) -> usize {
@@ -270,6 +292,32 @@ mod tests {
             .param("max", "price.max")
             .build()
             .expect("schema")
+    }
+
+    #[test]
+    fn a_query_says_which_parameters_it_used() {
+        let s = schema();
+        let q = Query::parse(
+            &s,
+            [
+                ("cls", "Race"),
+                ("junk", "\"\"\""),
+                ("make", "Yamaha"),
+                ("make", "Yamaha"),
+                ("", "x"),
+                ("max", "100"),
+                ("price.max", "200"),
+                ("q", "hull"),
+                ("sort", "nope"),
+                ("empty", ""),
+                ("after", "not-a-cursor"),
+            ],
+        );
+        // An unknown name, a repeat, a second bound, an unknown sort, an
+        // empty value and a bad cursor are not used.
+        assert_eq!(q.used(), &[0, 2, 5, 7]);
+        let past = (0..150).map(|_| ("make", "Yamaha"));
+        assert!(Query::parse(&s, past).used().len() <= 1);
     }
 
     #[test]

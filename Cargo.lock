@@ -1666,6 +1666,7 @@ dependencies = [
  "sys-lib 0.9.0",
  "tls-net",
  "wasp-core",
+ "wasp-search",
  "web-net",
  "ws-net",
 ]

@@ -186,6 +186,107 @@ pub struct SearchView {
 
 luminess::view!(SearchView as "search" { q: text, asked: bool, results: list(object(SearchHit)), count: text, more: bool });
 
+/// A value of a listing search's filter (`page.listings.picked`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Picked {
+    /// The filter's name.
+    pub field: String,
+    /// The values picked, normalized; empty for every value (`*`).
+    pub values: Arc<Vec<Arc<Choice>>>,
+    /// Every value is asked for (`*`).
+    pub any: bool,
+}
+
+luminess::view!(Picked as "picked" { field: text, values: list(object(Choice)), any: bool });
+
+/// A range of a listing search as it was read (`page.listings.bounds`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bound {
+    /// The range's name.
+    pub field: String,
+    /// The least asked, or empty.
+    pub min: String,
+    /// The most asked, or empty.
+    pub max: String,
+}
+
+luminess::view!(Bound as "bound" { field: text, min: text, max: text });
+
+/// One sort of a listing search (`page.listings.sorts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SortLink {
+    /// The sort's name.
+    pub value: String,
+    /// It is the sort in use.
+    pub selected: bool,
+    /// The search sorted this way, with the filters and ranges asked kept.
+    pub url: String,
+}
+
+luminess::view!(SortLink as "sort_link" { value: text, selected: bool, url: text });
+
+/// Entries a range left out for having no value in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The range's name.
+    pub field: String,
+    /// How many.
+    pub count: i64,
+}
+
+luminess::view!(LeftOut as "left_out" { field: text, count: int });
+
+/// A listing search page (`page.listings`): one page of what matched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListingsView {
+    /// The entries on this page, in order.
+    pub hits: Arc<Vec<Arc<Entry>>>,
+    /// How many matched.
+    pub total: i64,
+    /// The next page's address, or empty on the last.
+    pub next: String,
+    /// Empty when the search ran; `busy` when it could not run now (show
+    /// "try again", never "nothing found"); `limited` when this address
+    /// searched too often; `too_long` when the address asked too much to be
+    /// read (`414`).
+    pub state: String,
+    /// The search could not run now: show "try again" (`state` is `busy`).
+    pub busy: bool,
+    /// This address searched too often (`state` is `limited`).
+    pub limited: bool,
+    /// The sort in use, or empty for the first declared.
+    pub sort: String,
+    /// Every sort declared, the one in use selected.
+    pub sorts: Arc<Vec<Arc<SortLink>>>,
+    /// The filters asked.
+    pub picked: Arc<Vec<Arc<Picked>>>,
+    /// The ranges asked.
+    pub bounds: Arc<Vec<Arc<Bound>>>,
+    /// Entries ranges left out for having no value.
+    pub left_out: Arc<Vec<Arc<LeftOut>>>,
+    /// The search's own address, without a query.
+    pub path: String,
+    /// The query asked for words (`q`), which this search doesn't look at
+    /// yet: the page says so rather than show every match as "found".
+    pub no_words: bool,
+}
+
+luminess::view!(ListingsView as "listings" {
+    hits: list(object(Entry)),
+    total: int,
+    next: text,
+    state: text,
+    busy: bool,
+    limited: bool,
+    sort: text,
+    sorts: list(object(SortLink)),
+    picked: list(object(Picked)),
+    bounds: list(object(Bound)),
+    left_out: list(object(LeftOut)),
+    path: text,
+    no_words: bool,
+});
+
 /// The pages of the post listing (`page.paging`, G-152), on a listing of
 /// more than one page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -378,7 +479,34 @@ pub struct Editor {
     /// The largest picture an editor may add, in KB, or empty when the site
     /// keeps no pictures (G-155).
     pub picture_kb: String,
+    /// The first [`LEFT_OUT_SHOWN`] entries the listing searches had to
+    /// leave out, and why: listed on the content page so they are fixed,
+    /// not missed.
+    pub left_out: Arc<Vec<Arc<LeftOutEntry>>>,
+    /// How many they left out in all.
+    pub left_out_total: i64,
+    /// What they left out, by slug: for the entry in the form's note
+    /// (never given to a template).
+    pub refused: Vec<Arc<std::collections::BTreeMap<String, String>>>,
+    /// Why the entry in the form can't be found in search, or empty.
+    pub search_note: String,
 }
+
+/// How many left-out entries the content page lists.
+pub const LEFT_OUT_SHOWN: usize = 50;
+
+/// An entry a listing search had to leave out (`page.editor.left_out`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOutEntry {
+    /// Its slug.
+    pub slug: String,
+    /// Its editor's address.
+    pub url: String,
+    /// Why search can't hold it.
+    pub why: String,
+}
+
+luminess::view!(LeftOutEntry as "left_out_entry" { slug: text, url: text, why: text });
 
 /// A declared kind's new-entry link (`page.editor.new_kinds`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -478,6 +606,9 @@ luminess::view!(Editor as "editor" {
     forms: bool,
     home: text,
     picture_kb: text,
+    left_out: list(object(LeftOutEntry)),
+    left_out_total: int,
+    search_note: text,
 });
 
 luminess::view!(crate::content::Meta as "meta" {
@@ -1264,6 +1395,8 @@ pub struct Page {
     pub chat_csrf: String,
     /// The search page's question and results; `None` elsewhere.
     pub search: Option<Arc<SearchView>>,
+    /// A listing search's page; `None` elsewhere.
+    pub listings: Option<Arc<ListingsView>>,
     /// A form the site declares (`[form.<name>]`), on its page.
     pub declared: Option<Arc<DeclaredForm>>,
 }
@@ -1284,6 +1417,7 @@ luminess::view!(Page as "page" {
     chat_files: text,
     chat_csrf: text,
     search: object(SearchView),
+    listings: object(ListingsView),
     declared: object(DeclaredForm),
 });
 
@@ -2167,7 +2301,24 @@ pub fn reload(theme: &SiteTheme, dir: &Path, rules: &ErrorRules) -> Result<(), T
     rules.check(&errors).map_err(ThemeError)?;
     theme.pages().replace(pages);
     theme.error_pages().replace(errors);
+    THEME_RELOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+/// Theme reloads since start: part of a page's tag, so a reloaded theme
+/// never answers `304` with a page made by the old one.
+static THEME_RELOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a reload as [`reload`] does (tests).
+#[cfg(test)]
+pub(crate) fn count_a_reload() {
+    THEME_RELOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many times the theme was reloaded since start.
+#[must_use]
+pub fn theme_reloads() -> u64 {
+    THEME_RELOADS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A cheap fingerprint of every file under `dir`: paths, sizes, and

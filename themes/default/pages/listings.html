@@ -1,0 +1,20 @@
+{% extends "base" %}
+{% block content %}
+<h1>{{ page.title }}</h1>
+{% if page.listings.busy %}<p class="search-count" role="status">Search is busy right now. Please try again in a moment.</p>
+{% elif page.listings.limited %}<p class="search-count" role="status">Too many searches from your address. Please wait a minute.</p>
+{% elif page.listings.state == "too_long" %}<p class="search-count" role="status">This search asks for too much at once. Please pick fewer choices.</p>
+{% else %}{% if page.listings.sorts %}<nav class="sorts" aria-label="Sort">
+{%- for s in page.listings.sorts %} {% if s.selected %}<strong>{{ s.value }}</strong>{% else %}<a href="{{ s.url }}">{{ s.value }}</a>{% endif %}{%- endfor %}
+</nav>
+{% endif %}{% if page.listings.no_words %}<p class="search-note">This search doesn't look for words yet. It shows every match for the other choices.</p>
+{% endif %}<p class="search-count" role="status">{{ page.listings.total }} found</p>
+<ul class="posts results">
+{%- for hit in page.listings.hits %}
+<li><a href="{{ hit.url }}">{{ hit.title }}</a><p>{{ hit.summary }}</p></li>
+{%- else %}
+<li>Nothing matches.</li>
+{%- endfor %}
+</ul>
+{% if page.listings.next %}<nav class="paging" aria-label="More"><a href="{{ page.listings.next }}" rel="next">More</a></nav>
+{% endif %}{% endif %}{% endblock %}

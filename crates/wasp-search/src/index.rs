@@ -570,6 +570,16 @@ impl Index {
         }
     }
 
+    /// Whether [`upsert`](Self::upsert) would take `doc`, without
+    /// changing anything: to refuse an entry before it is stored.
+    ///
+    /// # Errors
+    ///
+    /// What [`upsert`](Self::upsert) would refuse it for.
+    pub fn check(&self, doc: &Doc) -> Result<(), DocError> {
+        check(&self.schema, doc).map(|_| ())
+    }
+
     /// Takes the entry `key` out; whether it was there.
     pub fn remove(&mut self, key: &str) -> bool {
         let p = self.key_part(key);
@@ -1386,6 +1396,18 @@ mod tests {
             assert!(e.key().len() <= limits::KEY_BYTES);
         }
         assert_eq!(index.contents(), all);
+    }
+
+    #[test]
+    fn a_check_says_what_an_upsert_would_and_changes_nothing() {
+        let s = schema();
+        let index = Index::build(s, &boats()).0;
+        let before = index.contents();
+        assert_eq!(index.check(&Doc::new("a").number("price", 1)), Ok(()));
+        let bad = Doc::new("a").value("nope", "x");
+        let mut copy = index.clone();
+        assert_eq!(index.check(&bad), copy.upsert(&bad));
+        assert_eq!(index.contents(), before);
     }
 
     #[test]

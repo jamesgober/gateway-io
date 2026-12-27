@@ -921,6 +921,12 @@ fn status_line(realms: &[NexAuth]) -> String {
     for (k, v) in crate::save_stats::fields() {
         o = o.num(k, v);
     }
+    {
+        let first = crate::save_stats::listing_totals().first;
+        if !first.is_empty() {
+            o = o.str("listing_refused_first", &first);
+        }
+    }
     o = o.num("chat_list_read_failures", crate::chat::list_read_failures());
     for (k, v) in crate::status::disk_fields() {
         o = o.num(&k, v);
@@ -1350,7 +1356,9 @@ mod tests {
         let v = json::parse(r#"{"op":"ping"}"#).expect("json");
         let (ok, said) = answer(&[], None, &json::parse(&status_request()).expect("json"));
         assert!(ok);
-        let numbers = json::parse(&said).expect("a JSON object");
+        // Read as `wasp status` and the host tools read it: an answer may
+        // hold more members than a request.
+        let numbers = json::parse_answer(&said).expect("a JSON object");
         assert_eq!(
             numbers.get("version").and_then(Value::as_str),
             Some(env!("CARGO_PKG_VERSION"))

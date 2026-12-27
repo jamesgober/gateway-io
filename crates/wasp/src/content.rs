@@ -87,7 +87,7 @@ pub fn status_public(status: &str) -> bool {
 pub const MAX_KINDS: usize = 8;
 
 /// Paths a declared kind can't take: the site's own.
-const TAKEN_PATHS: [&str; 12] = [
+pub(crate) const TAKEN_PATHS: [&str; 12] = [
     "/",
     "/posts/",
     "/page/",
@@ -386,6 +386,8 @@ pub struct Fields {
     post: Vec<FieldDecl>,
     page: Vec<FieldDecl>,
     declared: Vec<(&'static KindDecl, Vec<FieldDecl>)>,
+    /// The listing searches `[content.search.<kind>]` declares.
+    searches: Vec<Arc<crate::site_listings::SearchDecl>>,
 }
 
 impl Fields {
@@ -415,6 +417,12 @@ impl Fields {
                 .find(|(k, _)| k.name == name)
                 .map(|(k, _)| Kind::Declared(k)),
         }
+    }
+
+    /// The listing searches the site declares.
+    #[must_use]
+    pub fn searches(&self) -> &[Arc<crate::site_listings::SearchDecl>] {
+        &self.searches
     }
 
     /// The names of the kinds with owners (`owners = true`).
@@ -512,6 +520,7 @@ impl Fields {
                 }
             }
         }
+        out.searches = crate::site_listings::from_config(config, &out)?;
         Ok(out)
     }
 }
@@ -2316,6 +2325,16 @@ impl Manifest {
         due
     }
 
+    /// The entries that come due after `from` and by `to` (seconds since
+    /// 1970): scheduled, not drafts.
+    fn due_between(&self, from: i64, to: i64) -> Vec<String> {
+        self.entries
+            .values_unordered()
+            .filter(|e| !e.draft && e.publish_secs > from && e.publish_secs <= to)
+            .map(|e| e.slug.clone())
+            .collect()
+    }
+
     /// How many entries there are, live or not.
     pub(crate) fn entry_count(&self) -> usize {
         self.entries.len()
@@ -2570,19 +2589,99 @@ pub(crate) struct Change<'a> {
     pub(crate) whole: bool,
 }
 
-/// The public content and its search index (G-148), from one publish.
+/// The public content, its site search index (G-148) and its listing
+/// search indexes, from one publish.
 struct View {
     manifest: Arc<Manifest>,
     index: Arc<crate::site_search::Index>,
+    listings: Arc<crate::site_listings::Listings>,
+    /// Raised by every publish: the listing search's `ETag`.
+    generation: u64,
 }
 
 impl View {
-    fn new(manifest: Manifest, index: crate::site_search::Index) -> Arc<View> {
+    fn new(manifest: Manifest, index: crate::site_search::Index, generation: u64) -> Arc<View> {
+        let listings =
+            crate::site_listings::Listings::build(manifest.fields().searches(), &manifest);
         Arc::new(View {
             manifest: Arc::new(manifest),
             index: Arc::new(index),
+            listings: Arc::new(listings),
+            generation,
         })
     }
+}
+
+/// How long after a rebuild thread failed before another may start.
+const REBUILD_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A listing search rebuild running off the publish path (`compacted`).
+///
+/// A rebuild is good only for the indexes it was copied from. Its copy
+/// and the start of `since` are taken in one locked step inside the one
+/// running publish, so no publish falls between them; every later
+/// publish adds what it touched to `since`. The first publish after the
+/// result is ready replays `since` onto it and swaps it in; `since` and
+/// the result are let go only once that swap has happened, so a publish
+/// that fails half way loses nothing. A whole build (after a panicked
+/// publish) raises `epoch`, and a rebuild begun before it is dropped. The
+/// search config is read only at start, so no reload can change the
+/// schema under a rebuild.
+#[derive(Default)]
+struct Rebuild {
+    /// A rebuild thread is running.
+    running: bool,
+    /// The number of the last rebuild started.
+    number: u64,
+    /// Slugs every publish touched since the running (or ready) rebuild's
+    /// copy was taken: replayed onto its result when it is swapped in.
+    since: std::collections::BTreeSet<String>,
+    /// A finished rebuild and its number, waiting for the next publish.
+    ready: Option<(u64, crate::site_listings::Listings)>,
+    /// Raised by every whole build: a rebuild begun before it is dropped.
+    epoch: u64,
+    /// After a rebuild thread failed: none starts before this.
+    retry_after: Option<std::time::Instant>,
+}
+
+/// What a publish took from the rebuild: the number of the ready result
+/// it replayed and swapped in, to let go once the swap has happened.
+#[derive(Clone, Copy)]
+struct RebuildUsed(Option<u64>);
+
+/// Clears a rebuild thread's running mark however the thread ends; a
+/// thread that panicked is counted, said on the error output, and no
+/// other starts for [`REBUILD_RETRY`].
+struct RebuildEnd(Arc<Mutex<Rebuild>>, u64);
+
+impl Drop for RebuildEnd {
+    fn drop(&mut self) {
+        let mut rb = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if rb.running && rb.number == self.1 {
+            rb.running = false;
+            rb.since.clear();
+            if std::thread::panicking() {
+                rb.retry_after = Some(std::time::Instant::now() + REBUILD_RETRY);
+                crate::save_stats::LISTING_REBUILD_FAILED
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::errln!(
+                    "wasp: a listing search rebuild failed; the indexes stay as they are and another is tried in {} s",
+                    REBUILD_RETRY.as_secs()
+                );
+            }
+        }
+    }
+}
+
+/// One publish's listing search content, read in one go: the manifest
+/// beside the indexes, and the generation.
+pub(crate) struct ListingView {
+    /// The content the indexes were made from.
+    pub(crate) manifest: Arc<Manifest>,
+    /// The indexes.
+    pub(crate) listings: Arc<crate::site_listings::Listings>,
+    /// The publish's generation.
+    pub(crate) generation: u64,
 }
 
 /// The content the site serves, shared by every request and the editor.
@@ -2592,6 +2691,8 @@ impl View {
 /// store, and swaps it in; saves run one at a time, and readers only ever
 /// wait for the swap of a pointer, never for the store.
 pub struct Content {
+    /// This content's number in `wasp status`'s listing counts.
+    pub(crate) site: u64,
     /// What the site serves: the manifest and its search index, swapped
     /// in together so a request never reads one from before a publish and
     /// the other from after it.
@@ -2610,6 +2711,18 @@ pub struct Content {
     /// Called with each next manifest before it goes live (to make the
     /// feed and sitemap again, G-150).
     built: Vec<OnPublish>,
+    /// The listing search rebuild, if one runs or waits.
+    rebuild: Arc<Mutex<Rebuild>>,
+    /// Holds a rebuild thread before it finishes (tests).
+    #[cfg(test)]
+    rebuild_gate: Arc<(Mutex<bool>, Condvar)>,
+    /// Holds a rebuild thread between handing its result over and dropping
+    /// its guard (tests).
+    #[cfg(test)]
+    pub(crate) rebuild_gap: Arc<(Mutex<bool>, Condvar)>,
+    /// Makes the next rebuild thread panic (tests).
+    #[cfg(test)]
+    rebuild_fault: Arc<std::sync::atomic::AtomicBool>,
     changed: Vec<Box<dyn Fn() + Send + Sync>>,
     /// The clock scheduled entries are judged by (seconds since 1970).
     clock: Clock,
@@ -2784,6 +2897,30 @@ impl Drop for Leading<'_> {
 /// The longest the schedule thread sleeps before it looks again.
 const SCHEDULE_NAP: Duration = Duration::from_secs(60);
 
+/// Tells `wasp status` what site `site`'s listing searches hold now.
+fn report_listings(site: u64, listings: &crate::site_listings::Listings) {
+    let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+    let refused = listings.refused_count();
+    crate::save_stats::listing_counts(
+        site,
+        Some(crate::save_stats::ListingCounts {
+            entries: n(listings.entries()),
+            refused: n(refused),
+            first: if refused == 0 {
+                String::new()
+            } else {
+                listings.refused_first(crate::save_stats::LISTING_REFUSED_NAMED)
+            },
+        }),
+    );
+}
+
+impl Drop for Content {
+    fn drop(&mut self) {
+        crate::save_stats::listing_counts(self.site, None);
+    }
+}
+
 impl std::fmt::Debug for Content {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Content")
@@ -2798,8 +2935,12 @@ impl Content {
     #[must_use]
     pub fn new(manifest: Manifest) -> Content {
         let index = crate::site_search::Index::build(&manifest.all());
+        let live = View::new(manifest.clone(), index, 0);
+        let site = crate::save_stats::listing_site();
+        report_listings(site, &live.listings);
         Content {
-            live: RwLock::new(View::new(manifest.clone(), index)),
+            site,
+            live: RwLock::new(live),
             writer: Mutex::new(Head {
                 manifest: manifest.clone(),
                 touched: Vec::new(),
@@ -2809,6 +2950,13 @@ impl Content {
             lane: Mutex::new(Lane::default()),
             lane_turn: Condvar::new(),
             built: Vec::new(),
+            rebuild: Arc::new(Mutex::new(Rebuild::default())),
+            #[cfg(test)]
+            rebuild_gate: Arc::new((Mutex::new(true), Condvar::new())),
+            #[cfg(test)]
+            rebuild_gap: Arc::new((Mutex::new(true), Condvar::new())),
+            #[cfg(test)]
+            rebuild_fault: Arc::default(),
             changed: Vec::new(),
             clock: Box::new(now_secs),
             me: OnceLock::new(),
@@ -2848,7 +2996,7 @@ impl Content {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .manifest = next.clone();
-        *self.live.write().unwrap_or_else(PoisonError::into_inner) = View::new(next, index);
+        *self.live.write().unwrap_or_else(PoisonError::into_inner) = View::new(next, index, 0);
         self
     }
 
@@ -2905,6 +3053,16 @@ impl Content {
             .clone()
     }
 
+    /// The listing search content as it is now, in one read.
+    pub(crate) fn listing_view(&self) -> ListingView {
+        let v = self.live.read().unwrap_or_else(PoisonError::into_inner);
+        ListingView {
+            manifest: v.manifest.clone(),
+            listings: v.listings.clone(),
+            generation: v.generation,
+        }
+    }
+
     /// The search index of the content as it is now.
     pub(crate) fn search_index(&self) -> Arc<crate::site_search::Index> {
         self.live
@@ -2914,6 +3072,114 @@ impl Content {
             .clone()
     }
 
+    /// The listing search indexes for `next`, the next generation, and
+    /// what was taken from a rebuild: the live indexes with `touched`
+    /// read again, or a finished rebuild's with every slug touched since
+    /// it began read again, or (`whole`) built from `next`. Starts a
+    /// rebuild off this path when one is due. Called by the one running
+    /// publish; [`rebuild_swapped`](Self::rebuild_swapped) follows its
+    /// swap.
+    fn next_listings(
+        &self,
+        next: &Manifest,
+        touched: &[String],
+        whole: bool,
+    ) -> (crate::site_listings::Listings, u64, RebuildUsed) {
+        let (live, generation) = {
+            let v = self.live.read().unwrap_or_else(PoisonError::into_inner);
+            (v.listings.clone(), v.generation + 1)
+        };
+        let mut rb = self.rebuild.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut used = RebuildUsed(None);
+        let listings = if whole {
+            rb.epoch += 1;
+            rb.ready = None;
+            rb.since.clear();
+            crate::site_listings::Listings::build(next.fields().searches(), next)
+        } else if let Some((number, fresh)) = rb.ready.as_ref() {
+            let mut slugs: Vec<&str> = rb.since.iter().map(String::as_str).collect();
+            slugs.extend(touched.iter().map(String::as_str));
+            used = RebuildUsed(Some(*number));
+            fresh.change(&slugs, next)
+        } else {
+            if rb.running {
+                rb.since.extend(touched.iter().cloned());
+            }
+            let slugs: Vec<&str> = touched.iter().map(String::as_str).collect();
+            live.change(&slugs, next)
+        };
+        let may_start = rb
+            .retry_after
+            .is_none_or(|t| std::time::Instant::now() >= t);
+        if !rb.running && rb.ready.is_none() && may_start && listings.rebuild_due() {
+            // The copy and the start of `since` in one locked step.
+            rb.running = true;
+            rb.number += 1;
+            rb.since.clear();
+            let (epoch, number) = (rb.epoch, rb.number);
+            let copy = listings.clone();
+            let state = self.rebuild.clone();
+            #[cfg(test)]
+            let (gate, fault) = (self.rebuild_gate.clone(), self.rebuild_fault.clone());
+            #[cfg(test)]
+            let gap = self.rebuild_gap.clone();
+            let started = std::thread::Builder::new()
+                .name("wasp-search-rebuild".into())
+                .spawn(move || {
+                    let end = RebuildEnd(state, number);
+                    #[cfg(test)]
+                    if fault.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        panic!("a rebuild fails (test)");
+                    }
+                    let fresh = copy.compacted();
+                    #[cfg(test)]
+                    {
+                        let (open, turn) = &*gate;
+                        let mut o = open.lock().unwrap_or_else(PoisonError::into_inner);
+                        while !*o {
+                            o = turn.wait(o).unwrap_or_else(PoisonError::into_inner);
+                        }
+                    }
+                    let mut rb = end.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    rb.running = false;
+                    rb.retry_after = None;
+                    if rb.epoch == epoch && rb.number == number {
+                        rb.ready = Some((number, fresh));
+                    } else {
+                        rb.since.clear();
+                    }
+                    #[cfg(test)]
+                    {
+                        drop(rb);
+                        let (open, turn) = &*gap;
+                        let mut o = open.lock().unwrap_or_else(PoisonError::into_inner);
+                        while !*o {
+                            o = turn.wait(o).unwrap_or_else(PoisonError::into_inner);
+                        }
+                    }
+                });
+            if started.is_err() {
+                rb.running = false;
+                rb.retry_after = Some(std::time::Instant::now() + REBUILD_RETRY);
+            }
+        }
+        (listings, generation, used)
+    }
+
+    /// After a publish's swap: lets go of the rebuild result it replayed
+    /// and swapped in, and the slugs replayed onto it.
+    fn rebuild_swapped(&self, used: RebuildUsed) {
+        let Some(number) = used.0 else {
+            return;
+        };
+        let mut rb = self.rebuild.lock().unwrap_or_else(PoisonError::into_inner);
+        if rb.ready.as_ref().is_some_and(|(n, _)| *n == number) {
+            rb.ready = None;
+            rb.since.clear();
+            crate::save_stats::LISTING_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Makes every save made so far live, unless save `upto` is live
     /// already. One publish runs at a time: saves made while one runs wait
     /// and go live together in the next, as one change (group commit,
@@ -2921,11 +3187,11 @@ impl Content {
     /// number of saves the store took. `None` makes it live again in full.
     fn publish_through(&self, upto: Option<u64>) {
         // A publish that panicked left the index unknown: build it whole.
-        let (mut published, whole) = match self.published.lock() {
-            Ok(g) => (g, upto.is_none()),
+        let (mut published, whole, panicked) = match self.published.lock() {
+            Ok(g) => (g, upto.is_none(), false),
             Err(poisoned) => {
                 self.published.clear_poison();
-                (poisoned.into_inner(), true)
+                (poisoned.into_inner(), true, true)
             }
         };
         if !whole && upto.is_some_and(|n| *published >= n) {
@@ -2936,13 +3202,13 @@ impl Content {
             let mut w = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
             let copying = std::time::Instant::now();
             crate::save_stats::PUB_WRITER.add(copying - began);
+            let before = w.manifest.as_of;
             let came_due = w.manifest.advance((self.clock)());
-            let taken = (
-                w.manifest.clone(),
-                std::mem::take(&mut w.touched),
-                came_due,
-                w.saves,
-            );
+            let mut touched = std::mem::take(&mut w.touched);
+            if came_due {
+                touched.extend(w.manifest.due_between(before, w.manifest.as_of));
+            }
+            let taken = (w.manifest.clone(), touched, came_due, w.saves);
             crate::save_stats::PUB_COPY.add(copying.elapsed());
             taken
         };
@@ -2966,6 +3232,12 @@ impl Content {
             u64::try_from(index.word_count()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
+        let listing = std::time::Instant::now();
+        // Entries that came due are among `touched`: the listing indexes
+        // are built whole only when a publish panicked.
+        let (listings, generation, used) = self.next_listings(&next, &touched, panicked);
+        crate::save_stats::PUB_LISTINGS.add(listing.elapsed());
+        report_listings(self.site, &listings);
         let next = Arc::new(next);
         let building = std::time::Instant::now();
         let change = Change {
@@ -2982,9 +3254,12 @@ impl Content {
             Arc::new(View {
                 manifest: next,
                 index,
+                listings: Arc::new(listings),
+                generation,
             }),
         );
         crate::save_stats::PUB_SWAP.add(swapping.elapsed());
+        self.rebuild_swapped(used);
         // Freed off this path, outside the lock (at most one waits).
         crate::drop_later::publishes().later(Box::new(old));
         // The cached pages go before any save this publish covers is
@@ -3011,6 +3286,11 @@ impl Content {
     pub fn save(&self, draft: &Draft<'_>, replaces: Option<&str>) -> Result<(), SaveError> {
         // Checked before it waits: the rules read nothing a save changes.
         let staged = self.snapshot().stage(draft, false)?;
+        // An entry a listing search can't hold is refused here, where its
+        // editor sees why, rather than stored and left out of search.
+        if let Some(why) = self.listing_view().listings.refusal(&staged.entry) {
+            return Err(Invalid(format!("it can't be found in search: {why}")).into());
+        }
         let mut lane = self.lane.lock().unwrap_or_else(PoisonError::into_inner);
         let ticket = lane.next;
         lane.next += 1;
@@ -3193,6 +3473,39 @@ impl Content {
             w.saves
         };
         (out, n)
+    }
+
+    /// Holds a listing search rebuild thread before it hands its result
+    /// over (`true`), or lets it go.
+    #[cfg(test)]
+    pub(crate) fn hold_rebuilds(&self, hold: bool) {
+        let (open, turn) = &*self.rebuild_gate;
+        *open.lock().unwrap_or_else(PoisonError::into_inner) = !hold;
+        turn.notify_all();
+    }
+
+    /// Whether a listing search rebuild runs, and whether one waits to be
+    /// swapped in.
+    #[cfg(test)]
+    pub(crate) fn rebuild_state(&self) -> (bool, bool) {
+        let rb = self.rebuild.lock().unwrap_or_else(PoisonError::into_inner);
+        (rb.running, rb.ready.is_some())
+    }
+
+    /// Makes the next rebuild thread panic.
+    #[cfg(test)]
+    pub(crate) fn fail_next_rebuild(&self) {
+        self.rebuild_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Lets a rebuild start again now, however long ago one failed.
+    #[cfg(test)]
+    pub(crate) fn retry_rebuild_now(&self) {
+        self.rebuild
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retry_after = None;
     }
 
     /// Removes the entry with this slug; `false` when there was none.

@@ -31,15 +31,15 @@ impl Timer {
         self.max_us.fetch_max(us, Ordering::Relaxed);
     }
 
-    fn count(&self) -> u64 {
+    pub(crate) fn count(&self) -> u64 {
         self.count.load(Ordering::Relaxed)
     }
 
-    fn total_us(&self) -> u64 {
+    pub(crate) fn total_us(&self) -> u64 {
         self.total_us.load(Ordering::Relaxed)
     }
 
-    fn max_us(&self) -> u64 {
+    pub(crate) fn max_us(&self) -> u64 {
         self.max_us.load(Ordering::Relaxed)
     }
 }
@@ -60,6 +60,98 @@ pub(crate) static PUB_WRITER: Timer = Timer::new();
 pub(crate) static PUB_COPY: Timer = Timer::new();
 /// Each publish's search index, changed or built whole.
 pub(crate) static PUB_INDEX: Timer = Timer::new();
+/// Time a publish spends changing the listing search indexes.
+pub(crate) static PUB_LISTINGS: Timer = Timer::new();
+/// What each site's listing searches hold now, by site: set when its
+/// content is made and at each publish, and summed for `wasp status`, so a
+/// start reports them before any save and one site never hides another's.
+static LISTING_SITES: std::sync::Mutex<std::collections::BTreeMap<u64, ListingCounts>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// The next site number for [`LISTING_SITES`].
+static LISTING_SITE: AtomicU64 = AtomicU64::new(0);
+
+/// One site's listing searches, for [`listing_counts`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ListingCounts {
+    /// Entries they hold.
+    pub(crate) entries: u64,
+    /// Entries they had to leave out.
+    pub(crate) refused: u64,
+    /// The first slugs left out, comma separated.
+    pub(crate) first: String,
+}
+
+/// A number for a new site's content, for [`listing_counts`].
+pub(crate) fn listing_site() -> u64 {
+    LISTING_SITE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Sets what site `site`'s listing searches hold, or forgets the site
+/// (`None`, when its content is dropped).
+pub(crate) fn listing_counts(site: u64, counts: Option<ListingCounts>) {
+    let mut sites = LISTING_SITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match counts {
+        Some(c) => {
+            sites.insert(site, c);
+        }
+        None => {
+            sites.remove(&site);
+        }
+    }
+}
+
+/// What site `site`'s listing searches were last said to hold (tests).
+#[cfg(test)]
+pub(crate) fn listing_site_counts(site: u64) -> Option<ListingCounts> {
+    LISTING_SITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&site)
+        .cloned()
+}
+
+/// Every site's listing searches together: entries held, entries left
+/// out, and the first [`LISTING_REFUSED_NAMED`] slugs left out.
+pub(crate) fn listing_totals() -> ListingCounts {
+    let sites = LISTING_SITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut all = ListingCounts::default();
+    let mut named = 0;
+    for c in sites.values() {
+        all.entries = all.entries.saturating_add(c.entries);
+        all.refused = all.refused.saturating_add(c.refused);
+        for slug in c.first.split(", ").filter(|s| !s.is_empty()) {
+            if named < LISTING_REFUSED_NAMED {
+                if named > 0 {
+                    all.first.push_str(", ");
+                }
+                all.first.push_str(slug);
+                named += 1;
+            }
+        }
+    }
+    all
+}
+/// Listing search rebuilds swapped in.
+pub(crate) static LISTING_REBUILDS: AtomicU64 = AtomicU64::new(0);
+/// How many left-out slugs `wasp status` names.
+pub(crate) const LISTING_REFUSED_NAMED: usize = 10;
+/// Listing search rebuild threads that failed (panicked).
+pub(crate) static LISTING_REBUILD_FAILED: AtomicU64 = AtomicU64::new(0);
+/// Each listing search answered.
+pub(crate) static LISTING_SEARCH: Timer = Timer::new();
+/// Listing searches stopped by their time budget (answered "busy").
+pub(crate) static LISTING_TOO_MUCH: AtomicU64 = AtomicU64::new(0);
+/// Listing searches that found no free lane in time (answered "busy").
+pub(crate) static LISTING_LANE_FULL: AtomicU64 = AtomicU64::new(0);
+/// Listing searches over their address's limit.
+pub(crate) static LISTING_LIMITED: AtomicU64 = AtomicU64::new(0);
+/// Listing search hits the content beside the index didn't have (never
+/// expected: both come from one publish).
+pub(crate) static LISTING_MISSING: AtomicU64 = AtomicU64::new(0);
 /// Search indexes built whole (a scheduled entry came due, or a restart).
 pub(crate) static PUB_INDEX_WHOLE: AtomicU64 = AtomicU64::new(0);
 /// Each publish's swap of the live content and index (waits for readers).
@@ -90,7 +182,8 @@ pub(crate) static LANE_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// and the microseconds each part took, all together (a mean is a total
 /// over its count).
 #[cfg_attr(not(all(unix, feature = "store-nex")), allow(dead_code))]
-pub(crate) fn fields() -> [(&'static str, u64); 26] {
+pub(crate) fn fields() -> [(&'static str, u64); 38] {
+    let listing = listing_totals();
     [
         ("saves", LOCK_WAIT.count()),
         ("save_lock_wait_us", LOCK_WAIT.total_us()),
@@ -127,6 +220,24 @@ pub(crate) fn fields() -> [(&'static str, u64); 26] {
         ("publish_entries", PUB_ENTRIES.load(Ordering::Relaxed)),
         ("publish_words", PUB_WORDS.load(Ordering::Relaxed)),
         ("publish_us_max", PUBLISH.max_us()),
+        ("publish_listings_us", PUB_LISTINGS.total_us()),
+        ("listing_entries", listing.entries),
+        ("listing_refused", listing.refused),
+        ("listing_rebuilds", LISTING_REBUILDS.load(Ordering::Relaxed)),
+        (
+            "listing_rebuild_failed",
+            LISTING_REBUILD_FAILED.load(Ordering::Relaxed),
+        ),
+        ("listing_searches", LISTING_SEARCH.count()),
+        ("listing_search_us", LISTING_SEARCH.total_us()),
+        ("listing_search_us_max", LISTING_SEARCH.max_us()),
+        ("listing_too_much", LISTING_TOO_MUCH.load(Ordering::Relaxed)),
+        (
+            "listing_lane_full",
+            LISTING_LANE_FULL.load(Ordering::Relaxed),
+        ),
+        ("listing_limited", LISTING_LIMITED.load(Ordering::Relaxed)),
+        ("listing_missing", LISTING_MISSING.load(Ordering::Relaxed)),
     ]
 }
 

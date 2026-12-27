@@ -1191,6 +1191,181 @@ fn a_kind_with_owners_moves_through_its_statuses() {
 }
 
 #[test]
+fn a_listing_search_shows_what_is_live_and_says_so_when_it_cant() {
+    let data = temp_dir("listing-search");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let text = |search: &str| {
+        format!(
+            "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\nlisting_searches_per_minute = 14\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n\
+             [content.kind.listing]\nlabel = \"Boats\"\npath = \"/boat/\"\ntemplate = \"post\"\nowners = true\n\n\
+             [content.fields.listing.make]\ntype = \"select\"\nlabel = \"Make\"\noptions = [\"Mercury\", \"Yamaha\"]\n\n\
+             [content.fields.listing.price]\ntype = \"number\"\nlabel = \"Price\"\nwhole = true\nmin = 500\n\n\
+             [content.search.listing]\npath = \"/boats/\"\nfilters = [\"make\"]\nranges = [\"price\"]\nsorts = [\"price\", \"-price\"]\n{search}",
+            slash(&theme),
+            slash(&data.0.join("nex"))
+        )
+    };
+    // The theme must have the search's template.
+    let missing = Config::from_text(&text("template = \"boats\"\n")).expect("config");
+    let Err(e) = wasp::wire(&missing) else {
+        panic!("a search without its template is refused");
+    };
+    assert!(e.contains("the theme has no `boats` template"), "{e}");
+
+    let conf = Config::from_text(&text("")).expect("config");
+    let (door, addr) = open(&conf);
+    let ed = sign_in_as(addr, EDITOR);
+    let csrf = get(addr, "/admin/new/listing", &[&ed]).csrf();
+    let save = |slug: &str, was: &str, status: &str, make: &str, price: &str| {
+        let r = post(
+            addr,
+            "/admin/save",
+            &[&ed],
+            "same-origin",
+            &format!(
+                "{}&status={status}&publish_at=&f_make={make}&f_price={price}",
+                entry_body("listing", slug, was, slug, "A boat.", &csrf)
+            ),
+        );
+        assert_eq!(r.status, 303, "{slug}: {r:?}");
+    };
+    save("blue", "", "live", "Mercury", "30000");
+    save("red", "", "live", "Yamaha", "20000");
+    save("grey", "", "review", "Mercury", "10000");
+    save("gold", "", "sold", "Mercury", "90000");
+    let searches = std::cell::Cell::new(0);
+    let search = |target: &str, tag: &str| {
+        searches.set(searches.get() + 1);
+        let t = if tag.is_empty() {
+            String::new()
+        } else {
+            format!("If-None-Match: {tag}\r\n")
+        };
+        send(
+            addr,
+            &format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n{t}Connection: close\r\n\r\n"),
+        )
+    };
+    // Live only: review and sold stay out, cheapest first.
+    let all = search("/boats", "");
+    assert_eq!(all.status, 200, "{all:?}");
+    assert!(all.body.contains("2 found"), "{}", all.body);
+    let (b, r) = (all.body.find("/boat/blue"), all.body.find("/boat/red"));
+    assert!(r.is_some() && b.is_some() && r < b, "{}", all.body);
+    assert!(!all.body.contains("/boat/grey") && !all.body.contains("/boat/gold"));
+    assert_eq!(all.field("cache-control"), Some("no-cache"));
+    assert!(!all.body.contains("noindex"), "the plain page is indexed");
+    // Unchanged since: 304 on its tag.
+    let tag = all.field("etag").expect("a tag").to_owned();
+    assert_eq!(search("/boats", &tag).status, 304);
+    // A query: filtered, and kept out of search engines.
+    let merc = search("/boats?make=Mercury&sort=-price", "");
+    assert!(merc.body.contains("1 found") && merc.body.contains("/boat/blue"));
+    assert!(merc.body.contains("noindex, follow"), "{}", merc.body);
+    // Hidden: gone at once, and the old tag no longer holds.
+    save("blue", "blue", "review", "Mercury", "30000");
+    let after = search("/boats", &tag);
+    assert_eq!(after.status, 200);
+    assert!(after.body.contains("1 found") && !after.body.contains("/boat/blue"));
+    // Too many from one address: told to wait, never "nothing found".
+    let mut limited = None;
+    for _ in 0..20 {
+        let r = search("/boats?make=Yamaha", "");
+        if r.status == 429 {
+            limited = Some(r);
+            break;
+        }
+    }
+    let limited = limited.expect("limited");
+    assert_eq!(searches.get(), 15, "the 15th of 14 a minute");
+    assert!(limited.field("retry-after").is_some());
+    // Never kept, never tagged, and the limit comes before any 304.
+    assert_eq!(limited.field("cache-control"), Some("no-store"));
+    assert!(limited.field("etag").is_none());
+    let tag = after.field("etag").expect("a tag").to_owned();
+    assert_eq!(search("/boats", &tag).status, 429);
+    assert!(
+        limited.body.contains("Too many searches") && !limited.body.contains("Nothing matches"),
+        "{}",
+        limited.body
+    );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
+fn an_entry_search_leaves_out_is_shown_to_its_editors() {
+    let data = temp_dir("listing-left-out");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let text = |whole: bool| {
+        let search = if whole {
+            "[content.search.listing]\npath = \"/boats/\"\nranges = [\"hours\"]\n"
+        } else {
+            ""
+        };
+        Config::from_text(&format!(
+            "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n\
+             [content.kind.listing]\nlabel = \"Boats\"\npath = \"/boat/\"\ntemplate = \"post\"\nowners = true\n\n\
+             [content.fields.listing.hours]\ntype = \"number\"\nlabel = \"Hours\"\n{}\n{search}",
+            slash(&theme),
+            slash(&data.0.join("nex")),
+            if whole { "whole = true\n" } else { "" }
+        ))
+        .expect("config")
+    };
+    // Saved while hours could be a decimal.
+    let (door, addr) = open(&text(false));
+    let ed = sign_in_as(addr, EDITOR);
+    let csrf = get(addr, "/admin/new/listing", &[&ed]).csrf();
+    let r = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &format!(
+            "{}&status=live&publish_at=&f_hours=120.5",
+            entry_body("listing", "worn", "", "Worn", "A boat.", &csrf)
+        ),
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    let _ = door.close(Duration::from_secs(2));
+    // Now search needs it whole: on the site, out of search, and said so.
+    let (door, addr) = open(&text(true));
+    let ed = sign_in_as(addr, EDITOR);
+    assert_eq!(get(addr, "/boat/worn", &[]).status, 200);
+    assert!(get(addr, "/boats", &[]).body.contains("0 found"));
+    let list = get(addr, "/admin", &[&ed]).body;
+    assert!(
+        list.contains("Not in search")
+            && list.contains(
+                "<a href=\"/admin/edit/worn\">worn</a>: `hours` is `120.5`, not a whole number"
+            ),
+        "{list}"
+    );
+    let form = get(addr, "/admin/edit/worn", &[&ed]).body;
+    assert!(
+        form.contains("This entry can&#39;t be found in search: `hours` is `120.5`")
+            || form.contains("This entry can't be found in search: `hours` is `120.5`"),
+        "{form}"
+    );
+    // Fixed: in search, off the list.
+    let csrf = get(addr, "/admin/edit/worn", &[&ed]).csrf();
+    let r = post(
+        addr,
+        "/admin/save",
+        &[&ed],
+        "same-origin",
+        &format!(
+            "{}&status=live&publish_at=&f_hours=120",
+            entry_body("listing", "worn", "worn", "Worn", "A boat.", &csrf)
+        ),
+    );
+    assert_eq!(r.status, 303, "{r:?}");
+    assert!(get(addr, "/boats", &[]).body.contains("1 found"));
+    assert!(!get(addr, "/admin", &[&ed]).body.contains("Not in search"));
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
 fn declared_fields_are_edited_kept_and_shown() {
     let data = temp_dir("fields");
     let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
@@ -2673,4 +2848,132 @@ fn a195_gone_is_only_for_the_removed_entrys_own_kind() {
         assert_eq!(get(addr, other, &[]).status, 404, "{other}");
     }
     let _ = door.close(Duration::from_secs(2));
+}
+
+/// A site with a listing search at `path`, `site` added to `[site]`.
+fn search_conf(data: &Path, site: &str, path: &str, more: &str) -> Config {
+    Config::from_text(&search_text(data, site, path, more)).expect("config")
+}
+
+/// The text of [`search_conf`].
+fn search_text(data: &Path, site: &str, path: &str, more: &str) -> String {
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n{site}\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n\
+         [content.kind.listing]\nlabel = \"Boats\"\npath = \"/boat/\"\ntemplate = \"post\"\nowners = true\n\n\
+         [content.fields.listing.price]\ntype = \"number\"\nlabel = \"Price\"\nwhole = true\n\n\
+         [content.search.listing]\npath = \"{path}\"\nranges = [\"price\"]\nsorts = [\"price\", \"-price\"]\n{more}",
+        slash(&theme),
+        slash(&data.join("nex"))
+    )
+}
+
+/// Every address the search page links to works on a site under a folder.
+#[test]
+fn a_search_links_to_itself_under_the_sites_base() {
+    let data = temp_dir("listing-base");
+    let (door, addr) = open(&search_conf(&data.0, "base = \"/blog\"\n", "/boats/", ""));
+    let page = get(addr, "/blog/boats", &[]);
+    assert_eq!(page.status, 200, "{page:?}");
+    let at = page.body.find("sort=-price").expect("a sort link");
+    let from = page.body[..at].rfind("href=\"").expect("href") + 6;
+    let link = &page.body[from..at + "sort=-price".len()];
+    let status = get(addr, link, &[]).status;
+    let _ = door.close(Duration::from_secs(2));
+    assert_eq!(status, 200, "the page links to {link}");
+}
+
+/// The content page lists the first 50 entries search left out and says
+/// how many there are; an entry past those still has its note.
+#[test]
+fn the_not_in_search_list_stops_at_fifty_and_says_how_many() {
+    let data = temp_dir("listing-left-out-many");
+    // Saved while prices could be decimals and nothing searched them.
+    let text = search_text(&data.0, "", "/boats/", "");
+    let before = text
+        .split("[content.search.listing]")
+        .next()
+        .expect("text")
+        .replace("whole = true\n", "");
+    let decimal = Config::from_text(&before).expect("config");
+    let (door, addr) = open(&decimal);
+    let ed = sign_in_as(addr, EDITOR);
+    let csrf = get(addr, "/admin/new/listing", &[&ed]).csrf();
+    for i in 0..52 {
+        let r = post(
+            addr,
+            "/admin/save",
+            &[&ed],
+            "same-origin",
+            &format!(
+                "{}&status=live&publish_at=&f_price={i}.5",
+                entry_body("listing", &format!("w{i:02}"), "", "W", "A boat.", &csrf)
+            ),
+        );
+        assert_eq!(r.status, 303, "{r:?}");
+    }
+    let _ = door.close(Duration::from_secs(2));
+    let (door, addr) = open(&search_conf(&data.0, "", "/boats/", ""));
+    let ed = sign_in_as(addr, EDITOR);
+    let list = get(addr, "/admin", &[&ed]).body;
+    let form = get(addr, "/admin/edit/w51", &[&ed]).body;
+    let _ = door.close(Duration::from_secs(2));
+    assert!(list.contains("The first 50 of 52 are listed."), "{list}");
+    assert_eq!(list.matches("not a whole number").count(), 50, "{list}");
+    assert!(
+        form.contains("found in search: `price` is `51.5`"),
+        "{form}"
+    );
+}
+
+/// Hostile query text never reaches the page as markup.
+#[test]
+fn hostile_query_text_never_becomes_markup() {
+    let data = temp_dir("listing-escape");
+    let (door, addr) = open(&search_conf(&data.0, "", "/boats/", ""));
+    let ed = sign_in_as(addr, EDITOR);
+    let csrf = get(addr, "/admin/new/listing", &[&ed]).csrf();
+    for i in 0..3 {
+        let r = post(
+            addr,
+            "/admin/save",
+            &[&ed],
+            "same-origin",
+            &format!(
+                "{}&status=live&publish_at=&f_price={i}",
+                entry_body("listing", &format!("b{i}"), "", "B", "A boat.", &csrf)
+            ),
+        );
+        assert_eq!(r.status, 303);
+    }
+    let r = get(
+        addr,
+        "/boats?n=1&sort=-price&q=%22%3E%3Cscript%3Ex%3C/script%3E&%22onx%3D=%27%22&a%0d%0ab=1",
+        &[],
+    );
+    let _ = door.close(Duration::from_secs(2));
+    assert!(r.body.contains("rel=\"next\""), "a next link");
+    assert!(!r.body.contains("<script>x") && !r.body.contains("\"onx"));
+}
+
+/// A private site's search page is for signed-in readers and has no tag.
+#[test]
+fn a_private_sites_search_is_never_tagged() {
+    let data = temp_dir("listing-private");
+    let (door, addr) = open(&search_conf(&data.0, "private = true\n", "/boats/", ""));
+    assert_ne!(
+        get(addr, "/boats", &[]).status,
+        200,
+        "a guest is not let in"
+    );
+    let ed = sign_in_as(addr, EDITOR);
+    let r = get(addr, "/boats", &[&ed]);
+    let _ = door.close(Duration::from_secs(2));
+    assert_eq!(r.status, 200, "{r:?}");
+    assert!(r.field("etag").is_none(), "{r:?}");
+    assert!(
+        r.field("cache-control")
+            .is_some_and(|c| c.contains("no-store")),
+        "{r:?}"
+    );
 }
