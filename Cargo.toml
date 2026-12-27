@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/wasp-core", "crates/gateway-io", "crates/wasp"]
+members = ["crates/wasp-core", "crates/gateway-io", "crates/wasp", "crates/wasp-search"]
 
 [workspace.package]
 version = "0.1.0"
