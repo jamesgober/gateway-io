@@ -876,7 +876,15 @@ pub(crate) mod unix {
             Ok(failing) if failing.is_empty() => {
                 site.journal.line("rolled back, serving");
                 audit(&data_of(site.dir), "wasp_upgrade_rolled_back", label);
-                Err(format!("{why}. The previous files are back and serving."))
+                // `wasp rollback` now would put the new build back in.
+                let next = if why.contains("--reauthenticate") {
+                    " Don't run `wasp rollback`: the earlier build is the one running. Upgrade again with --reauthenticate; its stop of the running build is the clean close the step needs."
+                } else {
+                    " Don't run `wasp rollback`: the earlier build is the one running."
+                };
+                Err(format!(
+                    "{why}. The previous files are back and serving.{next}"
+                ))
             }
             Ok(failing) => Err(format!(
                 "{why}. The previous files are back but {} still do not answer",

@@ -13,6 +13,11 @@
 //! first backup after the upgrade has read the copy whole, and checked at
 //! every restore or check of it; a copy with no mark, or one whose files
 //! changed since, is not restored this way.
+//!
+//! A backup is only marked and put aside while the database holds a record
+//! that `wasp db upgrade --reauthenticate` accepted it ([`ACCEPTED`]); the
+//! pass that begins the new base uses it up. Without it, a backup nex-db no
+//! longer adds to waits for a person, as any backup this build can't read.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -141,7 +146,17 @@ fn signed(at: u64, digest: &[u8; 32]) -> Vec<u8> {
 ///
 /// When the copy can't be read or the mark can't be written.
 pub fn write(dir: &Path, key: &[u8; 32], at: u64) -> Result<(), String> {
-    let digest = digest(dir)?;
+    write_digest(dir, key, at, &digest(dir)?)
+}
+
+/// As [`write`], over `digest`, taken from the very bytes that were
+/// checked: a file changed since then fails the mark's check.
+///
+/// # Errors
+///
+/// When the mark can't be written.
+pub fn write_digest(dir: &Path, key: &[u8; 32], at: u64, digest: &[u8; 32]) -> Result<(), String> {
+    let digest = *digest;
     let tag = crypt_io::mac::blake3_keyed(key, &signed(at, &digest));
     let text = format!(
         "{HEADER}\nat {at}\ndigest {}\nmac {}\n",
@@ -209,6 +224,102 @@ pub fn check(dir: &Path, key: &[u8; 32]) -> Result<u64, String> {
     Ok(at)
 }
 
+/// When the mark in `dir` says it was made, unchecked: only for words to a
+/// person, never to decide anything.
+#[must_use]
+pub fn made_at(dir: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(dir.join(MARK)).ok()?;
+    let mut lines = text.lines();
+    (lines.next()? == HEADER).then_some(())?;
+    lines.next()?.strip_prefix("at ")?.parse().ok()
+}
+
+/// The record `wasp db upgrade --reauthenticate` leaves in the database's
+/// folder when it accepted the database: the first backup pass after it
+/// may then mark the backup from before and put it aside, once.
+pub const ACCEPTED: &str = "REAUTHENTICATED";
+/// What the record's MAC covers first.
+const ACCEPTED_HEADER: &str = "wasp reauthenticated 1";
+/// How long the record holds: the first pass runs as the site starts.
+pub const ACCEPTED_FOR_S: u64 = 7 * 24 * 3600;
+
+fn accepted_signed(db: &Path, at: u64) -> Vec<u8> {
+    let at_dir = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+    let mut v = format!("{ACCEPTED_HEADER}\nat {at}\ndir ").into_bytes();
+    v.extend_from_slice(at_dir.as_os_str().as_encoded_bytes());
+    v.push(b'\n');
+    v
+}
+
+/// Writes the record into the database folder `db`, at `at`, bound to the
+/// folder and, with `key` (the database key), to the database's key.
+///
+/// # Errors
+///
+/// When it can't be written to disk.
+pub fn write_accepted(db: &Path, key: Option<&[u8; 32]>, at: u64) -> Result<(), String> {
+    let mac = match key {
+        Some(k) => hex(&crypt_io::mac::blake3_keyed(
+            &*key_of(k)?,
+            &accepted_signed(db, at),
+        )),
+        None => "-".to_owned(),
+    };
+    let path = db.join(ACCEPTED);
+    let file = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::io::Write::write_all(
+        &mut &file,
+        format!("{ACCEPTED_HEADER}\nat {at}\nmac {mac}\n").as_bytes(),
+    )
+    .and_then(|()| file.sync_all())
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(db) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// When the record in `db` was written, if there is one that holds: made
+/// for this folder (and under `key`, when there is one), at most
+/// [`ACCEPTED_FOR_S`] old, and not from the future.
+#[must_use]
+pub fn accepted(db: &Path, key: Option<&[u8; 32]>, now: u64) -> Option<u64> {
+    let text = std::fs::read_to_string(db.join(ACCEPTED)).ok()?;
+    let mut lines = text.lines();
+    if lines.next() != Some(ACCEPTED_HEADER) {
+        return None;
+    }
+    let at: u64 = lines.next()?.strip_prefix("at ")?.parse().ok()?;
+    let mac = lines.next()?.strip_prefix("mac ")?;
+    if lines.next().is_some()
+        || at > now.saturating_add(60)
+        || now.saturating_sub(at) > ACCEPTED_FOR_S
+    {
+        return None;
+    }
+    match key {
+        Some(k) => {
+            let tag = unhex(mac)?;
+            let mk = key_of(k).ok()?;
+            crypt_io::mac::blake3_keyed_check(&mk, &accepted_signed(db, at), &tag).ok()?;
+        }
+        None if mac != "-" => return None,
+        None => {}
+    }
+    Some(at)
+}
+
+/// Removes the record from `db`: used up.
+pub fn use_up(db: &Path) {
+    if std::fs::remove_file(db.join(ACCEPTED)).is_ok() {
+        #[cfg(unix)]
+        if let Ok(d) = std::fs::File::open(db) {
+            let _ = d.sync_all();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +379,54 @@ mod tests {
         std::fs::remove_file(dir.join(MARK)).expect("removed");
         assert!(check(&dir, &key).expect_err("none").contains("no mark"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mark_covers_the_bytes_that_were_checked() {
+        let dir = std::env::temp_dir().join(format!("wasp-mark-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("a"), b"one").expect("a");
+        let key = [7u8; 32];
+        let checked = digest(&dir).expect("digest");
+        std::fs::write(dir.join("a"), b"two").expect("changed after the check");
+        write_digest(&dir, &key, 5, &checked).expect("mark");
+        assert!(check(&dir, &key).is_err(), "changed since the check: no");
+        std::fs::write(dir.join("a"), b"one").expect("back");
+        assert_eq!(check(&dir, &key), Ok(5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_record_of_an_accepted_upgrade_holds_only_where_and_when_it_was_made() {
+        let root = std::env::temp_dir().join(format!("wasp-accepted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (one, two) = (root.join("one"), root.join("two"));
+        std::fs::create_dir_all(&one).expect("one");
+        std::fs::create_dir_all(&two).expect("two");
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let now = 1_000_000;
+        write_accepted(&one, Some(&a), now).expect("written");
+        assert_eq!(accepted(&one, Some(&a), now + 10), Some(now));
+        assert_eq!(accepted(&one, Some(&b), now), None, "another key");
+        assert_eq!(accepted(&one, None, now), None, "made with a key");
+        assert_eq!(
+            accepted(&one, Some(&a), now - 3600),
+            None,
+            "from the future"
+        );
+        assert_eq!(
+            accepted(&one, Some(&a), now + ACCEPTED_FOR_S + 1),
+            None,
+            "too old"
+        );
+        std::fs::copy(one.join(ACCEPTED), two.join(ACCEPTED)).expect("copied");
+        assert_eq!(accepted(&two, Some(&a), now), None, "another folder");
+        use_up(&one);
+        assert_eq!(accepted(&one, Some(&a), now), None, "used up");
+        write_accepted(&two, None, now).expect("no key");
+        assert_eq!(accepted(&two, None, now), Some(now));
+        assert_eq!(accepted(&two, Some(&a), now), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

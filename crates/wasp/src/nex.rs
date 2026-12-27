@@ -556,9 +556,13 @@ pub(crate) fn is_damage(e: &nex_db::Error) -> bool {
 pub fn reauthenticate(dir: &Path, key: Option<&[u8; 32]>) -> Result<String, StoreError> {
     // The earlier build opens it in either case, and its clean stop is what
     // this step needs; the new one can't, as it refuses the folder.
-    const AGAIN: &str = "Put the earlier build back (`wasp rollback`), start the site once and \
-                         stop it cleanly, then upgrade again with --reauthenticate. If the earlier \
-                         build refuses it too, restore the newest backup";
+    const AGAIN: &str = "If `wasp upgrade` ran this step, it puts the earlier build back and \
+                         starts it by itself: once that runs, upgrade again with \
+                         --reauthenticate (stopping it is the clean close this needs). Run by \
+                         hand, start the earlier build once (`wasp rollback` first if the new \
+                         one is in place) and stop it cleanly, then run this again. The earlier \
+                         build recovers the folder and loses nothing; restore a backup only if \
+                         it refuses the folder too";
     match unclean::why_unclean(dir) {
         None => {}
         Some(unclean::RESTARTED) => {
@@ -587,12 +591,22 @@ pub fn reauthenticate(dir: &Path, key: Option<&[u8; 32]>) -> Result<String, Stor
     match nex_db::reauthenticate(dir, keys) {
         Ok(done) => {
             let auth = done.stores.iter().filter(|s| s.engine == "auth").count();
-            let said = format!(
+            let mut said = format!(
                 "reauthenticated the database {}: {} stores accepted ({auth} account, {} content)",
                 dir.display(),
                 done.stores.len(),
                 done.stores.len() - auth
             );
+            // The first backup pass may put the backup from before aside,
+            // marked, once, on this record; never without it.
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            if let Err(e) = crate::upgrade_mark::write_accepted(dir, key, at) {
+                said.push_str(&format!(
+                    " (but its record for the next backup could not be written: {e}; that backup waits for a person)"
+                ));
+            }
             crate::events::warn_always(said.clone());
             Ok(said)
         }
@@ -604,9 +618,26 @@ pub fn reauthenticate(dir: &Path, key: Option<&[u8; 32]>) -> Result<String, Stor
             "the database {} is in use: stop the site first",
             dir.display()
         ))),
+        // A write that didn't reach the disk: no build opens the folder
+        // until a person has looked.
+        Err(nex_db::Error::SyncFailed) => Err(StoreError::unavailable(format!(
+            "writing the database {} to disk failed while it was reauthenticated, so no build opens it until someone looks: copy the whole folder somewhere safe, check the disk (free space first), remove {}, then start the earlier build once and stop it cleanly, and upgrade again with --reauthenticate",
+            dir.display(),
+            dir.join("core").join(SYNC_FAILED).display()
+        ))),
         Err(e) => Err(nex(e)),
     }
 }
+
+/// Whether `e`, from [`reauthenticate`], refused a folder not closed
+/// cleanly on this boot (nothing was done).
+#[must_use]
+pub fn refused_unclean(e: &StoreError) -> bool {
+    e.message().contains(UNCLEAN_REFUSED)
+}
+
+/// In both of [`reauthenticate`]'s refusals of a folder not closed cleanly.
+const UNCLEAN_REFUSED: &str = "so it is not reauthenticated";
 
 /// What to do when nex-db refuses to open a database it can't vouch for
 /// (nex-db 0.9.57). Never "run it again": the step it asks for is a
@@ -615,10 +646,12 @@ pub(crate) fn refusal_words(e: &nex_db::Error) -> String {
     const STEP: &str = "if the site was just upgraded, or brought back to this build after a rollback, \
                         and was stopped cleanly for it with no restart of the server since, run \
                         `wasp db upgrade --reauthenticate` once with the site stopped (`wasp upgrade \
-                        --reauthenticate` does it as part of the upgrade). After a server restart, \
-                        put the earlier build back, start it once and stop it, then upgrade again \
-                        with --reauthenticate. Never do that after a crash, or for a folder you \
-                        didn't expect to change: restore the newest backup instead";
+                        --reauthenticate` does it as part of the upgrade). After a crash, a kill or \
+                        a server restart since that stop, start the earlier build once and stop it \
+                        cleanly, then upgrade again with --reauthenticate: the earlier build \
+                        recovers the folder and loses nothing. Restore a backup only if the earlier \
+                        build refuses the folder too, or if nobody upgraded the site: then \
+                        something else changed its files";
     match e {
         nex_db::Error::Unauthenticated { what } | nex_db::Error::WrittenByOlderVersion { what } => {
             format!(

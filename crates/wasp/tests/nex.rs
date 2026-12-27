@@ -1724,7 +1724,11 @@ fn a_database_nex_db_cant_vouch_for_is_refused_and_reauthenticated_only_when_ask
             "{refused}"
         );
         assert!(refused.contains("--reauthenticate"), "{refused}");
-        assert!(refused.contains("Never do that after a crash"), "{refused}");
+        assert!(
+            refused.contains("start the earlier build once and stop it cleanly"),
+            "{refused}"
+        );
+        assert!(refused.contains("loses nothing"), "{refused}");
         // The refusal changed nothing: the folder still counts as closed
         // cleanly, so no copy is made, the second time either.
         assert!(dir.join("CLOSED").exists(), "the clean close is kept");
@@ -1739,17 +1743,117 @@ fn a_database_nex_db_cant_vouch_for_is_refused_and_reauthenticated_only_when_ask
     let crashed =
         wasp::upgrade_database(&conf, &data.0, false, true).expect_err("not after a crash");
     assert!(crashed.contains("not closed cleanly"), "{crashed}");
+    assert!(crashed.contains("restore a backup only if"), "{crashed}");
     assert!(!copies.exists(), "nothing was opened");
+    assert!(!dir.join("REAUTHENTICATED").exists());
     std::fs::rename(data.0.join("CLOSED.kept"), dir.join("CLOSED")).expect("back");
+
+    // A write that failed on the disk: no build opens it until a person
+    // removes the marker, and the refusal says how. Nothing else changes.
+    std::fs::write(dir.join("core").join("SYNC_FAILED"), b"").expect("planted");
+    let failed = wasp::upgrade_database(&conf, &data.0, false, true).expect_err("refused");
+    assert!(failed.contains("SYNC_FAILED"), "{failed}");
+    assert!(failed.contains("copy the whole folder"), "{failed}");
+    assert!(
+        failed.contains("upgrade again with --reauthenticate"),
+        "{failed}"
+    );
+    assert!(dir.join("CLOSED").exists(), "the clean close is kept");
+    assert!(!dir.join("REAUTHENTICATED").exists());
+    std::fs::remove_file(dir.join("core").join("SYNC_FAILED")).expect("removed");
 
     // Asked for, on a folder closed cleanly: accepted, then it opens.
     let said = wasp::upgrade_database(&conf, &data.0, false, true).expect("reauthenticated");
     assert!(said.contains("reauthenticated the database"), "{said}");
     assert!(said.contains("stores accepted"), "{said}");
     assert!(said.contains("opened the database"), "{said}");
+    // The record the first backup pass after it needs, once.
+    assert!(dir.join("REAUTHENTICATED").exists());
     // Once only: the next time there is nothing to do.
     let said = wasp::upgrade_database(&conf, &data.0, false, true).expect("again");
     assert!(said.contains("nothing to reauthenticate"), "{said}");
     drop(wire_again(&conf).expect("starts"));
     assert!(!copies.exists());
+}
+
+/// `wasp db upgrade --reauthenticate` killed at many points: run again,
+/// it always ends with a database that opens, its accounts there; a kill
+/// before it accepted anything leaves it refused as before, nothing lost.
+#[test]
+fn a_reauthenticate_killed_at_any_point_can_be_run_again() {
+    let data = temp_dir("reauthenticate-kill");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let text = format!(
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[content]\nstore = \"nex\"\n\n[auth]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\nlock_wait = \"0s\"\n",
+        slash(&theme),
+        slash(&data.0.join("nex"))
+    );
+    let conf_file = data.0.join("wasp.conf");
+    std::fs::write(&conf_file, &text).expect("config");
+    // Only this account may change it, or wasp refuses it.
+    #[cfg(windows)]
+    if let Ok(user) = std::env::var("USERNAME") {
+        let me = std::env::var("USERDOMAIN").map_or(user.clone(), |d| format!("{d}\\{user}"));
+        let _ = std::process::Command::new("icacls")
+            .arg(&conf_file)
+            .args(["/inheritance:r", "/grant:r"])
+            .arg(format!("{me}:F"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let conf = Config::from_text(&text).expect("config");
+    let dir = data.0.join("nex");
+    let run = || {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_wasp"));
+        c.args(["db", "upgrade", "--reauthenticate"])
+            .env("WASP_CONFIG", &conf_file)
+            .env("WASP_DATA_DIR", &data.0)
+            .current_dir(&data.0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        c
+    };
+    for after_ms in [0u64, 3, 10, 25, 50, 100, 200, 400] {
+        {
+            let db = open_db(&dir).expect("open");
+            NexAuth::new(db.clone())
+                .add_account(
+                    &format!("k{after_ms}@example.com"),
+                    "K",
+                    "member",
+                    Some("a long password here"),
+                )
+                .expect("account");
+            db.close(Duration::from_secs(5)).expect("closed");
+        }
+        std::fs::remove_file(dir.join("auth").join("state")).expect("as an earlier build left it");
+        let mut child = run().spawn().expect("spawn");
+        std::thread::sleep(Duration::from_millis(after_ms));
+        let _ = child.kill();
+        let _ = child.wait();
+        // Run again to its end; an earlier build's clean start and stop
+        // stands in for the step the refusal asks for, when it asks.
+        let mut out = run().output().expect("again");
+        let mut said = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !out.status.success() && said.contains("so it is not reauthenticated") {
+            panic!("{after_ms} ms: refused where it should open as it is: {said}");
+        }
+        if !out.status.success() {
+            out = run().output().expect("once more");
+            said = String::from_utf8_lossy(&out.stderr).into_owned();
+        }
+        assert!(out.status.success(), "{after_ms} ms: {said}");
+        let db = open_db(&dir).expect("opens");
+        db.close(Duration::from_secs(5)).expect("closed");
+        drop(wire_again(&conf).expect("starts"));
+    }
+    let db = open_db(&dir).expect("opens");
+    let all = NexAuth::new(db.clone()).accounts().expect("read");
+    for after_ms in [0u64, 3, 10, 25, 50, 100, 200, 400] {
+        let who = format!("k{after_ms}@example.com");
+        assert!(all.iter().any(|(e, _)| *e == who), "{who}");
+    }
+    db.close(Duration::from_secs(5)).expect("closed");
 }

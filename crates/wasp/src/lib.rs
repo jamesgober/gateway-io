@@ -1212,6 +1212,7 @@ pub fn upgrade_database(
     let _ = stop;
     // Asked for by the person upgrading, never on a refusal alone: before
     // the open, with the database closed.
+    let mut early = None;
     if reauthenticate {
         let key = match settled_secret_path(config, Some(data_dir))? {
             Some(path) if path.exists() => Some(secret::derive(
@@ -1220,11 +1221,44 @@ pub fn upgrade_database(
             )?),
             _ => None,
         };
-        said.push(nex::reauthenticate(&dir, key.as_deref()).map_err(|e| e.to_string())?);
+        match nex::reauthenticate(&dir, key.as_deref()) {
+            Ok(done) => said.push(done),
+            // Not closed cleanly, but with the record an earlier run left
+            // when it had accepted the database: that run was killed in the
+            // open after it, and the database opens as it is, as after any
+            // crash. Without the record nothing is opened: refused.
+            Err(e)
+                if nex::refused_unclean(&e)
+                    && upgrade_mark::accepted(
+                        &dir,
+                        key.as_deref(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs()),
+                    )
+                    .is_some() =>
+            {
+                let started = std::time::Instant::now();
+                let Ok(db) = open_site_db(config, Some(data_dir), &dir, wait) else {
+                    return Err(e.to_string());
+                };
+                said.push(format!(
+                    "the database {} was not closed cleanly, but opens as it is: accepted before, nothing to reauthenticate",
+                    dir.display()
+                ));
+                early = Some((db, started.elapsed()));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
     }
-    let started = std::time::Instant::now();
-    let db = open_site_db(config, Some(data_dir), &dir, wait)?;
-    let opened = started.elapsed();
+    let (db, opened) = match early {
+        Some(done) => done,
+        None => {
+            let started = std::time::Instant::now();
+            let db = open_site_db(config, Some(data_dir), &dir, wait)?;
+            (db, started.elapsed())
+        }
+    };
     let changed = finish_changes(config, &db, Some(data_dir))?;
     let closing = std::time::Instant::now();
     db.close(std::time::Duration::from_secs(5))
