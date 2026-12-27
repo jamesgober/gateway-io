@@ -247,7 +247,8 @@ pub struct ListingsView {
     pub next: String,
     /// Empty when the search ran; `busy` when it could not run now (show
     /// "try again", never "nothing found"); `limited` when this address
-    /// searched too often.
+    /// searched too often; `too_long` when the address asked too much to be
+    /// read (`414`).
     pub state: String,
     /// The search could not run now: show "try again" (`state` is `busy`).
     pub busy: bool,

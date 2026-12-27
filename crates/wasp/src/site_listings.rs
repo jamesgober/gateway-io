@@ -560,12 +560,21 @@ pub(crate) const PER_MINUTE_LEAST: u32 = 10;
 /// The most `site.listing_searches_per_minute` may be.
 pub(crate) const PER_MINUTE_MOST: u32 = 100_000;
 
+/// The longest query a listing search reads, in bytes; a longer one is
+/// answered `414` before anything is read from it.
+pub(crate) const QUERY_BYTES: usize = 4_096;
+
+/// The most the sort links of one page repeat of the query, in bytes.
+const SORT_LINKS_BYTES: usize = 16_384;
+
 /// What every listing search shares: the per-address limit and the lanes
 /// that hold how many search at once. A search runs on the connection
 /// worker that read its request, so the lanes are counted in workers (see
 /// [`searchers`]), shared by every site of the process, and a search that
 /// finds none free answers "busy" at once: the other workers stay free for
-/// saves, sign-ins and every other page.
+/// saves, sign-ins and every other page. A connection stays on the worker
+/// it was given, though, so a request on a connection whose worker is
+/// searching waits for that one search, up to its budget.
 #[derive(Debug)]
 pub(crate) struct Searching {
     limiter: crate::site_search::Limiter,
@@ -577,7 +586,8 @@ pub(crate) struct Searching {
 }
 
 /// How many listing searches may run at once with `workers` connection
-/// workers: half of them, so at least one is always free. With one worker
+/// workers: half of them, so at least one never searches (a request on a
+/// searching worker's own connections still waits for that search). With one worker
 /// there is nothing to keep free: one search runs at a time, within
 /// [`ONE_WORKER_BUDGET`], and the site's other pages wait for it.
 #[must_use]
@@ -624,10 +634,19 @@ impl Lanes {
 /// The lanes every site of this process shares: the workers are the
 /// process's, not one site's. Sized by the first site made.
 fn process_lanes(workers: u16) -> Arc<Lanes> {
-    static LANES: std::sync::OnceLock<Arc<Lanes>> = std::sync::OnceLock::new();
     LANES
         .get_or_init(|| Arc::new(Lanes::new(searchers(workers))))
         .clone()
+}
+
+static LANES: std::sync::OnceLock<Arc<Lanes>> = std::sync::OnceLock::new();
+
+/// Lets `n` searches run at once in this process, in place of half the
+/// workers, when called before the first site is made: for a measurement
+/// that compares with the limit off. `false` once the lanes are set.
+#[doc(hidden)]
+pub fn measure_with_search_lanes(n: usize) -> bool {
+    LANES.set(Arc::new(Lanes::new(n))).is_ok()
 }
 
 /// One listing search's reply: its status, the page view, and how long
@@ -686,15 +705,14 @@ impl Searching {
     ) -> Option<Reply> {
         let listing = view.listings.at(path)?;
         let schema = listing.decl.schema();
-        let pairs = decode_pairs(query.unwrap_or(""));
-        let q = Query::parse(schema, pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         // Served without its trailing `/`, as every route is.
         let url = format!("{}{}", self.base, path.trim_end_matches('/'));
         let mut page = ListingsView {
             path: url.clone(),
             ..ListingsView::default()
         };
-        describe(&mut page, listing, &q, &url, &pairs);
+        // The address's limit first: nothing is read or built for a search
+        // it refuses.
         if let Some(c) = client.map(crate::site::address_key)
             && let Err(wait) = self.limiter.admit_up_to(c, Instant::now(), self.per_minute)
         {
@@ -707,6 +725,20 @@ impl Searching {
                 retry: Some(wait.max(Duration::from_secs(1))),
             });
         }
+        let query = query.unwrap_or("");
+        if query.len() > QUERY_BYTES {
+            page.state = "too_long".to_owned();
+            return Some(Reply {
+                status: 414,
+                view: page,
+                retry: None,
+            });
+        }
+        let pairs = decode_pairs(query);
+        let q = Query::parse(schema, pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        // What a link that keeps this search repeats: only what it used.
+        let kept: Vec<&(String, String)> = q.used().iter().filter_map(|&i| pairs.get(i)).collect();
+        describe(&mut page, listing, &q, &url, &kept);
         let busy = |mut page: ListingsView| {
             page.state = "busy".to_owned();
             page.busy = true;
@@ -746,7 +778,7 @@ impl Searching {
         page.next = answer.next.map_or_else(String::new, |cursor| {
             let mut next = format!("{url}?");
             // `after` has no other name (see `from_config`).
-            for (k, v) in pairs.iter().filter(|(k, _)| k != "after") {
+            for (k, v) in kept.iter().filter(|(k, _)| k != "after") {
                 next.push_str(&encode(k));
                 next.push('=');
                 next.push_str(&encode(v));
@@ -783,7 +815,7 @@ fn describe(
     listing: &Listing,
     q: &Query,
     url: &str,
-    pairs: &[(String, String)],
+    pairs: &[&(String, String)],
 ) {
     let schema = listing.decl.schema();
     let sort = q.sort_name(schema).unwrap_or("").to_owned();
@@ -794,6 +826,11 @@ fn describe(
         kept.push('=');
         kept.push_str(&encode(v));
         kept.push('&');
+    }
+    // Each sort link repeats it: past SORT_LINKS_BYTES in all, they carry
+    // the sort alone, so a page never grows with the query many times over.
+    if kept.len().saturating_mul(schema.sort_names().count()) > SORT_LINKS_BYTES {
+        kept.clear();
     }
     page.sorts = Arc::new(
         schema
@@ -1637,6 +1674,55 @@ merc = "mercury"
         assert!(crate::save_stats::LISTING_LANE_FULL.load(Ordering::Relaxed) > before);
         drop(held);
         assert_eq!(ask(&s, &c, "").status, 200);
+    }
+
+    /// The places are the process's: a second site, made with another
+    /// worker count, shares the first one's, so two sites together never
+    /// search on more workers than one may.
+    #[test]
+    fn every_site_of_the_process_shares_the_search_places() {
+        let one = Searching::new(1_000, 8);
+        let two = Searching::new(500, 64);
+        assert!(
+            Arc::ptr_eq(&one.lanes, &two.lanes),
+            "one set for the process"
+        );
+        assert_eq!(one.lanes.most, two.lanes.most);
+    }
+
+    /// A query too long to read is answered `414` before anything is made
+    /// from it, and a sort link repeats only what the search used.
+    #[test]
+    fn a_page_never_repeats_more_of_the_query_than_the_search_used() {
+        let (_, c) = boats(3);
+        let s = Searching::with(1_000, 2, Duration::from_secs(5));
+        let long = format!("make=merc&junk={}", "%22".repeat(QUERY_BYTES / 3 + 1));
+        let r = ask(&s, &c, &long);
+        assert_eq!(r.status, 414);
+        assert!(r.view.sorts.is_empty() && r.view.state == "too_long");
+        let junk = format!("make=merc&junk={}", "%22".repeat(1_000));
+        let r = ask(&s, &c, &junk);
+        assert_eq!(r.status, 200);
+        for link in r.view.sorts.iter() {
+            assert!(!link.url.contains("junk"), "{}", link.url);
+            assert!(link.url.contains("make=merc"), "{}", link.url);
+            assert!(link.url.len() < 200, "{}", link.url);
+        }
+    }
+
+    /// A refused search builds nothing from what was asked.
+    #[test]
+    fn a_limited_search_builds_no_links() {
+        let (_, c) = boats(3);
+        let s = Searching::with(10, 2, Duration::from_secs(5));
+        let me = Some(std::net::IpAddr::from([192, 0, 2, 70]));
+        let v = c.listing_view();
+        for _ in 0..10 {
+            let _ = s.search(&v, "/boats/", Some("make=merc"), me);
+        }
+        let r = s.search(&v, "/boats/", Some("make=merc"), me).expect("s");
+        assert_eq!(r.status, 429);
+        assert!(r.view.sorts.is_empty() && r.view.picked.is_empty());
     }
 
     #[test]

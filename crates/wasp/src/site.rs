@@ -891,8 +891,6 @@ impl Pages {
         }
     }
 
-    /// A listing search's page: never kept by a cache, and indexed only
-    /// as the plain browse page (any query makes it `noindex, follow`).
     /// The same, its listing searches run by `searching` (tests).
     #[cfg(test)]
     pub(crate) fn with_searching(mut self, searching: crate::site_listings::Searching) -> Pages {
@@ -900,6 +898,8 @@ impl Pages {
         self
     }
 
+    /// A listing search's page: never kept by a cache, and indexed only
+    /// as the plain browse page (any query makes it `noindex, follow`).
     pub(crate) fn listing_page(
         &self,
         title: &str,

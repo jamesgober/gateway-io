@@ -3,6 +3,7 @@
 <h1>{{ page.title }}</h1>
 {% if page.listings.busy %}<p class="search-count" role="status">Search is busy right now. Please try again in a moment.</p>
 {% elif page.listings.limited %}<p class="search-count" role="status">Too many searches from your address. Please wait a minute.</p>
+{% elif page.listings.state == "too_long" %}<p class="search-count" role="status">This search asks for too much at once. Please pick fewer choices.</p>
 {% else %}{% if page.listings.sorts %}<nav class="sorts" aria-label="Sort">
 {%- for s in page.listings.sorts %} {% if s.selected %}<strong>{{ s.value }}</strong>{% else %}<a href="{{ s.url }}">{{ s.value }}</a>{% endif %}{%- endfor %}
 </nav>

@@ -8,7 +8,10 @@
 //! ```
 //!
 //! `LISTING_LOAD_DIR` keeps the seeded content between runs (50,000
-//! entries take a few minutes to write).
+//! entries take a few minutes to write); without it the content is made
+//! in the temp folder and removed at the end. `LISTING_LOAD_LANES=<n>`
+//! lets n searches run at once in place of half the workers, to compare
+//! with the limit off (`LISTING_LOAD_LANES=4` with 4 workers).
 
 #![cfg(feature = "store-nex")]
 
@@ -211,8 +214,8 @@ fn searcher(
     from: Instant,
     n: usize,
 ) {
-    // Every query differs (a price floor from the count), so none is
-    // answered from the guest cache: each one searches the entries.
+    // Every query differs (a price floor from the count), so the searches
+    // cover the whole price range, not a few answers asked again.
     let queries = [
         "/boats?sort=-price&n=48&price.min=",
         "/boats?make=yamaha&price.max=300000&n=48&price.min=",
@@ -390,8 +393,16 @@ fn phase(addr: SocketAddr, editor: &str, label: &str, searchers: usize) {
 #[test]
 #[ignore = "a load measurement: run alone with --ignored"]
 fn saves_and_sign_ins_while_searches_run_flat_out() {
-    let data: PathBuf = std::env::var_os("LISTING_LOAD_DIR").map_or_else(
-        || std::env::temp_dir().join("wasp-listing-load"),
+    if let Some(n) = std::env::var("LISTING_LOAD_LANES")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        assert!(wasp::site_listings::measure_with_search_lanes(n));
+        println!("{n} searches at once (the limit off)");
+    }
+    let kept = std::env::var_os("LISTING_LOAD_DIR");
+    let data: PathBuf = kept.clone().map_or_else(
+        || std::env::temp_dir().join(format!("wasp-listing-load-{}", std::process::id())),
         PathBuf::from,
     );
     std::fs::create_dir_all(&data).expect("dir");
@@ -437,4 +448,9 @@ fn saves_and_sign_ins_while_searches_run_flat_out() {
     phase(addr, &editor, "searching", SEARCHERS);
     phase(addr, &editor, "after", 0);
     let _ = door.close(Duration::from_secs(5));
+    if kept.is_none() {
+        // The database lets go a moment after the door closes.
+        std::thread::sleep(Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&data);
+    }
 }
