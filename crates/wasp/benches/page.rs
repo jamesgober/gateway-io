@@ -68,6 +68,7 @@ fn main() {
             chat_files: String::new(),
             chat_csrf: String::new(),
             search: None,
+            listings: None,
             declared: None,
             paging: None,
         });
@@ -87,6 +88,7 @@ fn main() {
         chat_files: String::new(),
         chat_csrf: String::new(),
         search: None,
+        listings: None,
         declared: None,
         paging: None,
     };

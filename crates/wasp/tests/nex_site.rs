@@ -1191,6 +1191,103 @@ fn a_kind_with_owners_moves_through_its_statuses() {
 }
 
 #[test]
+fn a_listing_search_shows_what_is_live_and_says_so_when_it_cant() {
+    let data = temp_dir("listing-search");
+    let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
+    let text = |search: &str| {
+        format!(
+            "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\nlisting_searches_per_minute = 14\n\n[auth]\nstore = \"nex\"\n\n[content]\nstore = \"nex\"\n\n[nex]\npath = \"{}\"\n\n\
+             [content.kind.listing]\nlabel = \"Boats\"\npath = \"/boat/\"\ntemplate = \"post\"\nowners = true\n\n\
+             [content.fields.listing.make]\ntype = \"select\"\nlabel = \"Make\"\noptions = [\"Mercury\", \"Yamaha\"]\n\n\
+             [content.fields.listing.price]\ntype = \"number\"\nlabel = \"Price\"\nwhole = true\nmin = 500\n\n\
+             [content.search.listing]\npath = \"/boats/\"\nfilters = [\"make\"]\nranges = [\"price\"]\nsorts = [\"price\", \"-price\"]\n{search}",
+            slash(&theme),
+            slash(&data.0.join("nex"))
+        )
+    };
+    // The theme must have the search's template.
+    let missing = Config::from_text(&text("template = \"boats\"\n")).expect("config");
+    let Err(e) = wasp::wire(&missing) else {
+        panic!("a search without its template is refused");
+    };
+    assert!(e.contains("the theme has no `boats` template"), "{e}");
+
+    let conf = Config::from_text(&text("")).expect("config");
+    let (door, addr) = open(&conf);
+    let ed = sign_in_as(addr, EDITOR);
+    let csrf = get(addr, "/admin/new/listing", &[&ed]).csrf();
+    let save = |slug: &str, was: &str, status: &str, make: &str, price: &str| {
+        let r = post(
+            addr,
+            "/admin/save",
+            &[&ed],
+            "same-origin",
+            &format!(
+                "{}&status={status}&publish_at=&f_make={make}&f_price={price}",
+                entry_body("listing", slug, was, slug, "A boat.", &csrf)
+            ),
+        );
+        assert_eq!(r.status, 303, "{slug}: {r:?}");
+    };
+    save("blue", "", "live", "Mercury", "30000");
+    save("red", "", "live", "Yamaha", "20000");
+    save("grey", "", "review", "Mercury", "10000");
+    save("gold", "", "sold", "Mercury", "90000");
+    let mut searches = 0;
+    let mut search = |target: &str, tag: &str| {
+        searches += 1;
+        let t = if tag.is_empty() {
+            String::new()
+        } else {
+            format!("If-None-Match: {tag}\r\n")
+        };
+        send(
+            addr,
+            &format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n{t}Connection: close\r\n\r\n"),
+        )
+    };
+    // Live only: review and sold stay out, cheapest first.
+    let all = search("/boats", "");
+    assert_eq!(all.status, 200, "{all:?}");
+    assert!(all.body.contains("2 found"), "{}", all.body);
+    let (b, r) = (all.body.find("/boat/blue"), all.body.find("/boat/red"));
+    assert!(r.is_some() && b.is_some() && r < b, "{}", all.body);
+    assert!(!all.body.contains("/boat/grey") && !all.body.contains("/boat/gold"));
+    assert_eq!(all.field("cache-control"), Some("no-cache"));
+    assert!(!all.body.contains("noindex"), "the plain page is indexed");
+    // Unchanged since: 304 on its tag.
+    let tag = all.field("etag").expect("a tag").to_owned();
+    assert_eq!(search("/boats", &tag).status, 304);
+    // A query: filtered, and kept out of search engines.
+    let merc = search("/boats?make=Mercury&sort=-price", "");
+    assert!(merc.body.contains("1 found") && merc.body.contains("/boat/blue"));
+    assert!(merc.body.contains("noindex, follow"), "{}", merc.body);
+    // Hidden: gone at once, and the old tag no longer holds.
+    save("blue", "blue", "review", "Mercury", "30000");
+    let after = search("/boats", &tag);
+    assert_eq!(after.status, 200);
+    assert!(after.body.contains("1 found") && !after.body.contains("/boat/blue"));
+    // Too many from one address: told to wait, never "nothing found".
+    let mut limited = None;
+    for _ in 0..20 {
+        let r = search("/boats?make=Yamaha", "");
+        if r.status == 429 {
+            limited = Some(r);
+            break;
+        }
+    }
+    let limited = limited.expect("limited");
+    assert_eq!(searches, 15, "the 15th of 14 a minute");
+    assert!(limited.field("retry-after").is_some());
+    assert!(
+        limited.body.contains("Too many searches") && !limited.body.contains("Nothing matches"),
+        "{}",
+        limited.body
+    );
+    let _ = door.close(Duration::from_secs(2));
+}
+
+#[test]
 fn declared_fields_are_edited_kept_and_shown() {
     let data = temp_dir("fields");
     let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");

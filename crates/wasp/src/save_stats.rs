@@ -62,6 +62,23 @@ pub(crate) static PUB_COPY: Timer = Timer::new();
 pub(crate) static PUB_INDEX: Timer = Timer::new();
 /// Time a publish spends changing the listing search indexes.
 pub(crate) static PUB_LISTINGS: Timer = Timer::new();
+/// Entries the listing searches hold, as of the last publish.
+pub(crate) static LISTING_ENTRIES: AtomicU64 = AtomicU64::new(0);
+/// Entries the listing searches had to leave out, as of the last publish.
+pub(crate) static LISTING_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Listing search rebuilds swapped in.
+pub(crate) static LISTING_REBUILDS: AtomicU64 = AtomicU64::new(0);
+/// Each listing search answered.
+pub(crate) static LISTING_SEARCH: Timer = Timer::new();
+/// Listing searches stopped by their time budget (answered "busy").
+pub(crate) static LISTING_TOO_MUCH: AtomicU64 = AtomicU64::new(0);
+/// Listing searches that found no free lane in time (answered "busy").
+pub(crate) static LISTING_LANE_FULL: AtomicU64 = AtomicU64::new(0);
+/// Listing searches over their address's limit.
+pub(crate) static LISTING_LIMITED: AtomicU64 = AtomicU64::new(0);
+/// Listing search hits the content beside the index didn't have (never
+/// expected: both come from one publish).
+pub(crate) static LISTING_MISSING: AtomicU64 = AtomicU64::new(0);
 /// Search indexes built whole (a scheduled entry came due, or a restart).
 pub(crate) static PUB_INDEX_WHOLE: AtomicU64 = AtomicU64::new(0);
 /// Each publish's swap of the live content and index (waits for readers).
@@ -92,7 +109,7 @@ pub(crate) static LANE_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// and the microseconds each part took, all together (a mean is a total
 /// over its count).
 #[cfg_attr(not(all(unix, feature = "store-nex")), allow(dead_code))]
-pub(crate) fn fields() -> [(&'static str, u64); 26] {
+pub(crate) fn fields() -> [(&'static str, u64); 37] {
     [
         ("saves", LOCK_WAIT.count()),
         ("save_lock_wait_us", LOCK_WAIT.total_us()),
@@ -129,6 +146,20 @@ pub(crate) fn fields() -> [(&'static str, u64); 26] {
         ("publish_entries", PUB_ENTRIES.load(Ordering::Relaxed)),
         ("publish_words", PUB_WORDS.load(Ordering::Relaxed)),
         ("publish_us_max", PUBLISH.max_us()),
+        ("publish_listings_us", PUB_LISTINGS.total_us()),
+        ("listing_entries", LISTING_ENTRIES.load(Ordering::Relaxed)),
+        ("listing_refused", LISTING_REFUSED.load(Ordering::Relaxed)),
+        ("listing_rebuilds", LISTING_REBUILDS.load(Ordering::Relaxed)),
+        ("listing_searches", LISTING_SEARCH.count()),
+        ("listing_search_us", LISTING_SEARCH.total_us()),
+        ("listing_search_us_max", LISTING_SEARCH.max_us()),
+        ("listing_too_much", LISTING_TOO_MUCH.load(Ordering::Relaxed)),
+        (
+            "listing_lane_full",
+            LISTING_LANE_FULL.load(Ordering::Relaxed),
+        ),
+        ("listing_limited", LISTING_LIMITED.load(Ordering::Relaxed)),
+        ("listing_missing", LISTING_MISSING.load(Ordering::Relaxed)),
     ]
 }
 

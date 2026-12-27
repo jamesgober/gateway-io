@@ -186,6 +186,89 @@ pub struct SearchView {
 
 luminess::view!(SearchView as "search" { q: text, asked: bool, results: list(object(SearchHit)), count: text, more: bool });
 
+/// A value of a listing search's filter (`page.listings.picked`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Picked {
+    /// The filter's name.
+    pub field: String,
+    /// The values picked, normalized; empty for every value (`*`).
+    pub values: Arc<Vec<Arc<Choice>>>,
+    /// Every value is asked for (`*`).
+    pub any: bool,
+}
+
+luminess::view!(Picked as "picked" { field: text, values: list(object(Choice)), any: bool });
+
+/// A range of a listing search as it was read (`page.listings.bounds`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bound {
+    /// The range's name.
+    pub field: String,
+    /// The least asked, or empty.
+    pub min: String,
+    /// The most asked, or empty.
+    pub max: String,
+}
+
+luminess::view!(Bound as "bound" { field: text, min: text, max: text });
+
+/// Entries a range left out for having no value in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The range's name.
+    pub field: String,
+    /// How many.
+    pub count: i64,
+}
+
+luminess::view!(LeftOut as "left_out" { field: text, count: int });
+
+/// A listing search page (`page.listings`): one page of what matched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListingsView {
+    /// The entries on this page, in order.
+    pub hits: Arc<Vec<Arc<Entry>>>,
+    /// How many matched.
+    pub total: i64,
+    /// The next page's address, or empty on the last.
+    pub next: String,
+    /// Empty when the search ran; `busy` when it could not run now (show
+    /// "try again", never "nothing found"); `limited` when this address
+    /// searched too often.
+    pub state: String,
+    /// The search could not run now: show "try again" (`state` is `busy`).
+    pub busy: bool,
+    /// This address searched too often (`state` is `limited`).
+    pub limited: bool,
+    /// The sort in use, or empty for the first declared.
+    pub sort: String,
+    /// Every sort declared, the one in use selected.
+    pub sorts: Arc<Vec<Arc<Choice>>>,
+    /// The filters asked.
+    pub picked: Arc<Vec<Arc<Picked>>>,
+    /// The ranges asked.
+    pub bounds: Arc<Vec<Arc<Bound>>>,
+    /// Entries ranges left out for having no value.
+    pub left_out: Arc<Vec<Arc<LeftOut>>>,
+    /// The search's own address, without a query.
+    pub path: String,
+}
+
+luminess::view!(ListingsView as "listings" {
+    hits: list(object(Entry)),
+    total: int,
+    next: text,
+    state: text,
+    busy: bool,
+    limited: bool,
+    sort: text,
+    sorts: list(object(Choice)),
+    picked: list(object(Picked)),
+    bounds: list(object(Bound)),
+    left_out: list(object(LeftOut)),
+    path: text,
+});
+
 /// The pages of the post listing (`page.paging`, G-152), on a listing of
 /// more than one page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1264,6 +1347,8 @@ pub struct Page {
     pub chat_csrf: String,
     /// The search page's question and results; `None` elsewhere.
     pub search: Option<Arc<SearchView>>,
+    /// A listing search's page; `None` elsewhere.
+    pub listings: Option<Arc<ListingsView>>,
     /// A form the site declares (`[form.<name>]`), on its page.
     pub declared: Option<Arc<DeclaredForm>>,
 }
@@ -1284,6 +1369,7 @@ luminess::view!(Page as "page" {
     chat_files: text,
     chat_csrf: text,
     search: object(SearchView),
+    listings: object(ListingsView),
     declared: object(DeclaredForm),
 });
 

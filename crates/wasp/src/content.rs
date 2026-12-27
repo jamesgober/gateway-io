@@ -3010,6 +3010,7 @@ impl Content {
             let mut slugs = std::mem::take(&mut rb.since);
             slugs.extend(touched.iter().cloned());
             let slugs: Vec<&str> = slugs.iter().map(String::as_str).collect();
+            crate::save_stats::LISTING_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             fresh.change(&slugs, next)
         } else {
             if rb.running {
@@ -3110,6 +3111,14 @@ impl Content {
         // are built whole only when a publish panicked.
         let (listings, generation) = self.next_listings(&next, &touched, panicked);
         crate::save_stats::PUB_LISTINGS.add(listing.elapsed());
+        crate::save_stats::LISTING_ENTRIES.store(
+            u64::try_from(listings.entries()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        crate::save_stats::LISTING_REFUSED.store(
+            u64::try_from(listings.refused_count()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let next = Arc::new(next);
         let building = std::time::Instant::now();
         let change = Change {

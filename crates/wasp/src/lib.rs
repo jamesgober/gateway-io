@@ -1863,6 +1863,7 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "development",
             "faq_pages",
             "hosts",
+            "listing_searches_per_minute",
             "logo",
             "name",
             "per_page",
@@ -1877,7 +1878,10 @@ const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "ws_echo",
         ],
     ),
-    ("content", &["fields", "kind", "path", "recovery", "store"]),
+    (
+        "content",
+        &["fields", "kind", "path", "recovery", "search", "store"],
+    ),
     (
         "auth",
         &[

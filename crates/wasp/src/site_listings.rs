@@ -9,12 +9,15 @@
 //! through results, totals or order. Only public field values go in.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use wasp_core::suite::config::Config;
-use wasp_search::{Doc, Filter, Index, Range, Schema, Sort};
+use wasp_search::{Doc, Filter, Index, Query, Range, Schema, Sort};
 
-use crate::content::{Entry, FieldDecl, FieldType, Fields, Kind, KindDecl, Manifest};
+use crate::content::{Entry, FieldDecl, FieldType, Fields, Kind, KindDecl, ListingView, Manifest};
+use crate::theme::{Bound, Choice, LeftOut, ListingsView, Picked};
 
 /// The keys of a `[content.search.<kind>]` table.
 const KEYS: [&str; 9] = [
@@ -178,7 +181,7 @@ pub fn from_config(config: &Config, fields: &Fields) -> Result<Vec<Arc<SearchDec
             ));
         }
         let template: String = config
-            .get_or(&format!("{at}.template"), format!("search_{name}"))
+            .get_or(&format!("{at}.template"), "listings".to_owned())
             .map_err(e)?;
         if template.is_empty()
             || !template
@@ -499,6 +502,323 @@ impl Listings {
     pub fn refused_count(&self) -> usize {
         self.each.iter().map(|l| l.refused.len()).sum()
     }
+}
+
+/// How long one listing search may run before it answers "busy".
+pub(crate) const BUDGET: Duration = Duration::from_millis(50);
+/// How long a search waits for a free lane before it answers "busy".
+pub(crate) const LANE_WAIT: Duration = Duration::from_millis(50);
+/// Listing searches per address per minute unless
+/// `site.listing_searches_per_minute` says otherwise.
+pub(crate) const PER_MINUTE: u32 = 120;
+/// The fewest `site.listing_searches_per_minute` may be.
+pub(crate) const PER_MINUTE_LEAST: u32 = 10;
+/// The most `site.listing_searches_per_minute` may be.
+pub(crate) const PER_MINUTE_MOST: u32 = 100_000;
+
+/// What every listing search shares: the per-address limit and the lanes
+/// that hold how many search at once (half the CPUs), so searching never
+/// takes the whole machine from saves and sign-ins.
+#[derive(Debug)]
+pub(crate) struct Searching {
+    limiter: crate::site_search::Limiter,
+    per_minute: u32,
+    lanes: Lanes,
+    budget: Duration,
+}
+
+#[derive(Debug)]
+struct Lanes {
+    busy: Mutex<usize>,
+    freed: Condvar,
+    most: usize,
+}
+
+/// A lane held; given back when dropped.
+struct Lane<'a>(&'a Lanes);
+
+impl Drop for Lane<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.0.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        *busy = busy.saturating_sub(1);
+        self.0.freed.notify_one();
+    }
+}
+
+impl Lanes {
+    fn new(most: usize) -> Lanes {
+        Lanes {
+            busy: Mutex::new(0),
+            freed: Condvar::new(),
+            most: most.max(1),
+        }
+    }
+
+    /// A free lane, waiting up to `wait` for one.
+    fn enter(&self, wait: Duration) -> Option<Lane<'_>> {
+        let until = Instant::now() + wait;
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        while *busy >= self.most {
+            let left = until.checked_duration_since(Instant::now())?;
+            busy = self
+                .freed
+                .wait_timeout(busy, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        *busy += 1;
+        Some(Lane(self))
+    }
+}
+
+/// One listing search's reply: its status, the page view, and how long
+/// to wait before trying again (a `503` or `429`).
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) view: ListingsView,
+    pub(crate) retry: Option<Duration>,
+}
+
+impl Searching {
+    /// `per_minute` searches per address, half the CPUs at once.
+    pub(crate) fn new(per_minute: u32) -> Searching {
+        let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+        Searching {
+            limiter: crate::site_search::Limiter::default(),
+            per_minute,
+            lanes: Lanes::new(cpus / 2),
+            budget: BUDGET,
+        }
+    }
+
+    /// With `lanes` lanes and a time budget of `budget` (tests).
+    #[cfg(test)]
+    pub(crate) fn with(per_minute: u32, lanes: usize, budget: Duration) -> Searching {
+        Searching {
+            lanes: Lanes::new(lanes),
+            budget,
+            ..Searching::new(per_minute)
+        }
+    }
+
+    /// The search at `path` in `view` for the raw query `query`, from
+    /// `client`. A search that can't run now says so (`busy`, `503`), never
+    /// with an empty page that would read as "nothing found".
+    pub(crate) fn search(
+        &self,
+        view: &ListingView,
+        path: &str,
+        query: Option<&str>,
+        client: Option<std::net::IpAddr>,
+    ) -> Option<Reply> {
+        let listing = view.listings.at(path)?;
+        let schema = listing.decl.schema();
+        let pairs = decode_pairs(query.unwrap_or(""));
+        let q = Query::parse(schema, pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        // Served without its trailing `/`, as every route is.
+        let url = path.trim_end_matches('/');
+        let mut page = ListingsView {
+            path: url.to_owned(),
+            ..ListingsView::default()
+        };
+        describe(&mut page, listing, &q);
+        if let Some(c) = client
+            && let Err(wait) = self.limiter.admit_up_to(c, Instant::now(), self.per_minute)
+        {
+            crate::save_stats::LISTING_LIMITED.fetch_add(1, Ordering::Relaxed);
+            page.state = "limited".to_owned();
+            page.limited = true;
+            return Some(Reply {
+                status: 429,
+                view: page,
+                retry: Some(wait.max(Duration::from_secs(1))),
+            });
+        }
+        let busy = |mut page: ListingsView| {
+            page.state = "busy".to_owned();
+            page.busy = true;
+            Some(Reply {
+                status: 503,
+                view: page,
+                retry: Some(Duration::from_secs(1)),
+            })
+        };
+        let Some(_lane) = self.lanes.enter(LANE_WAIT) else {
+            crate::save_stats::LISTING_LANE_FULL.fetch_add(1, Ordering::Relaxed);
+            return busy(page);
+        };
+        let began = Instant::now();
+        let until = began + self.budget;
+        let answer = listing
+            .index
+            .search_within(&q, &mut || Instant::now() < until);
+        let Ok(answer) = answer else {
+            crate::save_stats::LISTING_TOO_MUCH.fetch_add(1, Ordering::Relaxed);
+            return busy(page);
+        };
+        crate::save_stats::LISTING_SEARCH.add(began.elapsed());
+        let hits: Vec<Arc<Entry>> = answer
+            .hits
+            .iter()
+            .filter_map(|slug| {
+                let e = view.manifest.find(slug);
+                if e.is_none() {
+                    crate::save_stats::LISTING_MISSING.fetch_add(1, Ordering::Relaxed);
+                }
+                e
+            })
+            .collect();
+        page.hits = Arc::new(hits);
+        page.total = i64::try_from(answer.total).unwrap_or(i64::MAX);
+        page.next = answer.next.map_or_else(String::new, |cursor| {
+            let mut next = format!("{url}?");
+            for (k, v) in pairs.iter().filter(|(k, _)| k != "after") {
+                next.push_str(&encode(k));
+                next.push('=');
+                next.push_str(&encode(v));
+                next.push('&');
+            }
+            next.push_str("after=");
+            next.push_str(&encode(&cursor));
+            next
+        });
+        page.left_out = Arc::new(
+            answer
+                .left_out
+                .into_iter()
+                .map(|(field, n)| {
+                    Arc::new(LeftOut {
+                        field,
+                        count: i64::try_from(n).unwrap_or(i64::MAX),
+                    })
+                })
+                .collect(),
+        );
+        Some(Reply {
+            status: 200,
+            view: page,
+            retry: None,
+        })
+    }
+}
+
+/// What was asked, for the page to show: the sort, the filters picked and
+/// the ranges read.
+fn describe(page: &mut ListingsView, listing: &Listing, q: &Query) {
+    let schema = listing.decl.schema();
+    let sort = q.sort_name(schema).unwrap_or("").to_owned();
+    page.sorts = Arc::new(
+        schema
+            .sort_names()
+            .enumerate()
+            .map(|(i, s)| {
+                Arc::new(Choice {
+                    value: s.to_owned(),
+                    selected: s == sort || (sort.is_empty() && i == 0),
+                })
+            })
+            .collect(),
+    );
+    page.sort = sort;
+    page.picked = Arc::new(
+        listing
+            .decl
+            .filters
+            .iter()
+            .filter_map(|(f, _)| {
+                let values = q.picked(schema, f)?;
+                Some(Arc::new(Picked {
+                    field: f.clone(),
+                    any: values.is_empty(),
+                    values: Arc::new(
+                        values
+                            .iter()
+                            .map(|v| {
+                                Arc::new(Choice {
+                                    value: v.clone(),
+                                    selected: true,
+                                })
+                            })
+                            .collect(),
+                    ),
+                }))
+            })
+            .collect(),
+    );
+    let shown = |n: Option<i64>| match n {
+        Some(i64::MIN | i64::MAX) | None => String::new(),
+        Some(n) => n.to_string(),
+    };
+    page.bounds = Arc::new(
+        listing
+            .decl
+            .ranges
+            .iter()
+            .filter_map(|(r, _)| match q.bounds(schema, r) {
+                (None, None) => None,
+                (lo, hi) => Some(Arc::new(Bound {
+                    field: r.clone(),
+                    min: shown(lo),
+                    max: shown(hi),
+                })),
+            })
+            .collect(),
+    );
+}
+
+/// The name/value pairs of a URL query (`+` for a space, `%XX` escapes);
+/// a pair that isn't UTF-8 once decoded is left out.
+fn decode_pairs(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .take(wasp_search::limits::QUERY_PARAMS + 1)
+        .filter_map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            Some((decode(k)?, decode(v)?))
+        })
+        .collect()
+}
+
+fn decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let hex = |c: u8| (c as char).to_digit(16);
+                match (
+                    b.get(i + 1).and_then(|c| hex(*c)),
+                    b.get(i + 2).and_then(|c| hex(*c)),
+                ) {
+                    (Some(h), Some(l)) => {
+                        out.push((h * 16 + l) as u8);
+                        i += 2;
+                    }
+                    _ => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `s` written for a URL query: letters, digits and `-._~` as they are,
+/// the rest as `%XX`.
+fn encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -896,18 +1216,16 @@ merc = "mercury"
     fn an_entry_saved_before_the_rules_changed_is_left_out_and_listed() {
         // `hours` was a decimal when the entries were saved; now search
         // needs it whole.
-        let before = fields(
-            &CONF
-                .replace(
-                    "[content.fields.listing.hours]\ntype = \"number\"\nwhole = true\n",
-                    "[content.fields.listing.hours]\ntype = \"number\"\n",
-                )
-                .split("[content.search.listing]")
-                .next()
-                .unwrap_or("")
-                .to_owned(),
-        )
-        .expect("fields");
+        let text = CONF
+            .replace(
+                "[content.fields.listing.hours]\ntype = \"number\"\nwhole = true\n",
+                "[content.fields.listing.hours]\ntype = \"number\"\n",
+            )
+            .split("[content.search.listing]")
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        let before = fields(&text).expect("fields");
         let store: Arc<dyn ContentStore> = Arc::new(MemoryStore::new());
         let mut m = Manifest::open_with(store.clone(), "", false, before.clone()).expect("open");
         let k = kind(&before);
@@ -979,6 +1297,211 @@ merc = "mercury"
         let e = fields("[content.search.nothing]\npath = \"/x/\"\n").expect_err("no kind");
         assert!(e.contains("not a kind"), "{e}");
         assert!(fields(CONF).is_ok());
+    }
+
+    /// A content of `n` live boats, `boat-0000` up, priced 1,000 up.
+    fn boats(n: i64) -> (Fields, Content) {
+        let f = fields(CONF).expect("fields");
+        let k = kind(&f);
+        let store: Arc<dyn ContentStore> = Arc::new(MemoryStore::new());
+        let mut m = Manifest::open_with(store, "", false, f.clone()).expect("open");
+        for i in 0..n {
+            let slug = format!("boat-{i:04}");
+            m.save(&draft(k, &slug, "live", priced(1_000 + i), ""))
+                .expect("save");
+        }
+        (f, Content::new(m))
+    }
+
+    fn ask(s: &Searching, c: &Content, query: &str) -> Reply {
+        s.search(&c.listing_view(), "/boats/", Some(query), None)
+            .expect("a search")
+    }
+
+    fn slugs(r: &Reply) -> Vec<String> {
+        r.view.hits.iter().map(|e| e.slug.clone()).collect()
+    }
+
+    #[test]
+    fn a_search_pages_by_its_next_address_to_the_end() {
+        let (_, c) = boats(30);
+        let s = Searching::with(1_000, 2, Duration::from_secs(5));
+        let first = ask(&s, &c, "sort=-price&n=7&make=merc&price.min=1005");
+        assert_eq!(first.status, 200);
+        assert_eq!(first.view.total, 25);
+        assert_eq!(first.view.sort, "-price");
+        assert!(
+            first
+                .view
+                .sorts
+                .iter()
+                .any(|c| c.value == "-price" && c.selected)
+        );
+        assert_eq!(first.view.picked[0].field, "make");
+        assert_eq!(first.view.picked[0].values[0].value, "mercury");
+        assert_eq!(first.view.bounds[0].min, "1005");
+        let mut all = slugs(&first);
+        let mut next = first.view.next.clone();
+        while !next.is_empty() {
+            let (path, query) = next.split_once('?').expect("a query");
+            assert_eq!(path, "/boats");
+            let r = ask(&s, &c, query);
+            assert_eq!(r.status, 200);
+            all.extend(slugs(&r));
+            next = r.view.next.clone();
+        }
+        let want: Vec<String> = (5..30).rev().map(|i| format!("boat-{i:04}")).collect();
+        assert_eq!(all, want);
+        // Asked for nothing: the first sort, no filter shown.
+        let plain = ask(&s, &c, "");
+        assert!(plain.view.sorts[0].selected && plain.view.picked.is_empty());
+        assert_eq!(plain.view.total, 30);
+    }
+
+    #[test]
+    fn a_cursor_carries_on_across_a_save_without_repeats() {
+        let (f, c) = boats(20);
+        let k = kind(&f);
+        let s = Searching::with(1_000, 2, Duration::from_secs(5));
+        let first = ask(&s, &c, "sort=price&n=5");
+        assert_eq!(slugs(&first)[0], "boat-0000");
+        // Seen ones and an unseen one move; the unseen one stays ahead.
+        c.save(
+            &draft(k, "boat-0001", "live", priced(50_000), ""),
+            Some("boat-0001"),
+        )
+        .expect("save");
+        c.save(
+            &draft(k, "boat-0012", "live", priced(1_002), ""),
+            Some("boat-0012"),
+        )
+        .expect("save");
+        let (_, query) = first.view.next.split_once('?').expect("next");
+        let second = ask(&s, &c, query);
+        let got = slugs(&second);
+        assert!(got.iter().all(|g| !slugs(&first).contains(g)), "{got:?}");
+        assert_eq!(got[0], "boat-0005");
+    }
+
+    #[test]
+    fn a_change_is_in_search_when_its_save_returns_under_load() {
+        let (f, c) = boats(200);
+        let k = kind(&f);
+        let s = Searching::with(1_000_000, 4, Duration::from_secs(5));
+        std::thread::scope(|scope| {
+            for t in 0..4i64 {
+                let (c, s) = (&c, &s);
+                scope.spawn(move || {
+                    // Each thread owns its own boats: 50 of them.
+                    for round in 0..60i64 {
+                        let i = t * 50 + (round * 7) % 50;
+                        let slug = format!("boat-{i:04}");
+                        let hide = round % 3 == 0;
+                        let price = 100_000 + t * 10_000 + round;
+                        let status = if hide { "review" } else { "live" };
+                        c.save(&draft(k, &slug, status, priced(price), ""), Some(&slug))
+                            .expect("save");
+                        let r = ask(s, c, &format!("price.min={price}&price.max={price}"));
+                        assert_eq!(r.status, 200);
+                        let found = slugs(&r).contains(&slug);
+                        assert_eq!(found, !hide, "{slug} round {round}");
+                        if hide {
+                            // Not held at all: every status asked.
+                            let any = format!("status=*&price.min={price}&price.max={price}");
+                            assert!(slugs(&ask(s, c, &any)).is_empty(), "{slug}");
+                        }
+                    }
+                });
+            }
+        });
+        let v = c.listing_view();
+        let fresh = Listings::build(v.manifest.fields().searches(), &v.manifest);
+        let q = Query::parse(fresh.at("/boats/").expect("s").decl.schema(), [("n", "48")]);
+        let live = v.listings.at("/boats/").expect("s");
+        assert_eq!(
+            live.index.search(&q),
+            fresh.at("/boats/").expect("s").index.search(&q)
+        );
+        assert_eq!(
+            live.index.len(),
+            fresh.at("/boats/").expect("s").index.len()
+        );
+    }
+
+    #[test]
+    fn a_search_out_of_time_or_lanes_says_busy_never_nothing_found() {
+        let (_, c) = boats(10);
+        let before = crate::save_stats::LISTING_TOO_MUCH.load(Ordering::Relaxed);
+        let s = Searching::with(1_000, 2, Duration::ZERO);
+        let r = ask(&s, &c, "make=merc");
+        assert_eq!((r.status, r.retry), (503, Some(Duration::from_secs(1))));
+        assert!(r.view.busy && r.view.state == "busy" && r.view.hits.is_empty());
+        assert!(crate::save_stats::LISTING_TOO_MUCH.load(Ordering::Relaxed) > before);
+        // Every lane taken: a wait, then busy, counted apart.
+        let s = Searching::with(1_000, 1, Duration::from_secs(5));
+        let held = s.lanes.enter(Duration::ZERO).expect("a lane");
+        let before = crate::save_stats::LISTING_LANE_FULL.load(Ordering::Relaxed);
+        let t = Instant::now();
+        let r = ask(&s, &c, "");
+        assert!(t.elapsed() >= LANE_WAIT);
+        assert!(r.status == 503 && r.view.busy);
+        assert!(crate::save_stats::LISTING_LANE_FULL.load(Ordering::Relaxed) > before);
+        drop(held);
+        assert_eq!(ask(&s, &c, "").status, 200);
+    }
+
+    #[test]
+    fn an_address_over_its_limit_is_told_to_wait() {
+        let (_, c) = boats(3);
+        let s = Searching::with(10, 2, Duration::from_secs(5));
+        let me = Some(std::net::IpAddr::from([192, 0, 2, 7]));
+        let v = c.listing_view();
+        for _ in 0..10 {
+            assert_eq!(s.search(&v, "/boats/", None, me).expect("s").status, 200);
+        }
+        let r = s.search(&v, "/boats/", None, me).expect("s");
+        assert!(r.status == 429 && r.view.limited && r.retry.is_some());
+        let other = Some(std::net::IpAddr::from([192, 0, 2, 8]));
+        assert_eq!(s.search(&v, "/boats/", None, other).expect("s").status, 200);
+        assert!(s.search(&v, "/nowhere/", None, other).is_none());
+    }
+
+    #[test]
+    fn a_hit_the_content_beside_it_lacks_is_dropped_and_counted() {
+        let (f, c) = boats(3);
+        let s = Searching::with(1_000, 2, Duration::from_secs(5));
+        let v = c.listing_view();
+        let empty = Manifest::open_with(Arc::new(MemoryStore::new()), "", false, f).expect("open");
+        let odd = ListingView {
+            manifest: Arc::new(empty),
+            listings: v.listings.clone(),
+            generation: v.generation,
+        };
+        let before = crate::save_stats::LISTING_MISSING.load(Ordering::Relaxed);
+        let r = s.search(&odd, "/boats/", None, None).expect("s");
+        assert!(r.view.hits.is_empty() && r.view.total == 3);
+        assert_eq!(
+            crate::save_stats::LISTING_MISSING.load(Ordering::Relaxed) - before,
+            3
+        );
+    }
+
+    #[test]
+    fn query_text_is_read_and_written_back_alike() {
+        let pairs = decode_pairs("make=merc+boats&price.min=%31%30&bad=%ff&x&&q=a%26b");
+        assert_eq!(
+            pairs,
+            [
+                ("make".to_owned(), "merc boats".to_owned()),
+                ("price.min".to_owned(), "10".to_owned()),
+                ("x".to_owned(), String::new()),
+                ("q".to_owned(), "a&b".to_owned()),
+            ]
+        );
+        for v in ["a b&c=d", "é/+%", "plain-1.2_~"] {
+            assert_eq!(decode(&encode(v)).as_deref(), Some(v));
+        }
+        assert_eq!(decode("100%"), Some("100%".to_owned()));
     }
 
     #[test]

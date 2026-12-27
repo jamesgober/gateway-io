@@ -235,6 +235,13 @@ impl Query {
             .map_or((None, None), |&(_, lo, hi)| (lo, hi))
     }
 
+    /// The name of the sort asked, or `None` when none was (the first
+    /// declared is used).
+    #[must_use]
+    pub fn sort_name<'s>(&self, schema: &'s Schema) -> Option<&'s str> {
+        schema.sorts.get(self.sort?).map(|s| s.name.as_str())
+    }
+
     /// The page size: the one asked, or [`limits::PAGE_DEFAULT`].
     #[must_use]
     pub fn page_size(&self) -> usize {
