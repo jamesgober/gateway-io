@@ -1802,8 +1802,7 @@ impl NexAuth {
     fn records_at(&self, paths: impl Iterator<Item = String>) -> Vec<nex_db::EntityId> {
         let content = self.db.db().content();
         paths
-            .filter_map(|p| content.resolve(&self.directory, &p).ok().flatten())
-            .map(|route| route.entity())
+            .filter_map(|p| super::page_of(content.resolve(&self.directory, &p).ok().flatten()))
             .collect()
     }
 
@@ -2748,8 +2747,8 @@ impl NexAuth {
             (self.directory.to_string(), format!("/{hex}")),
             (self.pictures_site(), format!("/{hex}")),
         ] {
-            if let Some(route) = content.resolve(&site, &path).map_err(nex)? {
-                first.push(route.entity());
+            if let Some(rid) = super::page_of(content.resolve(&site, &path).map_err(nex)?) {
+                first.push(rid);
             }
         }
         let prefix = format!("/{hex}/");

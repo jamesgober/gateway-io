@@ -55,6 +55,16 @@ fn update_in(
     content.publish(rid).map(|_| ())
 }
 
+/// The record a path serves, from what [`resolve`](nex_db::Content::resolve)
+/// found. nex-db keeps a deleted record's path as gone (410), and a moved
+/// one's as a redirect, until another record takes it: neither is a record
+/// at that path, and a save there makes a new one.
+pub(crate) fn page_of(route: Option<nex_db::RouteEntry>) -> Option<nex_db::EntityId> {
+    route
+        .filter(|r| r.kind() == nex_db::RouteKind::Page)
+        .map(|r| r.entity())
+}
+
 /// [`update_in`] as a commit of its own: a stop never leaves a draft that
 /// the entity's next change would publish.
 fn update_now(db: &nex_db::Database, rid: nex_db::EntityId, patch: &Patch) -> nex_db::Result<()> {
@@ -1697,10 +1707,10 @@ impl NexStore {
         for (name, value) in &custom {
             fields.push((name.as_str(), value));
         }
-        match content.resolve(&self.site, &path).map_err(nex)? {
-            Some(route) => {
+        match page_of(content.resolve(&self.site, &path).map_err(nex)?) {
+            Some(rid) => {
                 let patch = fields.iter().fold(Patch::new(), |p, (k, v)| p.set(*k, *v));
-                steps.push(Step::Update(route.entity(), patch));
+                steps.push(Step::Update(rid, patch));
             }
             None => {
                 let entity = fields
@@ -1716,11 +1726,12 @@ impl NexStore {
         // A slug is one entry: when its kind changed, the other kinds'
         // routes go, or the next boot could read the old one back.
         for other in self.every_kind().filter(|k| *k != entry.kind) {
-            if let Some(route) = content
-                .resolve(&self.site, &path_of(other, &entry.slug))
-                .map_err(nex)?
-            {
-                steps.push(Step::Delete(route.entity()));
+            if let Some(rid) = page_of(
+                content
+                    .resolve(&self.site, &path_of(other, &entry.slug))
+                    .map_err(nex)?,
+            ) {
+                steps.push(Step::Delete(rid));
             }
         }
         Ok(())
@@ -1732,11 +1743,12 @@ impl NexStore {
         let content = self.db.db().content();
         let mut any = false;
         for kind in self.every_kind() {
-            if let Some(route) = content
-                .resolve(&self.site, &path_of(kind, slug))
-                .map_err(nex)?
-            {
-                steps.push(Step::Delete(route.entity()));
+            if let Some(rid) = page_of(
+                content
+                    .resolve(&self.site, &path_of(kind, slug))
+                    .map_err(nex)?,
+            ) {
+                steps.push(Step::Delete(rid));
                 any = true;
             }
         }
@@ -2520,11 +2532,7 @@ impl NexAuth {
     ) -> Result<(), StoreError> {
         let content = self.db.db().content();
         let path = format!("/{}", hex_of(account));
-        if content
-            .resolve(&self.directory, &path)
-            .map_err(nex)?
-            .is_some()
-        {
+        if page_of(content.resolve(&self.directory, &path).map_err(nex)?).is_some() {
             return Ok(());
         }
         let entity = Entity::new(DIRECTORY_KIND)
@@ -3846,6 +3854,84 @@ mod tests {
                 ("shown".into(), false, String::new(), String::new()),
             ]
         );
+    }
+
+    /// A deleted entry's path stays gone in nex-db until another record
+    /// takes it: a save there makes a new record, and a second removal
+    /// finds nothing to remove.
+    #[test]
+    fn a_slug_whose_entry_was_removed_is_saved_again() {
+        use crate::content::ContentStore as _;
+        let db = NexDb::open_temporary().expect("open");
+        let store = super::NexStore::new(db.clone()).with_kinds(vec!["listing".into()]);
+        store.put(&listing("again", "live")).expect("put");
+        assert!(store.remove("again").expect("removed"));
+        assert!(
+            !store.remove("again").expect("nothing left"),
+            "gone is gone"
+        );
+        store.put(&listing("again", "sold")).expect("saved again");
+        assert_eq!(
+            read(&store),
+            [("again".into(), false, "sold".into(), "42".into())]
+        );
+        assert!(store.remove("again").expect("removed"));
+        assert!(read(&store).is_empty());
+    }
+
+    /// A path whose record moved redirects to it, and is no record of its
+    /// own: a save there makes a new record and leaves the moved one as it
+    /// is, and so does removing that slug afterwards. wasp never moves a
+    /// record (a rename is a new record and a removal), so only another
+    /// tool's move leaves such a path.
+    #[test]
+    fn a_save_at_a_moved_records_old_path_leaves_the_moved_record_alone() {
+        use crate::content::ContentStore as _;
+        let db = NexDb::open_temporary().expect("open");
+        let store = super::NexStore::new(db.clone()).with_kinds(vec!["listing".into()]);
+        store.put(&listing("a", "live")).expect("put");
+        let content = db.db().content();
+        let moved = content
+            .resolve(super::SITE, "/listing/a")
+            .expect("resolve")
+            .expect("a route")
+            .entity();
+        content.set_path(moved, "/listing/b").expect("moved");
+        let old = content
+            .resolve(super::SITE, "/listing/a")
+            .expect("resolve")
+            .expect("a route");
+        assert!(
+            matches!(old.kind(), nex_db::RouteKind::Redirect { to, .. } if to == moved),
+            "{old:?}"
+        );
+        store
+            .put(&listing("a", "sold"))
+            .expect("saved at the old path");
+        let state = |rid| {
+            content
+                .get(rid)
+                .expect("get")
+                .expect("there")
+                .field("state")
+                .and_then(nex_db::Value::as_text)
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            state(moved).as_deref(),
+            Some("live"),
+            "the moved record is as it was"
+        );
+        let new = content
+            .resolve(super::SITE, "/listing/a")
+            .expect("resolve")
+            .expect("a route");
+        assert_eq!(new.kind(), nex_db::RouteKind::Page, "no longer a redirect");
+        assert_ne!(new.entity(), moved);
+        assert_eq!(state(new.entity()).as_deref(), Some("sold"));
+        assert!(store.remove("a").expect("removed"));
+        assert_eq!(state(moved).as_deref(), Some("live"), "still as it was");
+        assert!(content.get(new.entity()).expect("get").is_none());
     }
 
     #[test]
