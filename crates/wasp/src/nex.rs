@@ -1442,6 +1442,59 @@ pub fn restore_at(
     restore_or_damage(backup, into, position).map_err(|(e, _)| e)
 }
 
+/// As [`restore_or_damage`], and when `trusted`, with nothing in the backup
+/// authenticated (nex-db's `restore_unauthenticated`): only for a copy
+/// whose files wasp knows nobody changed, or that a person vouches for.
+/// The database restored that way opens only once
+/// [`reauthenticate_restored`] accepts it.
+pub(crate) fn restore_or_damage_as(
+    backup: &std::path::Path,
+    into: &std::path::Path,
+    position: Option<u64>,
+    trusted: bool,
+) -> Result<u64, (StoreError, bool)> {
+    if !trusted {
+        return restore_or_damage(backup, into, position);
+    }
+    let point = position.map_or(nex_db::RestorePoint::Latest, |p| {
+        nex_db::RestorePoint::Position(nex_db::Position::from_u64(p))
+    });
+    let at = nex_db::restore_unauthenticated(backup, into, point).map_err(|e| {
+        let damaged = is_damage(&e);
+        (nex(e), damaged)
+    })?;
+    unclean::record_restored(into).map_err(|e| {
+        let e = StoreError::other(format!(
+            "the database was restored into {}, but it could not be written to disk: {e}",
+            into.display()
+        ));
+        (e, false)
+    })?;
+    Ok(at.get())
+}
+
+/// Accepts a database just restored with [`restore_or_damage_as`] from a
+/// trusted copy, so that it opens: with `key` (derived from the master
+/// secret), or the key file in it when `None`. Nothing else ever calls
+/// nex-db's reauthenticate on a restore.
+pub(crate) fn reauthenticate_restored(
+    dir: &Path,
+    key: Option<&[u8; 32]>,
+) -> Result<usize, StoreError> {
+    let keys = match key {
+        Some(k) => {
+            let mut copy = *k;
+            nex_db::Keys::secret(&mut copy)
+        }
+        None => nex_db::Keys::in_directory(),
+    };
+    match nex_db::reauthenticate(dir, keys) {
+        Ok(done) => Ok(done.stores.len()),
+        Err(nex_db::Error::AlreadyAuthenticated) => Ok(0),
+        Err(e) => Err(nex(e)),
+    }
+}
+
 /// As [`restore_at`], with whether a failure means the backup is damaged,
 /// or in a format this build doesn't know (`true`), as against trouble
 /// reading or writing it, a full disk say, that may pass (`false`).
