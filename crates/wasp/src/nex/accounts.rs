@@ -425,7 +425,7 @@ mod stop_tests {
         );
         // As after a start: counts empty, the account emails not read yet.
         auth.gate = std::sync::Arc::default();
-        assert!(!auth.gate.has_real());
+        assert!(auth.gate.wants_real());
         let wrong = if code_now(&secret) == "000000" {
             "111111"
         } else {
@@ -435,7 +435,7 @@ mod stop_tests {
             auth.check_code(user, wrong).expect("code"),
             super::CodeCheck::Wrong
         );
-        assert!(auth.gate.has_real(), "the emails were read first");
+        assert!(!auth.gate.wants_real(), "the emails were read first");
         assert_eq!(auth.gate.held("first@example.com", Class::Known), 1);
         assert_eq!(auth.gate.held("first@example.com", Class::Unknown), 0);
     }
@@ -1614,7 +1614,7 @@ impl NexAuth {
         let Some((_, known)) = super::gate::shares(lockout.attempts) else {
             return Some(None);
         };
-        if !self.gate.has_real() {
+        if let Some(_reading) = self.gate.start_real() {
             self.read_real();
         }
         self.gate

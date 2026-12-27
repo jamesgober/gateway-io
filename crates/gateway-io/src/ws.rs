@@ -125,7 +125,9 @@ pub(crate) const WS_MESSAGES: BudgetClass = BudgetClass(1);
 /// [`Revoker::account`] and [`Revoker::session`] revoke the key in the
 /// bouncer with eject-now: everything running under it ends, idle WebSockets
 /// too, and the account's next sign-in or upgrade binds as usual (a
-/// revocation reaches only what existed when it was made). When the account
+/// revocation reaches only what existed when it was made). A connection
+/// opening at that moment is checked again as it opens, the way the recheck
+/// checks one, so it closes then if its session has ended. When the account
 /// itself asked (a password change, signing out everywhere), its own request
 /// is running under that key, so [`Revoker::account_sockets`] ends only its
 /// WebSockets.
@@ -500,26 +502,54 @@ impl WsHub {
             .map(|(tag, l)| (*tag, l.env.clone(), Arc::clone(&l.head), l.identity, l.rule))
             .collect();
         for (tag, env, head, was, rule) in open {
-            let found = identify(&self.core, &self.pool, &env, &*head, &mut |_| {
-                Upgrade::NotHere
-            });
-            let keep = match found {
-                Identified::Caller(now, _) => {
-                    // Changed permissions end it too: the service read what
-                    // they allowed when it opened.
-                    now.subject() == was.subject()
-                        && now.perms() == was.perms()
-                        && now.standing() == Standing::Good
-                        && matches!(self.core.access().check(&now, &rule), Decision::Allow)
-                }
-                // The store cannot answer, or the pool is busy: ask again
-                // next time rather than end a connection on a guess.
-                Identified::Refused(503) => true,
-                Identified::Refused(_) => false,
-            };
-            if !keep {
+            if !self.keeps(&env, &head, was, &rule) {
                 self.eject(tag);
             }
+        }
+    }
+
+    /// What open connection `tag` finds when its head is authenticated
+    /// once more as it opens, with the recheck's test. From the moment it
+    /// is in the open list, anything that ends its account's sockets finds
+    /// it too.
+    fn at_open(&self, tag: u64) -> Verdict {
+        let found = lock(&self.live)
+            .get(&tag)
+            .map(|l| (l.env.clone(), Arc::clone(&l.head), l.identity, l.rule));
+        match found {
+            Some((env, head, was, rule)) => self.verdict(&env, &head, was, &rule),
+            None => Verdict::End,
+        }
+    }
+
+    /// Whether a connection opened by `was` under `rule` may stay open: its
+    /// head, authenticated again, gives the same caller and permissions, in
+    /// good standing, and the rule still lets it in.
+    fn keeps(&self, env: &Envelope, head: &OwnedHead, was: Identity, rule: &Rule) -> bool {
+        self.verdict(env, head, was, rule) == Verdict::Keep
+    }
+
+    fn verdict(&self, env: &Envelope, head: &OwnedHead, was: Identity, rule: &Rule) -> Verdict {
+        let found = identify(&self.core, &self.pool, env, head, &mut |_| Upgrade::NotHere);
+        match found {
+            Identified::Caller(now, _) => {
+                if now.standing() != Standing::Good
+                    || !matches!(self.core.access().check(&now, rule), Decision::Allow)
+                {
+                    Verdict::End
+                } else if now.subject() == was.subject() && now.perms() == was.perms() {
+                    Verdict::Keep
+                } else {
+                    // Let in, but with other permissions: the service read
+                    // what they allowed when it opened, so this connection
+                    // ends and a new one starts with what holds now.
+                    Verdict::Again
+                }
+            }
+            // The store cannot answer, or the pool is busy: ask again
+            // next time rather than end a connection on a guess.
+            Identified::Refused(503) => Verdict::Keep,
+            Identified::Refused(_) => Verdict::End,
         }
     }
 
@@ -544,6 +574,18 @@ impl WsHub {
             let _ = self.bouncer.apply(Directive::revoke(c).eject_now());
         }
     }
+}
+
+/// What a check of an open connection's head finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// The same caller and permissions, still let in.
+    Keep,
+    /// Still let in, with other permissions: a new connection gets what
+    /// holds now.
+    Again,
+    /// Not let in now.
+    End,
 }
 
 fn recheck_loop(hub: &Weak<WsHub>, stop: &Receiver<()>, every: Duration) {
@@ -599,6 +641,20 @@ impl WebSocketService for GatewayWs {
             let _ = conn.close(1008, "too many connections");
             return;
         }
+        match self.hub.at_open(self.tag) {
+            Verdict::Keep => {}
+            Verdict::Again => {
+                // Not a sign-out: the page simply connects again.
+                self.hub.close(self.tag);
+                let _ = conn.close(1012, "connect again");
+                return;
+            }
+            Verdict::End => {
+                self.hub.close(self.tag);
+                let _ = conn.close(1008, "session ended");
+                return;
+            }
+        }
         self.opened.store(true, Ordering::Release);
         self.inner.opened(env, conn);
     }
@@ -619,7 +675,9 @@ impl WebSocketService for GatewayWs {
     fn closed(&self, env: &Envelope, code: Option<u16>) {
         if self.opened.swap(false, Ordering::AcqRel) {
             self.inner.closed(env, code);
-            self.hub.close(self.tag);
         }
+        // Also when it ended before it was open (its opening check did not
+        // finish): its place goes back. A second call does nothing.
+        self.hub.close(self.tag);
     }
 }
