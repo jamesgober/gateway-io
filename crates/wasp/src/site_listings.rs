@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use wasp_core::suite::config::Config;
@@ -574,7 +574,8 @@ const SORT_LINKS_BYTES: usize = 16_384;
 /// finds none free answers "busy" at once: the other workers stay free for
 /// saves, sign-ins and every other page. A connection stays on the worker
 /// it was given, though, so a request on a connection whose worker is
-/// searching waits for that one search, up to its budget.
+/// searching waits for the searches ahead of it there, each up to its
+/// budget.
 #[derive(Debug)]
 pub(crate) struct Searching {
     limiter: crate::site_search::Limiter,
@@ -587,7 +588,8 @@ pub(crate) struct Searching {
 
 /// How many listing searches may run at once with `workers` connection
 /// workers: half of them, so at least one never searches (a request on a
-/// searching worker's own connections still waits for that search). With one worker
+/// searching worker's own connections still waits for the searches ahead
+/// of it). With one worker
 /// there is nothing to keep free: one search runs at a time, within
 /// [`ONE_WORKER_BUDGET`], and the site's other pages wait for it.
 #[must_use]
@@ -647,6 +649,21 @@ static LANES: std::sync::OnceLock<Arc<Lanes>> = std::sync::OnceLock::new();
 #[doc(hidden)]
 pub fn measure_with_search_lanes(n: usize) -> bool {
     LANES.set(Arc::new(Lanes::new(n))).is_ok()
+}
+
+/// Nanoseconds every search spends on the CPU before it reads the index,
+/// within its budget: 0 but in a measurement.
+static SEARCH_COST: AtomicU64 = AtomicU64::new(0);
+
+/// Makes every search of this process spend `cost` on the CPU first (at
+/// most its budget), as a slow search does: for a measurement of what
+/// searches near the budget do to the other requests.
+#[doc(hidden)]
+pub fn measure_with_search_cost(cost: Duration) {
+    SEARCH_COST.store(
+        u64::try_from(cost.as_nanos()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
 }
 
 /// One listing search's reply: its status, the page view, and how long
@@ -754,6 +771,13 @@ impl Searching {
         };
         let began = Instant::now();
         let until = began + self.budget;
+        let cost = SEARCH_COST.load(Ordering::Relaxed);
+        if cost > 0 {
+            let spent = began + Duration::from_nanos(cost);
+            while Instant::now() < spent.min(until) {
+                std::hint::spin_loop();
+            }
+        }
         let answer = listing
             .index
             .search_within(&q, &mut || Instant::now() < until);

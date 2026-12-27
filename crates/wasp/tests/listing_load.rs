@@ -12,6 +12,10 @@
 //! in the temp folder and removed at the end. `LISTING_LOAD_LANES=<n>`
 //! lets n searches run at once in place of half the workers, to compare
 //! with the limit off (`LISTING_LOAD_LANES=4` with 4 workers).
+//! `LISTING_LOAD_SEARCH_MS=<ms>` makes each search spend that long on the
+//! CPU first, as a search near the 50 ms budget does.
+//! `LISTING_LOAD_SIGNERS=<n>` runs n sign-in loops (2 by default): many
+//! loops keep the CPU busy with passwords and hide what searching adds.
 
 #![cfg(feature = "store-nex")]
 
@@ -32,7 +36,7 @@ const PASSWORD: &str = "correct horse battery staple";
 const EDITOR: &str = "ed@example.com";
 const ENTRIES: usize = 50_000;
 const WORKERS: u16 = 4;
-const SIGNERS: usize = 8;
+const SIGNERS: usize = 2;
 const PHASE: Duration = Duration::from_secs(20);
 const SEARCHERS: usize = 16;
 /// The site sits behind a proxy, as it does live: the test is the proxy
@@ -300,7 +304,7 @@ fn line(name: &str, v: &mut [Duration]) -> String {
 
 /// One phase: saves, sign-ins and page views measured, with `searchers`
 /// searching flat out beside them.
-fn phase(addr: SocketAddr, editor: &str, label: &str, searchers: usize) {
+fn phase(addr: SocketAddr, editor: &str, label: &str, searchers: usize, signers: usize) {
     let stop = Arc::new(AtomicBool::new(false));
     let got = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
     let first_other = Arc::new(AtomicU64::new(u64::MAX));
@@ -341,7 +345,7 @@ fn phase(addr: SocketAddr, editor: &str, label: &str, searchers: usize) {
             }
         }));
     }
-    for k in 0..SIGNERS {
+    for k in 0..signers {
         let signs = signs.clone();
         work.push(std::thread::spawn(move || {
             while Instant::now() < until {
@@ -400,6 +404,17 @@ fn saves_and_sign_ins_while_searches_run_flat_out() {
         assert!(wasp::site_listings::measure_with_search_lanes(n));
         println!("{n} searches at once (the limit off)");
     }
+    let signers = std::env::var("LISTING_LOAD_SIGNERS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(SIGNERS);
+    if let Some(ms) = std::env::var("LISTING_LOAD_SEARCH_MS")
+        .ok()
+        .and_then(|n| n.parse::<u64>().ok())
+    {
+        wasp::site_listings::measure_with_search_cost(Duration::from_millis(ms));
+        println!("each search spends {ms} ms first");
+    }
     let kept = std::env::var_os("LISTING_LOAD_DIR");
     let data: PathBuf = kept.clone().map_or_else(
         || std::env::temp_dir().join(format!("wasp-listing-load-{}", std::process::id())),
@@ -414,7 +429,7 @@ fn saves_and_sign_ins_while_searches_run_flat_out() {
     let auth = NexAuth::new(wiring.nex.clone().expect("nex-db"));
     auth.ensure_account(EDITOR, PASSWORD, &[MEMBER_ROLE, EDITOR_ROLE])
         .expect("editor");
-    for k in 0..SIGNERS {
+    for k in 0..signers {
         auth.ensure_account(&format!("load{k}@example.com"), PASSWORD, &[MEMBER_ROLE])
             .expect("account");
     }
@@ -442,11 +457,11 @@ fn saves_and_sign_ins_while_searches_run_flat_out() {
         "the search answers"
     );
     println!(
-        "{WORKERS} workers, {ENTRIES} entries, {SIGNERS} sign-in loops, 1 save loop, phases of {PHASE:?}"
+        "{WORKERS} workers, {ENTRIES} entries, {signers} sign-in loops, 1 save loop, phases of {PHASE:?}"
     );
-    phase(addr, &editor, "before", 0);
-    phase(addr, &editor, "searching", SEARCHERS);
-    phase(addr, &editor, "after", 0);
+    phase(addr, &editor, "before", 0, signers);
+    phase(addr, &editor, "searching", SEARCHERS, signers);
+    phase(addr, &editor, "after", 0, signers);
     let _ = door.close(Duration::from_secs(5));
     if kept.is_none() {
         // The database lets go a moment after the door closes.
