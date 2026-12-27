@@ -224,13 +224,49 @@ fn wait_open(door: &Door, n: usize) {
     assert_eq!(door.websockets(), n);
 }
 
-/// Whether the server ended `ws` (a close, or the connection cut).
+/// How long a test waits for the server before it counts as no answer.
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// What comes next on `ws`: a message, `Some(None)` when the connection
+/// ended without one, or `None` when nothing came within [`LIMIT`]. A read
+/// only waits (it keeps the connection alive), so past the limit the
+/// connection is cut here and the test fails instead of hanging.
+fn next(ws: &mut WebSocket<TcpStream>) -> Option<Option<Message>> {
+    let stream = ws.get_ref().try_clone().expect("clone");
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let watch = std::thread::spawn(move || {
+        let late = wait.recv_timeout(LIMIT).is_err();
+        if late {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        late
+    });
+    let read = ws.read().ok();
+    let _ = done.send(());
+    if watch.join().expect("watch") {
+        None
+    } else {
+        Some(read)
+    }
+}
+
+/// Whether the server ended `ws` (a close, or the connection cut) within
+/// [`LIMIT`].
 fn ended(ws: &mut WebSocket<TcpStream>) -> bool {
     loop {
-        match ws.read() {
-            Ok(Message::Close(_)) | Err(_) => return true,
-            Ok(_) => {}
+        match next(ws) {
+            Some(Some(Message::Close(_)) | None) => return true,
+            Some(Some(_)) => {}
+            None => return false,
         }
+    }
+}
+
+/// The close code of the very next message on `ws`, if it is a close.
+fn close_code(ws: &mut WebSocket<TcpStream>) -> Option<CloseCode> {
+    match next(ws) {
+        Some(Some(Message::Close(Some((code, _))))) => Some(code),
+        _ => None,
     }
 }
 
@@ -405,10 +441,7 @@ fn a_connection_whose_credential_stops_as_it_opens_closes_at_once() {
     tokens.once("ann");
     let mut ann = connect(addr, "/ws", MEMBER).expect("101");
     let at = std::time::Instant::now();
-    match ann.read() {
-        Ok(Message::Close(Some((code, _)))) => assert_eq!(code, CloseCode::POLICY_VIOLATION),
-        other => panic!("expected 1008, got {other:?}"),
-    }
+    assert_eq!(close_code(&mut ann), Some(CloseCode::POLICY_VIOLATION));
     assert!(at.elapsed() < Duration::from_secs(5), "closed as it opened");
     wait_open(&door, 0);
     // A working one opens as before.

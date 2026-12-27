@@ -76,6 +76,8 @@
   let loadingOlder = false;
   let retry = 0;
   let timer = null;
+  // This connection is the one more try after a 1008 (see afterClose).
+  let second = false;
   let counter = 0;
   let unseen = 0;
   const names = new Map(); // account -> name
@@ -3504,6 +3506,21 @@
   });
   tForm.querySelector('.send').addEventListener('pointerdown', (e) => { e.preventDefault(); });
 
+  // What a closed connection leads to: 'again' (connect now), 'sign-in',
+  // or 'wait' (connect after a growing wait). A 1008 is not always a
+  // sign-out: a token replaced by a device's proof while the connection
+  // opens ends it the same way, before the page hears of the new one. So a
+  // first 1008 is tried once more at once, and only a second, or a retry
+  // the server won't open, goes to sign-in. 1012 (connect again) waits the
+  // shortest wait.
+  function afterClose(code, renewing, opened, second) {
+    if (renewing) return 'again';
+    const out = code === 1008 || code === 4401 || code === 4403;
+    if (out && !second) return 'again';
+    if (out || (second && !opened)) return 'sign-in';
+    return 'wait';
+  }
+
   // The connection: reconnects with a growing wait, then catches up.
   function connect() {
     clearTimeout(timer);
@@ -3511,8 +3528,10 @@
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
     say(retry ? 'Reconnecting…' : 'Connecting…', 'wait');
     ws = new WebSocket(url);
-    ws.addEventListener('open', () => { send({ op: 'status' }); askPush(); });
+    let opened = false;
+    ws.addEventListener('open', () => { opened = true; send({ op: 'status' }); askPush(); });
     ws.addEventListener('message', (e) => {
+      second = false;
       let f;
       try { f = JSON.parse(e.data); } catch (_) { return; }
       handle(f);
@@ -3521,8 +3540,11 @@
       room = null;
       for (const r of rooms.values()) r.entered = false;
       for (const [nonce, p] of pending) if (p.sent) failed(nonce, 'Not sent.');
-      if (renewing) { renewing = false; retry = 0; connect(); return; }
-      if (e.code === 1008 || e.code === 4401 || e.code === 4403) {
+      const next = afterClose(e.code, renewing, opened, second);
+      second = next === 'again' && !renewing;
+      renewing = false;
+      if (next === 'again') { retry = 0; connect(); return; }
+      if (next === 'sign-in') {
         say('Signed out', 'bad');
         location.href = '/sign-in?next=/chat';
         return;

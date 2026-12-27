@@ -508,18 +508,17 @@ impl WsHub {
         }
     }
 
-    /// Whether open connection `tag` still has a caller that would be let
-    /// in now (the recheck's test), asked once as it opens: an upgrade
-    /// checked before a sign-out, a ban or a new level, and opened after it,
-    /// is then closed at once. From the moment it is in the open list,
-    /// anything that ends its account's sockets finds it too.
-    fn still_allowed(&self, tag: u64) -> bool {
+    /// What open connection `tag` finds when its head is authenticated
+    /// once more as it opens, with the recheck's test. From the moment it
+    /// is in the open list, anything that ends its account's sockets finds
+    /// it too.
+    fn at_open(&self, tag: u64) -> Verdict {
         let found = lock(&self.live)
             .get(&tag)
             .map(|l| (l.env.clone(), Arc::clone(&l.head), l.identity, l.rule));
         match found {
-            Some((env, head, was, rule)) => self.keeps(&env, &head, was, &rule),
-            None => false,
+            Some((env, head, was, rule)) => self.verdict(&env, &head, was, &rule),
+            None => Verdict::End,
         }
     }
 
@@ -527,20 +526,30 @@ impl WsHub {
     /// head, authenticated again, gives the same caller and permissions, in
     /// good standing, and the rule still lets it in.
     fn keeps(&self, env: &Envelope, head: &OwnedHead, was: Identity, rule: &Rule) -> bool {
+        self.verdict(env, head, was, rule) == Verdict::Keep
+    }
+
+    fn verdict(&self, env: &Envelope, head: &OwnedHead, was: Identity, rule: &Rule) -> Verdict {
         let found = identify(&self.core, &self.pool, env, head, &mut |_| Upgrade::NotHere);
         match found {
             Identified::Caller(now, _) => {
-                // Changed permissions end it too: the service read what
-                // they allowed when it opened.
-                now.subject() == was.subject()
-                    && now.perms() == was.perms()
-                    && now.standing() == Standing::Good
-                    && matches!(self.core.access().check(&now, rule), Decision::Allow)
+                if now.standing() != Standing::Good
+                    || !matches!(self.core.access().check(&now, rule), Decision::Allow)
+                {
+                    Verdict::End
+                } else if now.subject() == was.subject() && now.perms() == was.perms() {
+                    Verdict::Keep
+                } else {
+                    // Let in, but with other permissions: the service read
+                    // what they allowed when it opened, so this connection
+                    // ends and a new one starts with what holds now.
+                    Verdict::Again
+                }
             }
             // The store cannot answer, or the pool is busy: ask again
             // next time rather than end a connection on a guess.
-            Identified::Refused(503) => true,
-            Identified::Refused(_) => false,
+            Identified::Refused(503) => Verdict::Keep,
+            Identified::Refused(_) => Verdict::End,
         }
     }
 
@@ -565,6 +574,18 @@ impl WsHub {
             let _ = self.bouncer.apply(Directive::revoke(c).eject_now());
         }
     }
+}
+
+/// What a check of an open connection's head finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// The same caller and permissions, still let in.
+    Keep,
+    /// Still let in, with other permissions: a new connection gets what
+    /// holds now.
+    Again,
+    /// Not let in now.
+    End,
 }
 
 fn recheck_loop(hub: &Weak<WsHub>, stop: &Receiver<()>, every: Duration) {
@@ -620,10 +641,19 @@ impl WebSocketService for GatewayWs {
             let _ = conn.close(1008, "too many connections");
             return;
         }
-        if !self.hub.still_allowed(self.tag) {
-            self.hub.close(self.tag);
-            let _ = conn.close(1008, "session ended");
-            return;
+        match self.hub.at_open(self.tag) {
+            Verdict::Keep => {}
+            Verdict::Again => {
+                // Not a sign-out: the page simply connects again.
+                self.hub.close(self.tag);
+                let _ = conn.close(1012, "connect again");
+                return;
+            }
+            Verdict::End => {
+                self.hub.close(self.tag);
+                let _ = conn.close(1008, "session ended");
+                return;
+            }
         }
         self.opened.store(true, Ordering::Release);
         self.inner.opened(env, conn);
@@ -645,7 +675,9 @@ impl WebSocketService for GatewayWs {
     fn closed(&self, env: &Envelope, code: Option<u16>) {
         if self.opened.swap(false, Ordering::AcqRel) {
             self.inner.closed(env, code);
-            self.hub.close(self.tag);
         }
+        // Also when it ended before it was open (its opening check did not
+        // finish): its place goes back. A second call does nothing.
+        self.hub.close(self.tag);
     }
 }

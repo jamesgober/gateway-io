@@ -2685,7 +2685,7 @@ impl NexAuth {
         let Some((unknown, known)) = gate::shares(lockout.attempts) else {
             return check();
         };
-        if self.gate.wants_real() {
+        if let Some(_reading) = self.gate.start_real() {
             self.read_real();
         }
         let limit = match class {

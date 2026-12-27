@@ -1614,7 +1614,7 @@ impl NexAuth {
         let Some((_, known)) = super::gate::shares(lockout.attempts) else {
             return Some(None);
         };
-        if self.gate.wants_real() {
+        if let Some(_reading) = self.gate.start_real() {
             self.read_real();
         }
         self.gate

@@ -34,6 +34,23 @@ struct Real {
     /// When the last read failed: nothing is kept from it, only the wait
     /// before the next.
     failed: Option<Instant>,
+    /// A read is running: checks meanwhile use what is there.
+    reading: bool,
+}
+
+/// The one read of the account emails running now: when it ends, read or
+/// not, the next may start.
+#[must_use]
+pub(crate) struct RealRead<'a>(&'a Gate);
+
+impl Drop for RealRead<'_> {
+    fn drop(&mut self) {
+        self.0
+            .real
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reading = false;
+    }
 }
 
 /// Every realm's [`Gate`], by realm name.
@@ -171,10 +188,29 @@ impl Gate {
     }
 
     /// Whether the account emails should be read from the directory now:
-    /// not read yet, and no failed read in the last minute.
+    /// not read yet, no read running, and no failed read in the last minute.
+    #[cfg(test)]
     pub(crate) fn wants_real(&self) -> bool {
-        let real = self.real.read().unwrap_or_else(PoisonError::into_inner);
-        real.set.is_none() && real.failed.is_none_or(|at| at.elapsed() >= self.real_retry)
+        Self::wants(
+            &self.real.read().unwrap_or_else(PoisonError::into_inner),
+            self.real_retry,
+        )
+    }
+
+    fn wants(real: &Real, retry: Duration) -> bool {
+        real.set.is_none() && !real.reading && real.failed.is_none_or(|at| at.elapsed() >= retry)
+    }
+
+    /// The read of the account emails, when one should start now and no
+    /// other is running; `None` otherwise, and the check goes on with what
+    /// is there. One read at a time.
+    pub(crate) fn start_real(&self) -> Option<RealRead<'_>> {
+        let mut real = self.real.write().unwrap_or_else(PoisonError::into_inner);
+        if !Self::wants(&real, self.real_retry) {
+            return None;
+        }
+        real.reading = true;
+        Some(RealRead(self))
     }
 
     /// The account emails, read from the directory, with those that became
@@ -186,9 +222,21 @@ impl Gate {
         real.failed = None;
         let set = real.set.get_or_insert_with(HashSet::new);
         set.extend(read);
-        for key in early {
-            set.insert(key);
-            // Moved while the set is held, so no check counts in between.
+        set.extend(early);
+        // Tries already counted at an email among other emails come with
+        // it: those made before the read, while a failed read was waited
+        // out, and at emails that became an account's meanwhile. Moved while
+        // the set is held, so no check counts in between.
+        let held: Vec<u64> = self
+            .others
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .logs
+            .keys()
+            .filter(|key| set.contains(key))
+            .copied()
+            .collect();
+        for key in held {
             self.adopt(key);
         }
     }
@@ -640,6 +688,55 @@ mod tests {
         g.set_real(["ann@example.com"].into_iter());
         assert!(!g.wants_real());
         assert!(g.is_real(g.key("ann@example.com")));
+    }
+
+    #[test]
+    fn tries_counted_while_the_emails_were_unread_stay_counted() {
+        let g = Gate::default();
+        g.real_failed();
+        for _ in 0..5 {
+            g.reserve("ann@example.com", Class::Unknown, 5, WINDOW)
+                .expect("u")
+                .keep();
+        }
+        assert!(
+            g.reserve("ann@example.com", Class::Unknown, 5, WINDOW)
+                .is_none()
+        );
+        // The read a minute later works.
+        g.set_real(["ann@example.com"].into_iter());
+        assert!(
+            g.reserve("ann@example.com", Class::Unknown, 5, WINDOW)
+                .is_none(),
+            "five more tries would reach nex-db's own count"
+        );
+        assert_eq!(g.held("ann@example.com", Class::Unknown), 5);
+        assert_eq!(g.sizes(), (1, 0));
+    }
+
+    #[test]
+    fn one_read_of_the_emails_runs_at_a_time() {
+        let mut g = Gate::default();
+        let first = g.start_real().expect("the first read starts");
+        assert!(
+            g.start_real().is_none(),
+            "a second waits for nothing and reads nothing"
+        );
+        assert!(!g.wants_real());
+        // The first fails: the next starts after the wait, not before.
+        g.real_failed();
+        drop(first);
+        assert!(g.start_real().is_none());
+        g.real_retry = Duration::ZERO;
+        let again = g.start_real().expect("read again after the wait");
+        assert!(g.start_real().is_none());
+        g.set_real(["ann@example.com"].into_iter());
+        drop(again);
+        assert!(g.start_real().is_none(), "read: no more reads");
+        // A read that ends without an answer (a panic) lets the next start.
+        let g = Gate::default();
+        drop(g.start_real().expect("starts"));
+        assert!(g.start_real().is_some());
     }
 
     #[test]
