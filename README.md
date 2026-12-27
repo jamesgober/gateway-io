@@ -162,6 +162,14 @@ On a server with several installs, a live site and a test site say, `deploy/roll
 
 ### Upgrading an install
 
+A build on nex-db 0.9.57 or later opens a database an earlier build wrote only once you have accepted it, one time. Until then the start refuses with `"refusal":"database-not-authenticated"` and changes nothing, and the shim answers `503` as for the other refusals that need a person. Upgrade with the flag that does it, with the site stopped cleanly for the upgrade:
+
+```bash
+./wasp upgrade wasp-<commit>-x86_64-linux-musl.tar.gz --dir ~/wasp --reauthenticate
+```
+
+or, by hand with the site stopped, `./wasp db upgrade --reauthenticate`. It runs only on a database that was closed cleanly: never after a crash, where the start opens the database as it is, or on a folder you didn't expect to change; restore the newest backup instead. A rollback to an earlier build and back again needs it once more. The next backup after the upgrade can't add to the backup from before it: that one is put aside in the backup folder as `nex.<time>.before-upgrade` and a new one begun (see [deploy/BACKUP.md](deploy/BACKUP.md)).
+
 A start can now refuse a folder that other users of the machine can read, such as a log folder an older build made at mode 0755. The message names the folder and the fix, for example `run: chmod 700 /home/you/.local/share/wasp/logs`. Run it (or delete the folder so it is made again, private) and start again.
 
 The configuration file is checked the same way: one that other accounts can change is refused. On Windows a file on a drive that keeps no permissions (FAT or exFAT, often a second drive or a USB disk) still loads, with a warning to move it to an NTFS drive.
