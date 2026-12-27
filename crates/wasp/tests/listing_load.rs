@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gateway_io::{Door, Settings, WebServices};
+use gateway_io::{Door, IngressMode, Settings, WebServices};
 use wasp::content::{BisonStore, ContentStore, Draft, Fields, Kind, Manifest, Publish};
 use wasp::nex::{EDITOR_ROLE, MEMBER_ROLE, NexAuth};
 use wasp_core::suite::config::Config;
@@ -32,6 +32,15 @@ const WORKERS: u16 = 4;
 const SIGNERS: usize = 8;
 const PHASE: Duration = Duration::from_secs(20);
 const SEARCHERS: usize = 16;
+/// The site sits behind a proxy, as it does live: the test is the proxy
+/// (127.0.0.1) and names each client in `X-Forwarded-For`. Saves,
+/// sign-ins and pages come from `PEOPLE`; searcher `n` from
+/// `10.8.n.1`, so each has its own limit of searches a minute.
+const PEOPLE: [u8; 4] = [10, 9, 0, 1];
+
+fn searcher_ip(n: usize) -> std::net::IpAddr {
+    std::net::IpAddr::from([10, 8, u8::try_from(n).unwrap_or(u8::MAX), 1])
+}
 
 fn slash(p: &Path) -> String {
     p.display()
@@ -42,7 +51,7 @@ fn slash(p: &Path) -> String {
 fn text(data: &Path) -> String {
     let theme = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes/default");
     format!(
-        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\n\n[gateway]\nworkers = {WORKERS}\n\n\
+        "[site]\ntheme = \"{}\"\ntheme_poll = \"0s\"\nlisting_searches_per_minute = 100000\n\n[gateway]\nworkers = {WORKERS}\n\n\
          [auth]\nstore = \"nex\"\n\n[auth.lockout]\naddress_attempts = 100000\naccount_sign_ins = 100000\n\n[content]\nstore = \"bison\"\npath = \"{}\"\n\n[nex]\npath = \"{}\"\n\n\
          [content.kind.listing]\nlabel = \"Boats\"\npath = \"/boat/\"\ntemplate = \"post\"\n\n\
          [content.fields.listing.make]\ntype = \"select\"\nlabel = \"Make\"\noptions = [\"Mercury\", \"Yamaha\", \"Fountain\", \"Sea Ray\"]\n\n\
@@ -144,7 +153,10 @@ fn get(addr: SocketAddr, target: &str, cookie: &str) -> Got {
     };
     send(
         addr,
-        &format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n{c}Connection: close\r\n\r\n"),
+        &format!(
+            "GET {target} HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {}\r\n{c}Connection: close\r\n\r\n",
+            std::net::IpAddr::from(PEOPLE)
+        ),
     )
 }
 
@@ -152,7 +164,8 @@ fn post(addr: SocketAddr, target: &str, cookie: &str, body: &str) -> Got {
     send(
         addr,
         &format!(
-            "POST {target} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST {target} HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {}\r\nCookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            std::net::IpAddr::from(PEOPLE),
             body.len()
         ),
     )
@@ -187,21 +200,38 @@ fn sign_in(addr: SocketAddr, email: &str) -> String {
 }
 
 /// Searches on one kept-alive connection until `stop`, counting answers.
-fn searcher(addr: SocketAddr, stop: &AtomicBool, ok: &AtomicU64, busy: &AtomicU64, n: usize) {
+/// `got` counts 200, 503 and any other answer; `first_other` is the
+/// first other answer's time in ms after `from` (the address's limit,
+/// 100,000 a minute at most, ran out), `u64::MAX` while there is none.
+fn searcher(
+    addr: SocketAddr,
+    stop: &AtomicBool,
+    got: &[AtomicU64; 3],
+    first_other: &AtomicU64,
+    from: Instant,
+    n: usize,
+) {
+    // Every query differs (a price floor from the count), so none is
+    // answered from the guest cache: each one searches the entries.
     let queries = [
-        "/boats?sort=-price&n=48",
-        "/boats?make=yamaha&price.min=50000&price.max=300000&n=48",
-        "/boats",
-        "/boats?make=mercury&make=fountain&sort=price&n=48",
+        "/boats?sort=-price&n=48&price.min=",
+        "/boats?make=yamaha&price.max=300000&n=48&price.min=",
+        "/boats?price.min=",
+        "/boats?make=mercury&make=fountain&sort=price&n=48&price.min=",
     ];
+    let me = searcher_ip(n);
     let mut s = TcpStream::connect(addr).expect("connect");
     let mut r = BufReader::new(s.try_clone().expect("clone"));
     let mut i = n;
     while !stop.load(Ordering::Relaxed) {
         let q = queries[i % queries.len()];
-        i += 1;
-        if s.write_all(format!("GET {q} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-            .is_err()
+        let floor = i / queries.len();
+        i += 16;
+        if s.write_all(
+            format!("GET {q}{floor} HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {me}\r\n\r\n")
+                .as_bytes(),
+        )
+        .is_err()
         {
             s = TcpStream::connect(addr).expect("connect");
             r = BufReader::new(s.try_clone().expect("clone"));
@@ -234,8 +264,13 @@ fn searcher(addr: SocketAddr, stop: &AtomicBool, ok: &AtomicU64, busy: &AtomicU6
             close = true;
         }
         match status {
-            200 => ok.fetch_add(1, Ordering::Relaxed),
-            _ => busy.fetch_add(1, Ordering::Relaxed),
+            200 => got[0].fetch_add(1, Ordering::Relaxed),
+            503 => got[1].fetch_add(1, Ordering::Relaxed),
+            _ => {
+                let ms = u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+                first_other.fetch_min(ms, Ordering::Relaxed);
+                got[2].fetch_add(1, Ordering::Relaxed)
+            }
         };
         if close {
             s = TcpStream::connect(addr).expect("connect");
@@ -264,12 +299,14 @@ fn line(name: &str, v: &mut [Duration]) -> String {
 /// searching flat out beside them.
 fn phase(addr: SocketAddr, editor: &str, label: &str, searchers: usize) {
     let stop = Arc::new(AtomicBool::new(false));
-    let (ok, busy) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let got = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
+    let first_other = Arc::new(AtomicU64::new(u64::MAX));
+    let from = Instant::now();
     let mut threads = Vec::new();
     for n in 0..searchers {
-        let (stop, ok, busy) = (stop.clone(), ok.clone(), busy.clone());
+        let (stop, got, first_other) = (stop.clone(), got.clone(), first_other.clone());
         threads.push(std::thread::spawn(move || {
-            searcher(addr, &stop, &ok, &busy, n)
+            searcher(addr, &stop, &got, &first_other, from, n)
         }));
     }
     let saves = Arc::new(Mutex::new(Vec::new()));
@@ -280,10 +317,14 @@ fn phase(addr: SocketAddr, editor: &str, label: &str, searchers: usize) {
     {
         let (saves, editor, label) = (saves.clone(), editor.to_owned(), label.to_owned());
         work.push(std::thread::spawn(move || {
+            // The store is kept between runs: each run's slugs are its own.
+            let run = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
             let mut i = 0u64;
             while Instant::now() < until {
                 let csrf = get(addr, "/admin/new/listing", &editor).csrf();
-                let slug = format!("load-{label}-{i}");
+                let slug = format!("load-{run}-{label}-{i}");
                 i += 1;
                 let body = format!(
                     "kind=listing&slug={slug}&was=&title=Load&summary=&date=2026-12-01&body=A+boat.&status=live&publish_at=&f_make=Yamaha&f_price=12345&csrf_token={}",
@@ -292,7 +333,7 @@ fn phase(addr: SocketAddr, editor: &str, label: &str, searchers: usize) {
                 let t = Instant::now();
                 let r = post(addr, "/admin/save", &editor, &body);
                 let took = t.elapsed();
-                assert_eq!(r.status, 303, "save: {}", r.head);
+                assert_eq!(r.status, 303, "save: {}\n{}", r.head, r.body);
                 saves.lock().expect("saves").push(took);
             }
         }));
@@ -331,10 +372,15 @@ fn phase(addr: SocketAddr, editor: &str, label: &str, searchers: usize) {
     println!("{}", line("sign-ins", &mut signs.lock().expect("signs")));
     println!("{}", line("pages", &mut views.lock().expect("views")));
     if searchers > 0 {
-        let (o, b) = (ok.load(Ordering::Relaxed), busy.load(Ordering::Relaxed));
-        let secs = PHASE.as_secs_f64();
+        let [o, b, x] = [0, 1, 2].map(|i| got[i].load(Ordering::Relaxed));
+        let f = first_other.load(Ordering::Relaxed);
+        let secs = if f == u64::MAX {
+            PHASE.as_secs_f64()
+        } else {
+            f as f64 / 1000.0
+        };
         println!(
-            "searches  200={o} ({:.0}/s)  busy={b} ({:.0}/s)",
+            "searches  over the first {secs:.1}s: 200={o} ({:.0}/s)  503={b} ({:.0}/s); then other={x} (the address's limit)",
             o as f64 / secs,
             b as f64 / secs
         );
@@ -367,7 +413,13 @@ fn saves_and_sign_ins_while_searches_run_flat_out() {
         listen: "127.0.0.1:0".into(),
         workers: WORKERS,
         passports: 256,
-        exempt: vec![std::net::IpAddr::from([127, 0, 0, 1])],
+        ingress: IngressMode::Proxy {
+            trusted: vec!["127.0.0.1".into()],
+            forwarded_proto: false,
+        },
+        exempt: std::iter::once(std::net::IpAddr::from(PEOPLE))
+            .chain((0..SEARCHERS).map(searcher_ip))
+            .collect(),
         ..Settings::default()
     };
     let door = Door::open(wiring.core, &settings, UrgentLine::detached(), web).expect("opens");
