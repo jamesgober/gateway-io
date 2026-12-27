@@ -97,6 +97,7 @@ mod site_assets;
 mod site_feeds;
 #[cfg(feature = "store-nex")]
 mod site_files;
+pub mod site_listings;
 #[cfg(feature = "store-nex")]
 pub mod site_media;
 #[cfg(feature = "store-nex")]

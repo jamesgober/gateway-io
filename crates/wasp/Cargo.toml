@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 wasp-core = { path = "../wasp-core" }
+wasp-search = { path = "../wasp-search" }
 gateway-io = { path = "../gateway-io" }
 # The gates: accounts, sessions in memory, rules, sign-in and sign-out, CSRF.
 gatekeeper-io = { workspace = true, optional = true }

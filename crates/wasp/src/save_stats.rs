@@ -60,6 +60,8 @@ pub(crate) static PUB_WRITER: Timer = Timer::new();
 pub(crate) static PUB_COPY: Timer = Timer::new();
 /// Each publish's search index, changed or built whole.
 pub(crate) static PUB_INDEX: Timer = Timer::new();
+/// Time a publish spends changing the listing search indexes.
+pub(crate) static PUB_LISTINGS: Timer = Timer::new();
 /// Search indexes built whole (a scheduled entry came due, or a restart).
 pub(crate) static PUB_INDEX_WHOLE: AtomicU64 = AtomicU64::new(0);
 /// Each publish's swap of the live content and index (waits for readers).
