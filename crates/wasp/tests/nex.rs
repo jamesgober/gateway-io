@@ -1772,6 +1772,12 @@ fn a_database_nex_db_cant_vouch_for_is_refused_and_reauthenticated_only_when_ask
     assert!(missing.contains("Don't restore a backup"), "{missing}");
     assert!(!missing.contains("keeps running"), "{missing}");
     std::fs::write(&secret, [7u8; 32]).expect("another secret");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600))
+            .expect("owner-only");
+    }
     let wrong = wasp::upgrade_database(&conf, &data.0, false, true).expect_err("wrong secret");
     assert!(
         wrong.contains("not the one the database was keyed with"),
@@ -1836,7 +1842,7 @@ fn a_reauthenticate_killed_at_any_point_can_be_run_again() {
             .stderr(std::process::Stdio::piped());
         c
     };
-    for after_ms in [0u64, 3, 10, 25, 50, 100, 200, 400] {
+    for after_ms in [0u64, 3, 10, 25, 50, 100, 200, 400, 600, 900, 1300, 2000] {
         {
             let db = open_db(&dir).expect("open");
             NexAuth::new(db.clone())
@@ -1872,7 +1878,7 @@ fn a_reauthenticate_killed_at_any_point_can_be_run_again() {
     }
     let db = open_db(&dir).expect("opens");
     let all = NexAuth::new(db.clone()).accounts().expect("read");
-    for after_ms in [0u64, 3, 10, 25, 50, 100, 200, 400] {
+    for after_ms in [0u64, 3, 10, 25, 50, 100, 200, 400, 600, 900, 1300, 2000] {
         let who = format!("k{after_ms}@example.com");
         assert!(all.iter().any(|(e, _)| *e == who), "{who}");
     }

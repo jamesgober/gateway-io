@@ -1239,9 +1239,12 @@ pub fn upgrade_database(
                     .is_some() =>
             {
                 let started = std::time::Instant::now();
-                let Ok(db) = open_site_db(config, Some(data_dir), &dir, wait) else {
-                    return Err(e.to_string());
-                };
+                let db = open_site_db(config, Some(data_dir), &dir, wait).map_err(|open| {
+                    format!(
+                        "the database {} was not closed cleanly; it was accepted before, so it was opened as it is, and that open failed: {open}",
+                        dir.display()
+                    )
+                })?;
                 said.push(format!(
                     "the database {} was not closed cleanly, but opens as it is: accepted before, nothing to reauthenticate",
                     dir.display()

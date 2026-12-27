@@ -265,14 +265,20 @@ pub fn write_accepted(db: &Path, key: Option<&[u8; 32]>, at: u64) -> Result<(), 
         )),
         None => "-".to_owned(),
     };
+    // Whole or not at all: written beside it, then put in its place, so a
+    // stop part way never leaves a record that no longer holds over one
+    // that did.
     let path = db.join(ACCEPTED);
-    let file = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let part = db.join(format!("{ACCEPTED}.part"));
+    let file = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
     std::io::Write::write_all(
         &mut &file,
         format!("{ACCEPTED_HEADER}\nat {at}\nmac {mac}\n").as_bytes(),
     )
     .and_then(|()| file.sync_all())
-    .map_err(|e| format!("{}: {e}", path.display()))?;
+    .map_err(|e| format!("{}: {e}", part.display()))?;
+    drop(file);
+    std::fs::rename(&part, &path).map_err(|e| format!("{}: {e}", path.display()))?;
     #[cfg(unix)]
     if let Ok(d) = std::fs::File::open(db) {
         let _ = d.sync_all();

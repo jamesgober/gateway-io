@@ -243,8 +243,9 @@ const SYNCED: &str = "synced";
 
 /// Copies every file and folder in `from` into the empty folder `to`, each
 /// file and folder synced to disk, a [`SYNCED`] mark last in its folder.
-/// The database's own `LOCK` (at the `top`) is left out: it only names the
-/// holder, and this process holds it.
+/// The database's own `LOCK` and `wasp db upgrade`'s marker (at the `top`)
+/// are left out: they only name the holder, this process may hold them,
+/// and on Windows a file another handle has locked can't be read.
 fn copy_tree(from: &Path, to: &Path, top: bool) -> io::Result<()> {
     let mut mark = None;
     for entry in fs::read_dir(from)? {
@@ -254,7 +255,7 @@ fn copy_tree(from: &Path, to: &Path, top: bool) -> io::Result<()> {
         if kind.is_dir() {
             create_private(&target)?;
             copy_tree(&entry.path(), &target, false)?;
-        } else if top && entry.file_name() == "LOCK" {
+        } else if top && (entry.file_name() == "LOCK" || entry.file_name() == super::UPGRADING) {
         } else if kind.is_file() && entry.file_name() == SYNCED {
             mark = Some((entry.path(), target));
         } else if kind.is_file() {

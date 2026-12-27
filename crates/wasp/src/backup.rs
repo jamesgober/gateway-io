@@ -1409,7 +1409,6 @@ fn owned_alone(db: &Path, to: &Path, into: &Path) -> Result<(), String> {
         .uid();
     fn walk(
         at: &Path,
-        owner: u32,
         out: &mut dyn FnMut(&Path, &std::fs::Metadata) -> Result<(), String>,
     ) -> Result<(), String> {
         let meta = std::fs::symlink_metadata(at).map_err(|e| format!("{}: {e}", at.display()))?;
@@ -1417,7 +1416,7 @@ fn owned_alone(db: &Path, to: &Path, into: &Path) -> Result<(), String> {
         if meta.is_dir() {
             for entry in std::fs::read_dir(at).map_err(|e| format!("{}: {e}", at.display()))? {
                 let entry = entry.map_err(|e| format!("{}: {e}", at.display()))?;
-                walk(&entry.path(), owner, out)?;
+                walk(&entry.path(), out)?;
             }
         }
         Ok(())
@@ -1442,7 +1441,7 @@ fn owned_alone(db: &Path, to: &Path, into: &Path) -> Result<(), String> {
     };
     let meta = std::fs::metadata(to).map_err(|e| format!("{}: {e}", to.display()))?;
     check(to, &meta)?;
-    walk(into, owner, &mut check)
+    walk(into, &mut check)
 }
 
 /// The status fields: `backup_failures` (the backup passes in a row that
