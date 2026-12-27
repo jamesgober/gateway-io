@@ -659,13 +659,14 @@ impl ChatConn {
         let _ = chat.store.unindex(me, &id);
         if g.members.is_empty() {
             // The last one out: the group and its messages go.
-            lock(&chat.groups).remove(&id);
             for invite in &g.invited {
                 let _ = chat.store.set_invited(invite.account, &id, false);
             }
-            chat.store
-                .delete_conversation(&id)
-                .map_err(|_| unavailable())?;
+            let deleted = chat.store.delete_conversation(&id);
+            // After the store: a reader that loaded it before then keeps
+            // nothing.
+            chat.groups.forget(&id);
+            deleted.map_err(|_| unavailable())?;
             chat.purge(id, 1, last, vec![me]);
             chat.audit(me, "chat.group_deleted", me, &id);
         } else {

@@ -346,6 +346,39 @@ pub struct ChatFile {
     pub blob: Option<BlobId>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once, on the reading thread, right after the next read of
+    /// blocks, mutes, a status or a group has taken its data: a change made while a
+    /// reader holds what it read (tests).
+    pub(crate) static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+
+    /// While set, reading anyone's blocks or mutes fails on this thread
+    /// (tests).
+    pub(crate) static LISTS_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether reads of blocks and mutes fail now (tests).
+fn lists_fail() -> Result<(), StoreError> {
+    #[cfg(test)]
+    if LISTS_FAIL.with(std::cell::Cell::get) {
+        return Err(StoreError::new(
+            crate::content::StoreErrorKind::Unavailable,
+            "the lists can't be read (test)",
+        ));
+    }
+    Ok(())
+}
+
+/// Runs the armed [`AFTER_READ`] step, if any (tests).
+fn after_read() {
+    #[cfg(test)]
+    if let Some(f) = AFTER_READ.with(|a| a.borrow_mut().take()) {
+        f();
+    }
+}
+
 /// Everything in memory: gone at a restart. For tests and trials.
 #[derive(Debug, Default)]
 pub struct MemoryChat {
@@ -552,14 +585,17 @@ impl ChatStore for MemoryChat {
     }
 
     fn blocks_of(&self, who: u128) -> Result<Vec<u128>, StoreError> {
-        Ok(self.with(|i| {
+        lists_fail()?;
+        let read = self.with(|i| {
             i.blocked
                 .iter()
                 .filter(|(a, _)| *a == who)
                 .map(|(_, b)| *b)
                 .take(10_000)
                 .collect()
-        }))
+        });
+        after_read();
+        Ok(read)
     }
 
     fn set_hushed(&self, who: u128, whom: u128, on: bool) -> Result<(), StoreError> {
@@ -574,13 +610,16 @@ impl ChatStore for MemoryChat {
     }
 
     fn hushed_of(&self, who: u128) -> Result<Vec<u128>, StoreError> {
-        Ok(self.with(|i| {
+        lists_fail()?;
+        let read = self.with(|i| {
             i.hushed
                 .range((who, 0)..=(who, u128::MAX))
                 .map(|(_, b)| *b)
                 .take(10_000)
                 .collect()
-        }))
+        });
+        after_read();
+        Ok(read)
     }
 
     fn set_saved(
@@ -627,7 +666,9 @@ impl ChatStore for MemoryChat {
     }
 
     fn status(&self, account: u128) -> Result<Option<Status>, StoreError> {
-        Ok(self.with(|i| i.statuses.get(&account).cloned()))
+        let read = self.with(|i| i.statuses.get(&account).cloned());
+        after_read();
+        Ok(read)
     }
 
     fn set_status(&self, account: u128, status: Option<&Status>) -> Result<(), StoreError> {
@@ -654,7 +695,9 @@ impl ChatStore for MemoryChat {
     }
 
     fn group(&self, id: &ConvId) -> Result<Option<Group>, StoreError> {
-        Ok(self.with(|i| i.groups.get(id).cloned()))
+        let read = self.with(|i| i.groups.get(id).cloned());
+        after_read();
+        Ok(read)
     }
 
     fn put_group(&self, id: &ConvId, group: &Group) -> Result<(), StoreError> {

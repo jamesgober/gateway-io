@@ -644,6 +644,8 @@ fn add(
             "`{email}` is not an email address, or `{level}` is not a level ({})",
             LEVELS.join(", ")
         )),
+        // Only asked of an administrator on the admin page.
+        Added::Refused => Err("refused".to_owned()),
     }
 }
 
@@ -919,6 +921,7 @@ fn status_line(realms: &[NexAuth]) -> String {
     for (k, v) in crate::save_stats::fields() {
         o = o.num(k, v);
     }
+    o = o.num("chat_list_read_failures", crate::chat::list_read_failures());
     for (k, v) in crate::status::disk_fields() {
         o = o.num(&k, v);
     }

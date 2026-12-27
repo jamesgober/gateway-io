@@ -471,6 +471,8 @@ The admin socket's `status` also says how full the disks are, in whole percent: 
 
 `db_compaction_failures` counts the database's background compactions that failed since it opened. Each one is also logged as a warning naming its store. Nothing is lost, and the store tries again at its next flush, but a count that keeps rising means a store can't compact (a full disk, a damaged file) and its reads slow down: look at any count above 0.
 
+`chat_list_read_failures` counts the chat's reads of a block or mute list that failed since the start. While a list can't be read, what it could stop is not sent to that person. A message stays in its conversation and shows at their next load of it; in a room that isn't `persistent` there is nothing to load, so they never see it. Missed-message mail and notifications for it are left out, not sent later. The chat asks the store for that list again at most once a second. At most one warning a minute goes to the log, with the count. A count that keeps rising means the database needs a look.
+
 ### Search
 
 Every page of the default theme has a search box, and `/search?q=` lists the posts and pages whose title, summary or text hold every word you typed, in any case. A word of two letters or more also finds the words it starts, so `pass` finds `passport`. A title match comes first, then a summary match, then one in the text; among equals the newest post comes first. A result shows its summary, or the words around the match when it has none. It shows at most 50 results and says when there are more.
@@ -541,7 +543,7 @@ An administrator also has `/admin/audit`, the site's audit lines (see below). On
 
 Under **This install** it names the build (wasp's version and commit, and nex-db's version) and where the data's format stands with each one-way change (sealing, keying, file sealing, device binding): made and when, being made, or not made. The time comes from `backup.path`, so without backups a change shows as made or not known. The admin socket's `status` answers the same as `build` and `format_sealing`, `format_keying`, `format_file_sealing` and `format_device_binding`, so a script can tell which build each install runs.
 
-The levels are `member`, `editor` (edits the content) and `admin` (manages the accounts too). A level change keeps any other roles the account has, ends its chat connections, and takes effect for its sessions at their next check. Neither your own account nor the boot account can be changed there.
+The levels are `member`, `editor` (edits the content) and `admin` (manages the accounts too). A level change keeps any other roles the account has and ends its chat connections. A lower level also signs the account out everywhere at once; a higher one takes effect at its next request. Neither your own account nor the boot account can be changed there.
 
 Every one of these writes an audit line: who, what, and which account. The record is `audit.log` in the folder that holds the database (beside `nex.path`, where `gate.key` is; the data folder when `nex.path` isn't set), one JSON line each (`{"at":..,"realm":..,"by":..,"action":..,"account":..}`, `at` in seconds since 1970, `realm` the realm of the site it happened on), owner-only, kept whatever the log's level and never dropped when the site is busy. The log gets a copy as an `audit` info line. `wasp password`, `wasp account email`, `wasp account add` and `wasp account remove` add theirs there too, from the admin socket while the site runs (`by` is `admin socket`) or straight from the command when it is stopped (`command line`). `wasp install`, `upgrade`, `rollback` and `uninstall` add `wasp_installed`, `wasp_upgraded`, `wasp_upgrade_rolled_back`, `wasp_rolled_back` and `wasp_uninstalled` lines (`by` is `installer`).
 
@@ -690,7 +692,7 @@ Every key here is read again on a reload. A value under its floor stops the boot
 | `auth.session.idle` | `7d` | a session ends after this long unused; `0` for no idle limit (else at least `1m`) |
 | `auth.session.absolute` | `30d` | a session ends this long after sign-in (`1m` to `400d`) |
 | `auth.session.max_concurrent` | 50 | the most sessions an account holds; a new sign-in past it ends the oldest (0: no cap) |
-| `auth.session.recheck` | `1m` | how often a session's roles and standing are read again (`1s` to `1h`) |
+| `auth.session.recheck` | `1m` | how often a member's session reads its roles and standing again (`1s` to `1h`); an editor's or administrator's session reads them on every request, and a change made here holds at once |
 | `auth.session.page_sessions` | 100 | the most sessions the security page lists, newest first, then how many more there are (1 to 1000) |
 | `auth.session.page_keys` | 100 | the most API keys the security page lists, then how many more there are (1 to 1000) |
 | `auth.hash_memory` | 268435456 (256 MiB) | the memory password checks may hold at once, in bytes (one check's worth to 16 GiB). Each check (Argon2id) holds its memory cost and a little more, about 20 MiB, so this and `gateway.cpu_threads` together set how many run at once: the pool's threads less a quarter kept for saves, and no more than this holds. A sign-in past the limit is answered 503 at once, and a `warn` line says how many were, once a minute while it lasts |
@@ -888,7 +890,7 @@ ws_echo = "/ws/echo"
 
 The caller is signed in as for a page: the session cookie, or `Authorization: Bearer <key>` for a program, in the realm the host picks, with the same standing checks. The route's rule is checked before the switch (the echo route takes a signed-in member; a key needs `account:read`), and a refusal is the HTTP status (401, 403), with nothing switched. A page may open one only from the site's own hosts (`Origin`); a request without `Origin` is not a browser and is judged by its credential alone.
 
-While a connection is open it stays held to those rules. Disabling, banning or removing the account, a password change and signing out everywhere end its connections at once, even idle ones; so do revoking one session or one API key. A connection is checked once more as it opens, so one whose session ended just before is closed then. Every `ws.recheck` the caller is checked again, so an expired session or key, or a role given or taken away, ends it too.
+While a connection is open it stays held to those rules. Disabling, banning or removing the account, a lower level, a password change and signing out everywhere end its connections at once, even idle ones; so do revoking one session or one API key. A connection is checked once more as it opens, so one whose session ended just before is closed then. Every `ws.recheck` the caller is checked again, so an expired session or key, or a role given or taken away, ends it too.
 
 Each account may hold `ws.per_account` connections (then 429) and send `ws.rate` messages a second across all of them, in bursts of `ws.burst` (then the connection that went over closes with 1008), and a frame or message over its size is refused by the protocol (1009). The connection is pinged after `ws.ping` of quiet and closed if a second interval passes without a byte. It works through the Unix socket behind the start shim too.
 
@@ -992,6 +994,8 @@ Every frame is one JSON object with an `op`. Account and conversation ids are 32
 | `{"op":"names","accounts":[..]}` | `{"op":"names","items":[{"account":..,"name":..}]}`: the names accounts show others (the one they signed up with, else the part of the email before `@`), up to 100 at a time; an account it does not know is left out |
 | `{"op":"seen","accounts":[..]}` | `{"op":"seen","items":[{"account":..,"online":true}, {"account":..,"at":ms}]}`: who of them has the chat open, and when the others last closed it, up to 100 at a time; an account never here, gone, or that blocked you is left out |
 | `{"op":"profile","account":".."}` | `{"op":"profile","account":..,"name":..,"fields":[{"name":..,"label":..,"type":..,"value":..}]}`: a member's card, with only the [profile fields](#profiles) that have a value and that others may see (your own card has them all); `chat.no_account` for anyone others can't write to |
+
+Chat settings take effect at once: after the answer to a block, a mute, a status or a change to a group, every later message, list and look follows it.
 
 A message is `{"conversation","number","author","at","body"}`: messages are numbered from 1 in each conversation and `at` is milliseconds since 1970. An edited message also has `edited`, when it was last edited, and a deleted one has `deleted` (`"author"` or `"moderator"`) and an empty body: it keeps its number and its place, and its text is gone from the database. Every open connection of each member gets `{"op":"message","message":..}` when one is sent, `{"op":"edited","message":..}` when one is edited, and `{"op":"deleted","conversation":..,"number":n,"by":"author"}` (or `"moderator"`) when one is deleted.
 
