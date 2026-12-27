@@ -625,6 +625,19 @@ pub fn reauthenticate(dir: &Path, key: Option<&[u8; 32]>) -> Result<String, Stor
             dir.display(),
             dir.join("core").join(SYNC_FAILED).display()
         ))),
+        // Not the running site's words: nothing runs on the folder now.
+        Err(nex_db::Error::KeyUnavailable) => Err(StoreError::unavailable(match key {
+            None => format!(
+                "{}: no master secret was found (`auth.secret`, or gate.key beside the database), and the database {} needs one; nothing changed: put the secret back where wasp.conf says, then run this again. Don't restore a backup because of this",
+                nex_db::Error::KeyUnavailable.code(),
+                dir.display()
+            ),
+            Some(_) => format!(
+                "{}: the master secret doesn't open the database {}: it is not the one the database was keyed with; nothing changed: put the right secret back where wasp.conf says (`auth.secret`, or gate.key beside the database; a copy of your export works, owner-only), then run this again. Don't restore a backup because of this",
+                nex_db::Error::KeyUnavailable.code(),
+                dir.display()
+            ),
+        })),
         Err(e) => Err(nex(e)),
     }
 }
@@ -1222,10 +1235,11 @@ impl NexDb {
                         damaged(dir, &format!("{}: {reason}", store.display())).with_damage(true)
                     );
                 }
-                // nex-db refuses these before any store opens, and changes
-                // nothing: a folder closed cleanly before this open still
-                // is, so the next open makes no copy of it and the step it
-                // asks for can tell it was not a crash.
+                // nex-db refuses these and changes nothing (NEX-1022 only
+                // once the stores are open, which writes nothing to a
+                // folder closed cleanly): a folder closed cleanly before
+                // this open still is, so the next open makes no copy of it
+                // and the step it asks for can tell it was not a crash.
                 Err(
                     e @ (nex_db::Error::Unauthenticated { .. }
                     | nex_db::Error::WrittenByOlderVersion { .. }

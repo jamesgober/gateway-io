@@ -1555,8 +1555,6 @@ fn fresh_base_refused_at(to: &Path, used: &dyn Fn(&Path) -> Option<f64>) -> Opti
     }
 }
 
-/// Whether `name` is that of a backup put aside as unreadable
-/// (`nex.<time>.unreadable`).
 /// Whether the restore of `from` (a backup of `kind`) goes by its mark: a
 /// copy put aside at an upgrade, or the backup from before an upgrade still
 /// in its folder with the mark written, when a pass stopped before it was
@@ -1565,12 +1563,16 @@ fn marked(from: &Path, kind: Kind) -> bool {
     kind == Kind::BeforeUpgrade || from.join(crate::upgrade_mark::MARK).exists()
 }
 
+/// Whether `name` is that of a copy put aside at an upgrade
+/// (`nex.<time>.before-upgrade`).
 fn before_upgrade_name(name: &str) -> bool {
     name.strip_prefix("nex.")
         .and_then(|n| n.strip_suffix(".before-upgrade"))
         .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether `name` is that of a backup put aside as unreadable
+/// (`nex.<time>.unreadable`).
 fn unreadable_name(name: &str) -> bool {
     name.strip_prefix("nex.")
         .and_then(|n| n.strip_suffix(".unreadable"))

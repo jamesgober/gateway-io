@@ -1762,6 +1762,27 @@ fn a_database_nex_db_cant_vouch_for_is_refused_and_reauthenticated_only_when_ask
     assert!(!dir.join("REAUTHENTICATED").exists());
     std::fs::remove_file(dir.join("core").join("SYNC_FAILED")).expect("removed");
 
+    // The master secret missing, then another one: nothing runs on the
+    // folder, so never the running site's words; nothing changes.
+    let secret = data.0.join("gate.key");
+    let kept = std::fs::read(&secret).expect("the secret");
+    std::fs::remove_file(&secret).expect("aside");
+    let missing = wasp::upgrade_database(&conf, &data.0, false, true).expect_err("no secret");
+    assert!(missing.contains("no master secret was found"), "{missing}");
+    assert!(missing.contains("Don't restore a backup"), "{missing}");
+    assert!(!missing.contains("keeps running"), "{missing}");
+    std::fs::write(&secret, [7u8; 32]).expect("another secret");
+    let wrong = wasp::upgrade_database(&conf, &data.0, false, true).expect_err("wrong secret");
+    assert!(
+        wrong.contains("not the one the database was keyed with"),
+        "{wrong}"
+    );
+    assert!(!wrong.contains("keeps running"), "{wrong}");
+    std::fs::write(&secret, &kept).expect("the secret back");
+    assert!(dir.join("CLOSED").exists(), "the clean close is kept");
+    assert!(!dir.join("REAUTHENTICATED").exists());
+    assert!(!copies.exists());
+
     // Asked for, on a folder closed cleanly: accepted, then it opens.
     let said = wasp::upgrade_database(&conf, &data.0, false, true).expect("reauthenticated");
     assert!(said.contains("reauthenticated the database"), "{said}");
