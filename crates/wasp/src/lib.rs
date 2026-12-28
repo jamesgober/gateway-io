@@ -39,6 +39,8 @@ pub mod mail_health;
 pub mod nex;
 #[cfg(feature = "outbound")]
 pub mod outbound;
+#[cfg(feature = "store-nex")]
+pub mod upgrade_mark;
 // Used by the chat for now; any map filled from a store should use it.
 #[cfg(feature = "store-nex")]
 mod read_through;
@@ -1185,6 +1187,7 @@ pub fn upgrade_database(
     config: &Config,
     data_dir: &std::path::Path,
     stop: bool,
+    reauthenticate: bool,
 ) -> Result<String, String> {
     let path: Option<std::path::PathBuf> = config.get("nex.path").map_err(|e| e.to_string())?;
     let dir = path.unwrap_or_else(|| data_dir.join("nex"));
@@ -1207,9 +1210,66 @@ pub fn upgrade_database(
     }
     #[cfg(not(unix))]
     let _ = stop;
-    let started = std::time::Instant::now();
-    let db = open_site_db(config, Some(data_dir), &dir, wait)?;
-    let opened = started.elapsed();
+    // Asked for by the person upgrading, never on a refusal alone: before
+    // the open, with the database closed.
+    let mut early = None;
+    if reauthenticate {
+        let key = match settled_secret_path(config, Some(data_dir))? {
+            Some(path) if path.exists() => Some(secret::derive(
+                &*secret::read_or_create(&path)?,
+                secret::DATABASE_KEY,
+            )?),
+            _ => None,
+        };
+        match nex::reauthenticate(&dir, key.as_deref()) {
+            Ok(done) => said.push(done),
+            // Not closed cleanly, but with the record an earlier run left
+            // when it had accepted the database: that run was killed in the
+            // open after it, and the database opens as it is, as after any
+            // crash. Without the record nothing is opened: refused.
+            Err(e)
+                if nex::refused_unclean(&e)
+                    && upgrade_mark::accepted(
+                        &dir,
+                        key.as_deref(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs()),
+                    )
+                    .is_some() =>
+            {
+                let started = std::time::Instant::now();
+                let db = open_site_db(config, Some(data_dir), &dir, wait).map_err(|open| {
+                    let open = open.to_string();
+                    // The record was written, but nex-db had not accepted
+                    // it yet when the step stopped: the refusal's way out
+                    // holds.
+                    if open.contains("NEX-1021") || open.contains("NEX-1022") {
+                        e.to_string()
+                    } else {
+                        format!(
+                            "the database {} was not closed cleanly; it was accepted before, so it was opened as it is, and that open failed: {open}",
+                            dir.display()
+                        )
+                    }
+                })?;
+                said.push(format!(
+                    "the database {} was not closed cleanly, but opens as it is: accepted before, nothing to reauthenticate",
+                    dir.display()
+                ));
+                early = Some((db, started.elapsed()));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let (db, opened) = match early {
+        Some(done) => done,
+        None => {
+            let started = std::time::Instant::now();
+            let db = open_site_db(config, Some(data_dir), &dir, wait)?;
+            (db, started.elapsed())
+        }
+    };
     let changed = finish_changes(config, &db, Some(data_dir))?;
     let closing = std::time::Instant::now();
     db.close(std::time::Duration::from_secs(5))

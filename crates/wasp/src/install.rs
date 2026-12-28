@@ -607,7 +607,11 @@ pub(crate) mod unix {
         }
     }
 
-    /// `wasp upgrade <bundle.tar.gz> [--dir <folder>] [--service <unit>]`.
+    /// `wasp upgrade <bundle.tar.gz> [--dir <folder>] [--service <unit>]
+    /// [--reauthenticate]`. `--reauthenticate`: the new build reauthenticates
+    /// the database once, between the old one's stop and its first open
+    /// (`wasp db upgrade --reauthenticate`), for an upgrade to a build whose
+    /// nex-db vouches for its files and must first accept them.
     ///
     /// # Errors
     ///
@@ -618,17 +622,19 @@ pub(crate) mod unix {
         let mut dir = None;
         let mut service = None;
         let mut commit = None;
+        let mut reauthenticate = false;
         let mut it = args.iter();
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--dir" => dir = it.next().map(PathBuf::from),
                 "--service" => service = it.next().cloned(),
                 "--commit" => commit = it.next().cloned(),
+                "--reauthenticate" => reauthenticate = true,
                 s if s.starts_with('-') => return Err(format!("unknown option {s}")),
                 s => bundle = Some(PathBuf::from(s)),
             }
         }
-        let bundle = bundle.ok_or("usage: wasp upgrade <bundle.tar.gz> [--dir <application folder>] [--service <systemd unit>] [--commit <commit>]")?;
+        let bundle = bundle.ok_or("usage: wasp upgrade <bundle.tar.gz> [--dir <application folder>] [--service <systemd unit>] [--commit <commit>] [--reauthenticate]")?;
         let dir = match dir {
             Some(d) => d,
             None => std::env::current_exe()
@@ -776,7 +782,7 @@ pub(crate) mod unix {
         // 6. The database brought up to the new build with the site
         // stopped (`wasp db upgrade`), then restarted and checked; back to
         // the previous files if either fails or a site does not answer.
-        let upgraded = upgrade_database(&dir, &conf, service.as_deref());
+        let upgraded = upgrade_database(&dir, &conf, service.as_deref(), reauthenticate);
         if let Ok(said) = &upgraded {
             journal.line(&format!("database: {said}"));
             crate::outln!("database  {said}");
@@ -870,7 +876,15 @@ pub(crate) mod unix {
             Ok(failing) if failing.is_empty() => {
                 site.journal.line("rolled back, serving");
                 audit(&data_of(site.dir), "wasp_upgrade_rolled_back", label);
-                Err(format!("{why}. The previous files are back and serving."))
+                // `wasp rollback` now would put the new build back in.
+                let next = if why.contains("--reauthenticate") {
+                    " Don't run `wasp rollback`: the earlier build is the one running. Upgrade again with --reauthenticate; its stop of the running build is the clean close the step needs."
+                } else {
+                    " Don't run `wasp rollback`: the earlier build is the one running."
+                };
+                Err(format!(
+                    "{why}. The previous files are back and serving.{next}"
+                ))
             }
             Ok(failing) => Err(format!(
                 "{why}. The previous files are back but {} still do not answer",
@@ -1073,7 +1087,12 @@ pub(crate) mod unix {
     /// unit is stopped first), and the new one opens the database and
     /// closes it, so what it writes at its first open is not done inside a
     /// start the application server times. What it said.
-    fn upgrade_database(dir: &Path, conf: &Path, service: Option<&str>) -> Result<String, String> {
+    fn upgrade_database(
+        dir: &Path,
+        conf: &Path,
+        service: Option<&str>,
+        reauthenticate: bool,
+    ) -> Result<String, String> {
         let data = data_of(dir);
         let uid = fs::metadata(&data)
             .map_err(|e| format!("{}: {e}", data.display()))?
@@ -1086,6 +1105,7 @@ pub(crate) mod unix {
         cmd.args(["-u", &account, "--"])
             .arg(dir.join("wasp"))
             .args(["db", "upgrade", "--stop"])
+            .args(reauthenticate.then_some("--reauthenticate"))
             .current_dir(if service.is_some() { &data } else { dir })
             .stdin(Stdio::null());
         for (key, value) in run_env(conf, service.is_some().then_some(data.as_path())) {

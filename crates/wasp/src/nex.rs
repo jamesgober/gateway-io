@@ -542,6 +542,177 @@ pub(crate) fn is_damage(e: &nex_db::Error) -> bool {
     }
 }
 
+/// Lets nex-db vouch for the database in `dir` again after it was last
+/// written by an earlier build (nex-db's `reauthenticate`), with the site
+/// stopped. Only for a folder closed cleanly on this boot: after a crash a
+/// database opens without it, so a refusal then means something changed
+/// the files. What it did, in a line; nothing at all when the database
+/// opens as it is.
+///
+/// # Errors
+///
+/// When the folder was not closed cleanly, the database is in use, or
+/// nex-db refuses (a sealed database, or a check that fails).
+pub fn reauthenticate(dir: &Path, key: Option<&[u8; 32]>) -> Result<String, StoreError> {
+    // The earlier build opens it in either case, and its clean stop is what
+    // this step needs; the new one can't, as it refuses the folder.
+    const AGAIN: &str = "If `wasp upgrade` ran this step, it puts the earlier build back and \
+                         starts it by itself: once that runs, upgrade again with \
+                         --reauthenticate (stopping it is the clean close this needs). Run by \
+                         hand, start the earlier build once (`wasp rollback` first if the new \
+                         one is in place) and stop it cleanly, then run this again. The earlier \
+                         build recovers the folder and loses nothing; restore a backup only if \
+                         it refuses the folder too";
+    match unclean::why_unclean(dir) {
+        None => {}
+        Some(unclean::RESTARTED) => {
+            return Err(StoreError::unavailable(format!(
+                "the database {} was closed cleanly, but the server has restarted since, so it \
+                 is not reauthenticated: nothing shows its last writes were on the disk before \
+                 the restart. {AGAIN}",
+                dir.display()
+            )));
+        }
+        Some(_) => {
+            return Err(StoreError::unavailable(format!(
+                "the database {} was not closed cleanly, so it is not reauthenticated (a kill, a \
+                 crash or a power loss since its last close). {AGAIN}",
+                dir.display()
+            )));
+        }
+    }
+    let keys = match key {
+        Some(k) => {
+            let mut copy = *k;
+            nex_db::Keys::secret(&mut copy)
+        }
+        None => nex_db::Keys::in_directory(),
+    };
+    // The record the first backup pass after it needs (it may put the
+    // backup from before aside, marked, once, on this record; never
+    // without it): on the disk before nex-db accepts anything, so a stop
+    // between the two never leaves an accepted database without it. Only
+    // the new build reads it, and it opens only an accepted database. One
+    // that holds from an earlier run is kept as it is; one this run wrote
+    // goes again when nothing was accepted, so no second one arises.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let wrote = if crate::upgrade_mark::accepted(dir, key, now).is_some() {
+        false
+    } else {
+        crate::upgrade_mark::write_accepted(dir, key, now).map_err(|e| {
+            StoreError::unavailable(format!(
+                "the database {} is not reauthenticated: the record the first backup after it needs could not be written ({e}); nothing changed, fix that and run this again",
+                dir.display()
+            ))
+        })?;
+        true
+    };
+    let answer = nex_db::reauthenticate(dir, keys);
+    if wrote && answer.is_err() {
+        crate::upgrade_mark::use_up(dir);
+    }
+    match answer {
+        Ok(done) => {
+            let auth = done.stores.iter().filter(|s| s.engine == "auth").count();
+            let said = format!(
+                "reauthenticated the database {}: {} stores accepted ({auth} account, {} content)",
+                dir.display(),
+                done.stores.len(),
+                done.stores.len() - auth
+            );
+            crate::events::warn_always(said.clone());
+            Ok(said)
+        }
+        Err(nex_db::Error::AlreadyAuthenticated) => Ok(format!(
+            "the database {} opens as it is: nothing to reauthenticate",
+            dir.display()
+        )),
+        Err(nex_db::Error::Locked) => Err(StoreError::unavailable(format!(
+            "the database {} is in use: stop the site first",
+            dir.display()
+        ))),
+        // A write that didn't reach the disk: no build opens the folder
+        // until a person has looked.
+        Err(nex_db::Error::SyncFailed) => Err(StoreError::unavailable(format!(
+            "writing the database {} to disk failed while it was reauthenticated, so no build opens it until someone looks: copy the whole folder somewhere safe, check the disk (free space first), remove {}, then start the earlier build once and stop it cleanly, and upgrade again with --reauthenticate",
+            dir.display(),
+            dir.join("core").join(SYNC_FAILED).display()
+        ))),
+        // Not the running site's words: nothing runs on the folder now.
+        Err(nex_db::Error::KeyUnavailable) => Err(StoreError::unavailable(match key {
+            None => format!(
+                "{}: no master secret was found (`auth.secret`, or gate.key beside the database), and the database {} needs one; nothing changed: put the secret back where wasp.conf says, then run this again. Don't restore a backup because of this",
+                nex_db::Error::KeyUnavailable.code(),
+                dir.display()
+            ),
+            Some(_) => format!(
+                "{}: the master secret doesn't open the database {}: it is not the one the database was keyed with; nothing changed: put the right secret back where wasp.conf says (`auth.secret`, or gate.key beside the database; a copy of your export works, owner-only), then run this again. Don't restore a backup because of this",
+                nex_db::Error::KeyUnavailable.code(),
+                dir.display()
+            ),
+        })),
+        Err(e) => Err(nex(e)),
+    }
+}
+
+/// Whether `e`, from [`reauthenticate`], refused a folder not closed
+/// cleanly on this boot (nothing was done).
+#[must_use]
+pub fn refused_unclean(e: &StoreError) -> bool {
+    e.message().contains(UNCLEAN_REFUSED)
+}
+
+/// In both of [`reauthenticate`]'s refusals of a folder not closed cleanly.
+const UNCLEAN_REFUSED: &str = "so it is not reauthenticated";
+
+/// What to do when nex-db refuses to open a database it can't vouch for
+/// (nex-db 0.9.57). Never "run it again": the step it asks for is a
+/// person's, only for a folder they know is whole.
+pub(crate) fn refusal_words(e: &nex_db::Error) -> String {
+    const STEP: &str = "if the site was just upgraded, or brought back to this build after a rollback, \
+                        and was stopped cleanly for it with no restart of the server since, run \
+                        `wasp db upgrade --reauthenticate` once with the site stopped (`wasp upgrade \
+                        --reauthenticate` does it as part of the upgrade). After a crash, a kill or \
+                        a server restart since that stop, start the earlier build once and stop it \
+                        cleanly, then upgrade again with --reauthenticate: the earlier build \
+                        recovers the folder and loses nothing. Restore a backup only if the earlier \
+                        build refuses the folder too, or if nobody upgraded the site: then \
+                        something else changed its files";
+    match e {
+        nex_db::Error::Unauthenticated { what } | nex_db::Error::WrittenByOlderVersion { what } => {
+            format!(
+                "{}: nex-db can't vouch for {what}, as after an upgrade from an earlier build; {STEP}",
+                e.code()
+            )
+        }
+        nex_db::Error::BackupBeforeAuthentication => format!(
+            "{}: the database was restored from a backup made before this build; run \
+             `wasp db upgrade --reauthenticate` once with the site stopped, only if that backup is \
+             one you trust",
+            e.code()
+        ),
+        nex_db::Error::RekeyUnfinished { .. } => format!(
+            "{}: a change of key that the earlier build began has not finished: put the earlier \
+             build back, start it once and stop it so it finishes, then upgrade again",
+            e.code()
+        ),
+        e => e.to_string(),
+    }
+}
+
+/// Whether nex-db's error `e` says that one stored record failed its check
+/// while the database runs: `Unreadable` since nex-db 0.9.56, `Corrupt`
+/// before. Only the call that needed the record fails: the site, and every
+/// other account, go on. One bad record must never keep the site down.
+pub(crate) fn record_unreadable(e: &nex_db::Error) -> bool {
+    matches!(
+        e,
+        nex_db::Error::Corrupt { .. } | nex_db::Error::Unreadable { .. }
+    )
+}
+
 /// What the site says after nex-db's error `e`, while the database is
 /// open. For `Corrupt` and `KeyUnavailable` nex-db's own text ends "the
 /// database stays closed. Restore it from a backup", which holds when it
@@ -552,7 +723,7 @@ pub(crate) fn open_words(e: &nex_db::Error) -> String {
     const KEEP: &str = "the site keeps running; don't restore a backup or copy the key file \
                         because of this; see nex-db's docs/RECOVERY.md";
     match e {
-        nex_db::Error::Corrupt { what, at } => {
+        nex_db::Error::Corrupt { what, at } | nex_db::Error::Unreadable { what, at } => {
             format!("{}: {what} failed a check at {at}; {KEEP}", e.code())
         }
         nex_db::Error::KeyUnavailable => {
@@ -839,6 +1010,40 @@ impl NexDb {
         NexDb::open_restored(dir, key.as_deref())
     }
 
+    /// The key the marks of backups put aside at an upgrade are made with
+    /// ([`crate::upgrade_mark`]), from the key this database opens with:
+    /// `None` for a database on its own key file, which wasp holds no key
+    /// for.
+    ///
+    /// # Errors
+    ///
+    /// When the derivation fails.
+    pub fn mark_key(&self) -> Result<Option<crypt_io::Zeroizing<[u8; 32]>>, String> {
+        self.key_copy()
+            .as_deref()
+            .map(crate::upgrade_mark::key_of)
+            .transpose()
+    }
+
+    /// A copy of the key this database opens with, when wasp holds it.
+    pub(crate) fn key_copy(&self) -> Option<crypt_io::Zeroizing<[u8; 32]>> {
+        self.db
+            .key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_deref()
+            .map(|k| crypt_io::Zeroizing::new(*k))
+    }
+
+    /// Whether `e` is nex-db's answer for a backup folder it no longer adds
+    /// to after an upgrade (NEX-1023: made before it vouched for backups;
+    /// NEX-1025: an earlier build added to it after a rollback): put it
+    /// aside and begin a new base.
+    pub(crate) fn backup_from_before(e: &StoreError) -> bool {
+        let m = e.message();
+        m.contains("NEX-1023") || m.contains("NEX-1025")
+    }
+
     /// Notes that the database now opens with `key`.
     fn keyed(&self, key: &[u8; 32]) {
         *self
@@ -930,6 +1135,9 @@ impl NexDb {
                     wait.as_secs()
                 )));
             }
+            // Whether the folder was closed cleanly before this open: a
+            // refusal that changes nothing (below) leaves it so.
+            let clean_before = !copy && !checked && unclean::closed_cleanly(dir);
             // Not closed cleanly on this boot: the folder is copied before
             // this open's recovery changes it.
             // A restored copy is made new from a backup: there is no
@@ -995,7 +1203,13 @@ impl NexDb {
                         dir.join("LOCK").display()
                     )));
                 }
+                // Refused before any store opens, nothing changed: a folder
+                // closed cleanly stays so, and a start again with the right
+                // key makes no crash copy.
                 Err(nex_db::Error::KeyUnavailable) => {
+                    if clean_before {
+                        drop(unclean::CloseRecord::new(dir));
+                    }
                     return Err(StoreError::unavailable(format!(
                         "nex-db {}: {KEY_REFUSED}",
                         dir.display()
@@ -1035,6 +1249,29 @@ impl NexDb {
                     return Err(
                         damaged(dir, &format!("{}: {reason}", store.display())).with_damage(true)
                     );
+                }
+                // nex-db refuses these and changes nothing (NEX-1022 only
+                // once the stores are open, which writes nothing to a
+                // folder closed cleanly): a folder closed cleanly before
+                // this open still is, so the next open makes no copy of it
+                // and the step it asks for can tell it was not a crash.
+                Err(
+                    e @ (nex_db::Error::Unauthenticated { .. }
+                    | nex_db::Error::WrittenByOlderVersion { .. }
+                    | nex_db::Error::BackupBeforeAuthentication
+                    | nex_db::Error::RekeyUnfinished { .. }),
+                ) => {
+                    if clean_before {
+                        drop(unclean::CloseRecord::new(dir));
+                    }
+                    if !copy {
+                        refused("database-not-authenticated");
+                    }
+                    return Err(StoreError::unavailable(format!(
+                        "nex-db {}: {}",
+                        dir.display(),
+                        refusal_words(&e)
+                    )));
                 }
                 Err(other) => {
                     // A copy's refusal is read in a running site's log too:
@@ -1296,6 +1533,59 @@ pub fn restore_at(
     position: Option<u64>,
 ) -> Result<u64, StoreError> {
     restore_or_damage(backup, into, position).map_err(|(e, _)| e)
+}
+
+/// As [`restore_or_damage`], and when `trusted`, with nothing in the backup
+/// authenticated (nex-db's `restore_unauthenticated`): only for a copy
+/// whose files wasp knows nobody changed, or that a person vouches for.
+/// The database restored that way opens only once
+/// [`reauthenticate_restored`] accepts it.
+pub(crate) fn restore_or_damage_as(
+    backup: &std::path::Path,
+    into: &std::path::Path,
+    position: Option<u64>,
+    trusted: bool,
+) -> Result<u64, (StoreError, bool)> {
+    if !trusted {
+        return restore_or_damage(backup, into, position);
+    }
+    let point = position.map_or(nex_db::RestorePoint::Latest, |p| {
+        nex_db::RestorePoint::Position(nex_db::Position::from_u64(p))
+    });
+    let at = nex_db::restore_unauthenticated(backup, into, point).map_err(|e| {
+        let damaged = is_damage(&e);
+        (nex(e), damaged)
+    })?;
+    unclean::record_restored(into).map_err(|e| {
+        let e = StoreError::other(format!(
+            "the database was restored into {}, but it could not be written to disk: {e}",
+            into.display()
+        ));
+        (e, false)
+    })?;
+    Ok(at.get())
+}
+
+/// Accepts a database just restored with [`restore_or_damage_as`] from a
+/// trusted copy, so that it opens: with `key` (derived from the master
+/// secret), or the key file in it when `None`. Nothing else ever calls
+/// nex-db's reauthenticate on a restore.
+pub(crate) fn reauthenticate_restored(
+    dir: &Path,
+    key: Option<&[u8; 32]>,
+) -> Result<usize, StoreError> {
+    let keys = match key {
+        Some(k) => {
+            let mut copy = *k;
+            nex_db::Keys::secret(&mut copy)
+        }
+        None => nex_db::Keys::in_directory(),
+    };
+    match nex_db::reauthenticate(dir, keys) {
+        Ok(done) => Ok(done.stores.len()),
+        Err(nex_db::Error::AlreadyAuthenticated) => Ok(0),
+        Err(e) => Err(nex(e)),
+    }
 }
 
 /// As [`restore_at`], with whether a failure means the backup is damaged,
@@ -2574,7 +2864,7 @@ impl NexAuth {
                 match auth.account(account) {
                     Ok(Some(_)) => out.push((identifier.to_owned(), user_of(account))),
                     Ok(None) => {}
-                    Err(e @ nex_db::Error::Corrupt { .. }) => {
+                    Err(e) if record_unreadable(&e) => {
                         damaged.insert(identifier.to_owned(), (user_of(account), open_words(&e)));
                     }
                     Err(e) => return Err(nex(e)),
@@ -2757,7 +3047,7 @@ impl NexAuth {
             // file) can't sign in: the same answer as a wrong password. What
             // nex-db said goes to the log, at most once a minute, so damage
             // wider than one account is heard of.
-            Err(e @ nex_db::Error::Corrupt { .. }) => {
+            Err(e) if record_unreadable(&e) => {
                 corrupt_sign_in(&self.realm, &e);
                 return Ok((PasswordStep::Refused, None));
             }
@@ -3473,20 +3763,20 @@ mod tests {
 
     #[test]
     fn a_running_site_never_says_restore_a_backup_for_a_damaged_key() {
-        let damaged = nex_db::Error::Corrupt {
-            what: "an account record whose data key is missing (the data key file is damaged)",
-            at: 0,
-        };
-        assert!(
-            damaged.to_string().contains("Restore it"),
-            "nex-db's own text"
-        );
+        // What nex-db answers for a damaged key slot while it runs
+        // (`Unreadable` since 0.9.56), and what it answered before.
+        let what = "an account record whose data key is missing (the data key file is damaged)";
+        let damaged = nex_db::Error::Unreadable { what, at: 0 };
+        let older = nex_db::Error::Corrupt { what, at: 0 };
+        assert!(super::record_unreadable(&damaged) && super::record_unreadable(&older));
         let lines = [
             super::open_words(&damaged),
             super::open_words(&nex_db::Error::KeyUnavailable),
             super::nex(nex_db::Error::KeyUnavailable).to_string(),
             super::corrupt_sign_in_line("users", &damaged),
             super::damaged_line("bob@example.com", "users", &super::open_words(&damaged)),
+            super::open_words(&older),
+            super::nex(older).to_string(),
             super::nex(damaged).to_string(),
         ];
         for line in &lines {
@@ -3497,7 +3787,8 @@ mod tests {
                 "{line}"
             );
         }
-        assert!(lines[0].starts_with("NEX-1007: an account record whose data key is missing"));
+        assert!(lines[0].starts_with("NEX-1019: an account record whose data key is missing"));
+        assert!(lines[5].starts_with("NEX-1007: an account record whose data key is missing"));
         assert!(lines[0].contains("failed a check at 0"));
         assert!(lines[1].starts_with("NEX-1005: "));
         // Every other error keeps nex-db's words.

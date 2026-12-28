@@ -22,6 +22,12 @@
 # `wasp upgrade` and `wasp rollback` wait for every site of the install to
 # answer /ready; this script adds the checks around them.
 #
+# REAUTHENTICATE=1 in the environment of `up`: the roll onto the first build
+# on nex-db 0.9.57 or later, and a roll forward again after going back to an
+# earlier one, which run `wasp upgrade --reauthenticate`. Exactly 1 or
+# unset. `up` refuses it when the installed build already runs nex-db 0.9.57
+# or later, and refuses the first roll onto one without it.
+#
 # Every install has its own lock (locks/<name>.lock), so two rolls of one
 # install never overlap, while rolls of different installs can. Each
 # install has a record (records/<name>.log), a line per event:
@@ -229,8 +235,25 @@ up)
         fi
         [ -n "$OK" ] || die "$NAME: $C has not run clean on $AFTER (roll.sh clean $AFTER, after its readings)"
     fi
-    say "rolling   $NAME from ${NOW_C:-unnamed} to $C"
-    wasp_root "$NEW" upgrade "$BUNDLE" --dir "$DIR" --commit "$C" ${SERVICE:+--service "$SERVICE"}
+    # A build that knows --reauthenticate runs nex-db 0.9.57 or later.
+    # --- reauth_rule begin ---
+    reauth_rule() { # <new wasp> <installed wasp> <REAUTHENTICATE>: why not, or nothing
+        local n='' o=''
+        case "$3" in "" | 1) ;; *) echo "REAUTHENTICATE is '$3': only 1, or unset"; return 1 ;; esac
+        grep -aq -- '--reauthenticate' "$1" && n=1
+        grep -aq -- '--reauthenticate' "$2" && o=1
+        if [ -n "$3" ]; then
+            [ -n "$n" ] || { echo "REAUTHENTICATE=1, but the new build has no --reauthenticate"; return 1; }
+            [ -z "$o" ] || { echo "REAUTHENTICATE=1, but the installed build already runs nex-db 0.9.57 or later"; return 1; }
+        elif [ -n "$n" ] && [ -z "$o" ]; then
+            echo "the new build is the first on nex-db 0.9.57 here: roll it with REAUTHENTICATE=1"; return 1
+        fi
+        return 0
+    }
+    # --- reauth_rule end ---
+    why="$(reauth_rule "$NEW" "$DIR/wasp" "${REAUTHENTICATE-}")" || die "$NAME: $why"
+    say "rolling   $NAME from ${NOW_C:-unnamed} to $C${REAUTHENTICATE:+ (reauthenticating the database)}"
+    wasp_root "$NEW" upgrade "$BUNDLE" --dir "$DIR" --commit "$C" ${SERVICE:+--service "$SERVICE"} ${REAUTHENTICATE:+--reauthenticate}
     rc=$?
     if [ "$rc" != 0 ]; then
         record "failed $C rc=$rc"

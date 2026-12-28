@@ -2660,7 +2660,7 @@ impl NexAuth {
         let account = account_of(user);
         // nex-db can't erase an account it can't read: nothing is done.
         let unreadable = |e: nex_db::Error| match e {
-            nex_db::Error::Corrupt { .. } => StoreError::new(
+            e if super::record_unreadable(&e) => StoreError::new(
                 StoreErrorKind::Invalid,
                 format!(
                     "this account can't be removed while it can't be read, and nothing was changed: {}",
@@ -2677,7 +2677,7 @@ impl NexAuth {
                 StoreErrorKind::Unavailable,
                 "this removal can't be done right now, and nothing was changed; try again in a minute",
             ),
-            nex_db::Error::Corrupt { .. } => StoreError::new(
+            e if super::record_unreadable(&e) => StoreError::new(
                 StoreErrorKind::Invalid,
                 format!(
                     "this removal can't be done now, and nothing was changed: {}",
@@ -2837,7 +2837,7 @@ impl NexAuth {
             }
             let exists = match auth.account(account) {
                 Ok(found) => found.is_some(),
-                Err(nex_db::Error::Corrupt { .. }) => {
+                Err(e) if super::record_unreadable(&e) => {
                     if unreadable.len() < super::MAX_ENTRIES {
                         unreadable.insert(hex.to_owned());
                     }

@@ -99,6 +99,13 @@ mkdir -p "$T/bad" && cp "$B" "$T/bad/" && echo "00000000000000000000000000000000
 OUT="$(roll up live "$T/bad/$(basename "$B")")"; rc=$?; echo "$OUT"; want 1 $rc
 check "refused before anything" '[ ! -e "$T/live/opt/wasp/previous" ]'
 
+echo "== REAUTHENTICATE between two builds that already know it, or not 1"
+OUT="$(REAUTHENTICATE=1 bash "$ROLL" up live "$B" 2>&1)"; rc=$?; echo "$OUT"; want 1 $rc
+check "left on: refused" 'echo "$OUT" | grep -q "already runs nex-db 0.9.57"'
+OUT="$(REAUTHENTICATE=0 bash "$ROLL" up live "$B" 2>&1)"; rc=$?; echo "$OUT"; want 1 $rc
+check "0 is not off" 'echo "$OUT" | grep -q "only 1, or unset"'
+check "refused before anything" '[ ! -e "$T/live/opt/wasp/previous" ]'
+
 echo "== live"
 roll up live "$B"; want 0 $?
 check "rolled line" 'grep -q " rolled $C from $C$" "$T/roll/records/live.log"'

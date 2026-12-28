@@ -84,6 +84,15 @@ fn main() -> ExitCode {
     #[cfg(feature = "store-nex")]
     if args.first().map(String::as_str) == Some("restore") {
         let mut rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+        // `--trust-unmarked-copy`: a backup neither nex-db nor wasp can
+        // vouch for is taken as it is, on the operator's word.
+        let trust = match rest.iter().position(|a| *a == "--trust-unmarked-copy") {
+            Some(i) => {
+                rest.remove(i);
+                true
+            }
+            None => false,
+        };
         // `--up-to <commit>`: a backup whose log ends short of its mark is
         // taken up to the commit it reaches, as the refusal names; never by
         // default, and never for a check.
@@ -114,7 +123,7 @@ fn main() -> ExitCode {
             _ => None,
         };
         if let Some((from, secret)) = check {
-            return match wasp::backup::verify(std::path::Path::new(from), secret) {
+            return match wasp::backup::verify_with(std::path::Path::new(from), secret, trust) {
                 Ok(done) => {
                     wasp::outln!("{done}");
                     ExitCode::SUCCESS
@@ -133,10 +142,7 @@ fn main() -> ExitCode {
                 std::path::Path::new(into),
                 std::path::Path::new(file),
             );
-            let made = match up_to {
-                Some(n) => wasp::backup::restore_up_to(from, into, Some(file), true, n),
-                None => wasp::backup::restore_secret_in_place(from, into, file),
-            };
+            let made = wasp::backup::restore_with(from, into, Some(file), true, up_to, trust);
             return match made {
                 Ok(done) => restored(&done),
                 Err(reason) => {
@@ -150,16 +156,13 @@ fn main() -> ExitCode {
             [from, into, "--secret", file] => (*from, *into, Some(std::path::Path::new(*file))),
             _ => {
                 wasp::errln!(
-                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>] [--up-to <commit>]\n       wasp restore <backup folder> <new data folder> --secret-in-place <master secret> [--up-to <commit>]\n       wasp restore --verify <backup folder> [--secret <master secret>]"
+                    "usage: wasp restore <backup folder> <new data folder> [--secret <exported master secret>] [--up-to <commit>] [--trust-unmarked-copy]\n       wasp restore <backup folder> <new data folder> --secret-in-place <master secret> [--up-to <commit>] [--trust-unmarked-copy]\n       wasp restore --verify <backup folder> [--secret <master secret>] [--trust-unmarked-copy]"
                 );
                 return ExitCode::from(64);
             }
         };
         let (from, into) = (std::path::Path::new(from), std::path::Path::new(into));
-        let made = match up_to {
-            Some(n) => wasp::backup::restore_up_to(from, into, secret, false, n),
-            None => wasp::backup::restore(from, into, secret),
-        };
+        let made = wasp::backup::restore_with(from, into, secret, false, up_to, trust);
         return match made {
             Ok(done) => restored(&done),
             Err(reason) => {
@@ -400,14 +403,23 @@ fn main() -> ExitCode {
                 }
             };
         }
-        let (devices, stop) = match rest.as_slice() {
-            ["upgrade"] => (false, false),
-            ["upgrade", "--stop"] => (false, true),
-            ["devices"] => (true, false),
-            ["devices", "--stop"] => (true, true),
+        let (devices, stop, reauthenticate) = match rest.as_slice() {
+            ["upgrade", flags @ ..]
+                if flags
+                    .iter()
+                    .all(|f| matches!(*f, "--stop" | "--reauthenticate")) =>
+            {
+                (
+                    false,
+                    flags.contains(&"--stop"),
+                    flags.contains(&"--reauthenticate"),
+                )
+            }
+            ["devices"] => (true, false, false),
+            ["devices", "--stop"] => (true, true, false),
             _ => {
                 wasp::errln!(
-                    "usage: wasp db upgrade [--stop], wasp db devices [--stop], or wasp db log-cut <new scratch folder> [--cut-at <commit>]"
+                    "usage: wasp db upgrade [--stop] [--reauthenticate], wasp db devices [--stop], or wasp db log-cut <new scratch folder> [--cut-at <commit>]"
                 );
                 return ExitCode::from(64);
             }
@@ -427,7 +439,12 @@ fn main() -> ExitCode {
                 }
             };
         }
-        return match wasp::upgrade_database(&boot.foundation().config(), &data, stop) {
+        return match wasp::upgrade_database(
+            &boot.foundation().config(),
+            &data,
+            stop,
+            reauthenticate,
+        ) {
             Ok(said) => {
                 wasp::outln!("{said}");
                 ExitCode::SUCCESS
@@ -1033,7 +1050,8 @@ fn restored(done: &wasp::backup::Restored) -> ExitCode {
 /// The record a refused start leaves for its front end, at the path in
 /// `WASP_REFUSED_FILE` (the Passenger start shim sets it): the kind of
 /// refusal on the first line (`database-log-damaged`, `database-sync-failed`,
-/// `database-store-damaged`, or `refused-to-load`), the reason on the second.
+/// `database-store-damaged`, `database-not-authenticated`, or
+/// `refused-to-load`), the reason on the second.
 /// The shim then answers 503 with the kind in `x-wasp-refused` instead of
 /// starting wasp again and again. A start that loads removes it.
 fn refusal_record(kind: Option<&str>, reason: &str) {
