@@ -3710,7 +3710,29 @@ mod removal_tests {
         let (auth, _store) = realm();
         let ann = busy(&auth, "ann@example.com", 1);
         let a = auth.auth().expect("auth");
-        while a.api_keys(account_of(ann)).is_ok() {}
+        // The budget is per clock minute: a minute boundary between the
+        // listings that used it up and the removal gives the removal a new
+        // budget, and then it goes through. So the lock other removals hold
+        // is taken before it (a removal on this thread doesn't wait for it
+        // again), and with less than ten seconds of the minute left, the
+        // listings start again in the next.
+        let ms_left = || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_millis();
+            60_000 - (now % 60_000) as u64
+        };
+        let _admin = loop {
+            while a.api_keys(account_of(ann)).is_ok() {}
+            let admin = crate::nex::AdminChanges::take();
+            let left = ms_left();
+            if left > 10_000 {
+                break admin;
+            }
+            drop(admin);
+            std::thread::sleep(std::time::Duration::from_millis(left + 100));
+        };
 
         let refused = auth.remove(ann).expect_err("refused");
         assert_eq!(refused.kind(), StoreErrorKind::Unavailable);
